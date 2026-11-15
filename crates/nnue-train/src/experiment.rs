@@ -261,6 +261,10 @@ pub struct Params {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stack_shared_delta: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub crelu_ste_l1: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub crelu_ste_l2: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub ft_pair_rows: Option<usize>,
     /// FT 出力次元 (per-perspective)。入力次元ではない点に注意。
     pub l0: usize,
@@ -1414,6 +1418,8 @@ mod tests {
             ft_in: 73_305,
             ft_factorize: None,
             stack_shared_delta: None,
+            crelu_ste_l1: None,
+            crelu_ste_l2: None,
             ft_pair_rows: None,
             l0: 1536,
             l1: 16,
