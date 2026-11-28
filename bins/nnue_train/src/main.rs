@@ -141,6 +141,7 @@ fn dispatch(
 
 fn main() -> std::process::ExitCode {
     let mut cli = Cli::parse();
+    nnue_train::zstd_psv::set_decode_threads(cli.zstd_decode_threads);
     let argv: Vec<String> = std::env::args_os()
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();

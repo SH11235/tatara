@@ -170,6 +170,15 @@ impl OrderedPsvLoader {
         assert!(num_buckets >= 1, "num_buckets must be >= 1");
         let num_workers = num_workers.max(1);
 
+        if crate::zstd_psv::is_zstd_path(path) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "rescoring requires an uncompressed PSV; decompress {} with `zstd -d` first",
+                    path.display()
+                ),
+            ));
+        }
         let file_size = std::fs::metadata(path)?.len();
         if !file_size.is_multiple_of(PSV_RECORD_BYTES) {
             return Err(io::Error::new(

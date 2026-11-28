@@ -18,6 +18,7 @@ members = [
     "bins/net_to_yo",
     "bins/threat_symmetric_survey",
     "bins/ckpt_average",
+    "bins/psv_zstd",
 ]
 
 [workspace.package]
