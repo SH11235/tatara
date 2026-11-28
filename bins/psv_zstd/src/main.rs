@@ -23,7 +23,7 @@ struct Cli {
 #[derive(Subcommand, Debug)]
 enum Command {
     /// Compress an uncompressed PSV into a seekable `.psv.zst` file. The output is written
-    /// to a hidden temporary file next to OUTPUT, synced, decompressed again from that file and
+    /// to a temporary file next to OUTPUT (named `.<name>.<random>.partial`), synced, decompressed again from that file and
     /// compared with the input (record count, per-frame checksums and a checksum of the whole
     /// content), and only then moved to OUTPUT, never replacing an existing file. The input is
     /// left unchanged.

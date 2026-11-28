@@ -525,7 +525,8 @@ pub struct ContainerReport {
 
 /// Suffix of the temporary file that [`compress_psv`] writes next to the output
 /// (`.<output name>.<random>.partial`, or `.psv-zstd-<random>.partial` for a long name). A
-/// killed conversion may leave it behind; it is never a verified file.
+/// killed conversion may leave it behind. It is safe to delete, and its name does not tell
+/// whether verification finished.
 pub const PARTIAL_SUFFIX: &str = ".partial";
 
 const FALLBACK_PARTIAL_PREFIX: &str = ".psv-zstd-";
