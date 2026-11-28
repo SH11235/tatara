@@ -21,13 +21,14 @@ examples:
 
 | File | Format | Purpose | Approx. size |
 |---|---|---|---:|
-| Training data | PSV: `PackedSfenValue` × N (fixed 40 bytes / position), or HCPE: `HuffmanCodedPosAndEval` × N (fixed 38 bytes / position, `.hcpe` extension) | Passed via `--data` | Hundreds of GB |
+| Training data | PSV: `PackedSfenValue` × N (fixed 40 bytes / position), a compressed PSV (`.zst` extension, see [Compressed PSV teachers](compressed-teacher.md)), or HCPE: `HuffmanCodedPosAndEval` × N (fixed 38 bytes / position, `.hcpe` extension) | Passed via `--data` | Hundreds of GB |
 | progress coefficients | `progress.bin` (f64 LE; 81 king squares × 1548 KP-abs piece inputs = fixed `1_003_104` bytes) | Passed via `--progress-coeff` for LayerStack `progresskpabs` / `progresskpabsq16` mode. Not used by `kingrank9` or `simple` | 1.0 MB |
 | (optional) pretrained NNUE | quantised `.bin` (`save_quantised` format) | Injects weights via `--init-from` (the optimizer is reset) | — |
 
 `--data` takes one file; repeat it to read several files of one format in the given order as one
 data set. The format is chosen by the extension: `.hcpe` (case-insensitive)
-is read as HCPE, anything else as PSV. For a symlink, the link name and the target name must imply
+is read as HCPE, `.zst` as a compressed PSV written by `psv-zstd compress`, anything else as PSV.
+Compressed and uncompressed PSV files can be combined. For a symlink, the link name and the target name must imply
 the same format. Variable-length hcpe3 files cannot be read directly; convert them to PSV first
 with `hcpe3_to_psv` from [rshogi's tools](https://github.com/SH11235/rshogi/tree/main/crates/tools). To train on a mix of
 formats, convert them to PSV first (`hcpe_to_psv` for HCPE). Shuffle the data in advance.
@@ -345,8 +346,9 @@ its epoch, input position, and consumption within the shuffle window. Prefetched
 records are excluded. One worker reproduces the uninterrupted position sequence; parallel
 decode also consumes a contiguous input range.
 
-Training input (`--data`), `--test-data`, and `loader-digest` accept PSV and HCPE. Rescoring
-(`--rescore-input`) requires PSV and rejects files named `.hcpe`. A score sidecar
+Training input (`--data`), `--test-data`, and `loader-digest` accept PSV, compressed PSV, and
+HCPE. Rescoring (`--rescore-input`) requires an uncompressed PSV and rejects files named `.hcpe`
+or `.zst`. A score sidecar
 (`--score-override`) is aligned by record count, so it works with either format. `--dual-label-psv`
 reads the second label from PSV-only fields and is rejected for HCPE.
 Use teacher data produced by a generator that guarantees valid records and positions. Training

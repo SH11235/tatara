@@ -359,15 +359,18 @@ impl TeacherShuffleBufferMib {
 #[derive(Parser, Debug)]
 #[command(name = "nnue-train", about = "Shogi NNUE trainer")]
 pub(crate) struct Cli {
-    /// Training data file: PSV (`PackedSfenValue`, 40 bytes per position), or HCPE
+    /// Training data file: PSV (`PackedSfenValue`, 40 bytes per position), a compressed
+    /// PSV written by `psv-zstd compress` when the extension is `.zst`, or HCPE
     /// (`HuffmanCodedPosAndEval`, 38 bytes per position) when the extension is `.hcpe`.
+    /// Compressed and uncompressed PSV files can be combined.
     /// Repeat the flag to train on several files of one format, read in the given
     /// order as one data set. When omitted, runs a GPU smoke test.
     #[arg(long, global = true)]
     pub(crate) data: Vec<PathBuf>,
 
     /// Additional teacher file, sampled independently of the concatenated --data stream.
-    /// Repeat with --mix-rate in matching order. Must use the same format as --data.
+    /// Repeat with --mix-rate in matching order. Must use the same record format as --data
+    /// (PSV and compressed PSV can be combined).
     /// Uses the stored score. Score overrides and dual-label selection apply to --data only.
     #[arg(long, global = true,
         conflicts_with_all = ["eval_only", "rescore_input"])]
@@ -1013,6 +1016,13 @@ pub(crate) struct Cli {
     /// Accepted positions are assembled in chunk order into full batches.
     #[arg(long, default_value_t = 16, global = true)]
     pub(crate) threads: usize,
+    /// Decompression threads for each compressed teacher file (`.psv.zst`) being read.
+    /// They decompress frames ahead of the dataloader. Raise it when a compressed
+    /// teacher limits the training speed. Ignored for uncompressed input.
+    #[arg(long, default_value_t = nnue_train::zstd_psv::DEFAULT_DECODE_THREADS,
+        value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..=64),
+        global = true)]
+    pub(crate) zstd_decode_threads: usize,
     /// Teacher shuffle window memory in MiB, per window, including record metadata. The default 0 reads the teacher
     /// sequentially without windows (teachers are expected to be pre-shuffled on disk).
     /// A positive value enables double-buffered read-ahead plus per-epoch in-window shuffle;

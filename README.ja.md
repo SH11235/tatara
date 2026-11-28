@@ -142,6 +142,8 @@ kernel のビルドと smoke test は [docs/setup.ja.md](docs/setup.ja.md)、学
   CLI option + resume / checkpoint 運用
 - [局面進行度 bucket: `progress.bin` の用意](docs/progress-bin.ja.md) — LayerStack
   の bucket 係数の学習と bucket 分布の確認
+- [圧縮した PSV 教師](docs/compressed-teacher.ja.md) — `psv-zstd` で PSV を `.psv.zst` に
+  変換し、ディスクに展開せずに学習に使う
 - [held-out validation](docs/held-out-validation.ja.md) — `test_loss` / `test_acc`
   の有効化、held-out source の選び方、指標の読み方
 - [Training schedules](docs/training-schedule.ja.md) — 学習率 (`--lr-schedule`) と
@@ -173,6 +175,8 @@ tatara が出力する量子化 `.bin` は [rshogi](https://github.com/SH11235/r
 | **FT** | Feature Transformer — NNUE の入力 sparse → dense 層 |
 | **LayerStack shared parameter** | `l1_shared_weight` / `l1_shared_bias` は `--init-l1-shared` で初期化する bucket 非依存の L1 項。`--stack-shared-delta` は学習時の L2/L3 にゼロ初期化した shared 項を追加する |
 | **PSV** | PackedSfenValue — bullet-shogi 由来の学習データ format (1 局面 + score + WDL) |
+| **zstd / `.psv.zst`** | Zstandard 圧縮。`.psv.zst` の教師は Zstandard の seekable format で保存した PSV ([docs/compressed-teacher.ja.md](docs/compressed-teacher.ja.md)) |
+| **XXH64** | 64 bit の xxHash。高速な非暗号学的チェックサム。`psv-zstd` が圧縮した教師と元の PSV の照合に使う |
 | **HCPE** | HuffmanCodedPosAndEval — Apery / dlshogi の 38-byte 局面・score・指し手・対局結果 format |
 | **KP / KP-abs** | King-Piece relative feature と絶対値版 (progress / 入玉判定用) |
 | **Q16** | 65536 倍 (小数部 16 bit) の固定小数点。`--bucket-mode progresskpabsq16` は progress 係数と bucket 閾値をこの形で量子化する |

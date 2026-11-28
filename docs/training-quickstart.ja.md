@@ -18,12 +18,12 @@
 
 | ファイル | 形式 | 用途 | サイズ目安 |
 |---|---|---|---:|
-| 教師データ | PSV: `PackedSfenValue` × N (40 bytes 固定 / 局面)、または HCPE: `HuffmanCodedPosAndEval` × N (38 bytes 固定 / 局面、拡張子 `.hcpe`) | `--data` で渡す | 数百 GB |
+| 教師データ | PSV: `PackedSfenValue` × N (40 bytes 固定 / 局面)、圧縮した PSV (拡張子 `.zst`、[圧縮した PSV 教師](compressed-teacher.ja.md))、または HCPE: `HuffmanCodedPosAndEval` × N (38 bytes 固定 / 局面、拡張子 `.hcpe`) | `--data` で渡す | 数百 GB |
 | progress 係数 | `progress.bin` (f64 LE、玉 81 マス × KP-abs 駒入力 1548 = `1_003_104` bytes 固定) | LayerStack の `progresskpabs` / `progresskpabsq16` mode で `--progress-coeff` に渡す。`kingrank9` と simple では不要 | 1.0 MB |
 | (任意) pretrained NNUE | 量子化 `.bin` (`save_quantised` 形式) | `--init-from` で weight 注入 (optimizer は reset) | — |
 
 `--data` を繰り返すと、同じ形式の複数ファイルを指定順に 1 つの教師として読む。形式は拡張子で決まり、`.hcpe` (大文字小文字不問) は HCPE、
-それ以外は PSV として読む。symlink はリンク名と実体の名前が同じ形式を示す必要がある。
+`.zst` は `psv-zstd compress` で作った圧縮 PSV、それ以外は PSV として読む。圧縮と非圧縮の PSV は混ぜてよい。symlink はリンク名と実体の名前が同じ形式を示す必要がある。
 可変長の hcpe3 は直接読めないので、[rshogi のツール群](https://github.com/SH11235/rshogi/tree/main/crates/tools) の
 `hcpe3_to_psv` で PSV に変換してから使う。形式の混在した教師で学習するときは、
 PSV に変換 (HCPE は `hcpe_to_psv`) しておく。教師は事前にシャッフルしておく。
@@ -314,8 +314,8 @@ score sidecar、`--score-drop-abs`、`--score-clamp-abs`は元ファイル順で
 教師の epoch・読み位置・shuffle 窓内の消費数を復元する。未学習の先読み分は含めない。
 単一 worker では中断しない場合と同じ局面列になり、並列 decode でも入力範囲は連続する。
 
-学習入力(`--data`)、`--test-data`、`loader-digest`はPSVとHCPEを読める。
-再評価(`--rescore-input`)はPSV専用で、`.hcpe`という名前のファイルを拒否する。
+学習入力(`--data`)、`--test-data`、`loader-digest`はPSV、圧縮PSV、HCPEを読める。
+再評価(`--rescore-input`)は非圧縮のPSV専用で、`.hcpe`や`.zst`という名前のファイルを拒否する。
 score sidecar(`--score-override`)はレコード数で対応づけるので、どちらの形式でも使える。
 `--dual-label-psv`はPSVにしかないfieldから2つ目のラベルを読むため、HCPEでは拒否する。
 レコードと局面の正当性を保証する生成処理で作った教師を使う。

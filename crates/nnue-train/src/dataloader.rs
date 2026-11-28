@@ -66,14 +66,29 @@ impl TeacherFormat {
     /// file の不在は open 時の error に任せる。
     pub fn for_path(path: &Path) -> io::Result<Self> {
         let named = is_hcpe_path(path);
+        let compressed = crate::zstd_psv::is_zstd_path(path);
+        if compressed
+            && path
+                .file_stem()
+                .is_some_and(|stem| is_hcpe_path(Path::new(stem)))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "compressed HCPE is not supported (only *.psv.zst): {}",
+                    path.display()
+                ),
+            ));
+        }
         if let Ok(target) = path.canonicalize()
-            && is_hcpe_path(&target) != named
+            && (is_hcpe_path(&target) != named
+                || crate::zstd_psv::is_zstd_path(&target) != compressed)
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
                     "teacher file {} resolves to {}; the two names imply different formats \
-                     (PSV or HCPE), so the format is ambiguous",
+                     (PSV, compressed PSV or HCPE), so the format is ambiguous",
                     path.display(),
                     target.display()
                 ),
@@ -703,7 +718,7 @@ fn teacher_file_sizes(paths: &[impl AsRef<Path>]) -> io::Result<Vec<u64>> {
     let record_bytes = teacher_format(paths)?.record_bytes();
     let mut sizes = Vec::with_capacity(paths.len());
     for path in paths {
-        let size = std::fs::metadata(path.as_ref())?.len();
+        let size = teacher_file_bytes(path.as_ref())?;
         if paths.len() > 1 && !size.is_multiple_of(record_bytes) {
             return Err(io::Error::other(format!(
                 "teacher file {} size {size} is not a multiple of the record size \
@@ -716,6 +731,17 @@ fn teacher_file_sizes(paths: &[impl AsRef<Path>]) -> io::Result<Vec<u64>> {
     Ok(sizes)
 }
 
+/// Uncompressed size of one teacher file: the file size, or for a compressed PSV
+/// (`*.psv.zst`) the size of the PSV it decompresses to (read from its seek table).
+pub fn teacher_file_bytes(path: &Path) -> io::Result<u64> {
+    if crate::zstd_psv::is_zstd_path(path) {
+        crate::zstd_psv::psv_bytes(path)
+    } else {
+        Ok(std::fs::metadata(path)?.len())
+    }
+}
+
+/// Uncompressed size of the concatenated teacher files (see [`teacher_file_bytes`]).
 pub fn teacher_data_bytes(paths: &[impl AsRef<Path>]) -> io::Result<u64> {
     Ok(teacher_file_sizes(paths)?.iter().sum())
 }
@@ -1027,8 +1053,9 @@ impl Batch {
 /// が 1 record 分に満たなくなった時点で EOF として `Ok(None)` を返す。
 pub struct PsvFileLoader {
     /// `Take` が raw read 自体を range 長で打ち切るため、BufReader の先読みが
-    /// `end_offset` を越えて file を読むことはない。
-    reader: BufReader<io::Take<File>>,
+    /// `end_offset` を越えて file を読むことはない。圧縮 PSV は range 内の frame だけを
+    /// 展開する。
+    reader: BufReader<PsvBytes>,
     eof: bool,
     path: PathBuf,
     /// 残りどれだけ読めるか (byte)。range 末尾に達したら 1 record 分を切らず
@@ -1036,32 +1063,49 @@ pub struct PsvFileLoader {
     remaining_bytes: u64,
 }
 
+/// Byte source of [`PsvFileLoader`]: an uncompressed PSV range, or the decompressed bytes of
+/// a compressed PSV range.
+enum PsvBytes {
+    Plain(io::Take<File>),
+    Zstd(crate::zstd_psv::ZstdPsvReader),
+}
+
+impl Read for PsvBytes {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(reader) => reader.read(buf),
+            Self::Zstd(reader) => reader.read(buf),
+        }
+    }
+}
+
 impl PsvFileLoader {
     /// `path` の PSV file 全体を open。`new_range(path, 0, file_size)` と等価。
+    /// `*.psv.zst` は圧縮 PSV として読み、size は展開後の PSV の byte 数で数える。
     pub fn new<P: AsRef<Path>>(path: P) -> io::Result<Self> {
-        let path_ref = path.as_ref();
-        let file = File::open(path_ref)?;
-        let file_size = file.metadata()?.len();
-        Self::open_range(path_ref, file, file_size, 0, file_size)
+        Self::open_range(path.as_ref(), 0, None)
     }
 
     /// `path` の PSV file を `[start, end)` の byte range で open。range は
     /// [`PSV_RECORD_BYTES`] の倍数でなければならず、`end > file_size` /
     /// `start > end` も error。`start == end` (空 range) は許可し即 EOF。
+    /// 圧縮 PSV の range は展開後の PSV の byte offset で指定する。
     pub fn new_range<P: AsRef<Path>>(path: P, start: u64, end: u64) -> io::Result<Self> {
-        let path_ref = path.as_ref();
-        let file = File::open(path_ref)?;
-        let file_size = file.metadata()?.len();
-        Self::open_range(path_ref, file, file_size, start, end)
+        Self::open_range(path.as_ref(), start, Some(end))
     }
 
-    fn open_range(
-        path: &Path,
-        mut file: File,
-        file_size: u64,
-        start: u64,
-        end: u64,
-    ) -> io::Result<Self> {
+    /// `end = None` は file の末尾まで。
+    fn open_range(path: &Path, start: u64, end: Option<u64>) -> io::Result<Self> {
+        let table = if crate::zstd_psv::is_zstd_path(path) {
+            Some(Arc::new(crate::zstd_psv::SeekTable::open(path)?))
+        } else {
+            None
+        };
+        let file_size = match &table {
+            Some(table) => table.psv_bytes(),
+            None => std::fs::metadata(path)?.len(),
+        };
+        let end = end.unwrap_or(file_size);
         if is_hcpe_path(path) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -1089,11 +1133,22 @@ impl PsvFileLoader {
                 path.display()
             )));
         }
-        if start > 0 {
-            file.seek(SeekFrom::Start(start))?;
-        }
+        let bytes = if let Some(table) = table {
+            PsvBytes::Zstd(crate::zstd_psv::ZstdPsvReader::with_table(
+                path,
+                table,
+                start / PSV_RECORD_BYTES,
+                end / PSV_RECORD_BYTES,
+            )?)
+        } else {
+            let mut file = File::open(path)?;
+            if start > 0 {
+                file.seek(SeekFrom::Start(start))?;
+            }
+            PsvBytes::Plain(file.take(end - start))
+        };
         Ok(Self {
-            reader: BufReader::with_capacity(1024 * 1024, file.take(end - start)),
+            reader: BufReader::with_capacity(1024 * 1024, bytes),
             eof: false,
             path: path.to_path_buf(),
             remaining_bytes: end - start,

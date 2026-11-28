@@ -219,6 +219,22 @@ pub(crate) fn is_forward_only(cli: &Cli) -> bool {
     cli.eval_only || cli.rescore_input.is_some()
 }
 
+/// Rescoring takes the record count and the sidecar identity from the input's file size, so a
+/// compressed PSV must be decompressed (`zstd -d`) first.
+#[cfg(any(feature = "gpu", test))]
+fn reject_compressed_rescore_input(
+    input: &std::path::Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if nnue_train::zstd_psv::is_zstd_path(input) {
+        return Err(format!(
+            "--rescore-input requires uncompressed PSV; decompress {} with `zstd -d` first",
+            input.display()
+        )
+        .into());
+    }
+    Ok(())
+}
+
 /// Resolve the rescore input once and reject a known HCPE target before sidecar handling.
 #[cfg(any(feature = "gpu", test))]
 pub(crate) fn canonicalize_rescore_input(
@@ -237,6 +253,7 @@ pub(crate) fn canonicalize_rescore_input(
         )
         .into());
     }
+    reject_compressed_rescore_input(&canonical)?;
     Ok(canonical)
 }
 
@@ -267,6 +284,9 @@ pub(crate) fn validate_rescore_cli(
             input.display()
         )
         .into());
+    }
+    if let Some(input) = &cli.rescore_input {
+        reject_compressed_rescore_input(input)?;
     }
     if cli.eval_only {
         return Err("--rescore-input and --eval-only are mutually exclusive".into());
@@ -1321,7 +1341,7 @@ pub(crate) fn run_training(
                 nnue_train::validation::HeldoutSet::load_from_range_with_score_sources(
                     &[test_path],
                     0,
-                    std::fs::metadata(test_path)?.len(),
+                    nnue_train::dataloader::teacher_file_bytes(test_path)?,
                     cfg.batch_size,
                     cfg.score_drop_abs,
                     cfg.score_clamp_abs,

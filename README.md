@@ -159,6 +159,8 @@ For building the kernels and running the smoke test, see
   training the LayerStack bucket coefficients and surveying the bucket split
 - [End-to-end training benchmark](docs/bench-pos.md) — reproducible real-data
   throughput measurement on Linux/WSL and native Windows
+- [Compressed PSV teachers](docs/compressed-teacher.md) — converting PSV to
+  `.psv.zst` with `psv-zstd` and training on it without decompressing to disk
 - [Held-out validation](docs/held-out-validation.md) — `test_loss` / `test_acc`
   setup, choosing the held-out source, and reading the metrics
 - [FT precision diagnostics](docs/precision-diagnostics.md) — sampled moment
@@ -198,6 +200,8 @@ own net, see the [setup guide](docs/setup.md).
 | **LayerStack shared parameters** | `l1_shared_weight` and `l1_shared_bias` are the bucket-independent L1 terms initialized by `--init-l1-shared`; `--stack-shared-delta` adds zero-initialized shared terms to L2/L3 during training |
 | **PSV** | PackedSfenValue — a training-data format from bullet-shogi (one position + score + WDL) |
 | **DL** | Deep learning — the model-derived score label stored alongside the base search score in a dual-label PSV |
+| **zstd / `.psv.zst`** | Zstandard compression. A `.psv.zst` teacher is a PSV stored in the Zstandard seekable format; see [docs/compressed-teacher.md](docs/compressed-teacher.md) |
+| **XXH64** | The 64-bit xxHash, a fast non-cryptographic checksum. `psv-zstd` uses it to check compressed teachers against their source |
 | **HCPE** | HuffmanCodedPosAndEval — the 38-byte Apery / dlshogi position, score, move, and game-result format |
 | **KP / KP-abs** | King-Piece relative feature and its absolute-value variant (for progress / entering-king detection) |
 | **Q16** | Fixed-point values scaled by 65536 (16 fractional bits). `--bucket-mode progresskpabsq16` quantises the progress coefficients and bucket thresholds this way |

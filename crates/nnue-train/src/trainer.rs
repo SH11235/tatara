@@ -1114,7 +1114,7 @@ where
             let set = crate::validation::HeldoutSet::load_from_range_with_score_sources(
                 &[test_path],
                 0,
-                std::fs::metadata(test_path)?.len(),
+                crate::dataloader::teacher_file_bytes(test_path)?,
                 cfg.batch_size,
                 cfg.score_drop_abs,
                 cfg.score_clamp_abs,
