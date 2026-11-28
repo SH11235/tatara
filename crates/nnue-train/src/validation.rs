@@ -84,7 +84,7 @@ impl HeldoutSet {
         feature_set: FeatureSetSpec,
         num_buckets: usize,
     ) -> io::Result<Self> {
-        let file_size = std::fs::metadata(path)?.len();
+        let file_size = crate::dataloader::teacher_file_bytes(path)?;
         Self::load_from_range_with_score_sources(
             &[path],
             0,

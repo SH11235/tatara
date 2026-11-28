@@ -33,6 +33,8 @@ const SKIPPABLE_HEADER_BYTES: u64 = 8;
 const FOOTER_BYTES: u64 = 9;
 const CHECKSUM_FLAG: u8 = 0x80;
 const RESERVED_BITS: u8 = 0x7C;
+/// Seek-table entry size with checksums, as written by [`compress_psv`].
+const SEEK_ENTRY_BYTES: u64 = 12;
 
 /// Records per zstd frame written by [`compress_psv`] unless overridden (2.5 MiB of PSV).
 pub const DEFAULT_RECORDS_PER_FRAME: u32 = 65_536;
@@ -138,26 +140,26 @@ impl SeekTable {
         for (index, entry) in entries.chunks_exact(entry_bytes as usize).enumerate() {
             let compressed = u32::from_le_bytes(entry[0..4].try_into().unwrap());
             let decompressed = u64::from(u32::from_le_bytes(entry[4..8].try_into().unwrap()));
-            if !decompressed.is_multiple_of(PSV_RECORD_BYTES) {
+            // An empty frame would be skipped by every reader, so a damaged entry claiming
+            // zero bytes could hide a whole frame from verification.
+            if decompressed == 0 || !decompressed.is_multiple_of(PSV_RECORD_BYTES) {
                 return Err(invalid(
                     path,
                     format!(
-                        "frame {index} decompresses to {decompressed} bytes, not a whole \
-                         number of {PSV_RECORD_BYTES}-byte PSV records"
+                        "frame {index} decompresses to {decompressed} bytes, not a positive \
+                         whole number of {PSV_RECORD_BYTES}-byte PSV records"
                     ),
                 ));
             }
             let records = (decompressed / PSV_RECORD_BYTES) as u32;
-            if records > 0 {
-                frames.push(Frame {
-                    offset,
-                    compressed,
-                    first_record: total_records,
-                    records,
-                    checksum: has_checksum
-                        .then(|| u32::from_le_bytes(entry[8..12].try_into().unwrap())),
-                });
-            }
+            frames.push(Frame {
+                offset,
+                compressed,
+                first_record: total_records,
+                records,
+                checksum: has_checksum
+                    .then(|| u32::from_le_bytes(entry[8..12].try_into().unwrap())),
+            });
             offset += u64::from(compressed);
             total_records += u64::from(records);
         }
@@ -215,10 +217,15 @@ struct DecodeWorker {
 /// count and the consumer takes frames from the decoders in the same rotation, so bytes are
 /// returned in file order. Each decoder keeps at most `PREFETCH_FRAMES + 2` frame buffers in
 /// flight and recycles them through its `spare` channel.
+///
+/// The decoders start on the first read, so a reader that is opened and then replaced without
+/// being read (for example by a resume that seeks to a saved position) decompresses nothing.
 pub struct ZstdPsvReader {
     path: PathBuf,
     table: Arc<SeekTable>,
     workers: Vec<DecodeWorker>,
+    threads: usize,
+    verify_checksums: bool,
     first_frame: usize,
     frame_count: usize,
     next_slot: usize,
@@ -271,40 +278,12 @@ impl ZstdPsvReader {
             let last = table.frame_containing(end - 1);
             (first, last - first + 1)
         };
-        let threads = threads.max(1).min(frame_count.max(1));
-        let mut workers = Vec::with_capacity(threads);
-        if frame_count > 0 {
-            for worker in 0..threads {
-                let (ready_tx, ready) = mpsc::sync_channel(PREFETCH_FRAMES);
-                let (spare, spare_rx) = mpsc::channel();
-                let file = File::open(path)?;
-                let table = Arc::clone(&table);
-                let path = path.to_path_buf();
-                let handle = thread::Builder::new()
-                    .name(format!("zstd-psv-{worker}"))
-                    .spawn(move || {
-                        decode_frames(DecodeJob {
-                            file,
-                            path,
-                            table,
-                            frames: (first_frame + worker..first_frame + frame_count)
-                                .step_by(threads),
-                            verify_checksums,
-                            ready: ready_tx,
-                            spare: spare_rx,
-                        });
-                    })?;
-                workers.push(DecodeWorker {
-                    ready,
-                    spare,
-                    handle,
-                });
-            }
-        }
         Ok(Self {
             path: path.to_path_buf(),
             table,
-            workers,
+            workers: Vec::new(),
+            threads: threads.max(1).min(frame_count.max(1)),
+            verify_checksums,
             first_frame,
             frame_count,
             next_slot: 0,
@@ -318,6 +297,33 @@ impl ZstdPsvReader {
         })
     }
 
+    fn start_workers(&mut self) -> io::Result<()> {
+        let (first_frame, frame_count, threads) =
+            (self.first_frame, self.frame_count, self.threads);
+        for worker in 0..threads {
+            let (ready_tx, ready) = mpsc::sync_channel(PREFETCH_FRAMES);
+            let (spare, spare_rx) = mpsc::channel();
+            let job = DecodeJob {
+                file: File::open(&self.path)?,
+                path: self.path.clone(),
+                table: Arc::clone(&self.table),
+                frames: (first_frame + worker..first_frame + frame_count).step_by(threads),
+                verify_checksums: self.verify_checksums,
+                ready: ready_tx,
+                spare: spare_rx,
+            };
+            let handle = thread::Builder::new()
+                .name(format!("zstd-psv-{worker}"))
+                .spawn(move || decode_frames(job))?;
+            self.workers.push(DecodeWorker {
+                ready,
+                spare,
+                handle,
+            });
+        }
+        Ok(())
+    }
+
     fn advance(&mut self) -> io::Result<bool> {
         if let Some(worker) = self.current_worker.take() {
             let _ = self.workers[worker]
@@ -326,6 +332,9 @@ impl ZstdPsvReader {
         }
         if self.next_slot == self.frame_count {
             return Ok(false);
+        }
+        if self.workers.is_empty() {
+            self.start_workers()?;
         }
         let worker = self.next_slot % self.workers.len();
         let frame = self.table.frames[self.first_frame + self.next_slot];
@@ -514,18 +523,19 @@ pub struct ContainerReport {
     pub verify_seconds: f64,
 }
 
-/// Path of the in-progress output that [`compress_psv`] renames to `output` once verified.
-pub fn partial_path(output: &Path) -> PathBuf {
-    let mut name = output.file_name().unwrap_or_default().to_os_string();
-    name.push(".partial");
-    output.with_file_name(name)
-}
+/// Suffix of the temporary file that [`compress_psv`] writes next to the output. A conversion
+/// that is killed leaves `.<output name>.<random>.partial` behind; it is never a finished file.
+pub const PARTIAL_SUFFIX: &str = ".partial";
+
+const FALLBACK_PARTIAL_PREFIX: &str = ".psv-zstd-";
 
 /// Compresses the uncompressed PSV `input` into the seekable container `output`.
 ///
-/// The container is written to [`partial_path`], synced, and read back from disk: the record
-/// count, every frame's checksum and the XXH64 of the whole decompressed stream must match the
-/// input before the file is renamed to `output`. `output` must not exist.
+/// The container is written to a temporary file created exclusively in the output directory
+/// (see [`PARTIAL_SUFFIX`]), synced, then decompressed again from that file: the record count,
+/// every frame's checksum and the XXH64 of the whole decompressed stream must match the input.
+/// Only then is it moved to `output` without replacing anything; if `output` exists by then,
+/// the call fails and the temporary file is removed.
 pub fn compress_psv(
     input: &Path,
     output: &Path,
@@ -541,6 +551,15 @@ pub fn compress_psv(
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("input {} is already compressed", input.display()),
+        ));
+    }
+    if crate::dataloader::is_hcpe_path(input) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "input {} is HCPE; only PSV can be compressed",
+                input.display()
+            ),
         ));
     }
     if options.records_per_frame == 0
@@ -569,17 +588,33 @@ pub fn compress_psv(
             ),
         ));
     }
-    let partial = partial_path(output);
+    let frame_bytes = u64::from(options.records_per_frame) * PSV_RECORD_BYTES;
+    let frame_count = psv_bytes.div_ceil(frame_bytes);
+    // The seek table stores the frame count and its own length as 32-bit fields.
+    if frame_count > u64::from(u32::MAX)
+        || frame_count * SEEK_ENTRY_BYTES + FOOTER_BYTES > u64::from(u32::MAX)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{frame_count} frames do not fit in a seek table; raise --records-per-frame"),
+        ));
+    }
+
+    let parent = match output.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let partial = create_partial(parent, output)?;
     let started = Instant::now();
-    let (content_xxh64, compressed_bytes, frames) =
-        write_container(input_file, psv_bytes, &partial, options).inspect_err(|_| {
-            let _ = std::fs::remove_file(&partial);
-        })?;
+    let (content_xxh64, compressed_bytes, frames) = write_container(
+        input_file,
+        psv_bytes,
+        partial.as_file().try_clone()?,
+        options,
+    )?;
     let compress_seconds = started.elapsed().as_secs_f64();
 
-    let verified = verify_psv(&partial, options.threads).inspect_err(|_| {
-        let _ = std::fs::remove_file(&partial);
-    })?;
+    let verified = verify_psv(partial.path(), options.threads)?;
     let mismatch = if verified.records != psv_bytes / PSV_RECORD_BYTES {
         Some(format!(
             "{} records read back, input has {}",
@@ -595,24 +630,26 @@ pub fn compress_psv(
         None
     };
     if let Some(mismatch) = mismatch {
-        let _ = std::fs::remove_file(&partial);
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
-                "verification of {} failed ({mismatch}); no output was written",
-                partial.display()
+                "verification of the compressed output failed ({mismatch}); no output was written"
             ),
         ));
     }
-    if output.try_exists()? {
-        let _ = std::fs::remove_file(&partial);
-        return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            format!("output {} appeared during compression", output.display()),
-        ));
+    partial.persist_noclobber(output).map_err(|error| {
+        io::Error::new(
+            error.error.kind(),
+            format!("cannot publish {}: {}", output.display(), error.error),
+        )
+    })?;
+    if let Err(error) = sync_dir(parent) {
+        eprintln!(
+            "warning: {} was published, but syncing its directory failed: {error}; the new \
+             file may not survive a crash or power loss",
+            output.display()
+        );
     }
-    std::fs::rename(&partial, output)?;
-    sync_parent_dir(output)?;
     Ok(ContainerReport {
         records: verified.records,
         frames,
@@ -624,17 +661,38 @@ pub fn compress_psv(
     })
 }
 
+/// Exclusively creates `.<output name>.<random>.partial` in `parent`. The file is removed when
+/// the handle is dropped unless it has been persisted.
+fn create_partial(parent: &Path, output: &Path) -> io::Result<tempfile::NamedTempFile> {
+    let mut prefix = std::ffi::OsString::from(".");
+    prefix.push(output.file_name().unwrap_or_default());
+    prefix.push(".");
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(&prefix).suffix(PARTIAL_SUFFIX);
+    match builder.tempfile_in(parent) {
+        Ok(file) => Ok(file),
+        // A long output name can fit the file-name limit while the temporary name does not.
+        Err(_) => builder.prefix(FALLBACK_PARTIAL_PREFIX).tempfile_in(parent),
+    }
+}
+
 #[cfg(unix)]
-fn sync_parent_dir(path: &Path) -> io::Result<()> {
-    let parent = match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
-    };
-    File::open(parent)?.sync_all()
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    match File::open(dir)?.sync_all() {
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput
+            ) =>
+        {
+            Ok(())
+        }
+        result => result,
+    }
 }
 
 #[cfg(not(unix))]
-fn sync_parent_dir(_path: &Path) -> io::Result<()> {
+fn sync_dir(_dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
@@ -649,13 +707,13 @@ struct CompressedFrame {
 fn write_container(
     input: File,
     psv_bytes: u64,
-    partial: &Path,
+    output: File,
     options: &CompressOptions,
 ) -> io::Result<(u64, u64, usize)> {
     let frame_bytes = u64::from(options.records_per_frame) * PSV_RECORD_BYTES;
     let frame_count = psv_bytes.div_ceil(frame_bytes) as usize;
     let threads = options.threads.max(1).min(frame_count);
-    let mut output = BufWriter::with_capacity(8 << 20, File::create(partial)?);
+    let mut output = BufWriter::with_capacity(8 << 20, output);
 
     let mut chunk_txs = Vec::with_capacity(threads);
     let mut result_rxs = Vec::with_capacity(threads);
@@ -707,7 +765,7 @@ fn write_container(
         Ok(hasher.digest())
     });
 
-    let mut entries = Vec::with_capacity(frame_count * 12);
+    let mut entries = Vec::with_capacity(frame_count * SEEK_ENTRY_BYTES as usize);
     let mut compressed_total = 0_u64;
     let mut write_result = Ok(());
     let mut workers_stopped = false;
@@ -854,7 +912,7 @@ mod tests {
         let report = compress_psv(&input, &output, &options(100, 3)).unwrap();
         assert_eq!(report.records, 1_003);
         assert_eq!(report.frames, 11);
-        assert!(!partial_path(&output).exists());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
         assert_eq!(psv_bytes(&output).unwrap(), 1_003 * PSV_RECORD_BYTES);
 
         let original = std::fs::read(&input).unwrap();
@@ -914,7 +972,29 @@ mod tests {
         let torn_output = dir.path().join("torn.psv.zst");
         assert!(compress_psv(&torn, &torn_output, &options(4, 1)).is_err());
         assert!(!torn_output.exists());
-        assert!(!partial_path(&torn_output).exists());
+        let hcpe = dir.path().join("teacher.hcpe");
+        std::fs::write(&hcpe, vec![0_u8; 760]).unwrap();
+        assert!(compress_psv(&hcpe, &dir.path().join("teacher.psv.zst"), &options(4, 1)).is_err());
+        assert!(
+            compress_psv(&input, &dir.path().join("frames.psv.zst"), &options(1, 1)).is_ok(),
+            "one record per frame is representable for small inputs"
+        );
+        let mut names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "frames.psv.zst",
+                "input.psv",
+                "out.psv.zst",
+                "teacher.hcpe",
+                "torn.psv"
+            ],
+            "failed conversions leave no output or temporary file"
+        );
     }
 
     #[test]
@@ -938,6 +1018,18 @@ mod tests {
         let message = SeekTable::open(&plain).unwrap_err().to_string();
         assert!(message.contains("no seek table"), "{message}");
 
+        // A damaged entry claiming an empty frame must not let readers skip that frame.
+        let table_start = bytes.len() - (FOOTER_BYTES + 3 * SEEK_ENTRY_BYTES) as usize;
+        let mut empty_entry = bytes.clone();
+        empty_entry[table_start + 4..table_start + 8].copy_from_slice(&0_u32.to_le_bytes());
+        let empty = dir.path().join("empty-entry.psv.zst");
+        std::fs::write(&empty, &empty_entry).unwrap();
+        let message = SeekTable::open(&empty).unwrap_err().to_string();
+        assert!(
+            message.contains("frame 0 decompresses to 0 bytes"),
+            "{message}"
+        );
+
         // Flip one byte of the last literal section of frame 0; zstd itself may or may not
         // notice, but the seek-table checksum must.
         let table = SeekTable::open(&output).unwrap();
@@ -955,6 +1047,12 @@ mod tests {
         let input = synthetic_psv(dir.path(), 2_000);
         let output = dir.path().join("out.psv.zst");
         compress_psv(&input, &output, &options(10, 2)).unwrap();
+        let unread = ZstdPsvReader::open(&output, 1_000, 2_000).unwrap();
+        assert!(
+            unread.workers.is_empty(),
+            "decoders start on the first read"
+        );
+        drop(unread);
         let mut reader = ZstdPsvReader::open(&output, 0, 2_000).unwrap();
         let mut record = [0_u8; PSV_RECORD_BYTES as usize];
         reader.read_exact(&mut record).unwrap();

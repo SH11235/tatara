@@ -23,11 +23,12 @@ struct Cli {
 #[derive(Subcommand, Debug)]
 enum Command {
     /// Compress an uncompressed PSV into a seekable `.psv.zst` file. The output is written
-    /// to `<OUTPUT>.partial`, read back from disk and compared with the input (record count,
-    /// per-frame checksums and a checksum of the whole content), and only then renamed to
-    /// OUTPUT. The input is left unchanged.
+    /// to a hidden temporary file next to OUTPUT, synced, decompressed again from that file and
+    /// compared with the input (record count, per-frame checksums and a checksum of the whole
+    /// content), and only then moved to OUTPUT, never replacing an existing file. The input is
+    /// left unchanged.
     Compress {
-        /// Uncompressed PSV file (40 bytes per position).
+        /// Uncompressed PSV file (40 bytes per position). HCPE (`.hcpe`) is rejected.
         input: PathBuf,
         /// Output path; must end in `.zst` and must not exist. Defaults to INPUT with `.zst`
         /// appended.
