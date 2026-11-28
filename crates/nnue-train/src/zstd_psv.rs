@@ -523,8 +523,9 @@ pub struct ContainerReport {
     pub verify_seconds: f64,
 }
 
-/// Suffix of the temporary file that [`compress_psv`] writes next to the output. A conversion
-/// that is killed leaves `.<output name>.<random>.partial` behind; it is never a finished file.
+/// Suffix of the temporary file that [`compress_psv`] writes next to the output
+/// (`.<output name>.<random>.partial`, or `.psv-zstd-<random>.partial` for a long name). A
+/// killed conversion may leave it behind; it is never a verified file.
 pub const PARTIAL_SUFFIX: &str = ".partial";
 
 const FALLBACK_PARTIAL_PREFIX: &str = ".psv-zstd-";
@@ -669,6 +670,13 @@ fn create_partial(parent: &Path, output: &Path) -> io::Result<tempfile::NamedTem
     prefix.push(".");
     let mut builder = tempfile::Builder::new();
     builder.prefix(&prefix).suffix(PARTIAL_SUFFIX);
+    // The published teacher keeps the temporary file's mode; 0666 lets the umask decide it,
+    // as for a file created with `File::create`, instead of the 0600 default of tempfile.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o666));
+    }
     match builder.tempfile_in(parent) {
         Ok(file) => Ok(file),
         // A long output name can fit the file-name limit while the temporary name does not.
@@ -678,17 +686,7 @@ fn create_partial(parent: &Path, output: &Path) -> io::Result<tempfile::NamedTem
 
 #[cfg(unix)]
 fn sync_dir(dir: &Path) -> io::Result<()> {
-    match File::open(dir)?.sync_all() {
-        Err(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput
-            ) =>
-        {
-            Ok(())
-        }
-        result => result,
-    }
+    File::open(dir)?.sync_all()
 }
 
 #[cfg(not(unix))]
@@ -913,6 +911,13 @@ mod tests {
         assert_eq!(report.records, 1_003);
         assert_eq!(report.frames, 11);
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&output).unwrap().permissions().mode() & 0o777;
+            let plain = std::fs::metadata(&input).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, plain, "output follows the umask like File::create");
+        }
         assert_eq!(psv_bytes(&output).unwrap(), 1_003 * PSV_RECORD_BYTES);
 
         let original = std::fs::read(&input).unwrap();

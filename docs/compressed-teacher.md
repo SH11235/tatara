@@ -20,13 +20,14 @@ target/release/psv-zstd compress /path/to/teacher.psv -o /other/dir/teacher.psv.
 | `--records-per-frame` | 65536 | Positions per independently compressed frame (65536 positions = 2.5 MiB of PSV) |
 | `--threads` | 4 | Compression and verification threads |
 
-The converter writes a hidden temporary file `.<output name>.<random>.partial`
-next to the output, syncs it, then decompresses it again and checks it against
+The converter writes a hidden temporary file next to the output
+(`.<output name>.<random>.partial`, or `.psv-zstd-<random>.partial` when that name
+would be too long), syncs it, then decompresses it again and checks it against
 the input: the position count, each frame's checksum, and an XXH64 checksum of
 the whole content. The file is moved to the output path only if every check
-passes, and the move never replaces an existing file. A failed conversion
-removes its temporary file; a killed one leaves it behind (delete it), but never
-a file under the final name. The input is not modified or deleted. The input must
+passes, and the move never replaces an existing file, so any file under the
+output name has passed verification. A failed conversion removes its temporary
+file; a killed one may leave it behind, and it can be deleted. The input is not modified or deleted. The input must
 be PSV; HCPE is rejected.
 
 At the end it prints `key=value` lines: `records`, `frames`, `psv_bytes`,
