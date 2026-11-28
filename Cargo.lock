@@ -785,6 +785,7 @@ dependencies = [
  "clap",
  "nnue-format",
  "shogi-features",
+ "tempfile",
 ]
 
 [[package]]
@@ -812,6 +813,7 @@ dependencies = [
  "clap",
  "nnue-format",
  "shogi-features",
+ "tempfile",
 ]
 
 [[package]]

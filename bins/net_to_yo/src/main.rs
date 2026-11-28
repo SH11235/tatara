@@ -10,6 +10,9 @@ use nnue_format::{
 };
 use shogi_features::FeatureSet;
 
+#[path = "../../common/conversion_output.rs"]
+mod conversion_output;
+
 /// 変換対象の SFNN 次元上限。実在アーキは十分収まり、壊れた arch 文字列 (0 次元 /
 /// 巨大値) が overflow や過大 allocation を起こす前に弾くための健全性ガード。
 const MAX_FT_OUT: usize = 8192;
@@ -73,7 +76,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     reject_trailing_data(&mut reader)?;
 
-    let output = File::create(&args.output)?;
+    let output = conversion_output::open(reader.get_ref(), &args.output)?;
     let mut writer = BufWriter::new(output);
     save_yaneuraou_with_routing(&mut writer, &weights, routing)?;
     writer.flush()?;

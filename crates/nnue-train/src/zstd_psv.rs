@@ -25,7 +25,7 @@ use std::time::Instant;
 
 use xxhash_rust::xxh64::{Xxh64, xxh64};
 
-use crate::dataloader::PSV_RECORD_BYTES;
+use crate::dataloader::{PSV_RECORD_BYTES, TeacherFormat};
 
 const SKIPPABLE_MAGIC: u32 = 0x184D_2A5E;
 const SEEKABLE_MAGIC: u32 = 0x8F92_EAB1;
@@ -549,13 +549,15 @@ pub fn compress_psv(
             format!("output {} must end in .zst", output.display()),
         ));
     }
+    TeacherFormat::for_path(output)?;
+    let input_format = TeacherFormat::for_path(input)?;
     if is_zstd_path(input) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("input {} is already compressed", input.display()),
         ));
     }
-    if crate::dataloader::is_hcpe_path(input) {
+    if input_format == TeacherFormat::Hcpe {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
@@ -1001,6 +1003,49 @@ mod tests {
             ],
             "failed conversions leave no output or temporary file"
         );
+    }
+
+    #[test]
+    fn compressed_hcpe_output_name_is_rejected_and_generic_zst_is_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = synthetic_psv(dir.path(), 19);
+        let reserved_output = dir.path().join("out.HCPE.ZST");
+        let generic_input = dir.path().join("input.bin");
+        std::fs::rename(input, &generic_input).unwrap();
+
+        assert_eq!(
+            compress_psv(&generic_input, &reserved_output, &options(4, 1))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert!(!reserved_output.exists());
+
+        let output = dir.path().join("out.zst");
+        compress_psv(&generic_input, &output, &options(4, 1)).unwrap();
+        assert_eq!(
+            read_range(&output, 0, 19, 1),
+            std::fs::read(generic_input).unwrap()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn psv_symlink_to_hcpe_input_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("input.psv");
+        let output = dir.path().join("out.psv.zst");
+        let target = dir.path().join("input.hcpe");
+        std::fs::write(&target, [0_u8; 760]).unwrap();
+        std::os::unix::fs::symlink(&target, &input).unwrap();
+
+        assert_eq!(
+            compress_psv(&input, &output, &options(4, 1))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert!(!output.exists());
     }
 
     #[test]
