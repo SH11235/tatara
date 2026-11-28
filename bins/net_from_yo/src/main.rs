@@ -7,6 +7,9 @@ use nnue_format::layerstack_weights::{QA, QB, pad32, read_leb128_tensor_i16};
 use nnue_format::{LayerStackWeights, MAX_PROGRESS_KPABS_BUCKETS, YaneuraOuRouting};
 use shogi_features::{FeatureSet, FeatureSetSpec};
 
+#[path = "../../common/conversion_output.rs"]
+mod conversion_output;
+
 /// YaneuraOu SFNNwoPSQT ビルドが評価ファイルに埋め込む 4 つのハッシュ。SFNNwoPSQT
 /// では feature set / 次元に依らず固定定数。version 以外は YaneuraOu 側で warning
 /// 扱いだが、変換ツールとしては保守的に hard reject する。
@@ -133,7 +136,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let weights = read_yo(&mut reader, routing)?;
     reject_trailing_data(&mut reader)?;
 
-    let output = File::create(&args.output)?;
+    let output = conversion_output::open(reader.get_ref(), &args.output)?;
     let mut writer = BufWriter::new(output);
     weights.save_quantised(&mut writer, Some(nnue_format::layerstack_weights::FV_SCALE))?;
     writer.flush()?;
