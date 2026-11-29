@@ -144,7 +144,8 @@ change for real training are:
 | `--superbatches` | 10 | Number of superbatches to train. The default 10 is for smoke testing; use a much larger value for real training (see "How much to train" below) |
 | `--batch-size` | 16384 | Number of positions per gradient update. A training hyperparameter that affects both GPU throughput and training dynamics (gradient variance, number of updates) |
 | `--feature-set` | halfka-hm-merged | Input feature set. Choose from `halfkp` / `halfka-split` / `halfka-merged` / `halfka-hm-split` / `halfka-hm-merged` (see the [README](../README.md)) |
-| `--keep-checkpoints` | keep all | Keep the most recent N raw `.ckpt` files (weight + optimizer state). The default of keeping all is the safe choice for tracking training failures. Note that disk usage adds up: with `--save-rate 20` over a 400-superbatch run you accumulate 20 `.ckpt` files × ~1.8 GB (default LayerStack arch) ≈ 36 GB. Limit it if disk space is tight. Quantised `.bin` files are always kept |
+| `--latest-checkpoint-rate` | — | Save a raw checkpoint and loader state every N superbatches between regular saves under `<--output>/latest-checkpoints/` and keep the two newest pairs. Use `1 <= N < --save-rate` |
+| `--keep-checkpoints` | keep all | Keep the most recent N regular raw `.ckpt` files (weight + optimizer state). The default of keeping all is the safe choice for tracking training failures. Note that disk usage adds up: with `--save-rate 20` over a 400-superbatch run you accumulate 20 `.ckpt` files × ~1.8 GB (default LayerStack arch) ≈ 36 GB. Limit it if disk space is tight. Quantised `.bin` files are always kept |
 | `--win-rate-model` | OFF (layerstack) / required (simple) | WRM (win-rate-model) loss. Converges to `net_output ≈ cp / --wrm-nnue2score`. On `layerstack` it is optional (without it, plain sigmoid-MSE). The `simple` trainer requires it; when `simple --fv-scale` is omitted, it also requires `--scale = --wrm-nnue2score` whether or not weights are loaded. The example above uses 290 for both, producing `FV_SCALE=28`. See [Tuning the WRM loss](wrm-loss-tuning.md) for the tuning parameters |
 | `--fv-scale` (`simple`) | none | Positive integer evaluation scale written to the exported architecture string. An explicit value always wins. When omitted, the value comes from a v9+ `--resume` checkpoint, then from the `--init-from` input net, and otherwise from `round(127 × QB / --scale)`; omission requires `--scale = --wrm-nnue2score` whether or not weights are loaded. A v9+ checkpoint needs no respecification; with v8 or earlier, repeat an override or the value falls back to the derived value |
 | `--optimizer` | ranger | `ranger`, `radam`, `adamw`, or `sgd` (SGD with classical momentum 0.9). For an ordinary raw `.ckpt` resume, select the original optimizer. |
@@ -527,6 +528,9 @@ Before resuming, check the following:
    judge by the changed endpoint.
 3. Pick the checkpoint to resume from: the highest-numbered `<net-id>-<sb>.ckpt`
    that has the `.loader.json` of the same name, written by the same save, next to it.
+   For a run with `--latest-checkpoint-rate`, also consider the pairs in
+   `latest-checkpoints/` (see
+   [Reducing the work lost when training stops](#reducing-the-work-lost-when-training-stops)).
    - A save replaces `.bin`, `.ckpt` and `.loader.json` one at a time in that
      order. A stop during a save, or a power loss right after a save that loses only
      the `.loader.json` rename, leaves a `.ckpt` without its `.loader.json`. Resuming
@@ -593,6 +597,52 @@ these differences, and for the `params` of the options removed above (`init_from
   `id` of the run that saved that checkpoint (`parent_id`), so you can trace back to
   that run's JSON. `parent_id` is omitted for old checkpoints that do not record a run
   `id`.
+
+### Reducing the work lost when training stops
+
+The latest checkpoints (raw checkpoints stored in `latest-checkpoints/` under
+`--output`) come in pairs of `<net-id>-<sb>.ckpt` and its matching
+`.loader.json`. After writing a new pair, the trainer deletes complete latest
+pairs older than the two highest-numbered complete pairs. Allow space for three
+pairs while the next one is being written. The retained pairs remain after
+training finishes and can be deleted when no longer needed.
+Regular saves also export quantised `.bin` files and are all kept by default.
+`--keep-checkpoints` applies only to regular saves.
+
+With `--latest-checkpoint-rate N`, a forced termination can cost up to N
+superbatches of work. On Unix, the trainer syncs the directory after each
+latest checkpoint. Regular saves write `.loader.json` without syncing its
+directory, whether or not the option is enabled. A power loss shortly
+after a regular save can therefore roll training back to the preceding latest
+checkpoint, costing up to about 2N superbatches of work. If a directory sync
+fails with an I/O error, the trainer warns and keeps the older pairs. On
+Windows, recovery goes back to the newest pair whose file replacements the OS
+made durable.
+
+- **Prepare for power loss or forced termination** with
+  `--save-rate 20 --latest-checkpoint-rate 1`. Estimate the time overhead by
+  dividing the time for one save by the time for one superbatch. For example,
+  a 3-second save for a roughly 3.6 GB raw checkpoint adds about 1% to a
+  superbatch that takes about 4 minutes.
+- **If you expect training to finish reliably**, use the default `--save-rate 20`
+  and leave `--latest-checkpoint-rate` unset. Keep regular saves frequent enough
+  to evaluate intermediate nets and to resume if training stops.
+
+Use a separate output directory for each run. When branching from an earlier
+superbatch, use a new output directory. If the output contains a single
+training history, look in both the regular directory and `latest-checkpoints/`
+for the highest-numbered `.ckpt` with a matching `.loader.json` and pass it to
+`--resume`. With `--latest-checkpoint-rate` enabled, the trainer refuses to
+start if any `.ckpt`, `.loader.json`, or `.bin` files for the same net ID remain
+in the reserved directory at or after the starting superbatch. Move or delete
+the listed files before starting. For example, if training stops after writing
+a latest `.ckpt` and before writing its `.loader.json`, move or delete the
+lone `.ckpt` before resuming from the preceding pair with the option enabled.
+
+With `--latest-checkpoint-rate` enabled, use a relative net ID without parent
+directory components. With or without the option, the trainer rejects net IDs
+that resolve into `latest-checkpoints/` directly under `--output`. The
+reserved directory name is matched without regard to ASCII case.
 
 ### Stopping at a superbatch boundary
 

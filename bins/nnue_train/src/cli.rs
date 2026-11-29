@@ -653,6 +653,12 @@ pub(crate) struct Cli {
     #[arg(long, default_value_t = 20, global = true)]
     pub(crate) save_rate: usize,
 
+    /// Save a raw checkpoint and loader state every N superbatches between regular saves.
+    /// Keep the two highest-numbered pairs in latest-checkpoints/ under --output.
+    /// Regular saves are still all kept by default. Requires 1 <= N < --save-rate.
+    #[arg(long, global = true, value_name = "N")]
+    pub(crate) latest_checkpoint_rate: Option<usize>,
+
     /// Keep each training position with this probability (0 < R <= 1; default: 1).
     #[arg(long, global = true)]
     pub(crate) keep_rate: Option<f64>,
@@ -1247,6 +1253,34 @@ impl Cli {
                 )
             })
         }
+    }
+
+    pub(crate) fn validate_latest_checkpoint_rate(&self) -> Result<(), String> {
+        if let Some(rate) = self.latest_checkpoint_rate {
+            if self.eval_only || self.rescore_input.is_some() {
+                return Err(
+                    "--latest-checkpoint-rate cannot be combined with evaluation-only or rescoring"
+                        .into(),
+                );
+            }
+            for (enabled, flag) in [
+                (self.threat_norm_dump, "--threat-norm-dump"),
+                (self.threat_ablate.is_some(), "--threat-ablate"),
+            ] {
+                if enabled {
+                    return Err(format!(
+                        "--latest-checkpoint-rate cannot be combined with {flag}"
+                    ));
+                }
+            }
+            if rate == 0 || rate >= self.save_rate {
+                return Err(format!(
+                    "--latest-checkpoint-rate must be >= 1 and less than --save-rate (got {rate}, save rate {})",
+                    self.save_rate
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn validate_data_args(&self, argv: &[String]) -> Result<(), String> {

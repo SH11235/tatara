@@ -53,7 +53,7 @@
 
 use std::fs::OpenOptions;
 use std::io::{self, ErrorKind, IsTerminal, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Components, Path, PathBuf};
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
@@ -441,6 +441,8 @@ pub struct TrainingConfig {
     pub batch_size: usize,
     /// `save_rate` superbatch ごと (および末尾) に checkpoint を書き出す。
     pub save_rate: usize,
+    /// 通常保存の間に、指定した superbatch 間隔で再開用 checkpoint を保存する。
+    pub latest_checkpoint_rate: Option<usize>,
     /// LayerStack arch string に書く `fv_scale`。`None` は token を省略する。
     pub fv_scale: Option<i32>,
     /// 推論用 checkpoint の serialization format。
@@ -526,6 +528,11 @@ pub struct TrainingConfig {
 
 impl TrainingConfig {
     fn validate(&self) -> io::Result<()> {
+        validate_checkpoint_net_id(
+            &self.output_dir,
+            &self.net_id,
+            self.latest_checkpoint_rate.is_some(),
+        )?;
         if self.start_superbatch == 0 {
             return Err(io::Error::other(
                 "start_superbatch must be >= 1 (1-indexed)",
@@ -545,6 +552,13 @@ impl TrainingConfig {
         }
         if self.save_rate == 0 {
             return Err(io::Error::other("save_rate must be >= 1"));
+        }
+        if let Some(rate) = self.latest_checkpoint_rate
+            && (rate == 0 || rate >= self.save_rate)
+        {
+            return Err(io::Error::other(
+                "--latest-checkpoint-rate must be >= 1 and less than --save-rate",
+            ));
         }
         if let Some(0) = self.keep_raw_checkpoints {
             return Err(io::Error::other(
@@ -842,6 +856,13 @@ where
     M: Copy + Into<BucketMode>,
 {
     cfg.validate()?;
+    let mut latest = if cfg.latest_checkpoint_rate.is_some() {
+        let checkpoints = LatestCheckpoints::new(&cfg.output_dir, &cfg.net_id);
+        checkpoints.check_start(cfg.start_superbatch)?;
+        Some(checkpoints)
+    } else {
+        None
+    };
     if let Some(bucket) = &prepared
         && Some(&bucket.definition) != cfg.sampling.keep_bucket.as_ref()
     {
@@ -1518,7 +1539,13 @@ where
         }
 
         let saved = sb.is_multiple_of(cfg.save_rate) || sb == effective_target;
-        if saved {
+        let mut save_latest = latest.as_mut().filter(|_| {
+            !saved
+                && cfg
+                    .latest_checkpoint_rate
+                    .is_some_and(|rate| sb.is_multiple_of(rate))
+        });
+        if saved || save_latest.is_some() {
             let mut loader_state = crate::loader_state::LoaderState::from_position(
                 sb,
                 &identities,
@@ -1526,15 +1553,22 @@ where
                 loader.position(),
                 &settings,
             )?;
-            std::fs::create_dir_all(&cfg.output_dir)?;
-            let path = cfg.output_dir.join(format!("{}-{}.bin", cfg.net_id, sb));
-            backend.save_checkpoint(&path, cfg.fv_scale, cfg.output_format)?;
-            println!("[train] checkpoint saved: {}", path.display());
+            if saved {
+                std::fs::create_dir_all(&cfg.output_dir)?;
+                let path = cfg.output_dir.join(format!("{}-{}.bin", cfg.net_id, sb));
+                backend.save_checkpoint(&path, cfg.fv_scale, cfg.output_format)?;
+                println!("[train] checkpoint saved: {}", path.display());
+            }
 
             // resume 用 raw checkpoint: weight raw f32 + optimizer state + step + sb。
             // 実験ログがあれば run id を渡し `*.ckpt` に埋め込む (resume 時に
             // その run が lineage の親として参照される)。
-            let raw_path = cfg.output_dir.join(format!("{}-{}.ckpt", cfg.net_id, sb));
+            let raw_path = if let Some(latest) = &mut save_latest {
+                latest.create_directory()?;
+                latest.directory.join(format!("{}{sb}.ckpt", latest.prefix))
+            } else {
+                cfg.output_dir.join(format!("{}-{}.ckpt", cfg.net_id, sb))
+            };
             let producer = CheckpointProducer {
                 run_id: experiment
                     .as_deref()
@@ -1552,10 +1586,16 @@ where
                     batch_state_bits: batch_jitter_state.to_bits(),
                 });
             loader_state.save(&raw_path)?;
-            println!("[train] resume checkpoint saved: {}", raw_path.display());
-
-            if let Some(keep) = cfg.keep_raw_checkpoints {
-                prune_old_raw_checkpoints(&cfg.output_dir, &cfg.net_id, keep);
+            if let Some(latest) = save_latest {
+                println!("[train] latest checkpoint saved: {}", raw_path.display());
+                if let Err(e) = latest.prune_after_sync(sync_latest_directory) {
+                    eprintln!("[train] warning: cannot prune latest checkpoints: {e}");
+                }
+            } else {
+                println!("[train] resume checkpoint saved: {}", raw_path.display());
+                if let Some(keep) = cfg.keep_raw_checkpoints {
+                    prune_old_raw_checkpoints(&cfg.output_dir, &cfg.net_id, keep);
+                }
             }
         }
 
@@ -1771,6 +1811,295 @@ fn prune_old_raw_checkpoints(output_dir: &Path, net_id: &str, keep: usize) {
                 path.display()
             ),
         }
+    }
+}
+
+pub const LATEST_CHECKPOINTS_DIR: &str = "latest-checkpoints";
+
+fn lexical_absolute_path(path: &Path) -> io::Result<PathBuf> {
+    let absolute = std::path::absolute(if path.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        path
+    })?;
+    let mut normalized = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            _ => normalized.push(component),
+        }
+    }
+    Ok(normalized)
+}
+
+fn components_after_prefix<'a>(
+    path: &'a Path,
+    prefix: &Path,
+    ignore_ascii_case: bool,
+) -> Option<Components<'a>> {
+    let mut remaining = path.components();
+    for expected in prefix.components() {
+        let actual = remaining.next()?;
+        let matches = match (actual, expected) {
+            (Component::Prefix(_), Component::Prefix(_))
+            | (Component::Normal(_), Component::Normal(_))
+                if ignore_ascii_case =>
+            {
+                actual
+                    .as_os_str()
+                    .eq_ignore_ascii_case(expected.as_os_str())
+            }
+            _ => actual == expected,
+        };
+        if !matches {
+            return None;
+        }
+    }
+    Some(remaining)
+}
+
+pub fn validate_checkpoint_net_id(output_dir: &Path, net_id: &str, latest: bool) -> io::Result<()> {
+    let destination = lexical_absolute_path(&output_dir.join(net_id))?;
+    let output = lexical_absolute_path(output_dir)?;
+    let prefix = format!("{net_id}-");
+    // A trailing `..` becomes a file name once it acquires the superbatch suffix.
+    let file_prefix = lexical_absolute_path(&output_dir.join(&prefix))?;
+    let reserved = |path: &Path| {
+        matches!(
+            components_after_prefix(path, &output, cfg!(windows))
+                .and_then(|mut relative| relative.next()),
+            Some(Component::Normal(name)) if name.eq_ignore_ascii_case(LATEST_CHECKPOINTS_DIR)
+        )
+    };
+    if reserved(&destination) || reserved(&file_prefix) {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "--net-id resolves to the reserved {LATEST_CHECKPOINTS_DIR} directory under --output; choose a different net ID"
+            ),
+        ));
+    }
+    if latest
+        && (components_after_prefix(&destination, &output, cfg!(windows)).is_none()
+            || Path::new(&prefix)
+                .components()
+                .any(|component| !matches!(component, Component::Normal(_) | Component::CurDir)))
+    {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "--latest-checkpoint-rate requires a relative --net-id without parent directory components",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn sync_latest_directory(directory: &Path) -> io::Result<()> {
+    std::fs::File::open(directory)?.sync_all()
+}
+
+#[cfg(not(unix))]
+fn sync_latest_directory(_: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+struct LatestCheckpoints {
+    output_dir: PathBuf,
+    directory: PathBuf,
+    prefix: String,
+    sync_ancestors: bool,
+}
+
+impl LatestCheckpoints {
+    fn new(output_dir: &Path, net_id: &str) -> Self {
+        let namespace = output_dir
+            .join(LATEST_CHECKPOINTS_DIR)
+            .join(format!("{net_id}-"));
+        Self {
+            output_dir: output_dir.into(),
+            directory: namespace.parent().expect("namespace has a parent").into(),
+            prefix: namespace
+                .file_name()
+                .and_then(|name| name.to_str())
+                .expect("namespace ends in a UTF-8 file name")
+                .into(),
+            sync_ancestors: cfg!(unix),
+        }
+    }
+
+    fn create_directory(&mut self) -> io::Result<()> {
+        if cfg!(unix) && !self.sync_ancestors && !self.directory.try_exists()? {
+            self.sync_ancestors = true;
+        }
+        std::fs::create_dir_all(&self.directory)
+    }
+
+    fn files(&self, extension: &str) -> io::Result<Vec<(usize, PathBuf)>> {
+        let entries = match std::fs::read_dir(&self.directory) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        let mut found = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            if let Some(digits) = name
+                .to_str()
+                .and_then(|name| {
+                    let (prefix, suffix) = name.split_at_checked(self.prefix.len())?;
+                    prefix.eq_ignore_ascii_case(&self.prefix).then_some(suffix)
+                })
+                .and_then(|name| name.strip_suffix(extension))
+                && digits.bytes().all(|byte| byte.is_ascii_digit())
+                && let Ok(sb) = digits.parse::<usize>()
+                && !entry.file_type()?.is_dir()
+            {
+                found.push((sb, entry.path()));
+            }
+        }
+        Ok(found)
+    }
+
+    fn check_start(&self, start_superbatch: usize) -> io::Result<()> {
+        let mut conflicts: Vec<_> = self
+            .files(".ckpt")?
+            .into_iter()
+            .chain(self.files(".loader.json")?)
+            .chain(self.files(".bin")?)
+            .filter(|(sb, _)| *sb >= start_superbatch)
+            .collect();
+        if conflicts.is_empty() {
+            return Ok(());
+        }
+        conflicts.sort_unstable();
+        let paths = conflicts
+            .iter()
+            .map(|(_, path)| {
+                let description = if path.extension().is_some_and(|extension| extension == "bin") {
+                    " (regular checkpoint in the reserved directory)".to_owned()
+                } else {
+                    Self::matching_regular_bin(path)?.map_or_else(String::new, |bin| {
+                        format!(
+                            " (regular checkpoint in the reserved directory, matching {})",
+                            bin.display()
+                        )
+                    })
+                };
+                Ok(format!("  {}{description}", path.display()))
+            })
+            .collect::<io::Result<Vec<_>>>()?
+            .join("\n");
+        Err(io::Error::new(
+            ErrorKind::AlreadyExists,
+            format!(
+                "checkpoint files already exist in the reserved directory at or after starting superbatch {start_superbatch}. Move them elsewhere or delete them before starting:\n{paths}"
+            ),
+        ))
+    }
+
+    fn prune_after_sync(
+        &mut self,
+        mut sync: impl FnMut(&Path) -> io::Result<()>,
+    ) -> io::Result<()> {
+        // Existing directory entries may be unsynced after an interrupted save.
+        for directory in self.directory.ancestors() {
+            let sync_path = if directory.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                directory
+            };
+            if let Err(e) = sync(sync_path)
+                && !matches!(e.kind(), ErrorKind::Unsupported | ErrorKind::InvalidInput)
+            {
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!("cannot sync {}: {e}", sync_path.display()),
+                ));
+            }
+            if !self.sync_ancestors || directory == self.output_dir {
+                break;
+            }
+        }
+        self.sync_ancestors = false;
+        self.prune()
+    }
+
+    fn matching_regular_bin(path: &Path) -> io::Result<Option<PathBuf>> {
+        let bin = if path
+            .extension()
+            .is_some_and(|extension| extension == "json")
+        {
+            path.with_extension("").with_extension("bin")
+        } else {
+            path.with_extension("bin")
+        };
+        match std::fs::symlink_metadata(&bin) {
+            Ok(metadata) => Ok((!metadata.is_dir()).then_some(bin)),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn warn_regular_checkpoint(bin: &Path) {
+        eprintln!(
+            "[train] warning: skipping regular checkpoint in the reserved directory: {}",
+            bin.display()
+        );
+    }
+
+    fn prune(&self) -> io::Result<()> {
+        let mut checkpoints = self.files(".ckpt")?;
+        checkpoints.sort_by_key(|(sb, _)| std::cmp::Reverse(*sb));
+        let mut complete = 0;
+        let mut oldest_retained = None;
+        let mut protected_sidecars = std::collections::HashSet::new();
+        for (sb, path) in checkpoints {
+            let sidecar = path.with_extension("loader.json");
+            if let Some(bin) = Self::matching_regular_bin(&path)? {
+                if complete == 2 {
+                    Self::warn_regular_checkpoint(&bin);
+                    protected_sidecars.insert(sidecar);
+                }
+            } else if complete == 2 {
+                Self::remove(&path)?;
+                Self::remove(&sidecar)?;
+            } else if sidecar.is_file() {
+                complete += 1;
+                oldest_retained = Some(sb);
+            }
+        }
+        if complete == 2
+            && let Some(cutoff) = oldest_retained
+        {
+            for (sb, path) in self.files(".loader.json")? {
+                if sb < cutoff && !protected_sidecars.contains(&path) {
+                    if let Some(bin) = Self::matching_regular_bin(&path)? {
+                        Self::warn_regular_checkpoint(&bin);
+                    } else {
+                        Self::remove(&path)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn remove(path: &Path) -> io::Result<()> {
+        match std::fs::remove_file(path) {
+            Ok(()) => println!("[train] latest checkpoint pruned: {}", path.display()),
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!("cannot remove {}: {e}", path.display()),
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -2027,6 +2356,7 @@ mod tests {
             batches_per_superbatch: 2,
             batch_size: 8,
             save_rate: 2,
+            latest_checkpoint_rate: None,
             fv_scale: Some(nnue_format::layerstack_weights::FV_SCALE),
             output_format: OutputFormat::Tatara,
             keep_raw_checkpoints: None,
@@ -3593,6 +3923,553 @@ mod tests {
     }
 
     #[test]
+    fn latest_checkpoint_saves_raw_pairs_between_regular_saves_and_resumes() {
+        use crate::loader_state::LoaderState;
+
+        let full_dir = tempfile::tempdir().unwrap();
+        let interrupted_dir = tempfile::tempdir().unwrap();
+        let cfg = TrainingConfig {
+            output_dir: full_dir.path().into(),
+            end_superbatch: 6,
+            save_rate: 3,
+            latest_checkpoint_rate: Some(1),
+            batch_size: 17,
+            batches_per_superbatch: 7,
+            teacher_shuffle: true,
+            teacher_shuffle_buffer_mib: 1,
+            teacher_shuffle_seed: 91,
+            wdl_jitter: WdlJitter {
+                batch_std: 0.15,
+                batch_decay: 0.8,
+                seed: 42,
+                ..Default::default()
+            },
+            ..base_cfg()
+        };
+        let train = |backend: &mut MockBackend,
+                     cfg: &TrainingConfig,
+                     logger: Option<&mut ExperimentLogger>| {
+            run(
+                backend,
+                &[sample_psv_path()],
+                &ShogiProgressKPAbs,
+                &ConstantLR { value: 0.001 },
+                &ConstantWDL { value: 0.4 },
+                cfg,
+                logger,
+            )
+        };
+        let latest_files = |dir: &Path| {
+            std::fs::read_dir(dir.join("latest-checkpoints"))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let expected_latest = [
+            "test-4.ckpt",
+            "test-4.loader.json",
+            "test-5.ckpt",
+            "test-5.loader.json",
+        ]
+        .map(String::from)
+        .into();
+
+        let log_path = full_dir.path().join("experiment.json");
+        let mut log = experiment_logger(log_path.clone(), "latest-checkpoint");
+        let mut full = MockBackend::new().with_file_writes();
+        train(&mut full, &cfg, Some(&mut log)).unwrap();
+
+        let expected_files = [
+            "latest-checkpoints/test-1.ckpt",
+            "latest-checkpoints/test-2.ckpt",
+            "test-3.ckpt",
+            "latest-checkpoints/test-4.ckpt",
+            "latest-checkpoints/test-5.ckpt",
+            "test-6.ckpt",
+        ];
+        for (index, file) in expected_files.into_iter().enumerate() {
+            assert_eq!(
+                full.resume_saves[index],
+                (full_dir.path().join(file), index + 1)
+            );
+            assert_eq!(full.resume_run_ids[index], "latest-checkpoint");
+        }
+        assert_eq!(full.resume_saves.len(), expected_files.len());
+        assert_eq!(
+            full.saves,
+            [
+                full_dir.path().join("test-3.bin"),
+                full_dir.path().join("test-6.bin")
+            ]
+        );
+        for sb in [3, 6] {
+            for extension in ["bin", "ckpt", "loader.json"] {
+                assert!(
+                    full_dir
+                        .path()
+                        .join(format!("test-{sb}.{extension}"))
+                        .is_file()
+                );
+            }
+        }
+        assert_eq!(latest_files(full_dir.path()), expected_latest);
+        let doc: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&log_path).unwrap()).unwrap();
+        assert_eq!(
+            doc["checkpoints"],
+            serde_json::json!(["test-3.bin", "test-3.ckpt", "test-6.bin", "test-6.ckpt"])
+        );
+
+        let interrupted_cfg = TrainingConfig {
+            output_dir: interrupted_dir.path().into(),
+            ..cfg
+        };
+        let mut interrupted = MockBackend::new().with_file_writes();
+        let saved_steps = 5 * interrupted_cfg.batches_per_superbatch;
+        interrupted.step_loss = Some((saved_steps + 1, f64::NAN));
+        let error = train(&mut interrupted, &interrupted_cfg, None).unwrap_err();
+        assert!(error.to_string().contains("non-finite training loss"));
+        assert_eq!(latest_files(interrupted_dir.path()), expected_latest);
+        let checkpoint = interrupted_dir
+            .path()
+            .join("latest-checkpoints/test-5.ckpt");
+        let loader = LoaderState::load(&checkpoint).unwrap().unwrap();
+        assert_eq!(loader.superbatch, 5);
+        assert_eq!(
+            loader.wdl_jitter_state.unwrap().completed_steps,
+            saved_steps as u64
+        );
+
+        let mut resumed = MockBackend::new().with_file_writes();
+        resumed.steps = saved_steps;
+        let resumed_cfg = TrainingConfig {
+            start_superbatch: loader.superbatch + 1,
+            resume_checkpoint: Some(checkpoint),
+            ..interrupted_cfg
+        };
+        train(&mut resumed, &resumed_cfg, None).unwrap();
+        let saved_positions = saved_steps * resumed_cfg.batch_size;
+        assert_eq!(resumed.seen_scores, full.seen_scores[saved_positions..]);
+        assert_eq!(resumed.seen_features, full.seen_features[saved_positions..]);
+        assert_eq!(resumed.seen_wdl, full.seen_wdl[saved_steps..]);
+        assert_eq!(latest_files(interrupted_dir.path()), expected_latest);
+    }
+
+    #[test]
+    fn latest_checkpoint_prunes_only_older_matching_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let latest = LatestCheckpoints::new(dir.path(), "net");
+        std::fs::create_dir(&latest.directory).unwrap();
+
+        let preserved = [
+            "net-5.ckpt",
+            "net-5.loader.json",
+            "net-10.ckpt",
+            "net-10.loader.json",
+            "net-11.ckpt",
+            "net-x.ckpt",
+            "net-+1.ckpt",
+            "net-1.ckpt.bak",
+            ".net-1.ckpt.random.tatara-tmp",
+            "other-1.ckpt",
+            "net-extra-1.ckpt",
+            "net-1.bin",
+            "net-1.ckpt",
+            "net-1.loader.json",
+            "net-4.bin",
+            "net-4.loader.json",
+        ];
+        let obsolete = ["NeT-2.ckpt", "NeT-2.loader.json", "NET-3.loader.json"];
+        for name in preserved.into_iter().chain(obsolete) {
+            std::fs::write(latest.directory.join(name), b"").unwrap();
+        }
+        for name in obsolete {
+            std::fs::write(dir.path().join(name), b"").unwrap();
+        }
+
+        latest.prune().unwrap();
+
+        for name in obsolete {
+            assert!(!latest.directory.join(name).exists(), "{name}");
+            assert!(dir.path().join(name).is_file(), "{name}");
+        }
+        for name in preserved {
+            assert!(latest.directory.join(name).is_file(), "{name}");
+        }
+    }
+
+    #[test]
+    fn latest_checkpoint_startup_refuses_conflicts_without_removing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let latest = dir.path().join("latest-checkpoints");
+        std::fs::create_dir(&latest).unwrap();
+        let earlier = ["test-2.ckpt", "test-2.loader.json", "TEST-3.loader.json"];
+        let conflicts = [
+            "Test-5.ckpt",
+            "Test-5.loader.json",
+            "TEST-7.ckpt",
+            "tEsT-9.loader.json",
+        ];
+        for name in earlier.into_iter().chain(conflicts).chain(["other-5.ckpt"]) {
+            std::fs::write(latest.join(name), name).unwrap();
+        }
+
+        let mut cfg = TrainingConfig {
+            output_dir: dir.path().into(),
+            start_superbatch: 5,
+            end_superbatch: 5,
+            save_rate: 3,
+            ..base_cfg()
+        };
+        let train = |cfg: &TrainingConfig| {
+            let mut backend = MockBackend::new().with_file_writes();
+            let result = run(
+                &mut backend,
+                &[sample_psv_path()],
+                &ShogiProgressKPAbs,
+                &ConstantLR { value: 0.001 },
+                &ConstantWDL { value: 0.4 },
+                cfg,
+                None,
+            );
+            (result, backend.steps)
+        };
+
+        train(&cfg).0.unwrap();
+        cfg.latest_checkpoint_rate = Some(1);
+        cfg.resume_checkpoint = Some(latest.join("Test-5.ckpt"));
+        let (result, steps) = train(&cfg);
+        assert_eq!(steps, 0);
+        let error = result.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+        let message = error.to_string();
+        assert!(message.contains("Move them elsewhere or delete them"));
+        for name in conflicts {
+            assert!(message.contains(name), "{message}");
+            assert_eq!(std::fs::read_to_string(latest.join(name)).unwrap(), name);
+        }
+        for name in earlier.into_iter().chain(["other-5.ckpt"]) {
+            assert!(!message.contains(name), "{message}");
+            assert_eq!(std::fs::read_to_string(latest.join(name)).unwrap(), name);
+        }
+
+        cfg.resume_checkpoint = None;
+        cfg.start_superbatch = 8;
+        cfg.end_superbatch = 8;
+        let (result, steps) = train(&cfg);
+        assert_eq!(steps, 0);
+        let error = result.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+        assert!(error.to_string().contains("tEsT-9.loader.json"));
+        assert_eq!(
+            std::fs::read_to_string(latest.join("tEsT-9.loader.json")).unwrap(),
+            "tEsT-9.loader.json"
+        );
+
+        for name in conflicts {
+            std::fs::remove_file(latest.join(name)).unwrap();
+        }
+        cfg.start_superbatch = 5;
+        cfg.end_superbatch = 5;
+        let bin = latest.join("TeSt-5.bin");
+        std::fs::write(&bin, "regular checkpoint").unwrap();
+        let (result, steps) = train(&cfg);
+        assert_eq!(steps, 0);
+        let error = result.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+        assert!(error.to_string().contains("TeSt-5.bin"));
+        assert_eq!(std::fs::read_to_string(&bin).unwrap(), "regular checkpoint");
+        std::fs::remove_file(bin).unwrap();
+
+        train(&cfg).0.unwrap();
+        for name in earlier {
+            assert_eq!(std::fs::read_to_string(latest.join(name)).unwrap(), name);
+        }
+
+        cfg.start_superbatch = 1;
+        assert!(cfg.resume_checkpoint.is_none());
+        let (result, steps) = train(&cfg);
+        assert_eq!(steps, 0);
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("starting superbatch 1"));
+        for name in earlier {
+            assert!(message.contains(name), "{message}");
+            assert_eq!(std::fs::read_to_string(latest.join(name)).unwrap(), name);
+        }
+    }
+
+    #[test]
+    fn latest_checkpoint_startup_identifies_regular_checkpoint_in_reserved_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let latest = LatestCheckpoints::new(dir.path(), "net");
+        std::fs::create_dir(&latest.directory).unwrap();
+        let regular = ["net-3.bin", "net-3.ckpt", "net-3.loader.json"];
+        for name in regular {
+            std::fs::write(latest.directory.join(name), name).unwrap();
+        }
+
+        let error = latest.check_start(3).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+        let message = error.to_string();
+        assert!(message.contains("regular checkpoint in the reserved directory"));
+        for name in regular {
+            assert!(message.contains(name), "{message}");
+            assert_eq!(
+                std::fs::read_to_string(latest.directory.join(name)).unwrap(),
+                name
+            );
+        }
+        latest.check_start(4).unwrap();
+    }
+
+    #[test]
+    fn checkpoint_output_prefix_matches_whole_components_by_platform_case_rule() {
+        let output = Path::new("C:/Runs/A");
+        let destination = Path::new("c:/runs/a/latest-checkpoints/net");
+        let mut relative = components_after_prefix(destination, output, true).unwrap();
+        assert_eq!(
+            relative.next(),
+            Some(Component::Normal(LATEST_CHECKPOINTS_DIR.as_ref()))
+        );
+        assert!(components_after_prefix(destination, output, false).is_none());
+        assert!(components_after_prefix(Path::new("C:/Runs/A/net"), output, false).is_some());
+        for outside in ["D:/runs/a/net", "C:/runs/ab/net", "C:/runs"] {
+            assert!(components_after_prefix(Path::new(outside), output, true).is_none());
+        }
+        assert!(components_after_prefix(Path::new("C:/ä/net"), Path::new("C:/Ä"), true).is_none());
+    }
+
+    #[test]
+    fn config_validate_rejects_reserved_latest_checkpoint_net_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let output_dir = dir.path().join("child/../run");
+        let absolute_net_id = dir.path().join("run/latest-checkpoints/net");
+        for latest_checkpoint_rate in [None, Some(1)] {
+            for net_id in [
+                "latest-checkpoints",
+                "latest-checkpoints/net",
+                "LaTeSt-ChEcKpOiNtS/net",
+                "./LATEST-CHECKPOINTS/net",
+                "team/../latest-checkpoints/net",
+                "latest-checkpoints/..",
+                absolute_net_id.to_str().unwrap(),
+            ] {
+                let cfg = TrainingConfig {
+                    output_dir: output_dir.clone(),
+                    net_id: net_id.into(),
+                    save_rate: 3,
+                    latest_checkpoint_rate,
+                    ..base_cfg()
+                };
+                let error = cfg.validate().unwrap_err();
+                assert_eq!(error.kind(), ErrorKind::InvalidInput);
+                assert!(error.to_string().contains("reserved latest-checkpoints"));
+            }
+            let cfg = TrainingConfig {
+                net_id: "team/./net".into(),
+                save_rate: 3,
+                latest_checkpoint_rate,
+                ..base_cfg()
+            };
+            cfg.validate().unwrap();
+        }
+        validate_checkpoint_net_id(&output_dir, "team/latest-checkpoints", false).unwrap();
+        validate_checkpoint_net_id(&output_dir, "latest-checkpoints-other/net", false).unwrap();
+    }
+
+    #[test]
+    fn net_id_outside_output_is_allowed_without_latest_checkpoints() {
+        let mut cfg = TrainingConfig {
+            net_id: "../x".into(),
+            save_rate: 3,
+            ..base_cfg()
+        };
+        cfg.validate().unwrap();
+        cfg.latest_checkpoint_rate = Some(1);
+        let error = cfg.validate().unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert!(
+            error
+                .to_string()
+                .contains("--latest-checkpoint-rate requires")
+        );
+    }
+
+    #[test]
+    fn latest_checkpoint_prunes_only_after_successful_or_unsupported_sync() {
+        for kind in [
+            ErrorKind::PermissionDenied,
+            ErrorKind::Unsupported,
+            ErrorKind::InvalidInput,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut latest = LatestCheckpoints::new(dir.path(), "team/net");
+            std::fs::create_dir_all(&latest.directory).unwrap();
+            for sb in 1..=3 {
+                for extension in ["ckpt", "loader.json"] {
+                    std::fs::write(latest.directory.join(format!("net-{sb}.{extension}")), b"")
+                        .unwrap();
+                }
+            }
+
+            let latest_directory = latest.directory.clone();
+            let result = latest.prune_after_sync(|directory| {
+                if directory == latest_directory {
+                    Err(kind.into())
+                } else {
+                    Ok(())
+                }
+            });
+            if kind == ErrorKind::PermissionDenied {
+                assert_eq!(result.unwrap_err().kind(), kind);
+            } else {
+                result.unwrap();
+            }
+            for extension in ["ckpt", "loader.json"] {
+                assert_eq!(
+                    latest
+                        .directory
+                        .join(format!("net-1.{extension}"))
+                        .is_file(),
+                    kind == ErrorKind::PermissionDenied
+                );
+                for sb in [2, 3] {
+                    assert!(
+                        latest
+                            .directory
+                            .join(format!("net-{sb}.{extension}"))
+                            .is_file()
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn latest_checkpoint_syncs_new_directory_entries_before_pruning() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut latest = LatestCheckpoints::new(dir.path(), "team/subteam/net");
+        latest.create_directory().unwrap();
+        let obsolete = latest.directory.join("net-1.ckpt");
+        for sb in 1..=3 {
+            for extension in ["ckpt", "loader.json"] {
+                std::fs::write(latest.directory.join(format!("net-{sb}.{extension}")), b"")
+                    .unwrap();
+            }
+        }
+
+        let reserved = dir.path().join(LATEST_CHECKPOINTS_DIR);
+        let mut synced = Vec::new();
+        let error = latest
+            .prune_after_sync(|path| {
+                synced.push(path.to_path_buf());
+                if path == reserved {
+                    return Err(ErrorKind::PermissionDenied.into());
+                }
+                Ok(())
+            })
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+        assert_eq!(
+            synced,
+            [
+                latest.directory.clone(),
+                reserved.join("team"),
+                reserved.clone()
+            ]
+        );
+        assert!(obsolete.is_file());
+
+        latest.create_directory().unwrap();
+        synced.clear();
+        latest
+            .prune_after_sync(|path| {
+                synced.push(path.to_path_buf());
+                if path == reserved {
+                    return Err(ErrorKind::Unsupported.into());
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            synced,
+            [
+                latest.directory.clone(),
+                reserved.join("team"),
+                reserved,
+                dir.path().to_path_buf(),
+            ]
+        );
+        assert!(!obsolete.exists());
+
+        latest.create_directory().unwrap();
+        latest
+            .prune_after_sync(|path| {
+                assert_eq!(path, dir.path().join("latest-checkpoints/team/subteam"));
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn latest_checkpoint_first_save_syncs_existing_directory_ancestors() {
+        let dir = tempfile::tempdir().unwrap();
+        let reserved = dir.path().join(LATEST_CHECKPOINTS_DIR);
+        let leaf = reserved.join("team");
+        std::fs::create_dir_all(&leaf).unwrap();
+        let mut latest = LatestCheckpoints::new(dir.path(), "team/net");
+        latest.create_directory().unwrap();
+
+        let mut synced = Vec::new();
+        latest
+            .prune_after_sync(|directory| {
+                synced.push(directory.to_path_buf());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(synced, [leaf, reserved, dir.path().to_path_buf()]);
+    }
+
+    #[test]
+    fn latest_checkpoint_retains_two_pairs_for_nested_net_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = TrainingConfig {
+            output_dir: dir.path().into(),
+            net_id: "team/New-Net".into(),
+            end_superbatch: 4,
+            save_rate: 4,
+            latest_checkpoint_rate: Some(1),
+            ..base_cfg()
+        };
+        std::fs::create_dir(dir.path().join("team")).unwrap();
+        let mut backend = MockBackend::new().with_file_writes();
+        run(
+            &mut backend,
+            &[sample_psv_path()],
+            &ShogiProgressKPAbs,
+            &ConstantLR { value: 0.001 },
+            &ConstantWDL { value: 0.4 },
+            &cfg,
+            None,
+        )
+        .unwrap();
+
+        let latest = dir.path().join("latest-checkpoints/team");
+        for name in [
+            "New-Net-2.ckpt",
+            "New-Net-2.loader.json",
+            "New-Net-3.ckpt",
+            "New-Net-3.loader.json",
+        ] {
+            assert!(latest.join(name).is_file(), "{name}");
+        }
+        assert_eq!(std::fs::read_dir(&latest).unwrap().count(), 4);
+        assert!(dir.path().join("team/New-Net-4.ckpt").is_file());
+    }
+
+    #[test]
     fn keep_raw_checkpoints_prunes_oldest() {
         // `--keep-checkpoints N` 相当。end_superbatch=6, save_rate=1 で
         // 6 個の .ckpt が書かれるが keep=2 なら直近 2 個 (sb 5, 6) だけ残る。
@@ -3618,6 +4495,10 @@ mod tests {
         std::fs::write(dir.join("other-1.ckpt"), b"x").unwrap();
         // 数値でない名前は無視されること。
         std::fs::write(dir.join("net-foo.ckpt"), b"x").unwrap();
+        let latest = dir.join("latest-checkpoints");
+        std::fs::create_dir(&latest).unwrap();
+        std::fs::write(latest.join("net-0.ckpt"), b"x").unwrap();
+        std::fs::write(latest.join("net-0.loader.json"), b"{}").unwrap();
 
         prune_old_raw_checkpoints(&dir, "net", 2);
 
@@ -3645,6 +4526,8 @@ mod tests {
         // 別 net_id / 非数値名は無傷。
         assert!(dir.join("other-1.ckpt").exists());
         assert!(dir.join("net-foo.ckpt").exists());
+        assert!(latest.join("net-0.ckpt").exists());
+        assert!(latest.join("net-0.loader.json").exists());
 
         // keep >= 個数 のときは何も消さない。
         prune_old_raw_checkpoints(&dir, "net", 10);
@@ -4627,6 +5510,7 @@ mod tests {
             let cfg = TrainingConfig {
                 output_dir: output.path().to_path_buf(),
                 save_rate: 10,
+                latest_checkpoint_rate: Some(1),
                 ..base_cfg()
             };
             let mut backend = MockBackend::new().with_file_writes();
@@ -4674,11 +5558,18 @@ mod tests {
             }
             let end = paused_at.unwrap_or(cfg.end_superbatch);
             assert_eq!(backend.steps, end * cfg.batches_per_superbatch);
+            assert!(output.path().join(format!("test-{end}.bin")).is_file());
             assert!(output.path().join(format!("test-{end}.ckpt")).exists());
             assert!(
                 output
                     .path()
                     .join(format!("test-{end}.loader.json"))
+                    .exists()
+            );
+            assert!(
+                !output
+                    .path()
+                    .join(format!("latest-checkpoints/test-{end}.ckpt"))
                     .exists()
             );
             assert_eq!(std::fs::read_to_string(&path).ok().as_deref(), final_text);
