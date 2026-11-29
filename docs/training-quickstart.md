@@ -482,8 +482,10 @@ or earlier checkpoint, repeat `simple --fv-scale <N>` to preserve an override;
 if omitted, the value falls back to the `--scale`-derived value. In every
 format, omitting `--fv-scale` requires `--scale = --wrm-nnue2score` because this
 validation runs before the checkpoint is read. Even after a power loss or a GPU
-error, you can fully resume by adding `--resume` to the same options +
-architecture subcommand used for training:
+error, you can resume by adding `--resume` to the same options + architecture
+subcommand used for training (see
+[Resuming after a power loss or crash](#resuming-after-a-power-loss-or-crash) for
+what to check and which options to remove):
 
 ```bash
 target/release/nnue-train \
@@ -505,6 +507,92 @@ For LR schedules with a horizon, the checkpoint records the resolved horizon so
 the curve is reproduced on resume independently of `--superbatches`; see
 [Horizon and resuming](training-schedule.md#horizon-and-resuming) for the
 precedence rules.
+
+### Resuming after a power loss or crash
+
+If training stops because of a power loss, an OS restart or a killed process, you
+can resume it from the last saved checkpoint. You lose only the training done after
+that checkpoint: at most `--save-rate` (default 20) superbatches when the save
+completed. When a superbatch takes a long time, choose `--save-rate` from how much
+time you can afford to lose.
+
+Before resuming, check the following:
+
+1. No trainer is writing to the same output directory.
+2. Training has not finished. If the `.bin` and `.ckpt` of the endpoint
+   (`--superbatches`) exist, training has finished and there is no need to train again,
+   whether or not its `.loader.json` exists and whether or not the experiment JSON
+   reached `completed`. This assumes each run has its own output directory, with no
+   files left from an earlier run. For a run whose endpoint a control file changed,
+   judge by the changed endpoint.
+3. Pick the checkpoint to resume from: the highest-numbered `<net-id>-<sb>.ckpt`
+   that has the `.loader.json` of the same name, written by the same save, next to it.
+   - A save replaces `.bin`, `.ckpt` and `.loader.json` one at a time in that
+     order. A stop during a save, or a power loss right after a save that loses only
+     the `.loader.json` rename, leaves a `.ckpt` without its `.loader.json`. Resuming
+     from that `.ckpt` prints a warning and reads the teacher from the beginning, so
+     use the previous checkpoint instead.
+   - If the same superbatch number was saved again into the same output directory
+     (for example by a repeated run), an old `.loader.json` can sit next to a new
+     `.ckpt`. The trainer does not check that the two come from the same save, so
+     write runs that save a number again to a different output directory.
+   - If no usable pair exists but a `.ckpt` does, `--resume-input restart` restores
+     the weights and the optimizer state and reads the teacher from the beginning. If
+     there is no `.ckpt` at all, train again from the start.
+4. Leftover temporary files can be deleted. Temporary `.bin` and `.ckpt` files are
+   hidden files ending in `.tatara-tmp` (usually `.<output file name>.<random>.tatara-tmp`);
+   a temporary `.loader.json` is a hidden file whose name starts with `.tmp`. Neither
+   is ever read as a checkpoint.
+5. If a control file (by default `control.json` in the output directory, or the path
+   given with `--control-file`) changed the run's endpoint, read the resume notes in
+   [Stopping at a superbatch boundary](#stopping-at-a-superbatch-boundary) before
+   resuming and follow them. `pause` is ignored
+   at startup, so it may stay true.
+
+The resume command is the same options and architecture subcommand you trained
+with, plus `--resume <the chosen .ckpt>` (see the
+[example above](#interrupting-and-resuming-training)). Remove these options from the
+original command if present:
+
+- `--init-from` and the options used with it, `--init-ft-only` and `--threat-ablate`
+  (they cannot be combined with `--resume`).
+- `--transfer-radam-momentum` (a run that moved from RAdam to SGD; keep
+  `--optimizer sgd`).
+- `--lineage-kind` (if kept, its value is recorded; without it the trainer decides from
+  the checkpoint and the settings).
+- `--start-superbatch` (it disables restoring the read position and reads the
+  teacher from the beginning).
+- `--resume-input restart` (it reads the teacher from the beginning).
+- An earlier `--resume` (replace it with the chosen `.ckpt`).
+
+Resuming restores:
+
+- The weights and the optimizer state, including the update count. The
+  learning-rate schedule continues from the resumed superbatch; a one-cycle schedule
+  with `--lr-total-steps` continues from the update count.
+- The teacher read position. The epoch, the read position and the progress inside
+  the shuffle window come from `.loader.json`. Whatever the number of decode workers
+  (`--threads`), training continues with the same sequence of positions as an
+  uninterrupted run (see
+  [Pausing and resuming the input stream](#pausing-and-resuming-the-input-stream)).
+
+The resumed run is recorded in a new experiment JSON (under `experiments/` in
+`--output`, with its own `id`). The JSON of the stopped run is no longer updated
+after the stop, so its status stays `running`. The JSON of the resumed run differs
+from the first run in the following ways (`command_args`, `date`, `history` and
+similar fields also change per run). Scripts that compare `params` should allow for
+these differences, and for the `params` of the options removed above (`init_from`,
+`init_ft_only` and similar) disappearing:
+
+- `name` is `<net-id> (resume @sb<checkpoint sb + 1>)` (when `--experiment-name` is
+  not given).
+- `params.start_superbatch` is the checkpoint superbatch + 1.
+- `params.init_preset` (the summary of layers replaced by `--init-ft` and similar
+  options) is omitted, because the weights come from the checkpoint.
+- `lineage` is added. It holds the name and superbatch of the checkpoint used and the
+  `id` of the run that saved that checkpoint (`parent_id`), so you can trace back to
+  that run's JSON. `parent_id` is omitted for old checkpoints that do not record a run
+  `id`.
 
 ### Stopping at a superbatch boundary
 
@@ -577,7 +665,7 @@ When windows are enabled, the sidecar stores the actual record count per window
 (`window_records`); resume rejects a mismatch with the count calculated from the
 current settings because it changes the meaning of positions within a window.
 Resume rejects changes to any teacher's basename/size, sampling probabilities/seeds,
-mixing rates/seed, batch size, training range, score processing, or shuffle settings: it
+mixing rates/seed, training range, score processing, or shuffle settings: it
 stops at startup and lists the differing items. Absolute teacher paths are recorded for
 reference and may change. When bucket keep rates are enabled, bucket mode/count and
 progress coefficient file size/SHA-256 must also match. To resume with changed teachers
@@ -586,7 +674,9 @@ the teachers are read from the beginning. Content changes of the same size are n
 detected, so keep teacher files immutable when restoring input positions.
 Old checkpoints without a sidecar warn once and restart input from the beginning.
 Passing `--start-superbatch` with `--resume` warns and restarts teacher input from
-the beginning, without restoring loader positions. Batches per superbatch may change.
+the beginning, without restoring loader positions. The batch size and the batches per
+superbatch may change (with windows enabled, a change in the per-window record count
+still stops at the check above).
 
 Restart with the same arguments plus `--resume <last.ckpt>`, keeping its matching
 `.loader.json`. Startup pause is ignored, so leaving it true also allows resuming.

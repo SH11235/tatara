@@ -24,8 +24,10 @@ the existing command, keeping global options before `layerstack`:
 `--superbatches` is the absolute endpoint, not the number of added superbatches.
 Use matching explicit learning-rate settings and, for schedules with a horizon,
 `--lr-final-superbatch`. Do not change precision flags along with QAT when testing
-the QAT effect. Resume does not restore an exact data cursor; equal source and loader
-settings do not promise identical input order across runs.
+the QAT effect. When the source checkpoint has its `.loader.json` next to it, both
+branches restore the teacher read position from it and continue with the same
+sequence of teacher positions, whatever the number of decode workers. Without it,
+both branches print a warning and read the teacher from the beginning.
 
 ## Warmup
 
