@@ -1,5 +1,7 @@
+#[cfg(any(feature = "gpu", test))]
+use std::path::Path;
 #[cfg(feature = "gpu")]
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 #[cfg(feature = "gpu")]
 use gpu_runtime::CudaContext;
@@ -23,10 +25,10 @@ use nnue_train::optimizer::OptimizerKind;
 use nnue_train::schedule::WdlScheduler;
 #[cfg(any(feature = "gpu", test))]
 use nnue_train::schedule::{LrSchedulerEnum, WdlSchedulerEnum};
-#[cfg(any(feature = "gpu", test))]
-use nnue_train::trainer::LossKind;
 #[cfg(feature = "gpu")]
 use nnue_train::trainer::TrainingConfig;
+#[cfg(any(feature = "gpu", test))]
+use nnue_train::trainer::{LATEST_CHECKPOINTS_DIR, LossKind, validate_checkpoint_net_id};
 #[cfg(feature = "gpu")]
 use shogi_features::progress_kpabs::ShogiProgressKPAbs;
 #[cfg(feature = "gpu")]
@@ -540,12 +542,13 @@ fn validate_shared_cli(
     })
 }
 
-#[cfg(feature = "gpu")]
+#[cfg(any(feature = "gpu", test))]
 fn lock_sgd_transfer_destination(
     output: &Path,
     net_id: &str,
 ) -> Result<std::fs::File, Box<dyn std::error::Error>> {
-    let namespace = output.join(format!("{net_id}-"));
+    let filename_prefix = format!("{net_id}-");
+    let namespace = output.join(&filename_prefix);
     let prefix = namespace
         .file_name()
         .and_then(|name| name.to_str())
@@ -566,20 +569,46 @@ fn lock_sgd_transfer_destination(
             lock_path.display()
         )
     })?;
-    for entry in std::fs::read_dir(directory)? {
-        let entry = entry?;
-        let name = entry.file_name().to_string_lossy().to_lowercase();
-        let Some((sb, extension)) = name
-            .strip_prefix(&prefix)
-            .and_then(|suffix| suffix.split_once('.'))
-        else {
-            continue;
+    let latest_namespace = validate_checkpoint_net_id(output, net_id, true)
+        .is_ok()
+        .then(|| output.join(LATEST_CHECKPOINTS_DIR).join(&filename_prefix));
+    let latest_directory = latest_namespace.as_deref().and_then(Path::parent);
+    for (directory, latest) in
+        std::iter::once((directory, false)).chain(latest_directory.map(|path| (path, true)))
+    {
+        let entries = match std::fs::read_dir(directory) {
+            Ok(entries) => entries,
+            Err(e)
+                if latest
+                    && matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e.into()),
         };
-        if matches!(extension, "bin" | "ckpt" | "loader.json") && sb.parse::<usize>().is_ok() {
-            return Err(format!(
-                "--transfer-radam-momentum starts at superbatch 1 and would reuse checkpoint names in {}; select a different --output or --net-id",
-                directory.display()
-            ).into());
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().to_lowercase();
+            let Some((sb, extension)) = name
+                .strip_prefix(&prefix)
+                .and_then(|suffix| suffix.split_once('.'))
+            else {
+                continue;
+            };
+            let matches = if latest {
+                extension == "ckpt" && sb.bytes().all(|byte| byte.is_ascii_digit())
+            } else {
+                matches!(extension, "bin" | "ckpt" | "loader.json")
+            };
+            if matches && sb.parse::<usize>().is_ok() {
+                return Err(format!(
+                    "--transfer-radam-momentum starts at superbatch 1 and would reuse checkpoint names in {}; select a different --output or --net-id",
+                    directory.display()
+                ).into());
+            }
         }
     }
     Ok(lock)
@@ -1239,6 +1268,7 @@ pub(crate) fn run_training(
         batches_per_superbatch: cli.batches_per_superbatch,
         batch_size: cli.batch_size,
         save_rate: cli.save_rate,
+        latest_checkpoint_rate: cli.latest_checkpoint_rate,
         fv_scale,
         output_format: cli.output_format.into(),
         keep_raw_checkpoints: cli.keep_checkpoints,
@@ -2949,6 +2979,7 @@ pub(crate) fn run_simple_training(
         batches_per_superbatch: cli.batches_per_superbatch,
         batch_size: cli.batch_size,
         save_rate: cli.save_rate,
+        latest_checkpoint_rate: cli.latest_checkpoint_rate,
         fv_scale: Some(trainer.fv_scale()),
         output_format: cli.output_format.into(),
         keep_raw_checkpoints: cli.keep_checkpoints,
@@ -3229,6 +3260,49 @@ mod shared_cli_tests {
     }
 
     #[test]
+    fn latest_checkpoint_rate_validates_range_and_training_mode() {
+        assert_eq!(parse(&[]).latest_checkpoint_rate, None);
+        for rate in ["0", "3", "4"] {
+            let cli = parse(&["--save-rate", "3", "--latest-checkpoint-rate", rate]);
+            let error = cli.validate_latest_checkpoint_rate().unwrap_err();
+            assert!(
+                error.contains("must be >= 1 and less than --save-rate"),
+                "{error}"
+            );
+        }
+        let cli = Cli::try_parse_from([
+            "nnue-trainer",
+            "--save-rate",
+            "3",
+            "simple",
+            "--latest-checkpoint-rate",
+            "1",
+        ])
+        .unwrap();
+        assert_eq!(cli.latest_checkpoint_rate, Some(1));
+        cli.validate_latest_checkpoint_rate().unwrap();
+
+        for mode in [&["--eval-only"][..], &["--rescore-input", "input.psv"]] {
+            let mut args = vec!["--latest-checkpoint-rate", "1"];
+            args.extend_from_slice(mode);
+            let error = parse(&args).validate_latest_checkpoint_rate().unwrap_err();
+            assert!(
+                error.contains("cannot be combined with evaluation-only or rescoring"),
+                "{error}"
+            );
+        }
+        for mode in [&["--threat-norm-dump"][..], &["--threat-ablate", "all"]] {
+            let mut args = vec!["--latest-checkpoint-rate", "1"];
+            args.extend_from_slice(mode);
+            let error = parse(&args).validate_latest_checkpoint_rate().unwrap_err();
+            assert!(
+                error.contains(&format!("cannot be combined with {}", mode[0])),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
     fn ft_row_lr_cli_validates_range_and_requires_threat_features() {
         use shogi_features::ThreatProfile;
 
@@ -3499,7 +3573,6 @@ mod shared_cli_tests {
         assert!(wrong_optimizer.contains("requires --optimizer sgd"));
     }
 
-    #[cfg(feature = "gpu")]
     #[test]
     fn sgd_transfer_refuses_to_reuse_checkpoint_names() {
         let dir =
@@ -3511,6 +3584,45 @@ mod shared_cli_tests {
         assert!(lock_sgd_transfer_destination(&dir, "team/new-net").is_err());
         drop(lock);
         assert!(lock_sgd_transfer_destination(&dir, "team/new-net").is_ok());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sgd_transfer_refuses_latest_checkpoint_for_nested_net_id() {
+        let dir = std::env::temp_dir().join(format!(
+            "tatara-sgd-latest-destination-{}",
+            std::process::id()
+        ));
+        let latest = dir.join("latest-checkpoints/team");
+        std::fs::create_dir_all(&latest).unwrap();
+        std::fs::write(latest.join("Other-Net-1.ckpt"), b"other").unwrap();
+        std::fs::write(latest.join("New-Net-1.loader.json"), b"orphan").unwrap();
+        assert!(lock_sgd_transfer_destination(&dir, "team/new-net").is_ok());
+
+        std::fs::write(latest.join("New-Net-1.CKPT"), b"source").unwrap();
+        let error = lock_sgd_transfer_destination(&dir, "team/new-net").unwrap_err();
+        assert!(error.to_string().contains("would reuse checkpoint names"));
+        assert!(latest.join("New-Net-1.CKPT").is_file());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sgd_transfer_outside_output_checks_only_regular_destination() {
+        let dir = std::env::temp_dir().join(format!(
+            "tatara-sgd-outside-destination-{}",
+            std::process::id()
+        ));
+        let output = dir.join("run");
+        let latest = output.join(LATEST_CHECKPOINTS_DIR);
+        std::fs::create_dir_all(&latest).unwrap();
+        std::fs::write(latest.join("x-1.ckpt"), b"unrelated").unwrap();
+        std::fs::write(output.join("x-1.ckpt"), b"unrelated").unwrap();
+        let lock = lock_sgd_transfer_destination(&output, "../x").unwrap();
+        drop(lock);
+
+        std::fs::write(dir.join("x-1.ckpt"), b"conflict").unwrap();
+        let error = lock_sgd_transfer_destination(&output, "../x").unwrap_err();
+        assert!(error.to_string().contains("would reuse checkpoint names"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

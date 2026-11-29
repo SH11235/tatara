@@ -102,6 +102,11 @@ fn dispatch(
         #[cfg(any(feature = "oxide-parity", feature = "native"))]
         cli::ArchCommand::NativeBench(args) => native_bench::run(args, cli.batch_size),
         cli::ArchCommand::LayerStack(_) | cli::ArchCommand::Simple(_) => {
+            nnue_train::trainer::validate_checkpoint_net_id(
+                &cli.output,
+                &cli.net_id,
+                cli.latest_checkpoint_rate.is_some(),
+            )?;
             #[cfg(feature = "gpu")]
             {
                 if !cli.data.is_empty()
@@ -146,7 +151,8 @@ fn main() -> std::process::ExitCode {
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
     let result = cli
-        .resolve_layerstack_head()
+        .validate_latest_checkpoint_rate()
+        .and_then(|()| cli.resolve_layerstack_head())
         .and_then(|head| {
             cli.resolve_bucket_metadata()?;
             cli.validate_score_sources()?;

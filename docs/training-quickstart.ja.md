@@ -127,7 +127,8 @@ spec routing は対応する reader が必要。
 | `--superbatches` | 10 | 学習する superbatch 数。既定 10 は smoke 用、本番はもっと大きくする (下記「学習量の目安」) |
 | `--batch-size` | 16384 | 勾配更新 1 回あたりの局面数。GPU throughput と学習特性 (勾配のばらつき・更新回数) の両方に効く学習ハイパーパラメータ |
 | `--feature-set` | halfka-hm-merged | 入力 feature set。`halfkp` / `halfka-split` / `halfka-merged` / `halfka-hm-split` / `halfka-hm-merged` から選ぶ ([README](../README.ja.md) 参照) |
-| `--keep-checkpoints` | 全保持 | raw `.ckpt` (weight + optimizer state) を直近 N 個に保つ。既定の全保持が学習失敗の追跡には無難。ただし `--save-rate 20` で 400 sb 学習すると `.ckpt` 20 本 × 約 1.8 GB (既定 LayerStack アーキ) ≈ 36 GB になるため、ストレージが逼迫する場合は制限する。量子化 `.bin` は常に全保持 |
+| `--latest-checkpoint-rate` | なし | 通常保存の間に N superbatch ごとに raw checkpoint と loader state を `<--output>/latest-checkpoints/` に保存し、新しい 2 組を保持する。`1 <= N < --save-rate` を指定する |
+| `--keep-checkpoints` | 全保持 | 通常保存の raw `.ckpt` (weight + optimizer state) を直近 N 個に保つ。既定の全保持が学習失敗の追跡には無難。ただし `--save-rate 20` で 400 sb 学習すると `.ckpt` 20 本 × 約 1.8 GB (既定 LayerStack アーキ) ≈ 36 GB になるため、ストレージが逼迫する場合は制限する。量子化 `.bin` は常に全保持 |
 | `--win-rate-model` | OFF (layerstack) / 必須 (simple) | WRM (win-rate-model) loss。`net_output ≈ cp / --wrm-nnue2score` で収束する。`layerstack` では任意 (未指定なら plain sigmoid-MSE)。`simple` トレーナは必須で、`simple --fv-scale` 省略時は weight 読み込みの有無にかかわらず `--scale = --wrm-nnue2score` も必須。上の例は両方を 290 とし、`FV_SCALE=28` になる。loss の調整パラメータは [WRM loss のチューニング](wrm-loss-tuning.ja.md) を参照 |
 | `--fv-scale` (`simple`) | なし | export するアーキ文字列に書く正の整数の評価値スケール。明示値が常に最優先。省略時は v9 以降の `--resume` checkpoint、`--init-from` の入力 net、`round(127 × QB / --scale)` の導出値の順に解決し、weight 読み込みの有無にかかわらず `--scale = --wrm-nnue2score` が必須。v9 以降は再指定不要。v8 以前では override を再指定しないと導出値へ戻る |
 | `--optimizer` | ranger | `ranger`、`radam`、`adamw`、`sgd`（momentum 0.9）から選ぶ。raw `.ckpt` からの通常再開は元と同じ optimizer を指定する。 |
@@ -473,7 +474,9 @@ checkpoint から再開できる。失うのはその checkpoint より後に学
    分けていて、前の run のファイルが残っていないことが前提。制御ファイルで終了点を
    変えていた run は、変えた後の終了点で判断する。
 3. 再開に使う checkpoint を選ぶ。番号が一番大きい `<net-id>-<sb>.ckpt` のうち、
-   同じ保存で書いた `.loader.json` (同名) が隣にあるものを使う。
+   同じ保存で書いた `.loader.json` (同名) が隣にあるものを使う。`--latest-checkpoint-rate` を
+   付けた run は `latest-checkpoints/` の組も候補に入れる
+   ([止まったときに失う量を減らす](#止まったときに失う量を減らす))。
    - 保存は `.bin`・`.ckpt`・`.loader.json` の順に一つずつ置き換える。保存の途中で
      止まったときや、保存の直後の電源断で `.loader.json` の置き換えだけが失われた
      ときは、`.loader.json` の無い `.ckpt` が残る。その `.ckpt` から再開すると警告を
@@ -528,6 +531,43 @@ checkpoint から再開できる。失うのはその checkpoint より後に学
 - `lineage` が加わる。再開に使った checkpoint の名前と superbatch、その checkpoint を
   保存した run の `id` (`parent_id`) が入るので、元の run の JSON を辿れる。`parent_id` は
   run の `id` を記録していない古い checkpoint では省かれる。
+
+### 止まったときに失う量を減らす
+
+最新の checkpoint (`--output` 下の `latest-checkpoints/` に置く raw checkpoint) は、
+`<net-id>-<sb>.ckpt` と対応する `.loader.json` の組で保存する。新しい組を書き終えるたびに、
+完全な組のうち番号の新しい 2 組より古いものを削除する。次の組の書き込み中は合計で
+3 組分の容量が必要になる。保持した組は学習終了後も残るので、不要なら削除してよい。
+通常保存では量子化 `.bin` も書き出し、既定ではすべて保持する。
+`--keep-checkpoints` は通常保存にだけ適用する。
+
+`--latest-checkpoint-rate N` を指定した場合、強制終了で失う学習の進みは最大
+N superbatch。Unix では最新の checkpoint を書くたびにディレクトリを同期する。
+通常保存は option の有無にかかわらず同じ経路を通り、`.loader.json` のディレクトリは
+同期しない。通常保存の直後に電源が落ちると、一つ前の最新の checkpoint まで戻り、
+最大でおよそ 2N superbatch 分を失うことがある。ディレクトリの同期時に I/O エラーが
+起きた場合は、警告を出して古い組を保持する。Windows では OS がファイルの置き換えを
+永続化した最新の組まで戻る。
+
+- **電源断や強制終了に備える**場合は `--save-rate 20 --latest-checkpoint-rate 1` を使う。
+  追加時間の割合は、保存 1 回にかかる時間を 1 superbatch の学習時間で割って見積もる。
+  例えば raw checkpoint が約 3.6 GB、1 superbatch が約 4 分、保存 1 回が約 3 秒なら約 1%。
+- **安定して完走する前提**なら、既定の `--save-rate 20` を使い、`--latest-checkpoint-rate`
+  は付けない。通常保存は途中の net の評価と停止後の再開に使うので、`--save-rate`
+  を大きくしすぎない。
+
+出力先は run ごとに分け、巻き戻して分岐するときは別の出力先を使う。同じ学習の履歴だけが
+ある出力先なら、通常のディレクトリと `latest-checkpoints/` の両方から、対応する
+`.loader.json` がそろった最も番号の大きい `.ckpt` を選んで `--resume` に渡す。
+`--latest-checkpoint-rate` を付けて起動すると、同じ net-id で開始 superbatch 以上の
+`.ckpt`、`.loader.json`、`.bin` のいずれかが予約ディレクトリに残っている場合は起動を断る。表示された
+ファイルを別の場所へ退避するか、削除してから起動する。例えば、最新の `.ckpt` を
+書いた後、対応する `.loader.json` を書く前に学習が止まった場合は、組になっていない
+`.ckpt` を退避または削除してから、一つ前の組を使って option 付きで再開する。
+
+`--latest-checkpoint-rate` を付ける場合、net-id には親ディレクトリ成分のない相対パスを使う。
+オプションの有無にかかわらず、保存先が `--output` 直下の `latest-checkpoints/` に入る
+net-id は指定できない。予約ディレクトリ名の判定では ASCII の大文字と小文字を区別しない。
 
 ### superbatch 境界で停止する
 
