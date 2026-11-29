@@ -434,7 +434,8 @@ v8 以前から resume する場合は override を保つため `simple --fv-sca
 省略すると `--scale` からの導出値へ戻る。format にかかわらず `--fv-scale` 省略時は
 checkpoint を読む前の検証で `--scale = --wrm-nnue2score` が必須。
 電源断や GPU エラーで止まっても、学習時と同じ option + アーキ サブコマンドに
-`--resume` を足せば完全に再開できる:
+`--resume` を足して再開できる (確かめることと外す option は
+[電源断などで止まった後の再開](#電源断などで止まった後の再開)):
 
 ```bash
 target/release/nnue-train \
@@ -454,6 +455,79 @@ target/release/nnue-train \
 horizon を持つ LR schedule では、checkpoint に解決済 horizon が保存され、resume
 時に `--superbatches` に依らず curve が再現される。優先順位の詳細は
 [Horizon と resume](training-schedule.ja.md#horizon-と-resume) を参照。
+
+### 電源断などで止まった後の再開
+
+電源断・OS の再起動・プロセスの強制終了で学習が止まっても、最後に保存した
+checkpoint から再開できる。失うのはその checkpoint より後に学習した分で、
+保存が間に合っていれば最大 `--save-rate` (既定 20) superbatch 分になる。
+1 superbatch に時間がかかる run では、止まったときに失ってよい時間から
+`--save-rate` を決める。
+
+再開の前に次を確かめる。
+
+1. 同じ出力先へ書く trainer が動いていないこと。
+2. 学習が終わっていないこと。終了点 (`--superbatches`) の `.bin` と `.ckpt` があれば
+   学習は終わっていて、学習し直す必要は無い (`.loader.json` の有無や、experiment
+   JSON が `completed` になる前に止まったかは問わない)。この判断は、出力先を run ごとに
+   分けていて、前の run のファイルが残っていないことが前提。制御ファイルで終了点を
+   変えていた run は、変えた後の終了点で判断する。
+3. 再開に使う checkpoint を選ぶ。番号が一番大きい `<net-id>-<sb>.ckpt` のうち、
+   同じ保存で書いた `.loader.json` (同名) が隣にあるものを使う。
+   - 保存は `.bin`・`.ckpt`・`.loader.json` の順に一つずつ置き換える。保存の途中で
+     止まったときや、保存の直後の電源断で `.loader.json` の置き換えだけが失われた
+     ときは、`.loader.json` の無い `.ckpt` が残る。その `.ckpt` から再開すると警告を
+     出して教師を先頭から読み直すので、一つ前の checkpoint を使う。
+   - 同じ出力先で同じ番号を保存し直した (やり直した run がある) 場合は、新しい
+     `.ckpt` の隣に古い `.loader.json` が残り得る。trainer は二つが同じ保存で書かれた
+     ことを照合しないので、番号を保存し直す run は別の出力先に出す。
+   - 使える組が無く `.ckpt` だけがあるなら、`--resume-input restart` で重みと
+     optimizer の状態を戻し、教師を先頭から読み直せる。`.ckpt` が一つも無ければ、
+     最初から学習し直す。
+4. 残った一時ファイルは消してよい。`.bin` と `.ckpt` の一時ファイルは
+   `.tatara-tmp` で終わる隠しファイル (通常は `.<出力ファイル名>.<乱数>.tatara-tmp`)、
+   `.loader.json` の一時ファイルは `.tmp` で始まる隠しファイルになる。どちらも
+   checkpoint として読まれることはない。
+5. 制御ファイル (既定は出力先の `control.json`、`--control-file` を指定した run は
+   そのパス) で終了点を変えていた run は、再開の前に
+   [superbatch 境界で停止する](#superbatch-境界で停止する) の resume の注意に従う。
+   `pause` は起動時には無視されるので、true のままでもよい。
+
+再開のコマンドは、学習時と同じ option とアーキ サブコマンドに
+`--resume <選んだ .ckpt>` を足したものにする ([上の例](#学習中断再開))。
+元のコマンドに次の option があれば外す。
+
+- `--init-from` と、それと組で使う `--init-ft-only`・`--threat-ablate`
+  (`--resume` と併用できない)。
+- `--transfer-radam-momentum` (RAdam から SGD へ引き継いだ run。`--optimizer sgd` は残す)。
+- `--lineage-kind` (残すとその値が記録される。外すと trainer が checkpoint と設定から決める)。
+- `--start-superbatch` (残すと読み位置を戻さず教師を先頭から読む)。
+- `--resume-input restart` (教師を先頭から読む)。
+- 前の `--resume` (今回選んだ `.ckpt` に置き換える)。
+
+再開すると次の状態が戻る。
+
+- 重みと optimizer の状態 (更新回数を含む)。学習率の予定は再開した superbatch から
+  続く。`--lr-total-steps` を使う one-cycle は更新回数から続く。
+- 教師の読み位置。`.loader.json` から epoch・読み位置・shuffle 窓内の消費数を戻す。
+  decode worker の数 (`--threads`) によらず、止まらなかった場合と同じ局面列で続く
+  ([読み位置を含む一時停止・再開](#読み位置を含む一時停止再開))。
+
+再開した run の記録は、止まった run とは別の experiment JSON
+(`--output` 配下の `experiments/`、`id` も別) になる。止まった run の JSON は電源断の
+時点で更新が止まるので、status は `running` のまま残る。再開した run の JSON は次の点が
+最初の run と違う (`command_args`・`date`・`history` なども run ごとに変わる)。
+`params` を照合する script では、次の違いと、上で外した option に対応する `params`
+(`init_from`・`init_ft_only` など) が消えることを許す。
+
+- `name` が `<net-id> (resume @sb<checkpoint の sb + 1>)` になる
+  (`--experiment-name` を指定しない場合)。
+- `params.start_superbatch` が checkpoint の sb + 1 になる。
+- `params.init_preset` (`--init-ft` などで差し替えた層の要約) は書かれない。
+  重みを checkpoint から読むため。
+- `lineage` が加わる。再開に使った checkpoint の名前と superbatch、その checkpoint を
+  保存した run の `id` (`parent_id`) が入るので、元の run の JSON を辿れる。`parent_id` は
+  run の `id` を記録していない古い checkpoint では省かれる。
 
 ### superbatch 境界で停止する
 
@@ -519,7 +593,7 @@ SIGINT / SIGTERM は pause に変換しない。保存して止めるには制�
 窓を使う場合は実際の局面数 (`window_records`) も保存し、再開時に現在の設定から計算した値と
 一致しなければエラーになる。窓内の位置の意味が変わるためである。
 再開時に全教師の basename とサイズ、間引き確率・seed、混合割合・seed、
-batch size・教師範囲・score 処理・shuffle 設定が一致しなければ、違う項目を並べて起動時に
+教師範囲・score 処理・shuffle 設定が一致しなければ、違う項目を並べて起動時に
 エラーで止まる。絶対パスは記録のみで照合せず、教師の移動を許容する。bucket 間引き時は
 bucket mode・bucket 数・進行度係数ファイルのサイズと SHA-256 も照合する。
 教師や上記の設定を変えて再開するときは `--resume-input restart` を付ける。重みと optimizer
@@ -527,7 +601,7 @@ state は復元し、教師は先頭から読み直す。同じサイズの内�
 再開では教師を変更しないこと。
 sidecar がない古い checkpoint は警告を一行出し、従来どおり教師の先頭から読む。
 `--resume` と `--start-superbatch` の併用時は警告し、読み位置を復元せず教師の先頭から読む。
-sb 当たり batch 数は変更できる。
+batch size と sb 当たり batch 数は変更できる (窓を使う run では、窓の局面数が変わると上記の照合で止まる)。
 
 同名の `.loader.json` を保管したまま、同じ引数に `--resume <最後の.ckpt>` を
 加えて再開する。起動時の pause は無視されるため、true のままでも再開できる。
