@@ -90,21 +90,23 @@ fn sidecar_and_dual_labels_keep_feature_payload_with_windowed_training() {
             }
         }
     }
+    let heldout_path = dir.path().join("heldout-dual.psv");
+    fs::write(&heldout_path, fs::read(&dual_path).unwrap().repeat(5)).unwrap();
     let heldout = HeldoutSet::load_from_range_with_score_sources(
-        &[&dual_path],
+        &[&heldout_path],
         40,
-        160,
-        1,
+        17 * 40,
+        16,
         None,
         None,
-        3,
+        16,
         &BucketMode::KingRank9,
         FeatureSet::HalfKaHmMerged.spec(),
         9,
         Some(ScoreSource::DualLabel(DualLabelMode::All)),
     )
     .unwrap();
-    assert_eq!(heldout.n_positions(), 3);
+    assert_eq!(heldout.n_positions(), 16);
 }
 
 #[test]
@@ -120,7 +122,7 @@ fn aligned_hcpe_is_read_as_hcpe_records_and_rejected_by_psv_only_readers() {
     assert_eq!(fs::metadata(&path).unwrap().len(), 760);
     let heldout = HeldoutSet::load(
         &path,
-        4,
+        16,
         None,
         None,
         20,
@@ -129,8 +131,8 @@ fn aligned_hcpe_is_read_as_hcpe_records_and_rejected_by_psv_only_readers() {
         9,
     )
     .expect("HCPE heldout is supported");
-    assert_eq!(heldout.n_positions(), 20);
-    assert_eq!(heldout.n_batches(), 5);
+    assert_eq!(heldout.n_positions(), 16);
+    assert_eq!(heldout.n_batches(), 1);
     let mut expected = Batch::with_capacity(4, FeatureSet::HalfKaHmMerged.spec());
     let mut record = shogi_format::HuffmanCodedPosAndEval::default();
     record.as_bytes_mut().copy_from_slice(&HCPE);
@@ -194,18 +196,20 @@ fn direct_and_windowed_training_preserve_digest_payload_and_epoch_order() {
             loader.recycle((batch, buckets));
         }
     }
+    let heldout_path = dir.path().join("heldout.psv");
+    fs::write(&heldout_path, &SAMPLE[..16 * 40]).unwrap();
     let heldout = HeldoutSet::load(
-        &path,
-        4,
+        &heldout_path,
+        16,
         None,
         None,
-        4,
+        16,
         &BucketMode::KingRank9,
         FeatureSet::HalfKaHmMerged.spec(),
         9,
     )
     .unwrap();
-    assert_eq!(heldout.n_positions(), 4);
+    assert_eq!(heldout.n_positions(), 16);
     let mut prefetched =
         PrefetchedLoader::spawn(&path, 4, FeatureSet::HalfKaHmMerged.spec(), 1).unwrap();
     assert_eq!(

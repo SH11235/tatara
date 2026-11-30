@@ -16,14 +16,15 @@ console), and `experiment.json` records the same numbers as `test_loss` /
 |---|---|---|
 | `--test-tail-positions <N>` | Held-out **source**: the last N positions of `--data` itself | source A |
 | `--test-data <PATH>` | Held-out **source**: a separate PSV or HCPE file | source B |
-| `--test-positions <K>` | How many positions are **evaluated** per superbatch from the chosen source | evaluation size, shared |
+| `--test-positions <K>` | Maximum positions **evaluated** per superbatch from the chosen source | evaluation size, shared |
 
 `--test-tail-positions` and `--test-data` are alternative held-out sources and
 are mutually exclusive — pick one (or neither, to disable held-out
-validation). `--test-positions` is a separate parameter that determines how
-many positions of that chosen source actually get scored every superbatch
-(drawn from the start of the source and rounded up to a whole `--batch-size`
-multiple).
+validation). Each validation pass uses the first usable positions in the
+chosen source up to `--test-positions`, rounding the count down to a multiple
+of 16 independently of the training batch size (9,984 positions at the default
+of 10,000 when enough are available). Validation requires at least 16 usable
+positions within that limit.
 
 ## Which source to pick
 
@@ -86,7 +87,7 @@ without retraining. They operate on the `layerstack` subcommand only.
 | `--threat-norm-dump` | Print a pair-class L2-norm breakdown of the loaded threat feature weights and exit. No eval, no GPU — just `--init-from`. |
 
 `--eval-only` still needs a held-out source (`--test-tail-positions` or
-`--test-data`) and `--test-positions >= 1`. It does **not** require `--data`
+`--test-data`) and `--test-positions >= 16`. It does **not** require `--data`
 when the source is `--test-data`; `--test-tail-positions` does, because the
 tail comes from `--data`. The `--init-from` net's feature set (including
 `--threat-profile`) must match the net being loaded.

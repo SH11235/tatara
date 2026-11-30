@@ -15,12 +15,14 @@ validation を有効化する。validation 用に「勾配更新に一切使わ�
 |---|---|---|
 | `--test-tail-positions <N>` | held-out の **source**: `--data` の末尾 N 局面 | source A |
 | `--test-data <PATH>` | held-out の **source**: 別 PSV または HCPE ファイル | source B |
-| `--test-positions <K>` | 選んだ source から毎 superbatch **評価する局面数** | evaluation size、両 source 共用 |
+| `--test-positions <K>` | 選んだ source から毎 superbatch **評価する局面数の上限** | evaluation size、両 source 共用 |
 
 `--test-tail-positions` と `--test-data` は held-out source の選択肢で、排他
-(どちらか 1 つ、または両方未指定 = held-out 無効)。`--test-positions` は
-source 選択とは別軸のパラメータで、選ばれた source の先頭から K 局面
-(満タン batch 切上げ) を毎 superbatch 末に評価する。
+(どちらか 1 つ、または両方未指定 = held-out 無効)。選んだ source の先頭から
+使用可能な局面を `--test-positions` まで取り、その数を 16 の倍数に切り下げて
+評価する。評価する局面数は学習 batch の大きさに依存せず、十分な局面があれば
+既定値の 10,000 では 9,984 局面になる。指定した上限の範囲内で、使用可能な局面が
+16 局面に満たない場合はエラーになる。
 
 ## どちらの source を選ぶか
 
@@ -80,7 +82,7 @@ training の blend は一定の `--wdl`、線形の
 | `--threat-norm-dump` | load した threat 特徴重みの pair-class 別 L2 ノルム分解を出して終了。評価なし・GPU 不要・`--init-from` だけでよい。 |
 
 `--eval-only` は held-out source (`--test-tail-positions` か `--test-data`) と
-`--test-positions >= 1` が要る。source が `--test-data` のときは `--data` は不要
+`--test-positions >= 16` が要る。source が `--test-data` のときは `--data` は不要
 (`--test-tail-positions` は末尾を `--data` から取るので必須)。`--init-from` ネットの
 feature set (`--threat-profile` 含む) は load 対象のネットと一致させること。
 

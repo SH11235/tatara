@@ -67,6 +67,9 @@ use crate::schedule::{LrScheduler, WdlScheduler};
 use crate::wdl_jitter::WdlJitter;
 use gpu_kernels::pointwise::wdl_jitter::WdlBlend;
 
+/// Position tile width required by the GPU tiled dense kernels.
+pub const TILED_BATCH_ALIGNMENT: usize = 16;
+
 // =============================================================================
 // LossKind — どの loss kernel で 1 step を回すか
 // =============================================================================
@@ -488,9 +491,8 @@ pub struct TrainingConfig {
     /// `Some` のとき held-out validation 用 PSV / HCPE file。各 superbatch 末に
     /// forward-only 検証を走らせ test_loss / test_accuracy を report する。
     pub test_data: Option<PathBuf>,
-    /// held-out validation 1 回あたりの検証局面数 (`batch_size` 単位に切り上げて
-    /// 満タン batch を作る)。`test_data` / `test_tail_positions` がいずれも
-    /// `None` のときは無視される。
+    /// held-out validation 1 回あたりの検証局面数の上限。
+    /// `test_data` / `test_tail_positions` がいずれも `None` のときは無視される。
     pub test_positions: usize,
     /// `Some(n)` のとき `data_path` 末尾 `n` 局面を training stream から除外し
     /// held-out 専用に分離する (`--test-tail-positions`)。training は
@@ -1149,10 +1151,9 @@ where
                 },
             )?;
             println!(
-                "[train] held-out validation (external file): data={} | {} batches x bs {} ({} positions)",
+                "[train] held-out validation (external file): data={} | {} batches ({} positions)",
                 test_path.display(),
                 set.n_batches(),
-                cfg.batch_size,
                 set.n_positions(),
             );
             Some(set)
@@ -1176,12 +1177,11 @@ where
             )?;
             println!(
                 "[train] held-out validation (training tail): data={} | range [{}, {}) | \
-                 {} batches x bs {} ({} positions)",
+                 {} batches ({} positions)",
                 data_path.display(),
                 train_end_offset,
                 file_size,
                 set.n_batches(),
-                cfg.batch_size,
                 set.n_positions(),
             );
             Some(set)
@@ -2122,7 +2122,7 @@ fn format_hms(secs: f64) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::schedule::{
         ConstantLR, ConstantWDL, LinearDecayLR, LinearWDL, LrSchedulerEnum, SequenceLR,
@@ -2139,7 +2139,7 @@ mod tests {
 
     /// loop driver の挙動 (step 回数 / checkpoint path / bucket 受け渡し) を検証する
     /// 最小 backend。GPU には触らず、loss は単調減少する dummy 値を返す。
-    struct MockBackend {
+    pub(crate) struct MockBackend {
         steps: usize,
         step_loss: Option<(usize, f64)>,
         pending_losses: std::collections::VecDeque<f64>,
@@ -2173,7 +2173,7 @@ mod tests {
     }
 
     impl MockBackend {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             Self {
                 steps: 0,
                 step_loss: None,
@@ -2297,11 +2297,15 @@ mod tests {
             );
             self.validate_steps += 1;
             self.validation_wdl.push(wdl_lambda);
-            // deterministic dummy: net_output に各 position の score を流用する
-            // (sign-agreement 計算が回ることだけ確認できればよい)。
-            let net_output: Vec<f32> = batch.score[..batch.n_positions].to_vec();
+            // Use integer teacher scores as predictions against a zero target so
+            // squared errors vary by position and sum exactly across batch boundaries.
+            let net_output = batch.score[..batch.n_positions].to_vec();
+            let sum_sq_err = net_output
+                .iter()
+                .map(|&score| f64::from(score).powi(2))
+                .sum();
             Ok(ValidationStepOutput {
-                sum_sq_err: 0.25 * batch.n_positions as f64,
+                sum_sq_err,
                 net_output,
             })
         }
@@ -2465,17 +2469,18 @@ mod tests {
     fn tree_sample_flag_reaches_external_and_tail_heldout() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("samples.psv");
-        let mut bytes = std::fs::read(sample_psv_path()).unwrap()[..16 * 40].to_vec();
+        let mut bytes = std::fs::read(sample_psv_path()).unwrap()[..32 * 40].to_vec();
         for (i, record) in bytes.chunks_exact_mut(40).enumerate() {
-            record[39] = if i == 8 { 2 } else { 0 };
+            record[39] = if i == 16 { 2 } else { 0 };
         }
         std::fs::write(&path, bytes).unwrap();
         for tail in [false, true] {
             let cfg = TrainingConfig {
                 tree_sample_eval_only: true,
                 test_data: (!tail).then_some(path.clone()),
-                test_tail_positions: tail.then_some(8),
-                test_positions: 16,
+                test_tail_positions: tail.then_some(16),
+                batch_size: 16,
+                test_positions: 32,
                 ..base_cfg()
             };
             let mut backend = MockBackend::new();
@@ -2494,7 +2499,7 @@ mod tests {
             )
             .unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-            assert!(error.to_string().contains("held-out PSV record 8"));
+            assert!(error.to_string().contains("held-out PSV record 16"));
             assert_eq!(backend.steps, 0);
         }
     }
@@ -3571,7 +3576,8 @@ mod tests {
             end_superbatch: 2,
             save_rate: 1,
             test_data: Some(data.clone()),
-            test_positions: 8,
+            batch_size: 16,
+            test_positions: 16,
             wdl_jitter: WdlJitter {
                 sample_std: 0.1,
                 batch_std: 0.15,
@@ -3672,8 +3678,9 @@ mod tests {
         let wdl = ConstantWDL { value: 0.0 };
         let cfg = TrainingConfig {
             test_data: Some(sample_psv_path()),
-            test_positions: 8, // batch_size 8 → 満タン検証 batch 1 個
-            ..base_cfg()       // start 1, end 3, batches/sb 2
+            batch_size: 16,
+            test_positions: 16,
+            ..base_cfg()
         };
         let mut backend = MockBackend::new();
         run(
@@ -3716,7 +3723,8 @@ mod tests {
         let wdl = ConstantWDL { value: 0.0 };
         let cfg = TrainingConfig {
             test_data: Some(sample_psv_path()),
-            test_positions: 8,
+            batch_size: 16,
+            test_positions: 16,
             ..base_cfg()
         };
         let mut backend = MockBackend::new();
@@ -3850,7 +3858,6 @@ mod tests {
 
     #[test]
     fn config_validate_rejects_test_positions_zero_with_test_data() {
-        // test_data 指定時に test_positions=0 は reject (満タン batch を作れない)。
         assert!(
             TrainingConfig {
                 test_data: Some(sample_psv_path()),

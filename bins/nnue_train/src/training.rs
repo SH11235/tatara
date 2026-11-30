@@ -28,7 +28,9 @@ use nnue_train::schedule::{LrSchedulerEnum, WdlSchedulerEnum};
 #[cfg(feature = "gpu")]
 use nnue_train::trainer::TrainingConfig;
 #[cfg(any(feature = "gpu", test))]
-use nnue_train::trainer::{LATEST_CHECKPOINTS_DIR, LossKind, validate_checkpoint_net_id};
+use nnue_train::trainer::{
+    LATEST_CHECKPOINTS_DIR, LossKind, TILED_BATCH_ALIGNMENT, validate_checkpoint_net_id,
+};
 #[cfg(feature = "gpu")]
 use shogi_features::progress_kpabs::ShogiProgressKPAbs;
 #[cfg(feature = "gpu")]
@@ -507,10 +509,10 @@ fn validate_shared_cli(
         )
         .into());
     }
-    if !cli.batch_size.is_multiple_of(16) {
+    if !cli.batch_size.is_multiple_of(TILED_BATCH_ALIGNMENT) {
         return Err(format!(
-            "--batch-size must be a multiple of 16 (got {}); tiled dense matmul kernels \
-             require b % 16 == 0 (block_dim=256 × grid_dim=b/16)",
+            "--batch-size must be a multiple of {TILED_BATCH_ALIGNMENT} (got {}); tiled dense \
+             matmul kernels require b % {TILED_BATCH_ALIGNMENT} == 0",
             cli.batch_size
         )
         .into());
@@ -1024,7 +1026,6 @@ pub(crate) fn run_training(
             optim_groups.bias.lr_mult,
         );
     }
-    // workspace を batch_size 分で確保 (partial 末尾 batch は grow-only で対応)。
     // --eval-only と --rescore-input は forward (+ eval-only は loss) しか使わない
     // ため、optimizer state と backward workspace を確保しない forward-only trainer
     // で構築する (同一 batch size でも device memory が学習構成より大幅に小さく、
@@ -1354,14 +1355,12 @@ pub(crate) fn run_training(
     }
 
     let Some(lr_scheduler) = lr_scheduler else {
-        // 通常学習は trainer::run 内の cfg.validate() が held-out 数を検証するが、
-        // eval-only はそこへ到達せず held-out loader を直接呼ぶため、ここで等価の
-        // 下限を弾く (test_positions==0 は 1 batch に切上げられ無言で縮退する)。
-        // cfg.validate() 丸ごとは呼べない: eval-only では resume 由来の
-        // start_superbatch が --superbatches を超えていても正当なため。
-        // score_clamp_abs は CLI parser (i16 + range 1..) が値域を保証する。
-        if cfg.test_positions == 0 {
-            return Err("--eval-only requires --test-positions >= 1 (held-out batch count)".into());
+        // eval-only は resume の位置が --superbatches を超えていても評価できる。
+        if cfg.test_positions < TILED_BATCH_ALIGNMENT {
+            return Err(format!(
+                "--eval-only requires --test-positions >= {TILED_BATCH_ALIGNMENT}"
+            )
+            .into());
         }
         let wdl_lambda = cli
             .validation_wdl

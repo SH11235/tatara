@@ -1598,7 +1598,7 @@ use nnue_format::LayerStackWeights;
 use nnue_train::dataloader::BucketMode;
 use nnue_train::init::{self, LayerStackInit, WeightShape};
 use nnue_train::optimizer::OptimizerKind;
-use nnue_train::trainer::{CheckpointProducer, LossKind};
+use nnue_train::trainer::{CheckpointProducer, LossKind, TILED_BATCH_ALIGNMENT};
 use shogi_features::FeatureSetSpec;
 
 use crate::ft_factorize_host::{self, FoldComb};
@@ -1730,16 +1730,13 @@ impl<'a> StepContext<'a> {
         options: StepOptions<'a>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let b = batch.n_pos;
-        if !b.is_multiple_of(16) {
+        if !b.is_multiple_of(TILED_BATCH_ALIGNMENT) {
             return Err(format!(
-                "batch.n_pos must be a multiple of 16 (got {}); tiled dense matmul kernels \
-                 require b % 16 == 0 — partial last batch will silently truncate via grid=b/16",
-                b
+                "tiled dense kernels require a position count divisible by {TILED_BATCH_ALIGNMENT} (got {b})"
             )
             .into());
         }
-        // batch `b` が workspace 容量に収まることを検証する (固定 batch 前提、
-        // 起動時の `GpuWorkspace::new` で確保済)。
+        // 検証の末尾は workspace 容量未満でも tile が揃っていれば実行できる。
         trainer.ws.check_batch_capacity(b)?;
         // FT 出力次元 (`--ft-out`)。post-FT buffer の幅と FT kernel の launch arg。
         let ft_out = trainer.ws.ft_out;
@@ -4709,12 +4706,6 @@ impl GpuTrainer {
                 net_output: Vec::new(),
             });
         }
-        // defense-in-depth: tiled kernels (grid=b/16) は b % 16 == 0 を要求する。
-        // CLI で `--batch-size` を 16 倍数に reject 済 (`run_training`)、`BucketedPrefetchedLoader`
-        // も `n_positions == batch_size` を保証する (`BucketedPrefetchedLoader::next_batch` の
-        // 契約) ため通常到達しない。
-        // release で debug_assert! が消えるので、ここで `step_impl` 直入りされた場合の保険として
-        // 明示的な runtime check を入れる。
         let mut context = StepContext::new(self, batch, options)?;
         if self.qat_active() {
             self.configure_qat(None)?;
