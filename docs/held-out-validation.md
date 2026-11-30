@@ -22,8 +22,8 @@ console), and `experiment.json` records the same numbers as `test_loss` /
 are mutually exclusive — pick one (or neither, to disable held-out
 validation). Each validation pass uses the first usable positions in the
 chosen source up to `--test-positions`, rounding the count down to a multiple
-of 16 independently of the training batch size (9,984 positions at the default
-of 10,000 when enough are available). Validation requires at least 16 usable
+of 16 independently of the training batch size. The default evaluates 10,000
+positions when enough are available. Validation requires at least 16 usable
 positions within that limit.
 
 ## Which source to pick

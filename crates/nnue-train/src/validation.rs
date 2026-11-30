@@ -37,8 +37,7 @@ use crate::trainer::{LossKind, TILED_BATCH_ALIGNMENT, TrainerBackend};
 /// held-out validation 1 回分の集計結果。
 #[derive(Debug, Clone, Copy)]
 pub struct ValidationReport {
-    /// held-out 全 position の平均 loss (`Σ err² / n_positions`)。training loss と
-    /// 同じ式・同じ単位なので同 superbatch の training loss と直接比べられる。
+    /// held-out 全 position の平均 loss (重み付き誤差の総和 / 重みの総和)。
     pub mean_loss: f64,
     /// sign-agreement accuracy (`[0, 1]`)。引き分けは分母から除外。分母が 0
     /// (全て引き分け) なら `NaN`。
@@ -288,17 +287,19 @@ impl HeldoutSet {
         wdl_lambda: f32,
         loss: LossKind,
     ) -> io::Result<ValidationReport> {
-        let mut sum_sq_err = 0.0_f64;
+        let mut weighted_loss_sum = 0.0_f64;
+        let mut weight_sum = 0.0_f64;
         let mut n_correct = 0_u64;
         let mut n_counted = 0_u64;
         for (batch, buckets) in &self.batches {
             let out = backend.validate_step(batch, buckets, wdl_lambda, loss)?;
-            sum_sq_err += out.sum_sq_err;
+            weighted_loss_sum += out.weighted_loss_sum;
+            weight_sum += out.weight_sum;
             let (correct, counted) = sign_agreement(&out.net_output, batch);
             n_correct += correct;
             n_counted += counted;
         }
-        let mean_loss = sum_sq_err / self.n_positions as f64;
+        let mean_loss = weighted_loss_sum / weight_sum;
         let accuracy = if n_counted == 0 {
             f64::NAN
         } else {
@@ -551,6 +552,44 @@ mod tests {
         assert_eq!(split.accuracy, whole.accuracy);
         assert_eq!(split.mean_loss, whole.mean_loss);
         assert_eq!(split.mean_loss, expected_loss);
+    }
+
+    #[test]
+    fn heldout_weighted_loss_is_independent_of_batch_size() {
+        let make_set = |batch_size: usize| HeldoutSet {
+            batches: (0..48)
+                .step_by(batch_size)
+                .map(|start| {
+                    let n = batch_size.min(48 - start);
+                    let mut batch = Batch::with_capacity(n, test_spec());
+                    batch.n_positions = n;
+                    for (i, score) in batch.score.iter_mut().enumerate() {
+                        *score = if start + i < 32 { 1.0 } else { 3.0 };
+                    }
+                    (batch, vec![0; n])
+                })
+                .collect(),
+            n_positions: 48,
+        };
+        let loss = LossKind::Wrm {
+            nnue2score: 600.0,
+            in_scaling: 340.0,
+            in_offset: 270.0,
+            target_offset: 270.0,
+            target_scaling: 380.0,
+            pow_exp: 2.0,
+            qp_asymmetry: 0.0,
+            weight_boost_w1: 1.0,
+            weight_boost_w2: 0.5,
+        };
+        let evaluate = |batch_size| {
+            make_set(batch_size)
+                .evaluate(&mut MockBackend::new(), 0.5, loss)
+                .expect("evaluate weighted loss")
+                .mean_loss
+        };
+        assert_eq!(evaluate(32), evaluate(48));
+        assert_eq!(evaluate(48), 5.0);
     }
 
     #[test]

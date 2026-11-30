@@ -1356,12 +1356,7 @@ pub(crate) fn run_training(
 
     let Some(lr_scheduler) = lr_scheduler else {
         // eval-only は resume の位置が --superbatches を超えていても評価できる。
-        if cfg.test_positions < TILED_BATCH_ALIGNMENT {
-            return Err(format!(
-                "--eval-only requires --test-positions >= {TILED_BATCH_ALIGNMENT}"
-            )
-            .into());
-        }
+        cfg.validate_test_positions()?;
         let wdl_lambda = cli
             .validation_wdl
             .unwrap_or_else(|| wdl_scheduler.blend(0, cfg.end_superbatch, cfg.end_superbatch));

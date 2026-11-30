@@ -415,8 +415,20 @@ macro_rules! trainer_backend_impl {
                 let out = self
                     .validate(&data, wdl_lambda, loss)
                     .map_err(|e| std::io::Error::other(format!($validate_error, e)))?;
+                let n = batch.n_positions as f64;
+                let (weighted_loss_sum, weight_sum) = if loss.wrm_extended() && n > 0.0 {
+                    let weight_sum = self
+                        .weight_sum_acc
+                        .to_host_vec(&self.stream)
+                        .map_err(|e| std::io::Error::other(format!($validate_error, e)))?[0];
+                    // The kernel scales the batch numerator by n / weight_sum for training.
+                    (out.loss * (weight_sum / n), weight_sum)
+                } else {
+                    (out.loss, n)
+                };
                 Ok(nnue_train::trainer::ValidationStepOutput {
-                    sum_sq_err: out.loss,
+                    weighted_loss_sum,
+                    weight_sum,
                     net_output: out.net_output,
                 })
             }

@@ -142,7 +142,7 @@ spec routing は対応する reader が必要。
 | `--no-teacher-shuffle` | OFF | 二重バッファの逐次先読みを維持したまま窓内shuffleだけを無効化する。I/O先読みとshuffleの影響を分けて比較する用途。`--teacher-shuffle-buffer-mib > 0` のときだけ効果がある |
 | `--teacher-shuffle-seed` | 0 | dataset epoch・窓番号と組み合わせる窓内shuffleのbase seed (`--teacher-shuffle-buffer-mib > 0` のときだけ効果がある)。同じ値なら窓の permutation が再現し、複数 worker でも学習には入力順で batch を渡す |
 | `--test-tail-positions` | なし | `--data` の末尾 N 局面を同一ファイル内の held-out 検証集合として確保する (下記「held-out validation」参照)。held-out validation を有効化したいときの推奨経路 |
-| `--test-positions` | 10000 | `--test-tail-positions` または `--test-data` 指定時に毎 superbatch 評価する局面数の上限。使用可能な局面数を上限まで取り、学習 batch の大きさに依存せず 16 の倍数に切り下げる（十分な局面があれば既定値では 9,984 局面） |
+| `--test-positions` | 10000 | `--test-tail-positions` または `--test-data` 指定時に毎 superbatch 評価する局面数の上限。使用可能な局面数を上限まで取り、学習 batch の大きさに依存せず 16 の倍数に切り下げる（十分な局面があれば既定値では 10,000 局面） |
 | `--bucket-mode` (`layerstack`) | progresskpabs | `progresskpabs` は KP-absolute 進行度で routing する。`progresskpabsq16` は同じ進行度を Q16 整数演算で routing する。`kingrank9` は YaneuraOu KingRank9 と同じ固定 9 bucket で、`--progress-coeff` との併用はエラー |
 | `--num-buckets` (`layerstack`) | 8(`kingrank9` は 9) | `progresskpabs` / `progresskpabsq16` では `[1, 64]` の整数で、各局面を `min(N-1, floor(progress * N))` へ routing する。`kingrank9` では 9 固定。9 bucket の checkpoint / `.bin` から `--resume` / `--init-from` するときは `--num-buckets 9` を指定する |
 

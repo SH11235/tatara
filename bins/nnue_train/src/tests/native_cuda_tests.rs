@@ -1251,6 +1251,7 @@ fn native_validation_matches_with_partial_batch() -> Result<(), Box<dyn std::err
     fn compare(
         trainer: &mut impl TrainerBackend,
         feature_set: shogi_features::FeatureSetSpec,
+        loss: LossKind,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let tile = TILED_BATCH_ALIGNMENT;
         let full = 2 * tile;
@@ -1264,6 +1265,16 @@ fn native_validation_matches_with_partial_batch() -> Result<(), Box<dyn std::err
                 .copy_from_slice(&synthetic.stm_indices[indices.clone()]);
             batch.nstm_indices[..indices.len()].copy_from_slice(&synthetic.nstm_indices[indices]);
             batch.nnz[..rows.len()].copy_from_slice(&synthetic.nnz[rows.clone()]);
+            // Compact partial Threat expects piece indices before Threat indices.
+            for row in batch.stm_indices[..rows.len() * batch.max_active]
+                .chunks_exact_mut(batch.max_active)
+                .chain(
+                    batch.nstm_indices[..rows.len() * batch.max_active]
+                        .chunks_exact_mut(batch.max_active),
+                )
+            {
+                row.sort_unstable();
+            }
             let buckets: Vec<i32> = rows.clone().map(|row| (row % 2) as i32).collect();
             for (i, row) in rows.enumerate() {
                 batch.score[i] = row as f32 * 24.0 - 300.0;
@@ -1273,11 +1284,11 @@ fn native_validation_matches_with_partial_batch() -> Result<(), Box<dyn std::err
         };
 
         let (batch, buckets) = make_batch(0..total, total);
-        let whole = trainer.validate_step(&batch, &buckets, 0.5, SMOKE_LOSS_WRM)?;
+        let whole = trainer.validate_step(&batch, &buckets, 0.5, loss)?;
         let (batch, buckets) = make_batch(0..full, full);
-        let first = trainer.validate_step(&batch, &buckets, 0.5, SMOKE_LOSS_WRM)?;
+        let first = trainer.validate_step(&batch, &buckets, 0.5, loss)?;
         let (batch, buckets) = make_batch(full..total, full);
-        let last = trainer.validate_step(&batch, &buckets, 0.5, SMOKE_LOSS_WRM)?;
+        let last = trainer.validate_step(&batch, &buckets, 0.5, loss)?;
 
         assert_eq!(whole.net_output.len(), total);
         assert_eq!(first.net_output.len(), full);
@@ -1288,33 +1299,70 @@ fn native_validation_matches_with_partial_batch() -> Result<(), Box<dyn std::err
             .zip(first.net_output.iter().chain(&last.net_output))
         {
             assert!(
-                (expected - actual).abs() <= 1.0e-6,
+                (expected - actual).abs() <= 1.0e-6 + 1.0e-5 * expected.abs(),
                 "net output: {expected} vs {actual}"
             );
         }
-        let split_loss = first.sum_sq_err + last.sum_sq_err;
-        assert!(whole.sum_sq_err > 0.0);
+        let split_weight = first.weight_sum + last.weight_sum;
+        if loss.wrm_extended() {
+            assert!(whole.weight_sum > total as f64);
+            assert!(last.weight_sum / tile as f64 > first.weight_sum / full as f64);
+        } else {
+            assert_eq!(whole.weight_sum, total as f64);
+        }
+        assert!((whole.weight_sum - split_weight).abs() <= f64::EPSILON * whole.weight_sum);
+        let whole_loss = whole.weighted_loss_sum / whole.weight_sum;
+        let split_loss = (first.weighted_loss_sum + last.weighted_loss_sum) / split_weight;
+        assert!(whole_loss > 0.0);
         assert!(
-            (whole.sum_sq_err - split_loss).abs() <= NATIVE_PARITY_TOLERANCE * whole.sum_sq_err,
-            "loss: {} vs {split_loss}",
-            whole.sum_sq_err
+            (whole_loss - split_loss).abs() <= NATIVE_PARITY_TOLERANCE * whole_loss,
+            "loss: {whole_loss} vs {split_loss}"
         );
         Ok(())
     }
 
     let context = test_cuda_context()?;
     let total = 3 * TILED_BATCH_ALIGNMENT;
+    let weighted_loss = LossKind::Wrm {
+        nnue2score: 600.0,
+        in_scaling: 340.0,
+        in_offset: 270.0,
+        target_offset: 270.0,
+        target_scaling: 380.0,
+        pow_exp: 2.5,
+        qp_asymmetry: 0.2,
+        weight_boost_w1: 1.5,
+        weight_boost_w2: 0.75,
+    };
     let options = LayerStackTestOptions::standard();
     let mut layerstack = create_layerstack_trainer_with_batch(&context, true, options, total)?;
-    compare(&mut layerstack, options.feature_set)?;
+    compare(&mut layerstack, options.feature_set, SMOKE_LOSS_WRM)?;
+    compare(&mut layerstack, options.feature_set, weighted_loss)?;
     #[cfg(feature = "native")]
     {
         layerstack.configure_qat(Some(crate::qat::QatMode::Dense))?;
-        compare(&mut layerstack, options.feature_set)?;
+        compare(&mut layerstack, options.feature_set, SMOKE_LOSS_WRM)?;
+
+        let options = LayerStackTestOptions {
+            feature_set: FeatureSet::HalfKaHmMerged
+                .spec()
+                .with_threat_profile(ThreatProfile::CrossSide)
+                .with_threat_width(32),
+            precision: PrecisionFlags {
+                ft_fp16: true,
+                ft_fp16_out: true,
+                tf32: true,
+                ..PrecisionFlags::default()
+            },
+            ..options
+        };
+        let mut trainer = create_layerstack_trainer_with_batch(&context, true, options, total)?;
+        compare(&mut trainer, options.feature_set, weighted_loss)?;
     }
     let id = standard_id();
     let mut simple = create_trainer(&context, id, true, total)?;
-    compare(&mut simple, id.feature_set)
+    compare(&mut simple, id.feature_set, SMOKE_LOSS_WRM)?;
+    compare(&mut simple, id.feature_set, weighted_loss)
 }
 
 /// rescore driver の end-to-end。forward-only trainer + 実 PSV fixture で:

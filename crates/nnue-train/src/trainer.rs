@@ -256,9 +256,10 @@ impl std::fmt::Display for LossKind {
 /// 出力。weight 更新は伴わない。
 #[derive(Debug, Clone)]
 pub struct ValidationStepOutput {
-    /// batch 全体の二乗誤差和 (`Σ err²`、position 数で割る前)。
-    /// [`TrainerBackend::train_step`] の戻り値と同じ単位。
-    pub sum_sq_err: f64,
+    /// batch 内の重み付き誤差の和 (正規化前)。
+    pub weighted_loss_sum: f64,
+    /// batch 内の重みの和。重みなしの loss では局面数。
+    pub weight_sum: f64,
     /// position ごとの net 出力スカラ (`batch.n_positions` 個、batch の position
     /// 順)。sign-agreement accuracy の計算に使う。
     pub net_output: Vec<f32>,
@@ -336,9 +337,8 @@ pub trait TrainerBackend {
     /// なし、weight は一切更新しない)。held-out validation 用。
     ///
     /// 引数は [`TrainerBackend::train_step`] と同じ意味 (ただし `lr` は不要)。
-    /// 戻り値は batch 全体の `Σ err²` と position ごとの net 出力スカラ。
-    /// caller ([`crate::validation::HeldoutSet::evaluate`]) が前者を position 数で
-    /// 割って平均 loss に、後者を sign-agreement accuracy にする。
+    /// [`crate::validation::HeldoutSet::evaluate`] は全 batch の重み付き誤差の和を
+    /// 重みの総和で割り、position ごとの net 出力から sign-agreement accuracy を求める。
     ///
     /// `wdl_lambda` は jitter を含まない validation 用の値。
     fn validate_step(
@@ -529,6 +529,16 @@ pub struct TrainingConfig {
 }
 
 impl TrainingConfig {
+    /// held-out で少なくとも 1 tile を評価できる上限かを確認する。
+    pub fn validate_test_positions(&self) -> io::Result<()> {
+        if self.test_positions < TILED_BATCH_ALIGNMENT {
+            return Err(io::Error::other(format!(
+                "--test-positions must be >= {TILED_BATCH_ALIGNMENT} for held-out validation"
+            )));
+        }
+        Ok(())
+    }
+
     fn validate(&self) -> io::Result<()> {
         validate_checkpoint_net_id(
             &self.output_dir,
@@ -576,28 +586,19 @@ impl TrainingConfig {
             self.batch_size,
         )?;
         crate::dataloader::validate_score_limits(self.score_drop_abs, self.score_clamp_abs)?;
-        if self.test_data.is_some() && self.test_positions == 0 {
-            return Err(io::Error::other(
-                "test_positions must be >= 1 when test_data is set",
-            ));
-        }
         if self.test_data.is_some() && self.test_tail_positions.is_some() {
             return Err(io::Error::other(
                 "test_data and test_tail_positions are mutually exclusive \
                  (pick one held-out source: external PSV/HCPE file or training-data tail)",
             ));
         }
-        if let Some(n) = self.test_tail_positions {
-            if n == 0 {
-                return Err(io::Error::other(
-                    "test_tail_positions must be >= 1 when set",
-                ));
-            }
-            if self.test_positions == 0 {
-                return Err(io::Error::other(
-                    "test_positions must be >= 1 when test_tail_positions is set",
-                ));
-            }
+        if self.test_tail_positions == Some(0) {
+            return Err(io::Error::other(
+                "test_tail_positions must be >= 1 when set",
+            ));
+        }
+        if self.test_data.is_some() || self.test_tail_positions.is_some() {
+            self.validate_test_positions()?;
         }
         if self.num_buckets == 0 {
             return Err(io::Error::other("num_buckets must be >= 1"));
@@ -2297,15 +2298,23 @@ pub(crate) mod tests {
             );
             self.validate_steps += 1;
             self.validation_wdl.push(wdl_lambda);
-            // Use integer teacher scores as predictions against a zero target so
-            // squared errors vary by position and sum exactly across batch boundaries.
+            // Integer scores give exact sums across batch boundaries.
             let net_output = batch.score[..batch.n_positions].to_vec();
-            let sum_sq_err = net_output
-                .iter()
-                .map(|&score| f64::from(score).powi(2))
-                .sum();
+            let weighted = matches!(
+                loss,
+                LossKind::Wrm { weight_boost_w1, .. } if weight_boost_w1 > 0.0
+            );
+            let mut weighted_loss_sum = 0.0;
+            let mut weight_sum = 0.0;
+            for &score in &net_output {
+                let score = f64::from(score);
+                let weight = if weighted { 1.0 + score.abs() } else { 1.0 };
+                weighted_loss_sum += weight * score.powi(2);
+                weight_sum += weight;
+            }
             Ok(ValidationStepOutput {
-                sum_sq_err,
+                weighted_loss_sum,
+                weight_sum,
                 net_output,
             })
         }
@@ -2540,7 +2549,7 @@ pub(crate) mod tests {
         let wdl = ConstantWDL { value: 0.0 };
         let cfg = TrainingConfig {
             test_tail_positions: Some(100),
-            test_positions: 8,
+            test_positions: TILED_BATCH_ALIGNMENT,
             ..base_cfg()
         };
         let mut backend = MockBackend::new();
@@ -3857,25 +3866,20 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn config_validate_rejects_test_positions_zero_with_test_data() {
-        assert!(
-            TrainingConfig {
-                test_data: Some(sample_psv_path()),
-                test_positions: 0,
+    fn config_validate_enforces_test_positions_minimum_for_both_sources() {
+        for (test_data, test_tail_positions) in [(Some(sample_psv_path()), None), (None, Some(16))]
+        {
+            let mut cfg = TrainingConfig {
+                test_data,
+                test_tail_positions,
+                test_positions: TILED_BATCH_ALIGNMENT - 1,
                 ..base_cfg()
-            }
-            .validate()
-            .is_err()
-        );
-        assert!(
-            TrainingConfig {
-                test_data: Some(sample_psv_path()),
-                test_positions: 8,
-                ..base_cfg()
-            }
-            .validate()
-            .is_ok()
-        );
+            };
+            let err = cfg.validate().expect_err("less than one tile");
+            assert!(err.to_string().contains("--test-positions must be >= 16"));
+            cfg.test_positions = TILED_BATCH_ALIGNMENT;
+            cfg.validate().expect("one tile is valid");
+        }
     }
 
     #[test]
@@ -3883,7 +3887,7 @@ pub(crate) mod tests {
         // 同時指定は held-out source 二重で意味不明 → error。
         let err = TrainingConfig {
             test_data: Some(sample_psv_path()),
-            test_positions: 8,
+            test_positions: TILED_BATCH_ALIGNMENT,
             test_tail_positions: Some(16),
             ..base_cfg()
         }
@@ -3896,37 +3900,12 @@ pub(crate) mod tests {
     fn config_validate_rejects_zero_tail() {
         let err = TrainingConfig {
             test_tail_positions: Some(0),
-            test_positions: 8,
+            test_positions: TILED_BATCH_ALIGNMENT,
             ..base_cfg()
         }
         .validate()
         .expect_err("test_tail_positions == 0 should error");
         assert!(err.to_string().contains(">= 1"), "got: {err}");
-    }
-
-    #[test]
-    fn config_validate_rejects_zero_test_positions_with_tail() {
-        let err = TrainingConfig {
-            test_tail_positions: Some(8),
-            test_positions: 0,
-            ..base_cfg()
-        }
-        .validate()
-        .expect_err("test_positions must be >= 1 when tail is set");
-        assert!(err.to_string().contains("test_positions"), "got: {err}");
-    }
-
-    #[test]
-    fn config_validate_accepts_tail_with_positive_test_positions() {
-        assert!(
-            TrainingConfig {
-                test_tail_positions: Some(16),
-                test_positions: 8,
-                ..base_cfg()
-            }
-            .validate()
-            .is_ok()
-        );
     }
 
     #[test]
