@@ -67,6 +67,9 @@ use crate::schedule::{LrScheduler, WdlScheduler};
 use crate::wdl_jitter::WdlJitter;
 use gpu_kernels::pointwise::wdl_jitter::WdlBlend;
 
+/// Position tile width required by the GPU tiled dense kernels.
+pub const TILED_BATCH_ALIGNMENT: usize = 16;
+
 // =============================================================================
 // LossKind — どの loss kernel で 1 step を回すか
 // =============================================================================
@@ -253,9 +256,10 @@ impl std::fmt::Display for LossKind {
 /// 出力。weight 更新は伴わない。
 #[derive(Debug, Clone)]
 pub struct ValidationStepOutput {
-    /// batch 全体の二乗誤差和 (`Σ err²`、position 数で割る前)。
-    /// [`TrainerBackend::train_step`] の戻り値と同じ単位。
-    pub sum_sq_err: f64,
+    /// batch 内の重み付き誤差の和 (正規化前)。
+    pub weighted_loss_sum: f64,
+    /// batch 内の重みの和。重みなしの loss では局面数。
+    pub weight_sum: f64,
     /// position ごとの net 出力スカラ (`batch.n_positions` 個、batch の position
     /// 順)。sign-agreement accuracy の計算に使う。
     pub net_output: Vec<f32>,
@@ -333,9 +337,8 @@ pub trait TrainerBackend {
     /// なし、weight は一切更新しない)。held-out validation 用。
     ///
     /// 引数は [`TrainerBackend::train_step`] と同じ意味 (ただし `lr` は不要)。
-    /// 戻り値は batch 全体の `Σ err²` と position ごとの net 出力スカラ。
-    /// caller ([`crate::validation::HeldoutSet::evaluate`]) が前者を position 数で
-    /// 割って平均 loss に、後者を sign-agreement accuracy にする。
+    /// [`crate::validation::HeldoutSet::evaluate`] は全 batch の重み付き誤差の和を
+    /// 重みの総和で割り、position ごとの net 出力から sign-agreement accuracy を求める。
     ///
     /// `wdl_lambda` は jitter を含まない validation 用の値。
     fn validate_step(
@@ -488,9 +491,8 @@ pub struct TrainingConfig {
     /// `Some` のとき held-out validation 用 PSV / HCPE file。各 superbatch 末に
     /// forward-only 検証を走らせ test_loss / test_accuracy を report する。
     pub test_data: Option<PathBuf>,
-    /// held-out validation 1 回あたりの検証局面数 (`batch_size` 単位に切り上げて
-    /// 満タン batch を作る)。`test_data` / `test_tail_positions` がいずれも
-    /// `None` のときは無視される。
+    /// held-out validation 1 回あたりの検証局面数の上限。
+    /// `test_data` / `test_tail_positions` がいずれも `None` のときは無視される。
     pub test_positions: usize,
     /// `Some(n)` のとき `data_path` 末尾 `n` 局面を training stream から除外し
     /// held-out 専用に分離する (`--test-tail-positions`)。training は
@@ -527,6 +529,16 @@ pub struct TrainingConfig {
 }
 
 impl TrainingConfig {
+    /// held-out で少なくとも 1 tile を評価できる上限かを確認する。
+    pub fn validate_test_positions(&self) -> io::Result<()> {
+        if self.test_positions < TILED_BATCH_ALIGNMENT {
+            return Err(io::Error::other(format!(
+                "--test-positions must be >= {TILED_BATCH_ALIGNMENT} for held-out validation"
+            )));
+        }
+        Ok(())
+    }
+
     fn validate(&self) -> io::Result<()> {
         validate_checkpoint_net_id(
             &self.output_dir,
@@ -574,28 +586,19 @@ impl TrainingConfig {
             self.batch_size,
         )?;
         crate::dataloader::validate_score_limits(self.score_drop_abs, self.score_clamp_abs)?;
-        if self.test_data.is_some() && self.test_positions == 0 {
-            return Err(io::Error::other(
-                "test_positions must be >= 1 when test_data is set",
-            ));
-        }
         if self.test_data.is_some() && self.test_tail_positions.is_some() {
             return Err(io::Error::other(
                 "test_data and test_tail_positions are mutually exclusive \
                  (pick one held-out source: external PSV/HCPE file or training-data tail)",
             ));
         }
-        if let Some(n) = self.test_tail_positions {
-            if n == 0 {
-                return Err(io::Error::other(
-                    "test_tail_positions must be >= 1 when set",
-                ));
-            }
-            if self.test_positions == 0 {
-                return Err(io::Error::other(
-                    "test_positions must be >= 1 when test_tail_positions is set",
-                ));
-            }
+        if self.test_tail_positions == Some(0) {
+            return Err(io::Error::other(
+                "test_tail_positions must be >= 1 when set",
+            ));
+        }
+        if self.test_data.is_some() || self.test_tail_positions.is_some() {
+            self.validate_test_positions()?;
         }
         if self.num_buckets == 0 {
             return Err(io::Error::other("num_buckets must be >= 1"));
@@ -1149,10 +1152,9 @@ where
                 },
             )?;
             println!(
-                "[train] held-out validation (external file): data={} | {} batches x bs {} ({} positions)",
+                "[train] held-out validation (external file): data={} | {} batches ({} positions)",
                 test_path.display(),
                 set.n_batches(),
-                cfg.batch_size,
                 set.n_positions(),
             );
             Some(set)
@@ -1176,12 +1178,11 @@ where
             )?;
             println!(
                 "[train] held-out validation (training tail): data={} | range [{}, {}) | \
-                 {} batches x bs {} ({} positions)",
+                 {} batches ({} positions)",
                 data_path.display(),
                 train_end_offset,
                 file_size,
                 set.n_batches(),
-                cfg.batch_size,
                 set.n_positions(),
             );
             Some(set)
@@ -2122,7 +2123,7 @@ fn format_hms(secs: f64) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::schedule::{
         ConstantLR, ConstantWDL, LinearDecayLR, LinearWDL, LrSchedulerEnum, SequenceLR,
@@ -2139,7 +2140,7 @@ mod tests {
 
     /// loop driver の挙動 (step 回数 / checkpoint path / bucket 受け渡し) を検証する
     /// 最小 backend。GPU には触らず、loss は単調減少する dummy 値を返す。
-    struct MockBackend {
+    pub(crate) struct MockBackend {
         steps: usize,
         step_loss: Option<(usize, f64)>,
         pending_losses: std::collections::VecDeque<f64>,
@@ -2173,7 +2174,7 @@ mod tests {
     }
 
     impl MockBackend {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             Self {
                 steps: 0,
                 step_loss: None,
@@ -2297,11 +2298,23 @@ mod tests {
             );
             self.validate_steps += 1;
             self.validation_wdl.push(wdl_lambda);
-            // deterministic dummy: net_output に各 position の score を流用する
-            // (sign-agreement 計算が回ることだけ確認できればよい)。
-            let net_output: Vec<f32> = batch.score[..batch.n_positions].to_vec();
+            // Integer scores give exact sums across batch boundaries.
+            let net_output = batch.score[..batch.n_positions].to_vec();
+            let weighted = matches!(
+                loss,
+                LossKind::Wrm { weight_boost_w1, .. } if weight_boost_w1 > 0.0
+            );
+            let mut weighted_loss_sum = 0.0;
+            let mut weight_sum = 0.0;
+            for &score in &net_output {
+                let score = f64::from(score);
+                let weight = if weighted { 1.0 + score.abs() } else { 1.0 };
+                weighted_loss_sum += weight * score.powi(2);
+                weight_sum += weight;
+            }
             Ok(ValidationStepOutput {
-                sum_sq_err: 0.25 * batch.n_positions as f64,
+                weighted_loss_sum,
+                weight_sum,
                 net_output,
             })
         }
@@ -2465,17 +2478,18 @@ mod tests {
     fn tree_sample_flag_reaches_external_and_tail_heldout() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("samples.psv");
-        let mut bytes = std::fs::read(sample_psv_path()).unwrap()[..16 * 40].to_vec();
+        let mut bytes = std::fs::read(sample_psv_path()).unwrap()[..32 * 40].to_vec();
         for (i, record) in bytes.chunks_exact_mut(40).enumerate() {
-            record[39] = if i == 8 { 2 } else { 0 };
+            record[39] = if i == 16 { 2 } else { 0 };
         }
         std::fs::write(&path, bytes).unwrap();
         for tail in [false, true] {
             let cfg = TrainingConfig {
                 tree_sample_eval_only: true,
                 test_data: (!tail).then_some(path.clone()),
-                test_tail_positions: tail.then_some(8),
-                test_positions: 16,
+                test_tail_positions: tail.then_some(16),
+                batch_size: 16,
+                test_positions: 32,
                 ..base_cfg()
             };
             let mut backend = MockBackend::new();
@@ -2494,7 +2508,7 @@ mod tests {
             )
             .unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-            assert!(error.to_string().contains("held-out PSV record 8"));
+            assert!(error.to_string().contains("held-out PSV record 16"));
             assert_eq!(backend.steps, 0);
         }
     }
@@ -2535,7 +2549,7 @@ mod tests {
         let wdl = ConstantWDL { value: 0.0 };
         let cfg = TrainingConfig {
             test_tail_positions: Some(100),
-            test_positions: 8,
+            test_positions: TILED_BATCH_ALIGNMENT,
             ..base_cfg()
         };
         let mut backend = MockBackend::new();
@@ -3571,7 +3585,8 @@ mod tests {
             end_superbatch: 2,
             save_rate: 1,
             test_data: Some(data.clone()),
-            test_positions: 8,
+            batch_size: 16,
+            test_positions: 16,
             wdl_jitter: WdlJitter {
                 sample_std: 0.1,
                 batch_std: 0.15,
@@ -3672,8 +3687,9 @@ mod tests {
         let wdl = ConstantWDL { value: 0.0 };
         let cfg = TrainingConfig {
             test_data: Some(sample_psv_path()),
-            test_positions: 8, // batch_size 8 → 満タン検証 batch 1 個
-            ..base_cfg()       // start 1, end 3, batches/sb 2
+            batch_size: 16,
+            test_positions: 16,
+            ..base_cfg()
         };
         let mut backend = MockBackend::new();
         run(
@@ -3716,7 +3732,8 @@ mod tests {
         let wdl = ConstantWDL { value: 0.0 };
         let cfg = TrainingConfig {
             test_data: Some(sample_psv_path()),
-            test_positions: 8,
+            batch_size: 16,
+            test_positions: 16,
             ..base_cfg()
         };
         let mut backend = MockBackend::new();
@@ -3849,26 +3866,20 @@ mod tests {
     }
 
     #[test]
-    fn config_validate_rejects_test_positions_zero_with_test_data() {
-        // test_data 指定時に test_positions=0 は reject (満タン batch を作れない)。
-        assert!(
-            TrainingConfig {
-                test_data: Some(sample_psv_path()),
-                test_positions: 0,
+    fn config_validate_enforces_test_positions_minimum_for_both_sources() {
+        for (test_data, test_tail_positions) in [(Some(sample_psv_path()), None), (None, Some(16))]
+        {
+            let mut cfg = TrainingConfig {
+                test_data,
+                test_tail_positions,
+                test_positions: TILED_BATCH_ALIGNMENT - 1,
                 ..base_cfg()
-            }
-            .validate()
-            .is_err()
-        );
-        assert!(
-            TrainingConfig {
-                test_data: Some(sample_psv_path()),
-                test_positions: 8,
-                ..base_cfg()
-            }
-            .validate()
-            .is_ok()
-        );
+            };
+            let err = cfg.validate().expect_err("less than one tile");
+            assert!(err.to_string().contains("--test-positions must be >= 16"));
+            cfg.test_positions = TILED_BATCH_ALIGNMENT;
+            cfg.validate().expect("one tile is valid");
+        }
     }
 
     #[test]
@@ -3876,7 +3887,7 @@ mod tests {
         // 同時指定は held-out source 二重で意味不明 → error。
         let err = TrainingConfig {
             test_data: Some(sample_psv_path()),
-            test_positions: 8,
+            test_positions: TILED_BATCH_ALIGNMENT,
             test_tail_positions: Some(16),
             ..base_cfg()
         }
@@ -3889,37 +3900,12 @@ mod tests {
     fn config_validate_rejects_zero_tail() {
         let err = TrainingConfig {
             test_tail_positions: Some(0),
-            test_positions: 8,
+            test_positions: TILED_BATCH_ALIGNMENT,
             ..base_cfg()
         }
         .validate()
         .expect_err("test_tail_positions == 0 should error");
         assert!(err.to_string().contains(">= 1"), "got: {err}");
-    }
-
-    #[test]
-    fn config_validate_rejects_zero_test_positions_with_tail() {
-        let err = TrainingConfig {
-            test_tail_positions: Some(8),
-            test_positions: 0,
-            ..base_cfg()
-        }
-        .validate()
-        .expect_err("test_positions must be >= 1 when tail is set");
-        assert!(err.to_string().contains("test_positions"), "got: {err}");
-    }
-
-    #[test]
-    fn config_validate_accepts_tail_with_positive_test_positions() {
-        assert!(
-            TrainingConfig {
-                test_tail_positions: Some(16),
-                test_positions: 8,
-                ..base_cfg()
-            }
-            .validate()
-            .is_ok()
-        );
     }
 
     #[test]

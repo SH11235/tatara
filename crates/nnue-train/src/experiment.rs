@@ -385,8 +385,9 @@ pub struct Params {
     /// にするためここではなく `test_tail_positions` 側に N が入る。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub test_data: Option<String>,
-    /// held-out validation の検証局面数 (`--test-positions` の要求値)。実際の
-    /// 検証集合は `batch_size` 単位に切り上げた満タン batch 数になる。
+    /// held-out validation の検証局面数の上限 (`--test-positions` の要求値)。
+    /// 実際の評価数は上限内の使用可能な局面数を 16 の倍数に切り下げた値で、
+    /// 学習 batch の大きさに依存しない。
     /// `--test-data` または `--test-tail-positions` 指定時のみ `Some`。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub test_positions: Option<usize>,

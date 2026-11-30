@@ -419,17 +419,16 @@ pub(crate) struct Cli {
     /// validation set: training reads positions in `[0, file_end - N * R)`
     /// and validation reads `[file_end - N * R, file_end)`, where R is the record
     /// size (40 for PSV, 38 for HCPE). Useful when the training data is too large
-    /// to split into separate files. Mutually
-    /// exclusive with `--test-data`. The first `--test-positions` of the
-    /// reserved tail are evaluated at the end of each superbatch.
+    /// to split into separate files. Mutually exclusive with `--test-data`.
+    /// `--test-positions` limits how much of the reserved tail is evaluated.
     #[arg(long, global = true, conflicts_with = "test_data")]
     pub(crate) test_tail_positions: Option<u64>,
 
-    /// Number of positions per held-out validation pass. Takes this many
-    /// positions from the start of the held-out source (either `--test-data`
-    /// or the tail reserved by `--test-tail-positions`) and rounds up to a
-    /// whole `--batch-size` multiple to form full batches. Used only when
-    /// one of those flags is set.
+    /// Maximum positions per held-out validation pass. Uses the first usable
+    /// positions in the chosen source, up to this limit, rounded down to a
+    /// multiple of 16 regardless of training batch size. Requires at least
+    /// 16 usable positions within the limit. Used with --test-data or
+    /// --test-tail-positions.
     #[arg(long, default_value_t = 10000, global = true)]
     pub(crate) test_positions: usize,
 

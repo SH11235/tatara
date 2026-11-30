@@ -256,7 +256,7 @@ fn compressed_dual_label_heldout_and_ranges_match_uncompressed() {
             &[path],
             40 * 61,
             SAMPLE.len() as u64,
-            4,
+            16,
             None,
             None,
             100,
@@ -268,7 +268,7 @@ fn compressed_dual_label_heldout_and_ranges_match_uncompressed() {
         .unwrap()
     };
     let (a, b) = (heldout(&plain), heldout(&compressed));
-    assert_eq!(a.n_positions(), 36);
+    assert_eq!(a.n_positions(), 32);
     assert_eq!(format!("{a:?}"), format!("{b:?}"));
 
     for (start, end) in [(0, 100), (6, 8), (7, 14), (13, 99)] {
