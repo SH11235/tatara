@@ -24,17 +24,21 @@
 > (`nnue-train`) はシャッフル済み PSV が望ましいが、進行度学習は逆で、シャッフル
 > すると正しく学習できない。同じファイルを両方に使い回さないこと。
 
-`--epochs` で総 epoch 数を指定する。epoch ごとに `<run-name>.e<N>.bin` の
+`--epochs` で総 epoch 数を指定する。epoch ごとに `progress.e<N>.bin` の
 checkpoint が出力され、最終 epoch は `--output` の path にも書き出される。
+この例では [学習 Quickstart](training-quickstart.ja.md#チェックポイントの保存先) の共有データの構成を使う。
 
 ```bash
+progress_dir="${SHOGI_DATA:?Set SHOGI_DATA to your data root}/runs/tatara/my-progress-run"
+mkdir -p -- "$progress_dir"
+
 target/release/progress-kpabs-train \
   --data <path/to/consecutive-psv.bin> \
-  --output output/progress/<run-name>.bin \
+  --output "${progress_dir:?}/progress.bin" \
   --games-per-step 1024 --epochs 5
 ```
 
-どの epoch の出力 (`<run-name>.e<N>.bin`) を使うかは試行錯誤になる
+どの epoch の出力 (`progress.e<N>.bin`) を使うかは試行錯誤になる
 (progress.bin は bucket 割当を決める係数で、NNUE 学習の収束とは独立なため
 何 epoch 必要かはデータ依存)。
 
@@ -61,7 +65,7 @@ target/release/progress-kpabs-train \
 ```bash
 cargo build --release -p progress-bucket-survey
 target/release/progress-bucket-survey \
-  --data teacher.psv --progress progress.bin --num-buckets 8 \
+  --data teacher.psv --progress "${progress_dir:?}/progress.bin" --num-buckets 8 \
   --compare-bucket-spec 'ownking:2/3/7+oppking:2/3/7' --samples 200000
 ```
 

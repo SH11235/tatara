@@ -81,5 +81,4 @@ document against the same schema.
 
 The runner rejects a dirty working tree by default. `--allow-dirty` is useful while developing,
 and the report still records `dirty: true`. Raw reports remain under the gitignored `target/`
-tree. Copy or summarize only representative merge/release results in `rshogi-notes`, together
-with the tatara commit and exact command.
+tree. When reporting a benchmark result, include the tatara commit and the exact command.

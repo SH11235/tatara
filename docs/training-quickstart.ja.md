@@ -28,6 +28,20 @@
 `hcpe3_to_psv` で PSV に変換してから使う。形式の混在した教師で学習するときは、
 PSV に変換 (HCPE は `hcpe_to_psv`) しておく。教師は事前にシャッフルしておく。
 
+## チェックポイントの保存先
+
+共有データのディレクトリ構成を使う場合は、`SHOGI_DATA` にチェックアウト外の
+絶対パスを設定する。学習ごとに `$SHOGI_DATA/runs/tatara/` 配下の別ディレクトリを使い、
+チェックポイント、量子化モデル、学習記録をまとめて保存する。
+
+```bash
+run_name=my-halfkp-run
+run_dir="${SHOGI_DATA:?Set SHOGI_DATA to your data root}/runs/tatara/$run_name"
+```
+
+以下の例では `--output` に `$run_dir` を渡す。`--output` には書き込み可能な任意のパスを
+指定できる。省略時は、現在の作業ディレクトリからの相対パス `checkpoints/` を使う。
+
 ## 例 1: HalfKP NNUE を学習 (simple アーキ)
 
 `simple` アーキは bucket を持たないので `progress.bin` が要らない。最小構成:
@@ -35,7 +49,7 @@ PSV に変換 (HCPE は `hcpe_to_psv`) しておく。教師は事前にシャ�
 ```bash
 target/release/nnue-train \
   --data <path/to/shuffled-psv.bin> \
-  --output checkpoints/<run-name> --net-id <run-name> \
+  --output "${run_dir:?}" --net-id "$run_name" \
   --feature-set halfkp \
   --superbatches <N> \
   --threads <N> \
@@ -81,9 +95,12 @@ LayerStack の新規学習では `--layerstack-head split-skip` または
 head を使い、明示する場合は保存済みの値と一致させる。[アーキ形式](arch-string.md)を参照。
 
 ```bash
+run_name=my-layerstack-run
+run_dir="${SHOGI_DATA:?Set SHOGI_DATA to your data root}/runs/tatara/$run_name"
+
 target/release/nnue-train \
   --data <path/to/shuffled-psv.bin> \
-  --output checkpoints/<run-name> --net-id <run-name> \
+  --output "${run_dir:?}" --net-id "$run_name" \
   --superbatches <N> \
   --threads <N> \
   layerstack --layerstack-head split-skip --progress-coeff <path/to/progress.bin>
@@ -439,14 +456,17 @@ checkpoint を読む前の検証で `--scale = --wrm-nnue2score` が必須。
 [電源断などで止まった後の再開](#電源断などで止まった後の再開)):
 
 ```bash
+run_name=my-halfkp-run
+run_dir="${SHOGI_DATA:?Set SHOGI_DATA to your data root}/runs/tatara/$run_name"
+sb=20 # チェックポイントのファイル名にある superbatch 番号に置き換える。
 target/release/nnue-train \
   --data <path/to/shuffled-psv.bin> \
-  --output checkpoints/<run-name> --net-id <run-name> \
+  --output "${run_dir:?}" --net-id "$run_name" \
   --feature-set halfkp --superbatches <N> --keep-checkpoints 4 \
   --scale 290 --win-rate-model \
   --wrm-in-offset 0 --wrm-target-offset 0 \
   --wrm-in-scaling 290 --wrm-target-scaling 290 --wrm-nnue2score 290 \
-  --resume checkpoints/<run-name>/<run-name>-<sb>.ckpt \
+  --resume "${run_dir:?}/${run_name}-${sb}.ckpt" \
   simple
 ```
 
@@ -653,7 +673,7 @@ batch size と sb 当たり batch 数は変更できる (窓を使う run では
 
 ## 出力 artifact の見方
 
-学習後 `checkpoints/<run-name>/` に出るもの:
+学習で `--output`（例では `$run_dir`）配下に生成されるファイル:
 
 | ファイル | 形式 | 用途 |
 |---|---|---|
