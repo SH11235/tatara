@@ -33,6 +33,22 @@ the same format. Variable-length hcpe3 files cannot be read directly; convert th
 with `hcpe3_to_psv` from [rshogi's tools](https://github.com/SH11235/rshogi/tree/main/crates/tools). To train on a mix of
 formats, convert them to PSV first (`hcpe_to_psv` for HCPE). Shuffle the data in advance.
 
+## Choosing a checkpoint directory
+
+When using a shared data layout, set `SHOGI_DATA` to an absolute path outside
+this checkout. Give each training run its own directory under
+`$SHOGI_DATA/runs/tatara/` for checkpoints, quantised exports, and
+`experiment.json`.
+
+```bash
+run_name=my-halfkp-run
+run_dir="${SHOGI_DATA:?Set SHOGI_DATA to your data root}/runs/tatara/$run_name"
+```
+
+The examples below pass `$run_dir` to `--output`. You can pass any writable output
+path. With `--output` omitted, the CLI uses `checkpoints/` relative to the
+current working directory.
+
 ## Example 1: Training a HalfKP NNUE (simple architecture)
 
 The `simple` architecture has no buckets, so it does not need `progress.bin`.
@@ -41,7 +57,7 @@ The minimal configuration:
 ```bash
 target/release/nnue-train \
   --data <path/to/shuffled-psv.bin> \
-  --output checkpoints/<run-name> --net-id <run-name> \
+  --output "${run_dir:?}" --net-id "$run_name" \
   --feature-set halfkp \
   --superbatches <N> \
   --threads <N> \
@@ -93,9 +109,12 @@ For new LayerStack training, choose `--layerstack-head split-skip` or
 Any explicit head must match it. See [the architecture format](arch-string.md).
 
 ```bash
+run_name=my-layerstack-run
+run_dir="${SHOGI_DATA:?Set SHOGI_DATA to your data root}/runs/tatara/$run_name"
+
 target/release/nnue-train \
   --data <path/to/shuffled-psv.bin> \
-  --output checkpoints/<run-name> --net-id <run-name> \
+  --output "${run_dir:?}" --net-id "$run_name" \
   --superbatches <N> \
   --threads <N> \
   layerstack --layerstack-head split-skip --progress-coeff <path/to/progress.bin>
@@ -489,14 +508,17 @@ subcommand used for training (see
 what to check and which options to remove):
 
 ```bash
+run_name=my-halfkp-run
+run_dir="${SHOGI_DATA:?Set SHOGI_DATA to your data root}/runs/tatara/$run_name"
+sb=20 # Replace with the superbatch number in the checkpoint filename.
 target/release/nnue-train \
   --data <path/to/shuffled-psv.bin> \
-  --output checkpoints/<run-name> --net-id <run-name> \
+  --output "${run_dir:?}" --net-id "$run_name" \
   --feature-set halfkp --superbatches <N> --keep-checkpoints 4 \
   --scale 290 --win-rate-model \
   --wrm-in-offset 0 --wrm-target-offset 0 \
   --wrm-in-scaling 290 --wrm-target-scaling 290 --wrm-nnue2score 290 \
-  --resume checkpoints/<run-name>/<run-name>-<sb>.ckpt \
+  --resume "${run_dir:?}/${run_name}-${sb}.ckpt" \
   simple
 ```
 
@@ -738,7 +760,7 @@ Restart with the same arguments plus `--resume <last.ckpt>`, keeping its matchin
 
 ## Reading the output artifacts
 
-After training, what appears under `checkpoints/<run-name>/`:
+Training writes the following files under `--output` (`$run_dir` in the examples):
 
 | File | Format | Purpose |
 |---|---|---|

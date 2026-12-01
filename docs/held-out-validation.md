@@ -47,14 +47,19 @@ positions within that limit.
 
 ## Example
 
-Reserve the last 1M positions as held-out, evaluate 10K of them each superbatch:
+Reserve the last 1M positions as held-out and evaluate 10K of them each superbatch.
+For the shared data layout, set `SHOGI_DATA` as shown in the
+[training quickstart](training-quickstart.md#choosing-a-checkpoint-directory).
 
 ```bash
+run_name=my-held-out-run
+run_dir="${SHOGI_DATA:?Set SHOGI_DATA to your data root}/runs/tatara/$run_name"
+
 target/release/nnue-train \
   --data <path/to/shuffled-psv.bin> \
   --test-tail-positions 1000000 \
   --test-positions 10000 \
-  --output checkpoints/<run-name> --net-id <run-name> \
+  --output "${run_dir:?}" --net-id "$run_name" \
   --superbatches <N> --threads <N> \
   layerstack --layerstack-head split-skip --progress-coeff <path/to/progress.bin>
 ```

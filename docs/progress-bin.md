@@ -29,17 +29,21 @@ Train the progress coefficients with `progress-kpabs-train`.
 > reuse the same file for both.
 
 Specify the total number of epochs with `--epochs`. Each epoch writes a
-`<run-name>.e<N>.bin` checkpoint, and the final epoch is also written to the
-`--output` path.
+`progress.e<N>.bin` checkpoint, and the final epoch is also written to the
+`--output` path. This example uses the shared data layout from the
+[training quickstart](training-quickstart.md#choosing-a-checkpoint-directory).
 
 ```bash
+progress_dir="${SHOGI_DATA:?Set SHOGI_DATA to your data root}/runs/tatara/my-progress-run"
+mkdir -p -- "$progress_dir"
+
 target/release/progress-kpabs-train \
   --data <path/to/consecutive-psv.bin> \
-  --output output/progress/<run-name>.bin \
+  --output "${progress_dir:?}/progress.bin" \
   --games-per-step 1024 --epochs 5
 ```
 
-Which epoch's output (`<run-name>.e<N>.bin`) to use takes some trial and error
+Which epoch's output (`progress.e<N>.bin`) to use takes some trial and error
 (progress.bin is a coefficient that decides bucket assignment and is independent
 of NNUE training convergence, so how many epochs you need is data-dependent).
 
@@ -67,7 +71,7 @@ give `--bucket-spec`. To cross-tabulate two definitions, add
 ```bash
 cargo build --release -p progress-bucket-survey
 target/release/progress-bucket-survey \
-  --data teacher.psv --progress progress.bin --num-buckets 8 \
+  --data teacher.psv --progress "${progress_dir:?}/progress.bin" --num-buckets 8 \
   --compare-bucket-spec 'ownking:2/3/7+oppking:2/3/7' --samples 200000
 ```
 

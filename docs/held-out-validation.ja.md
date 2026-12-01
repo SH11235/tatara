@@ -42,14 +42,19 @@ validation を有効化する。validation 用に「勾配更新に一切使わ�
 
 ## 使用例
 
-末尾 100 万局面を holdout に切り分け、うち先頭 1 万局面を毎 superbatch で評価:
+末尾 100 万局面を holdout に切り分け、うち先頭 1 万局面を毎 superbatch で評価する。
+共有データのディレクトリ構成を使う場合は、[学習 Quickstart](training-quickstart.ja.md#チェックポイントの保存先)に従って
+`SHOGI_DATA` を設定する。
 
 ```bash
+run_name=my-held-out-run
+run_dir="${SHOGI_DATA:?Set SHOGI_DATA to your data root}/runs/tatara/$run_name"
+
 target/release/nnue-train \
   --data <path/to/shuffled-psv.bin> \
   --test-tail-positions 1000000 \
   --test-positions 10000 \
-  --output checkpoints/<run-name> --net-id <run-name> \
+  --output "${run_dir:?}" --net-id "$run_name" \
   --superbatches <N> --threads <N> \
   layerstack --layerstack-head split-skip --progress-coeff <path/to/progress.bin>
 ```
