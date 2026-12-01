@@ -78,6 +78,5 @@ feature、完全なcommand lineを記録する。
 native feature testでは実際のRust report型もserializeし、同じschemaへ通す。
 
 既定ではdirty worktreeを拒否する。開発中は`--allow-dirty`を使えるが、JSONには
-`dirty: true`が残る。raw reportはgitignore済みの`target/`に置き、merge/release判断に
-採用する代表結果だけをtatara commitと実行command付きで`rshogi-notes`へコピーまたは
-要約する。
+`dirty: true`が残る。raw reportはgitignore済みの`target/`に置く。結果を共有する際は、
+tataraのコミットと実行したコマンドを併記する。
