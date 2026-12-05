@@ -1,12 +1,18 @@
 pub(crate) use crate::optim_groups::OptimGroupConfig;
 use crate::optim_groups::OptimGroupKind;
 use nnue_format::LayerStackHead;
+use nnue_format::layerstack_weights::{
+    FT_WEIGHT_BLOCK_SIZE, FtWeightBlockSteps, piece_ft_block_step_counts,
+};
 use std::path::Path;
 
 #[cfg(feature = "native")]
 fn ft_gradient_tiles_supported(device_name: &str) -> bool {
     device_name.trim() != "NVIDIA GeForce RTX 5090"
 }
+#[cfg(test)]
+#[path = "trainer_layerstack_block_steps_tests.rs"]
+mod piece_ft_block_step_tests;
 #[path = "trainer_layerstack_qat.rs"]
 mod qat_impl;
 
@@ -52,6 +58,12 @@ struct FtFusedStep {
     eps: f32,
     beta1: f32,
     lookahead: bool,
+}
+
+struct PieceFtBlockSteps {
+    host: FtWeightBlockSteps,
+    device: DeviceBuffer<u8>,
+    sha256: [u8; 32],
 }
 
 /// `(FT forward weights, FT gradient)` read back by tests.
@@ -1393,6 +1405,26 @@ impl GpuTrainer {
             // Unused pointer slots (`slow` without lookahead, the norm buffers without norm-loss,
             // the active-row mask without `FT_FUSED_ACTIVE_ROWS`, the forward output when
             // `out == 0`) receive a live buffer the kernel never touches.
+            macro_rules! launch_output {
+                ($($args:tt)*) => {{
+                    let config = ft_fused_launch_config(end - begin, row_width)?;
+                    if let Some(steps) = self.ft_weight_block_steps.as_ref()
+                        .filter(|_| out != 0 && begin < real_piece_end)
+                    {
+                        cuda_launch! {
+                            kernel: ft_fused_optimizer_step_block_steps,
+                            stream: self.stream, module: self.module, config: config,
+                            args: [$($args)*, slice(steps.device)]
+                        }
+                    } else {
+                        cuda_launch! {
+                            kernel: ft_fused_optimizer_step,
+                            stream: self.stream, module: self.module, config: config,
+                            args: [$($args)*]
+                        }
+                    }
+                }};
+            }
             macro_rules! launch {
                 ($m:expr, $v:expr, $forward:expr) => {{
                     debug_assert!(self.ft_w.cu_deviceptr().is_multiple_of(16));
@@ -1410,11 +1442,7 @@ impl GpuTrainer {
                         // `out != 0` のとき `end` 以上の長さを持つ (comb は real 行、mirror は train 行)。
                         // norm 系 buffer は `ft_out` 要素。cudaMalloc base pointers と 4 要素境界で
                         // float4 / 4 x f16 が整列し、ft_out % 4 == 0 で vector は行を跨がない。
-                        cuda_launch! {
-                            kernel: ft_fused_optimizer_step,
-                            stream: self.stream, module: self.module,
-                            config: ft_fused_launch_config(end - begin, row_width)?,
-                            args: [slice_mut(self.ft_w), slice_mut($m), slice_mut($v),
+                        launch_output![slice_mut(self.ft_w), slice_mut($m), slice_mut($v),
                                    slice_mut(self.ft_w_grad), slice_mut(self.ft_w_slow),
                                    slice(self.ft_norms), slice_mut(self.ft_norm_sums),
                                    slice(self.ws.ft_active_rows), active_row_base,
@@ -1425,7 +1453,6 @@ impl GpuTrainer {
                                    step.weight_decay, step.beta1, self.optimizer.kernel_beta2(BETA2), step.eps,
                                    W_CLAMP_NONE_MIN, W_CLAMP_NONE_MAX, FT_OPT_M_SCALE,
                                    FT_OPT_V_SCALE, RANGER_ALPHA, launch_flags]
-                        }
                     }?
                 }};
             }
@@ -1540,7 +1567,9 @@ impl GpuTrainer {
                             W_CLAMP_NONE_MIN, W_CLAMP_NONE_MAX, FT_OPT_M_SCALE, FT_OPT_V_SCALE,
                             self.ft_w.len() as u32, d.indices.len() as u32,
                             i32::from(self.fp16_opt_state),
-                            i32::from(self.ft_w_h.is_some() && !self.feature_set.ft_factorize())]
+                            i32::from(self.ft_w_h.is_some()
+                                && !self.feature_set.ft_factorize()
+                                && self.ft_weight_block_steps.is_none())]
                     }
                 }
             }};
@@ -1802,15 +1831,12 @@ pub(crate) struct GpuTrainer {
     ft_w_slow: DeviceBuffer<f32>,
     ft_w_grad: DeviceBuffer<f32>,
     /// forward (`sparse_ft_forward_fp16` 系) が読む f16 weight。`ft_fp16` が true の
-    /// ときだけ確保される。factorizer 無効時は `ft_w` (FP32 master) の cast mirror
-    /// (train 形状、optimizer の mirror 同時更新 variant が毎 step 維持)。factorizer
-    /// 有効時は仮想行を実行へ畳み込んだ comb (base 形状、毎 step 末の
-    /// `ft_fold_virtual_f16` が master から再生成、optimizer は master のみ更新)。
+    /// ときだけ確保される。factorizer の畳み込みとブロック単位の量子化は
+    /// FP32 master を変えずに、この forward 用コピーに反映する。
     ft_w_h: Option<DeviceBuffer<f16>>,
-    /// factorizer 有効かつ `ft_fp16` 無効のときの forward 用畳み込み weight (comb、
-    /// base 形状の f32)。`ft_w_h` の f16 comb と同役で、FP32 forward が `ft_w` の
-    /// 代わりに読む。それ以外の構成では `None` (FP32 forward は `ft_w` を直接読む)。
+    /// FP32 の factorizer comb。cuda-oxide の部分幅 Threat では FP16 の値を格納する。
     ft_w_fold32: Option<DeviceBuffer<f32>>,
+    ft_weight_block_steps: Option<PieceFtBlockSteps>,
     threat_pair_starts: DeviceBuffer<u32>,
     #[cfg(feature = "native")]
     partial_ft_w_h: Option<DeviceBuffer<f16>>,
@@ -2748,11 +2774,7 @@ impl GpuTrainer {
         // noise が入り step-0 の forward が OFF 構成と一致しない、(b) fan_in が変わり
         // 実 row の半値幅がずれる、(c) RNG 消費数が変わり実 row の乱数列が OFF と
         // 不一致になる。bias に仮想部は無いが fan_in は同じ理由で base を使う。
-        let mut ft_w_init = init::sample(
-            WeightShape::flat(feature_set.ft_weight_len(ft_out), base_ft_in),
-            &init_spec.ft_w,
-        );
-        ft_w_init.resize(ft_w_n, 0.0);
+        let ft_w_init = init_spec.sample_packed_ft_weights(&feature_set, ft_out);
         let ft_b_init = init::sample(WeightShape::flat(ft_b_n, base_ft_in), &init_spec.ft_b);
         let l1_w_init = init::sample(
             WeightShape::bucketed(l1_w_n, num_buckets, ft_out),
@@ -2911,6 +2933,7 @@ impl GpuTrainer {
             } else {
                 None
             },
+            ft_weight_block_steps: None,
             #[cfg(feature = "native")]
             partial_ft_w_h: if precision.ft_fp16 && feature_set.threat_width(ft_out) != ft_out {
                 Some(DeviceBuffer::<f16>::zeroed(
@@ -3543,7 +3566,7 @@ impl GpuTrainer {
             }
             None => None,
         };
-        let weights = LayerStackWeights {
+        let mut weights = LayerStackWeights {
             head: self.ws.head,
             // factorizer 有効時は ft_w を畳み込んで返すため export spec から
             // factorizer modifier を外す (consumer が train 次元を観測しない不変
@@ -3612,6 +3635,9 @@ impl GpuTrainer {
             },
             psqt_w,
         };
+        if let Some(steps) = &self.ft_weight_block_steps {
+            weights.quantize_piece_ft_block_steps(&steps.host)?;
+        }
         Ok(weights)
     }
 
@@ -3822,6 +3848,7 @@ impl GpuTrainer {
             &RawCkptMeta {
                 optimizer: self.optimizer,
                 qat_dense: self.qat_mode == crate::qat::QatMode::Dense,
+                ft_weight_block_steps_sha256: self.ft_weight_block_steps.as_ref().map(|s| s.sha256),
                 run_id: producer.run_id,
                 net_id: producer.net_id,
                 recipe_fingerprint: producer.recipe_fingerprint,
@@ -3875,6 +3902,7 @@ impl GpuTrainer {
                 topology: &topology,
             },
             &expected_groups,
+            self.ft_weight_block_steps.as_ref().map(|s| s.sha256),
         )?;
 
         if !transfer_radam_momentum && !self.forward_only {
@@ -4160,31 +4188,52 @@ impl GpuTrainer {
     }
 
     fn launch_partial_ft_fold(&self) -> Result<(), Box<dyn std::error::Error>> {
+        let steps = self.ft_weight_block_steps.as_ref();
         #[cfg(feature = "native")]
         if let Some(comb) = &self.partial_ft_w_h {
+            let config = LaunchConfig {
+                grid_dim: (self.ws.ft_in as u32, 1, 1),
+                block_dim: (128, 1, 1),
+                shared_mem_bytes: 0,
+            };
             // SAFETY: one block writes each real row; virtual partners are in the master.
             return unsafe {
-                cuda_launch! {
-                    kernel: partial_ft_fold_to_fp16, stream: self.stream, module: self.module,
-                    config: LaunchConfig {
-                        grid_dim: (self.ws.ft_in as u32, 1, 1),
-                        block_dim: (128, 1, 1),
-                        shared_mem_bytes: 0,
-                    },
-                    args: [slice(self.ft_w), slice(self.threat_pair_starts),
-                           slice(self.partial_ft_shape), slice(comb)]
+                if let Some(steps) = steps {
+                    cuda_launch! {
+                        kernel: partial_ft_fold_to_fp16_block_steps,
+                        stream: self.stream, module: self.module, config: config,
+                        args: [slice(self.ft_w), slice(self.threat_pair_starts),
+                               slice(self.partial_ft_shape), slice(comb), slice(steps.device)]
+                    }
+                } else {
+                    cuda_launch! {
+                        kernel: partial_ft_fold_to_fp16,
+                        stream: self.stream, module: self.module, config: config,
+                        args: [slice(self.ft_w), slice(self.threat_pair_starts),
+                               slice(self.partial_ft_shape), slice(comb)]
+                    }
                 }
             }
             .map_err(Into::into);
         }
         if let Some(comb) = self.ft_w_fold32.as_ref() {
+            let config = cfg_partial_ft_1d(comb.len());
             // SAFETY: the cache has the real packed length; virtual partners lie in the master.
             unsafe {
-                cuda_launch! {
-                    kernel: partial_ft_fold, stream: self.stream, module: self.module,
-                    config: cfg_partial_ft_1d(comb.len()),
-                    args: [slice(self.ft_w), slice(self.threat_pair_starts),
-                           slice(self.partial_ft_shape), slice(comb)]
+                if let Some(steps) = steps {
+                    cuda_launch! {
+                        kernel: partial_ft_fold_block_steps,
+                        stream: self.stream, module: self.module, config: config,
+                        args: [slice(self.ft_w), slice(self.threat_pair_starts),
+                               slice(self.partial_ft_shape), slice(comb), slice(steps.device)]
+                    }
+                } else {
+                    cuda_launch! {
+                        kernel: partial_ft_fold,
+                        stream: self.stream, module: self.module, config: config,
+                        args: [slice(self.ft_w), slice(self.threat_pair_starts),
+                               slice(self.partial_ft_shape), slice(comb)]
+                    }
                 }
             }?;
         }
@@ -4320,12 +4369,113 @@ impl GpuTrainer {
         Ok(())
     }
 
+    pub(crate) fn set_ft_weight_block_steps(
+        &mut self,
+        steps: FtWeightBlockSteps,
+        sha256: [u8; 32],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if !self.ft_fp16 || self.forward_only {
+            return Err("--ft-weight-block-steps requires FP16 FT training".into());
+        }
+        let piece_rows = self.feature_set.ft_in() - self.feature_set.threat_dims();
+        let ft_out = self.ws.ft_out;
+        if !ft_out.is_multiple_of(FT_WEIGHT_BLOCK_SIZE)
+            || steps.as_bytes().len() != piece_rows * (ft_out / FT_WEIGHT_BLOCK_SIZE)
+        {
+            return Err("FT block-step table does not match the piece FT layout".into());
+        }
+        let device = DeviceBuffer::from_host(&self.stream, steps.as_bytes())?;
+        self.ft_weight_block_steps = Some(PieceFtBlockSteps {
+            host: steps,
+            device,
+            sha256,
+        });
+        Ok(())
+    }
+
+    pub(crate) fn validate_frozen_source_ft(
+        &self,
+        source: &LayerStackWeights,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if let Some(steps) = &self.ft_weight_block_steps {
+            source.validate_piece_ft_block_steps(&steps.host).map_err(|err| {
+                format!("--freeze-ft with --ft-weight-block-steps requires a source FT on the same grid: {err}")
+            })?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_initial_ft_block_steps(
+        &self,
+        init_advice: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let Some(steps) = &self.ft_weight_block_steps else {
+            return Ok(());
+        };
+        let master = self.ft_w.to_host_vec(&self.stream)?;
+        let (nonzero, clipped) =
+            piece_ft_block_step_counts(&self.feature_set, self.ws.ft_out, &master, &steps.host)?;
+        let blocks = steps.host.as_bytes();
+        let total = blocks.len() * FT_WEIGHT_BLOCK_SIZE;
+        let shares = [1, 2, 4].map(|step| {
+            100.0 * blocks.iter().filter(|&&value| value == step).count() as f64
+                / blocks.len() as f64
+        });
+        println!(
+            "[train] piece FT block steps: 1={:.2}% 2={:.2}% 4={:.2}%; clipped weights={clipped}/{total} ({:.2}%)",
+            shares[0],
+            shares[1],
+            shares[2],
+            100.0 * clipped as f64 / total as f64,
+        );
+        let required = total.div_ceil(100);
+        if nonzero < required {
+            return Err(format!(
+                "--ft-weight-block-steps needs at least {required} of {total} projected piece FT weights to be nonzero, got {nonzero}. {init_advice}"
+            ).into());
+        }
+        Ok(())
+    }
+
+    fn launch_ft_block_step_fold(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        let steps = &self
+            .ft_weight_block_steps
+            .as_ref()
+            .expect("FT block steps")
+            .device;
+        let ft_out = self.ws.ft_out;
+        let (bounds, piece_inputs, fold_mode) = if self.feature_set.ft_factorize() {
+            ft_factorize_host::fold_kernel_args(&self.feature_set)
+        } else {
+            let ft_in = self.feature_set.ft_in();
+            (
+                ft_factorize_host::ft_bounds(ft_in - self.feature_set.threat_dims(), ft_in),
+                0,
+                0,
+            )
+        };
+        let mut comb = self.ft_w_h.as_mut().expect("full-width FP16 FT cache");
+        // SAFETY: one thread writes each real element; only piece elements index the table.
+        unsafe {
+            cuda_launch! {
+                kernel: ft_fold_block_steps_f16, stream: self.stream, module: self.module,
+                config: cfg_partial_ft_1d(comb.len()),
+                args: [slice(self.ft_w), slice_mut(comb), slice(self.threat_pair_starts),
+                       bounds, ft_out as u32, piece_inputs, fold_mode, slice(steps)]
+            }
+        }?;
+        Ok(())
+    }
+
     pub(crate) fn sync_ft_forward_weights(&mut self) -> Result<(), Box<dyn std::error::Error>> {
         if self.partial_threat() {
             return self.launch_partial_ft_fold();
         }
         if self.feature_set.ft_factorize() {
             return self.launch_ft_fold();
+        }
+        if self.ft_weight_block_steps.is_some() {
+            return self.launch_ft_block_step_fold();
         }
         if let Some(mut ft_w_h) = self.ft_w_h.as_mut() {
             let ft_w_n = self.feature_set.train_ft_weight_len(self.ws.ft_out);
@@ -4362,28 +4512,31 @@ impl GpuTrainer {
         // FT comb の再生成は LayerStack / Simple 共通の [`ft_factorize_host::launch_ft_fold`]
         // に委ねる (base 行に piece-input 仮想行、threat 行に pair 仮想行を畳み base 形状の
         // comb を上書き)。`--ft-fp16` 系列は f16 comb、既定 FP32 経路は f32 comb。
-        let comb = if self.ft_fp16 {
-            FoldComb::F16(
-                self.ft_w_h
-                    .as_mut()
-                    .expect("ft_w_h (f16 comb) is Some when ft_factorize and ft_fp16 are enabled"),
-            )
+        if self.ft_weight_block_steps.is_some() {
+            self.launch_ft_block_step_fold()?;
         } else {
-            FoldComb::F32(
-                self.ft_w_fold32
-                    .as_mut()
-                    .expect("ft_w_fold32 is Some when ft_factorize is enabled without ft_fp16"),
-            )
-        };
-        ft_factorize_host::launch_ft_fold(
-            &self.stream,
-            &self.module,
-            &self.feature_set,
-            self.ws.ft_out,
-            &self.ft_w,
-            comb,
-            &self.threat_pair_starts,
-        )?;
+            let comb =
+                if self.ft_fp16 {
+                    FoldComb::F16(self.ft_w_h.as_mut().expect(
+                        "ft_w_h (f16 comb) is Some when ft_factorize and ft_fp16 are enabled",
+                    ))
+                } else {
+                    FoldComb::F32(
+                        self.ft_w_fold32.as_mut().expect(
+                            "ft_w_fold32 is Some when ft_factorize is enabled without ft_fp16",
+                        ),
+                    )
+                };
+            ft_factorize_host::launch_ft_fold(
+                &self.stream,
+                &self.module,
+                &self.feature_set,
+                self.ws.ft_out,
+                &self.ft_w,
+                comb,
+                &self.threat_pair_starts,
+            )?;
+        }
         // PSQT shortcut も factorizer 有効時は同じpiece-input 仮想行を持つ。FT と同じ
         // `ft_fold_virtual` を「列 = num_buckets」で psqt_w (train) → w_fold (base) に
         // 適用する (kernel は列数 runtime 引数なので再利用)。PSQT は threat / effect
@@ -7101,6 +7254,7 @@ impl GpuTrainer {
         // 形状の comb で train 形状の elementwise step からは書けないため、master
         // のみ更新し step 末の fold が comb を再生成する (`launch_ft_fold`)。
         let ft_factorize = self.feature_set.ft_factorize();
+        let plain_ft_mirror = !ft_factorize && self.ft_weight_block_steps.is_none();
         let ft_wd = optimizer.kernel_weight_decay(ft_wd) * decay_mult;
         #[cfg(feature = "native")]
         let diagnosed =
@@ -7126,7 +7280,7 @@ impl GpuTrainer {
             match (&mut self.ft_w_m, &mut self.ft_w_v) {
                 (MomentBuf::F16(ft_w_m), MomentBuf::F16(ft_w_v)) => {
                     let (mut ft_w_m, mut ft_w_v) = (ft_w_m, ft_w_v);
-                    if let Some(mut ft_w_h) = self.ft_w_h.as_mut().filter(|_| !ft_factorize) {
+                    if let Some(mut ft_w_h) = self.ft_w_h.as_mut().filter(|_| plain_ft_mirror) {
                         unsafe {
                             // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
                             // stream の完了を待つ同期点まで生存する device allocation。
@@ -7156,7 +7310,7 @@ impl GpuTrainer {
                 }
                 (MomentBuf::F32(ft_w_m), MomentBuf::F32(ft_w_v)) => {
                     let (mut ft_w_m, mut ft_w_v) = (ft_w_m, ft_w_v);
-                    if let Some(mut ft_w_h) = self.ft_w_h.as_mut().filter(|_| !ft_factorize) {
+                    if let Some(mut ft_w_h) = self.ft_w_h.as_mut().filter(|_| plain_ft_mirror) {
                         unsafe {
                             // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
                             // stream の完了を待つ同期点まで生存する device allocation。
@@ -7429,7 +7583,7 @@ impl GpuTrainer {
         if lookahead_now {
             // The fused FT kernel has already applied the lookahead to `ft_w`.
             if self.freeze_ft || ft_fused {
-            } else if let Some(mut ft_w_h) = self.ft_w_h.as_mut().filter(|_| !ft_factorize) {
+            } else if let Some(mut ft_w_h) = self.ft_w_h.as_mut().filter(|_| plain_ft_mirror) {
                 unsafe {
                     // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
                     // stream の完了を待つ同期点まで生存する device allocation。
@@ -7500,7 +7654,7 @@ impl GpuTrainer {
                 if !fold_written {
                     self.launch_partial_ft_fold()?;
                 }
-            } else if !ft_fused && ft_factorize {
+            } else if !ft_fused && !plain_ft_mirror {
                 self.sync_ft_forward_weights()?;
             }
         }

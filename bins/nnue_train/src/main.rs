@@ -152,6 +152,7 @@ fn main() -> std::process::ExitCode {
         .collect();
     let result = cli
         .validate_latest_checkpoint_rate()
+        .and_then(|()| cli.validate_ft_weight_block_steps())
         .and_then(|()| cli.resolve_layerstack_head())
         .and_then(|head| {
             cli.resolve_bucket_metadata()?;

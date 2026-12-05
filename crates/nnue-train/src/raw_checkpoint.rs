@@ -63,8 +63,9 @@ pub const RAW_CKPT_MAGIC: [u8; 4] = *b"RNRC";
 ///   recorded"; positive values preserve the Simple trainer's effective export
 ///   scale across resume. Negative values are rejected as corrupt.
 ///
-/// - `10`: a u32 QAT mode follows fv_scale. 0 is off and 1 enables dense QAT.
-///   Earlier versions imply QAT is off.
+/// - `10`: u32 QAT flags follow fv_scale. Bit 0 enables dense QAT. Bit 2
+///   enables piece FT block-step QAT and appends a 32-byte SHA-256 immediately
+///   after the flags. Earlier layouts imply QAT is off.
 ///
 /// - `11`: the producer net id (length-prefixed UTF-8, empty = not recorded) and
 ///   a `u64` recipe fingerprint (`0` = not recorded) follow the QAT mode.
@@ -179,6 +180,7 @@ pub struct RawCkptArch<'a> {
 pub struct RawCkptMeta<'a> {
     pub optimizer: OptimizerKind,
     pub qat_dense: bool,
+    pub ft_weight_block_steps_sha256: Option<[u8; 32]>,
     /// この checkpoint を書き出す run の experiment.json `id` (resume 時の
     /// `lineage.parent_id` に使う)。空文字列は「未記録」。
     pub run_id: &'a str,
@@ -386,6 +388,19 @@ impl<R: Read> RawCkptReader<R> {
         self.u32("QAT flags")
     }
 
+    pub fn qat_modes(&mut self) -> io::Result<(bool, Option<[u8; 32]>)> {
+        let flags = self.qat_flags()?;
+        if flags & !(1 | FT_WEIGHT_BLOCK_STEPS_FLAG) != 0 {
+            return Err(invalid(format!("unsupported QAT mode {flags}")));
+        }
+        let steps = if flags & FT_WEIGHT_BLOCK_STEPS_FLAG != 0 {
+            Some(self.array("FT block-step SHA-256")?)
+        } else {
+            None
+        };
+        Ok((flags & 1 != 0, steps))
+    }
+
     pub fn producer_recipe(&mut self) -> io::Result<(Option<String>, Option<u64>)> {
         if self.version < PRODUCER_RECIPE_VERSION {
             return Ok((None, None));
@@ -487,10 +502,9 @@ fn invalid(message: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-/// Decodes the dense QAT mode.
-pub fn decode_qat_flags(flags: u32) -> Option<bool> {
-    (flags <= 1).then_some(flags == 1)
-}
+// Bit 1 is reserved: checkpoints that set it hold a piece FT trained for a different grid, so
+// the reader rejects them instead of resuming with a step table.
+const FT_WEIGHT_BLOCK_STEPS_FLAG: u32 = 1 << 2;
 
 /// raw checkpoint の header (magic 〜 num_groups、group 本体の手前まで) を書く。
 pub fn write_raw_ckpt_header<W: Write>(
@@ -568,8 +582,14 @@ pub fn write_raw_ckpt_header<W: Write>(
     w.write_all(&(meta.lr_horizon.unwrap_or(0) as u64).to_le_bytes())?;
     // Simple evaluation scale (v9+)。0 = 未記録。
     w.write_all(&meta.fv_scale.unwrap_or(0).to_le_bytes())?;
-    let qat_flags = u32::from(meta.qat_dense);
+    let qat_flags = u32::from(meta.qat_dense)
+        | meta
+            .ft_weight_block_steps_sha256
+            .map_or(0, |_| FT_WEIGHT_BLOCK_STEPS_FLAG);
     w.write_all(&qat_flags.to_le_bytes())?;
+    if let Some(hash) = meta.ft_weight_block_steps_sha256 {
+        w.write_all(&hash)?;
+    }
     // producer net id + recipe fingerprint (v11+)。過長な net id は lineage の判定材料に
     // すぎないので、埋め込みを省略して保存は続ける。
     let net_id = if meta.net_id.len() > MAX_RUN_ID_BYTES {

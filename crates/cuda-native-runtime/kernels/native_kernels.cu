@@ -680,6 +680,14 @@ extern "C" __global__ void ft_fold_virtual(
 }
 
 // Match export's FP32 scaling and clamp, then round ties away from zero.
+__device__ __forceinline__ float project_piece_ft_weight(float value, unsigned char block_step) {
+    const float scaled_qa = block_step == 1 ? 127.0F : (block_step == 2 ? 63.5F : 31.75F);
+    const float step = static_cast<float>(block_step);
+    const float scaled = __fmul_rn(value, scaled_qa);
+    const float bounded = scaled < -127.0F ? -127.0F : (scaled > 127.0F ? 127.0F : scaled);
+    return __fmul_rn(roundf(bounded), step * (1.0F / 127.0F));
+}
+
 extern "C" __global__ void ft_fold_virtual_f16(
     const float* weights,
     unsigned long long,
@@ -710,6 +718,45 @@ extern "C" __global__ void ft_fold_virtual_f16(
     );
     if (partner != ~0ULL) {
         value += weights[partner];
+    }
+    combined[i] = __float2half_rn(value);
+}
+
+extern "C" __global__ void ft_fold_block_steps_f16(
+    const float* weights,
+    unsigned long long,
+    __half* combined,
+    unsigned long long,
+    const unsigned int* threat_pair_starts,
+    unsigned long long threat_pair_starts_len,
+    unsigned long long ft_bounds,
+    unsigned int ft_out,
+    unsigned int piece_inputs,
+    unsigned int effect_bucket_factorize,
+    const unsigned char* steps,
+    unsigned long long
+) {
+    const unsigned int base_ft_in = static_cast<unsigned int>(ft_bounds);
+    const unsigned int ft_in = static_cast<unsigned int>(ft_bounds >> 32);
+    const unsigned long long i =
+        static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const unsigned long long n = static_cast<unsigned long long>(ft_in) * ft_out;
+    if (i >= n) {
+        return;
+    }
+
+    const unsigned long long feature = i / ft_out;
+    const unsigned int column = static_cast<unsigned int>(i - feature * ft_out);
+    float value = weights[i];
+    const unsigned long long partner = piece_inputs != 0 ? ft_fold_partner_index(
+        feature, column, threat_pair_starts, threat_pair_starts_len, base_ft_in, ft_in, ft_out,
+        piece_inputs, effect_bucket_factorize
+    ) : ~0ULL;
+    if (partner != ~0ULL) {
+        value = __fadd_rn(value, weights[partner]);
+    }
+    if (feature < base_ft_in) {
+        value = project_piece_ft_weight(value, steps[i / 32]);
     }
     combined[i] = __float2half_rn(value);
 }
@@ -2265,26 +2312,19 @@ __device__ __forceinline__ void ft_optimizer_store4(__half* destination, const f
 // bit 3 = active-row mask, bits 4..5 = forward output (0 none, 1 FP16 mirror, 2 FP16 comb,
 // 3 FP32 comb), bit 6 = norm accumulation, bit 7 = packed fold.
 // A 16-block residency target caps register pressure to avoid local-memory spills.
-extern "C" __global__ __launch_bounds__(FT_FUSED_BLOCK_THREADS, 16) void ft_fused_optimizer_step(
+template <bool ProjectPieces>
+__device__ __forceinline__ void ft_fused_optimizer_impl(
     float* weights,
-    unsigned long long,
     void* momentum_storage,
-    unsigned long long,
     void* velocity_storage,
-    unsigned long long,
     float* gradient,
-    unsigned long long,
     float* slow_weights,
-    unsigned long long,
     const float* norms,
-    unsigned long long,
     double* column_sum_squared,
-    unsigned long long,
     const unsigned int* active_rows,
     unsigned long long active_row_count,
     unsigned int active_row_base,
     void* forward_output,
-    unsigned long long,
     const unsigned int* fold_rows,
     unsigned long long fold_rows_len,
     unsigned long long ft_bounds,
@@ -2309,7 +2349,9 @@ extern "C" __global__ __launch_bounds__(FT_FUSED_BLOCK_THREADS, 16) void ft_fuse
     float momentum_scale,
     float velocity_scale,
     float lookahead_alpha,
-    unsigned int flags
+    unsigned int flags,
+    const unsigned char* steps,
+    unsigned long long steps_len
 ) {
     const bool half_state = (flags & 1U) != 0;
     const unsigned int output_mode = (flags >> 4) & 3U;
@@ -2423,6 +2465,17 @@ extern "C" __global__ __launch_bounds__(FT_FUSED_BLOCK_THREADS, 16) void ft_fuse
             }
         }
         if (output_mode == 1U || output_mode == 2U) {
+            if constexpr (ProjectPieces) {
+                // A four-column vector cannot cross a 32-weight block.
+                const auto block = i / 32;
+                if (block < steps_len) {
+                    const auto step = steps[block];
+                    #pragma unroll
+                    for (unsigned int lane = 0; lane < 4; ++lane) {
+                        w4[lane] = project_piece_ft_weight(w4[lane], step);
+                    }
+                }
+            }
             ft_optimizer_store4(static_cast<__half*>(forward_output) + i, w4);
         } else if (output_mode == 3U) {
             ft_optimizer_store4(static_cast<float*>(forward_output) + i, w4);
@@ -2435,6 +2488,121 @@ extern "C" __global__ __launch_bounds__(FT_FUSED_BLOCK_THREADS, 16) void ft_fuse
                 static_cast<double>(thread_sum_squared[lane]));
         }
     }
+}
+
+extern "C" __global__ __launch_bounds__(FT_FUSED_BLOCK_THREADS, 16) void ft_fused_optimizer_step(
+    float* weights,
+    unsigned long long,
+    void* momentum_storage,
+    unsigned long long,
+    void* velocity_storage,
+    unsigned long long,
+    float* gradient,
+    unsigned long long,
+    float* slow_weights,
+    unsigned long long,
+    const float* norms,
+    unsigned long long,
+    double* column_sum_squared,
+    unsigned long long,
+    const unsigned int* active_rows,
+    unsigned long long active_row_count,
+    unsigned int active_row_base,
+    void* forward_output,
+    unsigned long long,
+    const unsigned int* fold_rows,
+    unsigned long long fold_rows_len,
+    unsigned long long ft_bounds,
+    unsigned int ft_out,
+    unsigned int norm_width,
+    unsigned int piece_inputs,
+    unsigned int effect_bucket_factorize,
+    unsigned long long element_begin,
+    unsigned long long element_end,
+    float norm_learning_rate,
+    float norm_factor,
+    float norm_epsilon,
+    float learning_rate,
+    float step_size,
+    int use_variance_denom,
+    float decay,
+    float beta1,
+    float beta2,
+    float epsilon,
+    float min_weight,
+    float max_weight,
+    float momentum_scale,
+    float velocity_scale,
+    float lookahead_alpha,
+    unsigned int flags
+) {
+    ft_fused_optimizer_impl<false>(
+        weights, momentum_storage, velocity_storage, gradient, slow_weights, norms,
+        column_sum_squared, active_rows, active_row_count, active_row_base, forward_output,
+        fold_rows, fold_rows_len, ft_bounds, ft_out, norm_width, piece_inputs,
+        effect_bucket_factorize, element_begin, element_end, norm_learning_rate, norm_factor,
+        norm_epsilon, learning_rate, step_size, use_variance_denom, decay, beta1, beta2, epsilon,
+        min_weight, max_weight, momentum_scale, velocity_scale, lookahead_alpha, flags, nullptr, 0
+    );
+}
+
+extern "C" __global__ __launch_bounds__(FT_FUSED_BLOCK_THREADS, 16) void ft_fused_optimizer_step_block_steps(
+    float* weights,
+    unsigned long long,
+    void* momentum_storage,
+    unsigned long long,
+    void* velocity_storage,
+    unsigned long long,
+    float* gradient,
+    unsigned long long,
+    float* slow_weights,
+    unsigned long long,
+    const float* norms,
+    unsigned long long,
+    double* column_sum_squared,
+    unsigned long long,
+    const unsigned int* active_rows,
+    unsigned long long active_row_count,
+    unsigned int active_row_base,
+    void* forward_output,
+    unsigned long long,
+    const unsigned int* fold_rows,
+    unsigned long long fold_rows_len,
+    unsigned long long ft_bounds,
+    unsigned int ft_out,
+    unsigned int norm_width,
+    unsigned int piece_inputs,
+    unsigned int effect_bucket_factorize,
+    unsigned long long element_begin,
+    unsigned long long element_end,
+    float norm_learning_rate,
+    float norm_factor,
+    float norm_epsilon,
+    float learning_rate,
+    float step_size,
+    int use_variance_denom,
+    float decay,
+    float beta1,
+    float beta2,
+    float epsilon,
+    float min_weight,
+    float max_weight,
+    float momentum_scale,
+    float velocity_scale,
+    float lookahead_alpha,
+    unsigned int flags,
+    const unsigned char* steps,
+    unsigned long long steps_len
+) {
+    ft_fused_optimizer_impl<true>(
+        weights, momentum_storage, velocity_storage, gradient, slow_weights, norms,
+        column_sum_squared, active_rows, active_row_count, active_row_base, forward_output,
+        fold_rows, fold_rows_len, ft_bounds, ft_out, norm_width, piece_inputs,
+        effect_bucket_factorize, element_begin, element_end, norm_learning_rate, norm_factor,
+        norm_epsilon, learning_rate, step_size, use_variance_denom, decay, beta1, beta2, epsilon,
+        min_weight, max_weight, momentum_scale, velocity_scale, lookahead_alpha, flags, steps,
+        steps_len
+    );
 }
 
 extern "C" __global__ void radam_step(
@@ -4497,9 +4665,39 @@ extern "C" __global__ void partial_ft_fold(
     comb[k] = value;
 }
 
-extern "C" __global__ void partial_ft_fold_to_fp16(
+extern "C" __global__ void partial_ft_fold_block_steps(
     const float* weight, unsigned long long, const unsigned* pairs, unsigned long long pair_len,
-    const unsigned* shape, unsigned long long, __half* comb, unsigned long long
+    const unsigned* shape, unsigned long long, float* comb, unsigned long long n,
+    const unsigned char* steps, unsigned long long
+) {
+    unsigned long long k = static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (k >= n) return;
+    unsigned rows = shape[0], width = shape[3];
+    unsigned long long base_n = partial_ft_row_offset(shape[1], rows);
+    unsigned long long real_n = base_n + partial_ft_row_offset(shape[2], width);
+    float value = weight[k];
+    if (shape[6]) {
+        unsigned long long partner;
+        if (k < base_n) partner = real_n + (k / rows % shape[5]) * rows + k % rows;
+        else {
+            unsigned long long f = (k - base_n) / width, pair = 0, end = pair_len - 1;
+            while (pair + 1 < end) {
+                unsigned long long mid = (pair + end) / 2;
+                if (f >= pairs[mid]) pair = mid; else end = mid;
+            }
+            partner = real_n + partial_ft_row_offset(shape[5], rows) + pair * width + (k - base_n) % width;
+        }
+        value = __fadd_rn(value, weight[partner]);
+    }
+    if (k < base_n) value = project_piece_ft_weight(value, steps[k / 32]);
+    if (shape[7]) value = __half2float(__float2half_rn(value));
+    comb[k] = value;
+}
+
+template <bool ProjectPieces>
+__device__ __forceinline__ void partial_ft_fold_to_fp16_impl(
+    const float* weight, const unsigned* pairs, unsigned long long pair_len,
+    const unsigned* shape, __half* comb, const unsigned char* steps
 ) {
     const unsigned feature = blockIdx.x;
     const unsigned rows = shape[0], base = shape[1], width = shape[3], piece = shape[5];
@@ -4530,8 +4728,26 @@ extern "C" __global__ void partial_ft_fold_to_fp16(
     for (unsigned col = threadIdx.x; col < row_width; col += blockDim.x) {
         float value = weight[start + col];
         if (factorized) value = __fadd_rn(value, weight[virtual_start + col]);
+        if constexpr (ProjectPieces) {
+            if (!threat) value = project_piece_ft_weight(value, steps[(start + col) / 32]);
+        }
         comb[start + col] = __float2half_rn(value);
     }
+}
+
+extern "C" __global__ void partial_ft_fold_to_fp16(
+    const float* weight, unsigned long long, const unsigned* pairs, unsigned long long pair_len,
+    const unsigned* shape, unsigned long long, __half* comb, unsigned long long
+) {
+    partial_ft_fold_to_fp16_impl<false>(weight, pairs, pair_len, shape, comb, nullptr);
+}
+
+extern "C" __global__ void partial_ft_fold_to_fp16_block_steps(
+    const float* weight, unsigned long long, const unsigned* pairs, unsigned long long pair_len,
+    const unsigned* shape, unsigned long long, __half* comb, unsigned long long,
+    const unsigned char* steps, unsigned long long
+) {
+    partial_ft_fold_to_fp16_impl<true>(weight, pairs, pair_len, shape, comb, steps);
 }
 
 __device__ __forceinline__ void ft_forward_accumulate8(const __half* source, float* sums) {

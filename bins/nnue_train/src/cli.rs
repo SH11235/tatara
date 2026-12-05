@@ -1254,6 +1254,33 @@ impl Cli {
         }
     }
 
+    pub(crate) fn validate_ft_weight_block_steps(&self) -> Result<(), String> {
+        let ArchCommand::LayerStack(args) = &self.arch else {
+            return Ok(());
+        };
+        if args.ft_weight_block_steps.is_none() {
+            return Ok(());
+        }
+        if self.eval_only || self.rescore_input.is_some() || self.threat_norm_dump {
+            return Err(
+                "--ft-weight-block-steps is incompatible with --eval-only, --rescore-input and --threat-norm-dump"
+                    .into(),
+            );
+        }
+        if !self.ft_fp16 && !self.all_optim {
+            return Err("--ft-weight-block-steps requires --ft-fp16 or --all-optim".into());
+        }
+        if self.data.is_empty() {
+            return Err("--ft-weight-block-steps requires --data for training".into());
+        }
+        if args.ft_out == 0 || !args.ft_out.is_multiple_of(32) {
+            return Err(
+                "--ft-weight-block-steps requires --ft-out to be a positive multiple of 32".into(),
+            );
+        }
+        Ok(())
+    }
+
     pub(crate) fn validate_latest_checkpoint_rate(&self) -> Result<(), String> {
         if let Some(rate) = self.latest_checkpoint_rate {
             if self.eval_only || self.rescore_input.is_some() {
@@ -1772,6 +1799,10 @@ fn layerstack_head_name(head: LayerStackHead) -> &'static str {
 /// LayerStack アーキ固有の引数。
 #[derive(Args, Debug)]
 pub(crate) struct LayerstackArgs {
+    /// Project each block of 32 piece FT weights onto an int8 grid using steps from PATH.
+    #[arg(long, value_name = "PATH")]
+    pub(crate) ft_weight_block_steps: Option<PathBuf>,
+
     /// Dense head architecture. Required for new training.
     /// With --resume or --eval-only, the saved head is used and any explicit choice must match it.
     #[arg(long, value_enum)]

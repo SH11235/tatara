@@ -223,6 +223,7 @@ fn raw_ckpt_marks_sgd_without_changing_adam_layout() {
     let meta = RawCkptMeta {
         optimizer: OptimizerKind::RAdam,
         qat_dense: false,
+        ft_weight_block_steps_sha256: None,
         run_id: "",
         superbatch: 1,
         step_count: 1,
@@ -272,6 +273,7 @@ fn qat_mode_header_roundtrip_and_legacy_default() {
         &RawCkptMeta {
             optimizer: nnue_train::optimizer::OptimizerKind::Ranger,
             qat_dense: true,
+            ft_weight_block_steps_sha256: None,
             run_id: "qat",
             superbatch: 1201,
             step_count: 10,
@@ -311,6 +313,7 @@ fn qat_mode_header_roundtrip_and_legacy_default() {
         &RawCkptMeta {
             optimizer: nnue_train::optimizer::OptimizerKind::Ranger,
             qat_dense: true,
+            ft_weight_block_steps_sha256: None,
             run_id: "invalid-simple-qat",
             superbatch: 1,
             step_count: 1,
@@ -327,6 +330,60 @@ fn qat_mode_header_roundtrip_and_legacy_default() {
     .unwrap();
     let error = read_raw_ckpt_header(&mut Cursor::new(&bytes), &simple).unwrap_err();
     assert!(error.to_string().contains("unsupported QAT mode 1"));
+}
+
+#[test]
+fn block_step_checkpoint_records_hash_and_requires_matching_resume() {
+    use nnue_train::optimizer::OptimizerKind;
+
+    let arch = layerstack_arch();
+    let saved = Some([7; 32]);
+    for qat_dense in [false, true] {
+        for hash in [None, saved] {
+            let mut bytes = Vec::new();
+            crate::ckpt::write_raw_ckpt_header(
+                &mut bytes,
+                &arch,
+                &RawCkptMeta {
+                    optimizer: OptimizerKind::RAdam,
+                    qat_dense,
+                    ft_weight_block_steps_sha256: hash,
+                    run_id: "block-steps",
+                    superbatch: 1,
+                    step_count: 2,
+                    lr_horizon: None,
+                    qat_warmup_steps: qat_dense.then_some(10),
+                    lr_total_steps: Some(100),
+                    adam_bias_correction: false,
+                    fv_scale: None,
+                    net_id: "net",
+                    recipe_fingerprint: Some(100),
+                },
+                10,
+            )
+            .unwrap();
+
+            let header = read_raw_ckpt_header(&mut Cursor::new(&bytes), &arch).unwrap();
+            assert_eq!(header.num_groups, 10);
+            assert_eq!(header.producer_recipe_fingerprint, Some(100));
+            assert_eq!(header.qat_dense, qat_dense);
+            assert_eq!(header.ft_weight_block_steps_sha256, hash);
+            assert!(header.validate_ft_weight_block_steps(hash).is_ok());
+            let (mismatch, message) = if hash.is_some() {
+                (None, "pass --ft-weight-block-steps")
+            } else {
+                (saved, "omit --ft-weight-block-steps")
+            };
+            let err = header.validate_ft_weight_block_steps(mismatch).unwrap_err();
+            assert!(err.to_string().contains(message), "{err}");
+            if hash.is_some() {
+                let err = header
+                    .validate_ft_weight_block_steps(Some([8; 32]))
+                    .unwrap_err();
+                assert!(err.to_string().contains("SHA-256 differs"), "{err}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -451,6 +508,7 @@ fn write_raw_ckpt_header<W: std::io::Write>(
         &RawCkptMeta {
             optimizer: nnue_train::optimizer::OptimizerKind::Ranger,
             qat_dense: false,
+            ft_weight_block_steps_sha256: None,
             run_id,
             superbatch: superbatch.try_into().expect("test superbatch fits usize"),
             step_count,
@@ -477,6 +535,7 @@ fn write_raw_ckpt_header_with_fv_scale(
         &RawCkptMeta {
             optimizer: nnue_train::optimizer::OptimizerKind::Ranger,
             qat_dense: false,
+            ft_weight_block_steps_sha256: None,
             run_id: "fv-scale-test",
             superbatch: 9,
             step_count: 90,
@@ -1050,6 +1109,7 @@ fn raw_ckpt_v11_producer_identity_round_trips() {
             &RawCkptMeta {
                 optimizer: nnue_train::optimizer::OptimizerKind::Ranger,
                 qat_dense: false,
+                ft_weight_block_steps_sha256: None,
                 run_id: "run-a",
                 superbatch: 420,
                 step_count: 1,
@@ -1106,6 +1166,7 @@ fn partial_threat_checkpoint_identity_and_full_width_bytes() {
     let meta = RawCkptMeta {
         optimizer: OptimizerKind::Ranger,
         qat_dense: false,
+        ft_weight_block_steps_sha256: None,
         run_id: "run",
         superbatch: 1,
         step_count: 5,
@@ -1192,7 +1253,7 @@ fn compact_v13_transfer_checks_producer_metadata() -> Result<(), Box<dyn std::er
     let path = root.join("source.ckpt");
     std::fs::create_dir_all(root.join("experiments"))?;
     std::fs::write(&path, &bytes)?;
-    let (mut header, mut groups) = load_raw_checkpoint_file(&path, &arch, &[])?;
+    let (mut header, mut groups) = load_raw_checkpoint_file(&path, &arch, &[], None)?;
     let transfer = |header: &mut RawCkptHeader, groups: &mut [RawCkptGroup]| {
         header.prepare_optimizer_state(&path, groups, OptimizerKind::Sgd, true)
     };
@@ -1266,6 +1327,7 @@ fn packed_ft_optimizer_payload_roundtrips_and_transfers_momentum()
             &RawCkptMeta {
                 optimizer,
                 qat_dense: false,
+                ft_weight_block_steps_sha256: None,
                 run_id: "",
                 superbatch: 6,
                 step_count: 12,
@@ -1286,7 +1348,8 @@ fn packed_ft_optimizer_payload_roundtrips_and_transfers_momentum()
         }
         writer.flush()?;
 
-        let (mut header, mut loaded) = load_raw_checkpoint_file(&path, &arch, &[("ft_w", len)])?;
+        let (mut header, mut loaded) =
+            load_raw_checkpoint_file(&path, &arch, &[("ft_w", len)], None)?;
         header.prepare_optimizer_state(&path, &mut loaded, optimizer, false)?;
         assert_eq!(loaded, groups, "{optimizer:?}");
         assert_eq!(
@@ -1451,6 +1514,7 @@ fn forward_only_resume_skips_optimizer_step_schedule_check() {
     let meta = RawCkptMeta {
         optimizer: nnue_train::optimizer::OptimizerKind::RAdam,
         qat_dense: false,
+        ft_weight_block_steps_sha256: None,
         run_id: "",
         superbatch: 7,
         step_count: 123,
@@ -1528,6 +1592,7 @@ fn optimizer_step_schedule_checkpoint_envelope_preserves_layout_and_counter() {
         let meta = RawCkptMeta {
             optimizer,
             qat_dense: false,
+            ft_weight_block_steps_sha256: None,
             run_id: "",
             superbatch: 7,
             step_count: 123,
@@ -1578,6 +1643,7 @@ fn adam_bias_checkpoint_roundtrip_and_resume_reject_mismatches() {
             let meta = RawCkptMeta {
                 optimizer: nnue_train::optimizer::OptimizerKind::AdamW,
                 qat_dense: false,
+                ft_weight_block_steps_sha256: None,
                 run_id: "",
                 superbatch: 7,
                 step_count: 123,
@@ -1636,6 +1702,7 @@ fn qat_warmup_header_roundtrip_and_legacy_default() {
                 let meta = RawCkptMeta {
                     optimizer: nnue_train::optimizer::OptimizerKind::RAdam,
                     qat_dense: true,
+                    ft_weight_block_steps_sha256: None,
                     run_id: "",
                     superbatch: 1,
                     step_count: 1,
