@@ -2314,7 +2314,6 @@ __device__ __forceinline__ void ft_optimizer_store4(__half* destination, const f
 // A 16-block residency target caps register pressure to avoid local-memory spills.
 template <bool ProjectPieces>
 __device__ __forceinline__ void ft_fused_optimizer_impl(
-    FT_FUSED_BLOCK_THREADS, 16) void ft_fused_optimizer_step(
     float* weights,
     void* momentum_storage,
     void* velocity_storage,
