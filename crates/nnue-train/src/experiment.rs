@@ -91,7 +91,7 @@ pub struct Lineage {
 
 /// レシピの指紋から除く params の key。resume で変わるのが当然の値 (総 superbatch 数・開始位置・
 /// 初期化指定) と、学習に使う局面・重み更新を変えない設定 (build・backend・スレッド数・
-/// 外部の検証データとその WDL)。shuffle の窓サイズは既定 (`auto`) ではホストのメモリ量から
+/// 外部の検証データとその WDL、駒 FT の刻みの表のパス (中身は `ft_weight_block_steps_sha256` で指紋に入る))。shuffle の窓サイズは既定 (`auto`) ではホストのメモリ量から
 /// 決まり、同じ再開でも機械によって値が変わる一方、変わるのは窓の中の局面の順序だけなので除く。
 /// LR schedule の表記は resume で checkpoint の horizon が復元されるので、同じレシピの続きなら
 /// 変わらず、指紋に残す。`lr_gamma` / `lr_step` は効く schedule (step / drop) では表記に現れ、
@@ -111,6 +111,7 @@ const NON_RECIPE_PARAMS: &[&str] = &[
     "test_data",
     "test_positions",
     "validation_wdl",
+    "ft_weight_block_steps",
 ];
 
 /// 学習のレシピ (params から `NON_RECIPE_PARAMS` を除いたものと教師データ名) の指紋。
@@ -1041,6 +1042,9 @@ mod tests {
         assert_eq!(json["ft_weight_block_steps_sha256"], "07".repeat(32));
         let on = recipe_fingerprint(&params, "teacher.psv");
         assert_ne!(off, on);
+
+        params.ft_weight_block_steps = Some("moved/steps.raw".into());
+        assert_eq!(on, recipe_fingerprint(&params, "teacher.psv"));
 
         params.ft_weight_block_steps_sha256 = Some("08".repeat(32));
         assert_ne!(on, recipe_fingerprint(&params, "teacher.psv"));

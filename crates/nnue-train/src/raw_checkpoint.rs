@@ -502,7 +502,8 @@ fn invalid(message: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-// Bit 1 identifies the fixed step-2 mode and cannot identify a step table.
+// Bit 1 is reserved: checkpoints that set it hold a piece FT trained for a different grid, so
+// the reader rejects them instead of resuming with a step table.
 const FT_WEIGHT_BLOCK_STEPS_FLAG: u32 = 1 << 2;
 
 /// raw checkpoint の header (magic 〜 num_groups、group 本体の手前まで) を書く。

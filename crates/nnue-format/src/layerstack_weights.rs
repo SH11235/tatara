@@ -720,7 +720,9 @@ pub fn piece_ft_block_step_counts(
     let mut count_weight = |index: usize, weight: f32| {
         let step = steps.0[index / FT_WEIGHT_BLOCK_SIZE];
         nonzero += usize::from(project_piece_ft_weight(weight, step).abs() > 0.0);
-        clipped += usize::from((weight * QA as f32).round().abs() > 127.0 * f32::from(step));
+        // Count in the block's own units: on a step-2 or step-4 grid, a value just past
+        // 127 * step can still round to the last valid code.
+        clipped += usize::from((weight * (QA as f32 / f32::from(step))).round().abs() > 127.0);
     };
     if feature_set.ft_factorize() {
         let factors = &master[feature_set.ft_weight_len(ft_out)..];
@@ -3821,12 +3823,14 @@ mod piece_ft_block_step_tests {
         let mut master = vec![0.0; spec.train_ft_weight_len(width)];
         master[real_end] = 0.005;
         master[0] = 0.004;
+        // 254.75 is 127.375 on the step-2 grid, which rounds to the last valid code.
+        master[1] = 254.75 / QA as f32;
         master[rows * width - 1] = -3.0;
         master[rows * width..real_end].fill(10.0);
         let steps = FtWeightBlockSteps::parse(vec![2; rows], rows, width).unwrap();
         assert_eq!(
             piece_ft_block_step_counts(&spec, width, &master, &steps).unwrap(),
-            (2, 1)
+            (3, 1)
         );
     }
 
