@@ -208,6 +208,10 @@ impl SamplingParams {
 #[derive(Debug, Clone, Serialize)]
 pub struct Params {
     pub qat: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ft_weight_block_steps: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ft_weight_block_steps_sha256: Option<String>,
     /// Build provenance, independent of recipe and runtime working directory.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trainer_build: Option<TrainerBuild>,
@@ -1023,6 +1027,26 @@ mod tests {
     }
 
     #[test]
+    fn block_step_metadata_is_optional_and_changes_recipe_fingerprint() {
+        let mut params = sample_params();
+        let json = serde_json::to_value(&params).unwrap();
+        assert!(json.get("ft_weight_block_steps").is_none());
+        assert!(json.get("ft_weight_block_steps_sha256").is_none());
+        let off = recipe_fingerprint(&params, "teacher.psv");
+
+        params.ft_weight_block_steps = Some("steps.raw".into());
+        params.ft_weight_block_steps_sha256 = Some("07".repeat(32));
+        let json = serde_json::to_value(&params).unwrap();
+        assert_eq!(json["ft_weight_block_steps"], "steps.raw");
+        assert_eq!(json["ft_weight_block_steps_sha256"], "07".repeat(32));
+        let on = recipe_fingerprint(&params, "teacher.psv");
+        assert_ne!(off, on);
+
+        params.ft_weight_block_steps_sha256 = Some("08".repeat(32));
+        assert_ne!(on, recipe_fingerprint(&params, "teacher.psv"));
+    }
+
+    #[test]
     fn ft_row_lr_mults_are_optional_and_change_the_recipe_fingerprint() {
         let base = sample_params();
         let base_json = serde_json::to_value(&base).unwrap();
@@ -1158,6 +1182,8 @@ mod tests {
     fn sample_params() -> Params {
         Params {
             qat: "off".into(),
+            ft_weight_block_steps: None,
+            ft_weight_block_steps_sha256: None,
             trainer_build: None,
             trainer_backend: None,
             architecture: "LayerStack-1536-16-32-9bucket".to_string(),

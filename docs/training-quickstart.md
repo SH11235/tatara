@@ -412,6 +412,25 @@ overfitting.
 The time it takes varies greatly with the GPU and the configuration (whether
 FP16 modes are on).
 
+## Blockwise piece FT quantization
+
+Use `layerstack --ft-weight-block-steps <PATH>` with `--data` and either
+`--ft-fp16` or `--all-optim`. Any tool can generate the steps file. Write one
+raw byte per block of 32 consecutive piece FT weights, with no header or padding.
+Use the exported (non-factorized) piece row order and write the blocks within
+each row in column order. Each byte must be 1, 2, or 4, and the file must contain
+exactly `(ft_in - threat_dims) * ft_out / 32` bytes. The FT width must be divisible
+by 32 as well as satisfy the trainer's existing width constraints.
+
+Each piece weight in the exported `.bin` is the block step times an integer in
+`[-127, 127]`. Training uses the same grid after folding any factorizer weights,
+and the optimizer updates the FP32 master weights. Threat weights use their
+existing format. Startup reports the mix of step sizes and the share of clipped
+piece weights. At least 1% of piece weights must project to nonzero values.
+
+When resuming, provide the same file contents. The checkpoint stores the SHA-256.
+To evaluate an exported `.bin`, use `--eval-only` without this option.
+
 ## Rescoring a teacher pool (score sidecar)
 
 `--rescore-input` relabels every record of a PSV file with the forward pass of a

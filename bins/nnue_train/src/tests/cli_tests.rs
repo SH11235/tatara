@@ -2862,3 +2862,71 @@ fn lr_total_steps_validates_and_preserves_saved_horizon() {
         .is_err()
     );
 }
+
+#[test]
+fn block_step_cli_requires_fp16_layerstack_training_with_data() {
+    let parse = |args: &[&str]| {
+        Cli::try_parse_from(
+            ["nnue-train"]
+                .into_iter()
+                .chain(args.iter().copied())
+                .chain(["layerstack", "--ft-weight-block-steps", "steps.raw"]),
+        )
+        .unwrap()
+    };
+    for precision in ["--ft-fp16", "--all-optim"] {
+        assert!(
+            parse(&[precision, "--data", "teacher.psv"])
+                .validate_ft_weight_block_steps()
+                .is_ok()
+        );
+    }
+    for (args, message) in [
+        (
+            &["--data", "teacher.psv"][..],
+            "requires --ft-fp16 or --all-optim",
+        ),
+        (&["--ft-fp16"][..], "requires --data"),
+    ] {
+        let error = parse(args).validate_ft_weight_block_steps().unwrap_err();
+        assert!(error.contains(message), "{error}");
+    }
+    assert!(
+        Cli::try_parse_from([
+            "nnue-train",
+            "simple",
+            "--ft-weight-block-steps",
+            "steps.raw"
+        ])
+        .is_err()
+    );
+}
+
+#[test]
+fn block_step_cli_rejects_forward_only_and_unaligned_width() {
+    let parse = |args: &[&str]| {
+        Cli::try_parse_from(
+            [
+                "nnue-train",
+                "--all-optim",
+                "--data",
+                "teacher.psv",
+                "layerstack",
+                "--ft-weight-block-steps",
+                "steps.raw",
+            ]
+            .into_iter()
+            .chain(args.iter().copied()),
+        )
+        .unwrap()
+    };
+    for (args, option) in [
+        (&["--eval-only"][..], "--eval-only"),
+        (&["--rescore-input", "teacher.psv"][..], "--rescore-input"),
+        (&["--threat-norm-dump"][..], "--threat-norm-dump"),
+        (&["--ft-out", "127"][..], "positive multiple of 32"),
+    ] {
+        let error = parse(args).validate_ft_weight_block_steps().unwrap_err();
+        assert!(error.contains(option), "{error}");
+    }
+}

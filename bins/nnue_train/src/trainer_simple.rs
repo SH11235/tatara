@@ -2915,6 +2915,7 @@ impl SimpleGpuTrainer {
             &RawCkptMeta {
                 optimizer: self.optimizer,
                 qat_dense: false,
+                ft_weight_block_steps_sha256: None,
                 run_id: producer.run_id,
                 net_id: producer.net_id,
                 recipe_fingerprint: producer.recipe_fingerprint,
@@ -2964,6 +2965,7 @@ impl SimpleGpuTrainer {
                 topology: &topology,
             },
             &expected_groups,
+            None,
         )?;
 
         if !transfer_radam_momentum {
