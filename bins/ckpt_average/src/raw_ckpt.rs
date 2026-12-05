@@ -107,8 +107,7 @@ pub(crate) fn read_ckpt_info(path: &Path) -> io::Result<CkptInfo> {
     let (qat_dense, ft_weight_block_steps_sha256) = reader.qat_modes()?;
     if ft_weight_block_steps_sha256.is_some() {
         return Err(invalid(
-            "ckpt_average cannot export block-step QAT checkpoints without the FT step table"
-                .into(),
+            "ckpt_average cannot export block-step QAT checkpoints without the FT step table",
         ));
     }
     reader.producer_recipe()?;

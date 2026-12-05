@@ -1108,6 +1108,7 @@ pub fn ft_fold_virtual_f16(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 #[kernel]
 pub fn ft_fold_block_steps_f16(
     w: &[f32],
