@@ -2747,8 +2747,6 @@ pub(crate) mod tests {
         crate::experiment::Params {
             threat_width: None,
             qat: "off".into(),
-            ft_weight_block_steps: None,
-            ft_weight_block_steps_sha256: None,
             trainer_build: None,
             trainer_backend: None,
             architecture: "LayerStack-1536-16-32-9bucket".to_string(),

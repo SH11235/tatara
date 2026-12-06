@@ -372,26 +372,6 @@ bit 0 は dual-label の gate としても働く。追加教師でも bit 0 と 
 
 所要時間は GPU と構成 (FP16 モード有無) で大きく変わる。
 
-## 駒 FT のブロック単位量子化
-
-`layerstack --ft-weight-block-steps <PATH>` は、`--data` と `--ft-fp16`
-または `--all-optim` を指定する学習で使えます。steps ファイルは任意の
-ツールで作れます。ヘッダやパディングを入れず、駒 FT の連続する重み
-32 個につき 1 バイトを書きます。行は factorizer を畳み込んだ書き出し時の
-駒 FT と同じ順序、行内のブロックは列順です。各バイトは 1、2、4 の
-いずれかで、長さは厳密に `(ft_in - threat_dims) * ft_out / 32` バイトです。
-FT の幅は 32 の倍数で、学習器の通常の幅の制約も満たす必要があります。
-
-`.bin` に書き出す駒 FT の整数重みは、ブロックの step と `[-127, 127]`
-の整数の積になります。学習の forward では factorizer を畳み込んでから
-同じ格子に丸め、optimizer は FP32 の元の重みを更新します。Threat の
-重みは従来の形式です。起動時には step 別の割合と上限で切り詰める重みの
-割合を表示し、丸めた駒 FT の重みの 1% 以上が非ゼロであることを確認します。
-
-再開時には同じ内容の steps ファイルを指定します。チェックポイントに
-保存された SHA-256 で照合します。書き出した `.bin` の `--eval-only` には
-この option を付けません。
-
 ## 教師 pool のリスコア (score sidecar)
 
 `--rescore-input` は PSV の全 record を学習済み net の forward で relabel し、

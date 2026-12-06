@@ -8,8 +8,6 @@ use gpu_runtime::CudaContext;
 #[cfg(any(feature = "gpu", test))]
 use nnue_format::LayerStackWeights;
 #[cfg(feature = "gpu")]
-use nnue_format::layerstack_weights::{FtWeightBlockSteps, QA};
-#[cfg(feature = "gpu")]
 use nnue_format::{SimpleActivation, SimpleId, SimpleWeights};
 #[cfg(any(feature = "gpu", test))]
 use nnue_train::dataloader::BucketMode;
@@ -929,23 +927,6 @@ pub(crate) fn run_training(
         return Ok(());
     }
 
-    let ft_block_steps = layerstack
-        .ft_weight_block_steps
-        .as_ref()
-        .map(|path| {
-            use sha2::{Digest, Sha256};
-            let load = || -> std::io::Result<_> {
-                let bytes = std::fs::read(path)?;
-                let hash: [u8; 32] = Sha256::digest(&bytes).into();
-                let piece_rows = feature_set.ft_in() - feature_set.threat_dims();
-                let steps = FtWeightBlockSteps::parse(bytes, piece_rows, layerstack.ft_out)?;
-                Ok((steps, hash))
-            };
-            load().map_err(|e| format!("--ft-weight-block-steps {}: {e}", path.display()))
-        })
-        .transpose()?;
-    let ft_weight_block_steps_sha256 = ft_block_steps.as_ref().map(|(_, hash)| *hash);
-
     let ctx = CudaContext::new(0)?;
     println!("[train] CUDA context ready, building GpuTrainer (LayerStack)...");
     println!("[train] optimizer: {}", shared.optimizer.name());
@@ -1022,21 +1003,7 @@ pub(crate) fn run_training(
         None
     };
 
-    let mut init_spec = build_layerstack_init_spec(cli);
-    if cli.init_ft.is_none()
-        && cli.init_from.is_none()
-        && cli.resume.is_none()
-        && let Some((steps, _)) = &ft_block_steps
-    {
-        let largest = steps
-            .as_bytes()
-            .iter()
-            .copied()
-            .max()
-            .expect("piece FT blocks");
-        // This width puts at least one fifth of the uniform distribution beyond the first tie.
-        init_spec.set_piece_ft_min_half_width(0.625 * f32::from(largest) / QA as f32);
-    }
+    let init_spec = build_layerstack_init_spec(cli);
     let optim_groups = resolve_layerstack_optim_groups(cli);
     let per_group_recorded = per_group_optim_overridden(cli);
     for (name, value) in ft_row_lr_flags(cli) {
@@ -1109,9 +1076,6 @@ pub(crate) fn run_training(
             e
         }
     })?;
-    if let Some((steps, hash)) = ft_block_steps {
-        trainer.set_ft_weight_block_steps(steps, hash)?;
-    }
     trainer.wdl_ignore_draws = cli.wdl_ignore_draws;
     #[cfg(feature = "native")]
     if !cli.precision_steps.is_empty() {
@@ -1184,9 +1148,6 @@ pub(crate) fn run_training(
                 layerstack.psqt,
             )?
         };
-        if cli.freeze_ft {
-            trainer.validate_frozen_source_ft(&weights)?;
-        }
         if let Some(spec) = cli.threat_ablate.as_deref() {
             let stats = crate::threat_ablate::apply(&mut weights, layerstack.ft_out, spec)
                 .map_err(std::io::Error::other)?;
@@ -1247,15 +1208,6 @@ pub(crate) fn run_training(
     } else {
         (None, None, None)
     };
-
-    let init_advice = if cli.resume.is_some() {
-        "Use a checkpoint with enough nonzero piece FT weights."
-    } else if cli.init_from.is_some() {
-        "Use a source network with enough nonzero piece FT weights."
-    } else {
-        "Omit --init-ft to use the block-step defaults, or choose a wider distribution."
-    };
-    trainer.validate_initial_ft_block_steps(init_advice)?;
 
     trainer.configure_qat(layerstack.qat)?;
     trainer.qat_warmup_steps = crate::qat::resolve_warmup(
@@ -1496,7 +1448,6 @@ pub(crate) fn run_training(
         head,
         trainer.qat_mode,
         trainer.qat_warmup_steps,
-        ft_weight_block_steps_sha256,
         bucket_mode,
         feature_set,
         start_superbatch,
@@ -2303,7 +2254,6 @@ pub(crate) fn resolve_lineage_kind(
 
 #[cfg(feature = "gpu")]
 struct ExperimentTrainerParams {
-    ft_weight_block_steps_sha256: Option<String>,
     qat_warmup_steps: Option<u64>,
     qat: String,
     architecture: String,
@@ -2360,11 +2310,6 @@ fn build_experiment_params(
         lr_gamma: finite_or_zero(cli.lr_gamma),
         lr_step: cli.lr_step.max(1),
         qat_warmup_steps: trainer.qat_warmup_steps,
-        ft_weight_block_steps: match &cli.arch {
-            ArchCommand::LayerStack(args) => args.ft_weight_block_steps.clone(),
-            _ => None,
-        },
-        ft_weight_block_steps_sha256: trainer.ft_weight_block_steps_sha256,
         lr_total_steps: match lr_schedule {
             LrSchedulerEnum::StepOneCycle(s) => Some(s.total_steps),
             _ => None,
@@ -2462,7 +2407,6 @@ pub(crate) fn build_experiment_logger(
     head: nnue_format::LayerStackHead,
     qat: crate::qat::QatMode,
     qat_warmup_steps: Option<u64>,
-    ft_weight_block_steps_sha256: Option<[u8; 32]>,
     bucket_mode: BucketMode,
     feature_set: FeatureSetSpec,
     start_superbatch: usize,
@@ -2508,9 +2452,6 @@ pub(crate) fn build_experiment_logger(
         ExperimentTrainerParams {
             qat: qat.name().into(),
             qat_warmup_steps,
-            ft_weight_block_steps_sha256: ft_weight_block_steps_sha256
-                .as_ref()
-                .map(|hash| crate::rescore_driver::sha256_hex(hash)),
             architecture: layerstack_architecture(
                 layerstack.ft_out,
                 layerstack.l1,
@@ -2661,7 +2602,6 @@ pub(crate) fn build_experiment_logger_simple(
         ExperimentTrainerParams {
             qat: "off".into(),
             qat_warmup_steps: None,
-            ft_weight_block_steps_sha256: None,
             architecture,
             feature_set: id.feature_set,
             threat_width: None,
@@ -3821,7 +3761,6 @@ mod tests {
             nnue_format::LayerStackHead::SplitSkip,
             crate::qat::QatMode::Dense,
             Some(100),
-            None,
             bucket_mode,
             FeatureSet::HalfKaHmMerged.spec(),
             1,

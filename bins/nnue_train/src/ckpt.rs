@@ -59,8 +59,7 @@ use crate::trainer_common::MomentBuf;
 //   step_count   u64  (optimizer step counter)
 //   lr_horizon   u64  (v5+、LR schedule の終端 superbatch。0 = horizon 無し)
 //   fv_scale     i32  (v9+、Simple の実効 evaluation scale。0 = 未記録)
-//   qat_flags    u32  (v10+, bit 0 = dense, bit 2 = piece FT block steps)
-//   step_sha256  [u8; 32] (when bit 2 is set)
+//   qat_flags    u32  (v10+, 0 = off, 1 = dense)
 //   net_id_len   u32  (v11+、producer net id の長さ、0 = 未記録)
 //   net_id       UTF-8 [net_id_len] (この checkpoint を書いた run の net id)
 //   recipe_fp    u64  (v11+、producer のレシピの指紋。0 = 未記録)
@@ -89,24 +88,6 @@ pub(crate) struct ResumeProducer {
 }
 
 impl RawCkptHeader {
-    pub(crate) fn validate_ft_weight_block_steps(
-        &self,
-        requested: Option<[u8; 32]>,
-    ) -> std::io::Result<()> {
-        let message = match (self.ft_weight_block_steps_sha256, requested) {
-            (Some(_), None) => "pass --ft-weight-block-steps to resume this checkpoint",
-            (None, Some(_)) => "omit --ft-weight-block-steps to resume this checkpoint",
-            (Some(saved), Some(current)) if saved != current => {
-                "--ft-weight-block-steps SHA-256 differs from the checkpoint"
-            }
-            _ => return Ok(()),
-        };
-        Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            message,
-        ))
-    }
-
     #[cfg(any(feature = "gpu", test))]
     pub(crate) fn validate_adam_bias_correction(&self, requested: bool) -> std::io::Result<()> {
         if self.adam_bias_correction != requested {
@@ -333,7 +314,6 @@ pub(crate) struct RawCkptHeader {
     version: u32,
     pub(crate) sgd: bool,
     pub(crate) qat_dense: bool,
-    pub(crate) ft_weight_block_steps_sha256: Option<[u8; 32]>,
     /// この checkpoint が表す完了 superbatch 番号。
     pub(crate) superbatch: usize,
     /// optimizer step counter (ranger では lookahead lerp の周期判定にも使う)。
@@ -567,15 +547,10 @@ pub(crate) fn read_raw_ckpt_header<R: std::io::Read>(
         )));
     }
 
-    let (qat_dense, ft_weight_block_steps_sha256) = reader.qat_modes()?;
-    if expected.arch_kind != ArchKind::LayerStack {
-        if qat_dense {
-            return Err(invalid_data("unsupported QAT mode 1".into()));
-        }
-        if ft_weight_block_steps_sha256.is_some() {
-            return Err(invalid_data("FT block-step QAT requires LayerStack".into()));
-        }
-    }
+    let flags = reader.qat_flags()?;
+    let qat_dense = nnue_train::raw_checkpoint::decode_qat_flags(flags)
+        .filter(|_| flags == 0 || expected.arch_kind == ArchKind::LayerStack)
+        .ok_or_else(|| invalid_data(format!("unsupported QAT mode {flags}")))?;
 
     let (producer_net_id, producer_recipe_fingerprint) = reader.producer_recipe()?;
     let num_groups = reader.group_count()?;
@@ -587,7 +562,6 @@ pub(crate) fn read_raw_ckpt_header<R: std::io::Read>(
             SGD_CHECKPOINT_VERSION | PARTIAL_THREAT_SGD_CKPT_VERSION
         ),
         qat_dense,
-        ft_weight_block_steps_sha256,
         superbatch,
         step_count,
         num_groups,
@@ -674,11 +648,9 @@ pub(crate) fn load_raw_checkpoint_file(
     path: &Path,
     expected_arch: &RawCkptArch,
     expected_groups: &[(&'static str, usize)],
-    ft_weight_block_steps_sha256: Option<[u8; 32]>,
 ) -> Result<(RawCkptHeader, Vec<RawCkptGroup>), Box<dyn std::error::Error>> {
     let mut r = std::io::BufReader::new(std::fs::File::open(path)?);
     let header = read_raw_ckpt_header(&mut r, expected_arch)?;
-    header.validate_ft_weight_block_steps(ft_weight_block_steps_sha256)?;
     if header.num_groups != expected_groups.len() as u64 {
         return Err(invalid_data(format!(
             "raw checkpoint num_groups {} != expected {}; for LayerStack, check whether \

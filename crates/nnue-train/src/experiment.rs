@@ -91,7 +91,7 @@ pub struct Lineage {
 
 /// レシピの指紋から除く params の key。resume で変わるのが当然の値 (総 superbatch 数・開始位置・
 /// 初期化指定) と、学習に使う局面・重み更新を変えない設定 (build・backend・スレッド数・
-/// 外部の検証データとその WDL、駒 FT の刻みの表のパス (中身は `ft_weight_block_steps_sha256` で指紋に入る))。shuffle の窓サイズは既定 (`auto`) ではホストのメモリ量から
+/// 外部の検証データとその WDL)。shuffle の窓サイズは既定 (`auto`) ではホストのメモリ量から
 /// 決まり、同じ再開でも機械によって値が変わる一方、変わるのは窓の中の局面の順序だけなので除く。
 /// LR schedule の表記は resume で checkpoint の horizon が復元されるので、同じレシピの続きなら
 /// 変わらず、指紋に残す。`lr_gamma` / `lr_step` は効く schedule (step / drop) では表記に現れ、
@@ -111,7 +111,6 @@ const NON_RECIPE_PARAMS: &[&str] = &[
     "test_data",
     "test_positions",
     "validation_wdl",
-    "ft_weight_block_steps",
 ];
 
 /// 学習のレシピ (params から `NON_RECIPE_PARAMS` を除いたものと教師データ名) の指紋。
@@ -209,10 +208,6 @@ impl SamplingParams {
 #[derive(Debug, Clone, Serialize)]
 pub struct Params {
     pub qat: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ft_weight_block_steps: Option<PathBuf>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ft_weight_block_steps_sha256: Option<String>,
     /// Build provenance, independent of recipe and runtime working directory.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trainer_build: Option<TrainerBuild>,
@@ -1028,29 +1023,6 @@ mod tests {
     }
 
     #[test]
-    fn block_step_metadata_is_optional_and_changes_recipe_fingerprint() {
-        let mut params = sample_params();
-        let json = serde_json::to_value(&params).unwrap();
-        assert!(json.get("ft_weight_block_steps").is_none());
-        assert!(json.get("ft_weight_block_steps_sha256").is_none());
-        let off = recipe_fingerprint(&params, "teacher.psv");
-
-        params.ft_weight_block_steps = Some("steps.raw".into());
-        params.ft_weight_block_steps_sha256 = Some("07".repeat(32));
-        let json = serde_json::to_value(&params).unwrap();
-        assert_eq!(json["ft_weight_block_steps"], "steps.raw");
-        assert_eq!(json["ft_weight_block_steps_sha256"], "07".repeat(32));
-        let on = recipe_fingerprint(&params, "teacher.psv");
-        assert_ne!(off, on);
-
-        params.ft_weight_block_steps = Some("moved/steps.raw".into());
-        assert_eq!(on, recipe_fingerprint(&params, "teacher.psv"));
-
-        params.ft_weight_block_steps_sha256 = Some("08".repeat(32));
-        assert_ne!(on, recipe_fingerprint(&params, "teacher.psv"));
-    }
-
-    #[test]
     fn ft_row_lr_mults_are_optional_and_change_the_recipe_fingerprint() {
         let base = sample_params();
         let base_json = serde_json::to_value(&base).unwrap();
@@ -1186,8 +1158,6 @@ mod tests {
     fn sample_params() -> Params {
         Params {
             qat: "off".into(),
-            ft_weight_block_steps: None,
-            ft_weight_block_steps_sha256: None,
             trainer_build: None,
             trainer_backend: None,
             architecture: "LayerStack-1536-16-32-9bucket".to_string(),

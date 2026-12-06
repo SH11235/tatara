@@ -15,7 +15,7 @@ use nnue_train::dataloader::BucketMode;
 #[cfg(test)]
 use nnue_train::raw_checkpoint::DENSE_CONCAT_TOPOLOGY_TAG;
 use nnue_train::raw_checkpoint::{
-    RawCkptReadMode, RawCkptReader, TENSORS_PER_GROUP, layerstack_topology_head,
+    RawCkptReadMode, RawCkptReader, TENSORS_PER_GROUP, decode_qat_flags, layerstack_topology_head,
     read_raw_ckpt_group_len,
 };
 use shogi_features::{
@@ -104,12 +104,9 @@ pub(crate) fn read_ckpt_info(path: &Path) -> io::Result<CkptInfo> {
     let step_count = reader.step_count()?;
     reader.lr_horizon()?;
     reader.fv_scale()?;
-    let (qat_dense, ft_weight_block_steps_sha256) = reader.qat_modes()?;
-    if ft_weight_block_steps_sha256.is_some() {
-        return Err(invalid(
-            "ckpt_average cannot export block-step QAT checkpoints without the FT step table",
-        ));
-    }
+    let flags = reader.qat_flags()?;
+    let qat_dense =
+        decode_qat_flags(flags).ok_or_else(|| invalid(format!("unknown QAT mode {flags}")))?;
     reader.producer_recipe()?;
     let num_groups = reader.group_count()?;
     let mut r = reader.into_inner();
@@ -857,7 +854,6 @@ pub(crate) mod tests {
         let meta = RawCkptMeta {
             optimizer,
             qat_dense: false,
-            ft_weight_block_steps_sha256: None,
             run_id: "run",
             superbatch: scale as usize,
             step_count: 100,
@@ -934,7 +930,6 @@ pub(crate) mod tests {
             let meta = RawCkptMeta {
                 optimizer: OptimizerKind::RAdam,
                 qat_dense: false,
-                ft_weight_block_steps_sha256: None,
                 run_id: "",
                 net_id: "",
                 recipe_fingerprint: None,

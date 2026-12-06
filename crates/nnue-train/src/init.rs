@@ -231,7 +231,6 @@ const DEFAULT_FAN_IN_GAIN: f32 = 1.0;
 #[derive(Debug, Clone, Copy)]
 pub struct LayerStackInit {
     pub ft_w: LayerInit,
-    piece_ft_min_half_width: f32,
     pub ft_b: LayerInit,
     pub l1_w: LayerInit,
     pub l1_b: LayerInit,
@@ -253,7 +252,6 @@ impl LayerStackInit {
     pub fn default_uniform() -> Self {
         Self {
             ft_w: LayerInit::uniform_fan_in(DEFAULT_FAN_IN_GAIN, false, DEFAULT_LS_SEEDS[0]),
-            piece_ft_min_half_width: 0.0,
             ft_b: LayerInit::zeroed(),
             l1_w: LayerInit::uniform_abs(DEFAULT_HALF_WIDTH, DEFAULT_LS_SEEDS[1]),
             l1_b: LayerInit::zeroed(),
@@ -264,32 +262,6 @@ impl LayerStackInit {
             l3_w: LayerInit::uniform_abs(DEFAULT_HALF_WIDTH, DEFAULT_LS_SEEDS[4]),
             l3_b: LayerInit::zeroed(),
         }
-    }
-
-    pub fn set_piece_ft_min_half_width(&mut self, half_width: f32) {
-        self.piece_ft_min_half_width = half_width;
-    }
-
-    pub fn sample_packed_ft_weights(
-        &self,
-        features: &shogi_features::FeatureSetSpec,
-        ft_out: usize,
-    ) -> Vec<f32> {
-        let ft_in = features.ft_in();
-        let shape = WeightShape::flat(features.ft_weight_len(ft_out), ft_in);
-        let mut weights = sample(shape, &self.ft_w);
-        if self.piece_ft_min_half_width > 0.0 && self.ft_w.dist == Dist::Uniform {
-            let half_width = resolve_scale(self.ft_w.scale, shape.fan_in);
-            if half_width > 0.0 && half_width < self.piece_ft_min_half_width {
-                let scale = self.piece_ft_min_half_width / half_width;
-                let piece_count = (ft_in - features.threat_dims()) * ft_out;
-                for weight in &mut weights[..piece_count] {
-                    *weight *= scale;
-                }
-            }
-        }
-        weights.resize(features.train_ft_weight_len(ft_out), 0.0);
-        weights
     }
 
     /// CLI override (重み側のみ) を該当 group に適用する。`per_bucket_repeat` と
