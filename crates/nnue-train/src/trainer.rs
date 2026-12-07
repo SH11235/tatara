@@ -991,6 +991,14 @@ where
         .iter()
         .map(|s| s.keep_rate)
         .collect::<Vec<_>>();
+    let mix_dual_label = cfg
+        .mix_sources
+        .iter()
+        .map(|s| s.dual_label_psv.map(DualLabelMode::canonical_name))
+        .collect::<Vec<_>>();
+    if mix_dual_label.iter().any(Option::is_some) {
+        settings["mix_dual_label_psv"] = serde_json::json!(mix_dual_label);
+    }
     if mix_keep.iter().any(Option::is_some) {
         settings["mix_keep_rate"] = serde_json::json!(mix_keep);
     }
@@ -4919,22 +4927,22 @@ pub(crate) mod tests {
 
     #[test]
     fn pause_resume_matches_uninterrupted_teacher_sequence() {
-        assert_pause_resume_sequence(false, false, false);
+        assert_pause_resume_sequence(false, false, false, None);
     }
 
     #[test]
     fn pause_resume_sampling_mixing_and_window_shuffle_matches_continuation() {
-        assert_pause_resume_sequence(true, true, false);
+        assert_pause_resume_sequence(true, true, false, None);
     }
 
     #[test]
     fn pause_resume_filter_free_tree_sampling_accepts_legacy_loader_settings() {
-        assert_pause_resume_sequence(false, true, false);
+        assert_pause_resume_sequence(false, true, false, None);
     }
 
     #[test]
     fn independent_sampling_rejects_changed_definition_and_resumes_matching_input() {
-        assert_pause_resume_sequence(true, true, true);
+        assert_pause_resume_sequence(true, true, true, None);
     }
 
     #[test]
@@ -5051,10 +5059,21 @@ pub(crate) mod tests {
         );
     }
 
+    #[test]
+    fn pause_resume_mixed_dual_label_all_settings() {
+        assert_pause_resume_sequence(true, false, false, Some(DualLabelMode::All));
+    }
+
+    #[test]
+    fn pause_resume_mixed_dual_label_gated_settings() {
+        assert_pause_resume_sequence(true, false, false, Some(DualLabelMode::Gated));
+    }
+
     fn assert_pause_resume_sequence(
         combined: bool,
         tree_sample_eval_only: bool,
         independent: bool,
+        dual_label: Option<DualLabelMode>,
     ) {
         use crate::sampling::KeepBucket;
 
@@ -5062,6 +5081,28 @@ pub(crate) mod tests {
             for (buffer, shuffle) in [(0, false), (1, true)] {
                 for data in [sample_psv_path(), sample_hcpe_path()] {
                     let output = tempfile::tempdir().unwrap();
+                    let data = if dual_label.is_some() && data.extension().unwrap() == "psv" {
+                        let mut bytes = std::fs::read(&data).unwrap();
+                        for (record, (base, second, gate)) in bytes.chunks_exact_mut(40).zip(
+                            [
+                                (1200_i16, -200_i16, 0),
+                                (200, 1200, 0),
+                                (-300, 200, 1),
+                                (300, -200, 0),
+                            ]
+                            .into_iter()
+                            .cycle(),
+                        ) {
+                            record[32..34].copy_from_slice(&base.to_le_bytes());
+                            record[34..36].copy_from_slice(&second.to_le_bytes());
+                            record[39] = gate;
+                        }
+                        let path = output.path().join("dual.psv");
+                        std::fs::write(&path, bytes).unwrap();
+                        path
+                    } else {
+                        data
+                    };
                     let paths = if threads == 4 {
                         vec![data.clone(), data.clone()]
                     } else {
@@ -5085,6 +5126,7 @@ pub(crate) mod tests {
                                 crate::dataloader::MixSource {
                                     score_drop_abs: Some(1000),
                                     keep_rate: Some(0.75),
+                                    dual_label_psv: dual_label.filter(|_| psv),
                                     ..crate::dataloader::MixSource::new(data.clone(), 0.2)
                                 },
                                 crate::dataloader::MixSource::new(data.clone(), 0.3),
@@ -5213,6 +5255,32 @@ pub(crate) mod tests {
                         )
                         .unwrap_err();
                         assert!(error.to_string().contains("bucket_inputs"), "{error}");
+                    }
+                    if let Some(mode) = dual_label.filter(|_| psv) {
+                        assert_eq!(
+                            state.settings["mix_dual_label_psv"],
+                            serde_json::json!([mode.canonical_name(), null])
+                        );
+                    } else {
+                        assert!(state.settings.get("mix_dual_label_psv").is_none());
+                    }
+                    if combined && psv {
+                        let mut changed = resumed_cfg.clone();
+                        changed.mix_sources[0].dual_label_psv = match dual_label {
+                            Some(DualLabelMode::Gated) => Some(DualLabelMode::All),
+                            _ => Some(DualLabelMode::Gated),
+                        };
+                        let error = run(
+                            &mut MockBackend::new(),
+                            &paths,
+                            &ShogiProgressKPAbs,
+                            &lr,
+                            &wdl,
+                            &changed,
+                            None,
+                        )
+                        .unwrap_err();
+                        assert!(error.to_string().contains("mix_dual_label_psv"), "{error}");
                     }
                     if combined {
                         assert_eq!(

@@ -371,7 +371,7 @@ pub(crate) struct Cli {
     /// Additional teacher file, sampled independently of the concatenated --data stream.
     /// Repeat with --mix-rate in matching order. Must use the same record format as --data
     /// (PSV and compressed PSV can be combined).
-    /// Uses the stored score. Score overrides and dual-label selection apply to --data only.
+    /// Uses the stored score unless --mix-dual-label-psv is set. Score overrides apply to --data only.
     #[arg(long, global = true,
         conflicts_with_all = ["eval_only", "rescore_input"])]
     pub(crate) mix_data: Vec<PathBuf>,
@@ -399,6 +399,11 @@ pub(crate) struct Cli {
     /// to inherit the main sampling filters.
     #[arg(long, global = true, value_name = "F|inherit", value_parser = parse_mix_override::<f64>)]
     pub(crate) mix_keep_rate: Vec<Option<f64>>,
+
+    /// Dual-label selection for each --mix-data file, repeated in matching order.
+    /// Omit or use none for stored scores; inherit requires --dual-label-psv.
+    #[arg(long, global = true, value_enum)]
+    pub(crate) mix_dual_label_psv: Vec<MixDualLabelPsvArg>,
 
     /// Seed hashed with the mixed-stream position number to select each teacher.
     /// Teacher selection has no mutable random-generator state.
@@ -1290,6 +1295,7 @@ impl Cli {
             ("--mix-score-drop-abs", self.mix_score_drop_abs.len()),
             ("--mix-score-clamp-abs", self.mix_score_clamp_abs.len()),
             ("--mix-keep-rate", self.mix_keep_rate.len()),
+            ("--mix-dual-label-psv", self.mix_dual_label_psv.len()),
         ] {
             let given = argv
                 .iter()
@@ -1324,6 +1330,16 @@ impl Cli {
                 score_drop_abs: self.mix_score_drop_abs.get(i).copied().flatten(),
                 score_clamp_abs: self.mix_score_clamp_abs.get(i).copied().flatten(),
                 keep_rate: self.mix_keep_rate.get(i).copied().flatten(),
+                dual_label_psv: match self.mix_dual_label_psv.get(i) {
+                    Some(MixDualLabelPsvArg::All) => {
+                        Some(nnue_train::dataloader::DualLabelMode::All)
+                    }
+                    Some(MixDualLabelPsvArg::Gated) => {
+                        Some(nnue_train::dataloader::DualLabelMode::Gated)
+                    }
+                    Some(MixDualLabelPsvArg::Inherit) => self.dual_label_psv.map(Into::into),
+                    Some(MixDualLabelPsvArg::None) | None => None,
+                },
             })
             .collect()
     }
@@ -1403,6 +1419,7 @@ impl Cli {
             ("--mix-score-drop-abs", self.mix_score_drop_abs.len()),
             ("--mix-score-clamp-abs", self.mix_score_clamp_abs.len()),
             ("--mix-keep-rate", self.mix_keep_rate.len()),
+            ("--mix-dual-label-psv", self.mix_dual_label_psv.len()),
         ] {
             if count != 0 && count != self.mix_data.len() {
                 return Err(format!(
@@ -1410,6 +1427,13 @@ impl Cli {
                     self.mix_data.len()
                 ));
             }
+        }
+        if self
+            .mix_dual_label_psv
+            .contains(&MixDualLabelPsvArg::Inherit)
+            && self.dual_label_psv.is_none()
+        {
+            return Err("--mix-dual-label-psv inherit requires --dual-label-psv".into());
         }
         if !self.mix_data.is_empty() {
             if self.data.is_empty() {
@@ -1520,6 +1544,14 @@ impl From<LineageKindArg> for nnue_train::experiment::LineageKind {
             LineageKindArg::Fork => Self::Fork,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum MixDualLabelPsvArg {
+    All,
+    Gated,
+    None,
+    Inherit,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]

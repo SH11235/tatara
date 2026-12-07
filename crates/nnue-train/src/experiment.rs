@@ -160,6 +160,8 @@ pub struct MixDataParam {
     pub score_clamp_abs: Option<i16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub keep_rate: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dual_label_psv: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -1081,6 +1083,7 @@ mod tests {
             score_drop_abs: None,
             score_clamp_abs: None,
             keep_rate: None,
+            dual_label_psv: None,
         }];
         mixed.mix_seed = Some(0);
         let hash = recipe_fingerprint(&mixed, "main.psv");
@@ -1117,6 +1120,15 @@ mod tests {
         );
         assert_ne!(recipe_fingerprint(&overridden, "main.psv"), hash);
 
+        for mode in ["all", "gated"] {
+            let mut dual = mixed.clone();
+            dual.mix_data[0].dual_label_psv = Some(mode.into());
+            assert_eq!(
+                serde_json::to_value(&dual).unwrap()["mix_data"][0]["dual_label_psv"],
+                mode
+            );
+            assert_ne!(hash, recipe_fingerprint(&dual, "main.psv"));
+        }
         for changed in 0..5 {
             let mut params = mixed.clone();
             match changed {
