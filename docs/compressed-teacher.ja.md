@@ -57,7 +57,7 @@ PSV を受け付ける場所ならどこでも `.psv.zst` を渡せる:
 
 - `--data` (複数ファイルを順に連結する指定も含む)。圧縮と非圧縮の PSV を混ぜてもよい
 - `--mix-data`、`--test-data`、`--test-tail-positions`、`loader-digest`
-- `--score-override` (mask も)、`--dual-label-psv`、`--tree-sample-eval-only`
+- `--score-override` (mask も)、`--dual-label-psv` / `--mix-dual-label-psv`、`--tree-sample-eval-only`
 
 局面番号・サイズ・byte offset は常に非圧縮の PSV で数える。`teacher.psv` 用の score sidecar は
 `teacher.psv.zst` にそのまま使え、順序・間引き・混合・shuffle window も非圧縮のときと同じになる。

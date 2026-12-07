@@ -86,6 +86,10 @@ fn mixed_loader_digest_distinguishes_inherited_bucket_rates_from_overrides() {
         inherited,
         digest("0.5,0.5,0.5", "5", &["--mix-keep-rate", "inherit"])
     );
+    assert_eq!(
+        inherited,
+        digest("0.5,0.5,0.5", "5", &["--mix-dual-label-psv", "none"])
+    );
     assert_ne!(
         inherited,
         digest("0.5,0.5,0.5", "5", &["--mix-keep-rate", "1"])

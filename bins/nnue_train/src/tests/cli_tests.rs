@@ -2322,6 +2322,12 @@ fn mixing_cli_rejects_flags_split_across_subcommand() {
         ),
         ("--mix-rate", ["0.03", "0.2"], "--mix-data", "tree.psv"),
         (
+            "--mix-dual-label-psv",
+            ["all", "none"],
+            "--mix-data",
+            "tree.psv",
+        ),
+        (
             "--mix-score-drop-abs",
             ["1000", "inherit"],
             "--mix-data",
@@ -2860,5 +2866,115 @@ fn lr_total_steps_validates_and_preserves_saved_horizon() {
             None
         )
         .is_err()
+    );
+}
+
+#[test]
+fn mixing_cli_dual_label_modes_and_validation() {
+    use nnue_train::dataloader::DualLabelMode;
+    let ordered = simple_cli(&[
+        "--data",
+        "main.psv",
+        "--mix-data",
+        "first.psv",
+        "--mix-data",
+        "second.psv",
+        "--mix-rate",
+        "0.2",
+        "--mix-rate",
+        "0.3",
+        "--mix-dual-label-psv",
+        "gated",
+        "--mix-dual-label-psv",
+        "all",
+    ]);
+    ordered.validate_score_sources().unwrap();
+    assert_eq!(
+        ordered
+            .mix_sources()
+            .iter()
+            .map(|s| s.dual_label_psv)
+            .collect::<Vec<_>>(),
+        [Some(DualLabelMode::Gated), Some(DualLabelMode::All)]
+    );
+
+    for (value, expected) in [
+        ("all", Some(DualLabelMode::All)),
+        ("gated", Some(DualLabelMode::Gated)),
+        ("none", None),
+        ("inherit", Some(DualLabelMode::Gated)),
+    ] {
+        let cli = simple_cli(&[
+            "--data",
+            "main.psv",
+            "--mix-data",
+            "extra.psv",
+            "--mix-rate",
+            "0.2",
+            "--dual-label-psv",
+            "gated",
+            "--mix-dual-label-psv",
+            value,
+        ]);
+        cli.validate_score_sources().unwrap();
+        assert_eq!(cli.mix_sources()[0].dual_label_psv, expected);
+    }
+    let cli = simple_cli(&[
+        "--data",
+        "main.psv",
+        "--mix-data",
+        "extra.psv",
+        "--mix-rate",
+        "0.2",
+    ]);
+    assert_eq!(cli.mix_sources()[0].dual_label_psv, None);
+    let cli = simple_cli(&[
+        "--data",
+        "main.psv",
+        "--mix-data",
+        "extra.psv",
+        "--mix-rate",
+        "0.2",
+        "--mix-dual-label-psv",
+        "inherit",
+    ]);
+    assert!(
+        cli.validate_score_sources()
+            .unwrap_err()
+            .contains("inherit requires --dual-label-psv")
+    );
+    let cli = simple_cli(&[
+        "--data",
+        "main.psv",
+        "--mix-data",
+        "extra.psv",
+        "--mix-rate",
+        "0.2",
+        "--mix-data",
+        "other.psv",
+        "--mix-rate",
+        "0.3",
+        "--mix-dual-label-psv",
+        "all",
+    ]);
+    assert!(
+        cli.validate_score_sources()
+            .unwrap_err()
+            .contains("once per --mix-data")
+    );
+    let cli = simple_cli(&[
+        "--data",
+        "main.hcpe",
+        "--mix-data",
+        "extra.hcpe",
+        "--mix-rate",
+        "0.2",
+        "--mix-dual-label-psv",
+        "all",
+    ]);
+    assert!(
+        cli.validate_score_sources()
+            .unwrap_err()
+            .contains("requires PSV")
     );
 }

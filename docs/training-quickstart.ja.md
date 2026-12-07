@@ -273,7 +273,13 @@ bucket 指定なしでは、従来どおり生 record の塊一つを一つの b
 
 `--dual-label-psv` と `--score-override` (任意のマスクを含む) は、連結した
 `--data` にだけ適用する。`--data` とスコアの取得元を指定するオプションは、サブコマンドの
-同じ側に置く。追加教師は通常のスコア欄の値を使い、padding を dual-label の gate として読まない。
+同じ側に置く。追加教師には `--mix-dual-label-psv all|gated|none|inherit` を
+`--mix-data` と同じ順序でファイルごとに一つ、サブコマンドの片側に指定する。
+省略時と `none` は通常のスコア欄を使う。`all` と `gated` は主教師と同じ規則で
+第二ラベルを選び、`inherit` は `--dual-label-psv` のモードを使う。主教師のモードが
+未指定なら `inherit` はエラーになる。ラベル選択はスコアの drop・clamp より先に行う。
+PSV 専用で、tree-sample マーク (byte 39 bit 1) のある追加教師とは併用できない。
+解決したモードは `params.mix_data` の `dual_label_psv` に記録し、再開時にも照合する。
 
 勝敗の無い局面は result を 0 (draw) として記録し、`--wdl-ignore-draws` を指定すれば
 評価値だけで学習できる。
@@ -335,7 +341,7 @@ score sidecar、`--score-drop-abs`、`--score-clamp-abs`は元ファイル順で
 学習入力(`--data`)、`--test-data`、`loader-digest`はPSV、圧縮PSV、HCPEを読める。
 再評価(`--rescore-input`)は非圧縮のPSV専用で、`.hcpe`や`.zst`という名前のファイルを拒否する。
 score sidecar(`--score-override`)はレコード数で対応づけるので、どちらの形式でも使える。
-`--dual-label-psv`はPSVにしかないfieldから2つ目のラベルを読むため、HCPEでは拒否する。
+`--dual-label-psv` と `--mix-dual-label-psv all|gated` は PSV 固有の欄から第二ラベルを読むため、HCPE では拒否する。
 レコードと局面の正当性を保証する生成処理で作った教師を使う。
 学習はその内容を信頼し、起動時の全件走査やdecode済みPSV局面ごとの構造検証は行わない。
 HCPEはHuffman符号や駒数が不正なレコードをdecodeした時点でエラーとなり、学習が止まる。
@@ -349,7 +355,10 @@ PSVの再評価では、スコアを書き出す前の玉の配置・総駒数�
 `--tree-sample-eval-only` は PSV の padding byte（byte 39）の bit 1 が立つ局面を、
 WDL スケジュールによらず score 項のみ（WDL 重み 0）で学習する。PSV 形式の
 `--data` が必要で、フラグは全教師に適用する。主の教師では padding の bit 0 と bit 1 を許可し、
-bit 0 は dual-label の gate としても働く。追加教師でも bit 0 と bit 1 を許可するが、bit 0 は gate として読まない。マーク付き局面は
+bit 0 は dual-label の gate としても働く。`--mix-dual-label-psv gated` では、追加教師の
+bit 0 も主の教師と同じく gate として読む。追加教師の dual-label モードが未指定なら
+bit 0 と bit 1 を許可するが、bit 0 を gate としては読まない。
+`--mix-dual-label-psv all|gated` (または継承したモード) では bit 1 を拒否する。マーク付き局面は
 外部の `--test-data` と `--test-tail-positions` のどちらでも拒否する。
 `--tree-sample-accept F` はこのフラグと併用し、全教師のマーク付き局面を
 確率 F（0 以上 1 以下、既定値 1）で採用する。マーク付き局面には

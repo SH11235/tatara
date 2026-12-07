@@ -301,8 +301,14 @@ each raw chunk remains one batch.
 
 `--dual-label-psv` and `--score-override` (including its optional mask) apply
 only to the concatenated `--data` stream. Put `--data` and its score-source
-options on the same side of the subcommand. Additional teachers use their ordinary
-stored score and never treat padding as a dual-label gate.
+options on the same side of the subcommand. For additional teachers, repeat
+`--mix-dual-label-psv all|gated|none|inherit` once per `--mix-data` file in matching
+order, on one side of the subcommand. Omission or `none` uses the stored score.
+`all` and `gated` select the second label as for the main teacher; `inherit` uses
+`--dual-label-psv` and is rejected when that option is absent. Selection precedes
+score dropping and clamping. These modes require PSV and cannot be used with
+mixed teachers marked as tree samples (byte 39 bit 1). Resolved modes are recorded
+as `dual_label_psv` in `params.mix_data` and checked on resume.
 
 For positions without a game result, encode result 0 (draw) and use
 `--wdl-ignore-draws` to train on the score only. This also affects genuine draws in every teacher, including the main teacher;
@@ -370,7 +376,7 @@ Training input (`--data`), `--test-data`, and `loader-digest` accept PSV, compre
 HCPE. Rescoring (`--rescore-input`) requires an uncompressed PSV and rejects files named `.hcpe`
 or `.zst`. A score sidecar
 (`--score-override`) is aligned by record count, so it works with either format. `--dual-label-psv`
-reads the second label from PSV-only fields and is rejected for HCPE.
+and `--mix-dual-label-psv all|gated` read the second label from PSV-only fields and are rejected for HCPE.
 Use teacher data produced by a generator that guarantees valid records and positions. Training
 trusts that content: it does not scan the entire file at startup or structurally validate each
 decoded PSV position. An HCPE record whose Huffman code or piece counts are invalid stops
@@ -385,7 +391,10 @@ For training-only WDL lambda jitter, see [Training schedules](training-schedule.
 on the score term only (WDL weight 0), regardless of the WDL schedule. It requires
 `--data` in PSV format and applies to all teachers. The main teacher permits
 padding bits 0 and 1 with this flag, and bit 0 retains its dual-label gate meaning.
-Additional teachers also permit bits 0 and 1 but never read bit 0 as a gate. Marked positions are rejected in external
+With `--mix-dual-label-psv gated`, bit 0 of an additional teacher is read as the
+gate, just as for the main teacher. Without a mixed dual-label mode, additional
+teachers also permit bits 0 and 1, but bit 0 is not read as a gate.
+With `--mix-dual-label-psv all|gated` (or an inherited mode), bit 1 is rejected. Marked positions are rejected in external
 `--test-data` and `--test-tail-positions`.
 With this flag, `--tree-sample-accept F` keeps marked positions from any teacher
 with probability F (from 0 to 1, default 1). Marked positions bypass

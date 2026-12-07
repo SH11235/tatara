@@ -120,6 +120,7 @@ pub struct MixSource {
     pub score_drop_abs: Option<i32>,
     pub score_clamp_abs: Option<i16>,
     pub keep_rate: Option<f64>,
+    pub dual_label_psv: Option<DualLabelMode>,
 }
 
 impl MixSource {
@@ -130,6 +131,7 @@ impl MixSource {
             score_drop_abs: None,
             score_clamp_abs: None,
             keep_rate: None,
+            dual_label_psv: None,
         }
     }
 }
@@ -137,6 +139,8 @@ impl MixSource {
 pub fn validate_mix_sources(sources: &[MixSource]) -> io::Result<()> {
     let mut total = 0.0;
     for source in sources {
+        LabelOptions::from(source.dual_label_psv.map(ScoreSource::DualLabel))
+            .validate_format(TeacherFormat::for_path(&source.path)?, &source.path)?;
         if !source.rate.is_finite() || source.rate <= 0.0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -1718,11 +1722,12 @@ impl PsvEpochReader {
                         let TeacherRecord::Psv(psv) = &mut record else {
                             return Err(dual_label_requires_psv(&self.path));
                         };
+                        // Mixed dual-label teachers reject bit 1 even under --tree-sample-eval-only, which applies to all teachers.
                         mode.apply_with_tree_samples(
                             psv,
                             record_index,
                             &self.path,
-                            self.tree_sample_eval_only,
+                            self.tree_sample_eval_only && self.teacher == 0,
                         )?;
                     }
                     // `--score-drop-abs t` 指定時: `|score| >= t` を skip。
@@ -1982,7 +1987,7 @@ impl MixedTeacherReader {
                 score_drop_abs,
                 score_clamp_abs,
                 LabelOptions {
-                    score_source: None,
+                    score_source: mix.dual_label_psv.map(ScoreSource::DualLabel),
                     tree_sample_eval_only: main.tree_sample_eval_only,
                 },
             )?;

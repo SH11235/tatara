@@ -65,7 +65,7 @@ Pass the `.psv.zst` file wherever a PSV is accepted:
 - `--data`, including several files concatenated in order. Compressed and
   uncompressed PSV files can be combined
 - `--mix-data`, `--test-data`, `--test-tail-positions`, and `loader-digest`
-- `--score-override` (and its mask), `--dual-label-psv`, and
+- `--score-override` (and its mask), `--dual-label-psv` / `--mix-dual-label-psv`, and
   `--tree-sample-eval-only`
 
 Position numbers, sizes, and byte offsets always refer to the uncompressed PSV.
