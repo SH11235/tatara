@@ -479,12 +479,13 @@ fn every_simple_native_kernel_is_exported() {
     let launch_sources = [
         include_str!("../trainer_simple.rs"),
         include_str!("../ft_factorize_host.rs"),
+        include_str!("../trainer_common.rs"),
     ];
     let mut required = std::collections::BTreeSet::new();
     for source in launch_sources {
         required.extend(cuda_launch_symbols(source));
     }
-    assert_eq!(required.len(), 49, "Simple kernel inventory changed");
+    assert_eq!(required.len(), 50, "Simple kernel inventory changed");
     assert_native_exports(&required);
 }
 
@@ -494,12 +495,13 @@ fn every_layerstack_native_kernel_is_exported() {
         include_str!("../trainer_layerstack.rs"),
         include_str!("../trainer_layerstack_qat.rs"),
         include_str!("../ft_factorize_host.rs"),
+        include_str!("../trainer_common.rs"),
     ];
     let mut required = std::collections::BTreeSet::new();
     for source in launch_sources {
         required.extend(cuda_launch_symbols(source));
     }
-    assert_eq!(required.len(), 120, "LayerStack kernel inventory changed");
+    assert_eq!(required.len(), 121, "LayerStack kernel inventory changed");
     assert!(required.contains("clamp_piece_ft_weights"));
     assert!(required.contains("clamp_threat_ft_weights"));
     assert_native_exports(&required);
@@ -508,7 +510,7 @@ fn every_layerstack_native_kernel_is_exported() {
 #[test]
 fn every_production_cuda_launch_is_exported() {
     let required = production_cuda_launch_symbols();
-    assert_eq!(required.len(), 138, "production kernel inventory changed");
+    assert_eq!(required.len(), 139, "production kernel inventory changed");
     assert_native_exports(&required);
 }
 

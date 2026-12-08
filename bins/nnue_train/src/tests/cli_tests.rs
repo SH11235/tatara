@@ -5,6 +5,12 @@ use std::path::PathBuf;
 use clap::Parser;
 
 #[test]
+fn ft_weight_qat_parses_after_layerstack() {
+    let cli = Cli::try_parse_from(["nnue-train", "layerstack", "--ft-weight-qat"]).unwrap();
+    assert!(cli.ft_weight_qat);
+}
+
+#[test]
 fn skip_in_check_is_opt_in_and_global() {
     let cli = Cli::try_parse_from(["nnue-train", "layerstack"]).unwrap();
     assert!(!cli.sampling().skip_in_check);

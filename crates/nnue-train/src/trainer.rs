@@ -2822,6 +2822,7 @@ pub(crate) mod tests {
             weight_decay: 0.0,
             ft_weight_decay: None,
             ft_weight_clamp_i8: None,
+            ft_weight_qat: None,
             threat_weight_clamp_i8: None,
             ft_weight_clamp_i8_interval: None,
             dense_weight_decay: None,

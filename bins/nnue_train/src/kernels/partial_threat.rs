@@ -1,7 +1,14 @@
+use super::common::ft_qat_value;
 use cuda_device::{DisjointSlice, kernel, thread};
 
 #[kernel]
-pub fn partial_ft_fold(weight: &[f32], pairs: &[u32], shape: &[u32], mut comb: DisjointSlice<f32>) {
+pub fn partial_ft_fold(
+    weight: &[f32],
+    pairs: &[u32],
+    shape: &[u32],
+    mut comb: DisjointSlice<f32>,
+    qat: u32,
+) {
     let i = thread::index_1d();
     let k = i.get();
     if k >= comb.len() {
@@ -31,6 +38,9 @@ pub fn partial_ft_fold(weight: &[f32], pairs: &[u32], shape: &[u32], mut comb: D
             partner = real_n + shape[5] as usize * r + pair * w + (k - base_n) % w;
         }
         value += weight[partner];
+    }
+    if qat != 0 {
+        value = ft_qat_value(value, k >= base_n);
     }
     if shape[7] != 0 {
         value = (value as f16) as f32;

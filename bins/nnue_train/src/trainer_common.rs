@@ -1,8 +1,72 @@
-use gpu_runtime::{CudaContext, CudaEvent, CudaStream, DeviceBuffer, LaunchConfig};
+use std::sync::Arc;
+
+use gpu_runtime::{
+    CudaContext, CudaEvent, CudaModule, CudaStream, DeviceBuffer, LaunchConfig, cuda_launch,
+};
 use nnue_train::dataloader::Batch;
 use shogi_features::FeatureSetSpec;
 
 use crate::kernel_module::*;
+#[cfg(feature = "oxide")]
+use crate::kernels::*;
+
+pub(crate) const FT_QAT_PIECE_ONLY: u32 = u32::MAX;
+
+pub(crate) fn copy_ft_qat(
+    stream: &Arc<CudaStream>,
+    module: &Arc<CudaModule>,
+    source: &DeviceBuffer<f32>,
+    destination: &DeviceBuffer<f32>,
+    threat_start: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
+    debug_assert_eq!(source.len(), destination.len());
+    let mut config = cfg_1d(1);
+    config.grid_dim.0 = u32::try_from(source.len().max(1).div_ceil(config.block_dim.0 as usize))?;
+    // SAFETY: source and destination are separate live allocations of the same size.
+    unsafe {
+        cuda_launch! {
+            kernel: ft_qat_copy, stream: stream, module: module, config: config,
+            args: [slice(source), slice(destination), threat_start as u64]
+        }
+    }?;
+    Ok(())
+}
+
+pub(crate) fn round_ft_for_export(weights: &mut [f32], bias: &mut [f32]) {
+    let qa = nnue_format::layerstack_weights::QA as f32;
+    // Snap the export snapshot before the format-specific writer applies its integer bounds.
+    for value in weights.iter_mut().chain(bias) {
+        *value = (*value * qa).round_ties_even() / qa;
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn ft_qat_export_preserves_ties_and_format_bounds() -> std::io::Result<()> {
+    use nnue_format::LayerStackWeights;
+    use shogi_features::{FeatureSet, ThreatProfile};
+
+    let spec = FeatureSet::HalfKaHmMerged
+        .spec()
+        .with_threat_profile(ThreatProfile::CrossSide);
+    let mut net = LayerStackWeights::zeroed(spec, 4, 4, 4, 2);
+    let threat_start = spec.base_ft_in() * 4;
+    net.ft_b.copy_from_slice(&[1.5, -1.5, 300.0, -300.0]);
+    net.ft_w[..4].copy_from_slice(&[1.5, -1.5, 300.0, -300.0]);
+    net.ft_w[threat_start..threat_start + 4].copy_from_slice(&[1.75, -1.75, 0.5, -0.5]);
+    round_ft_for_export(&mut net.ft_w, &mut net.ft_b);
+    let mut bytes = Vec::new();
+    net.save_quantised(&mut bytes, None)?;
+    let decoded = LayerStackWeights::load_quantised(&mut bytes.as_slice(), spec, 4, 4, 4, 2)?;
+    let dequant = |q: [i16; 4]| q.map(|v| f32::from(v) / 127.0);
+    assert_eq!(decoded.ft_b, dequant([190, -190, 32767, -32768]));
+    assert_eq!(decoded.ft_w[..4], dequant([190, -190, 32767, -32768]));
+    assert_eq!(
+        decoded.ft_w[threat_start..threat_start + 4],
+        dequant([127, -127, 64, -64])
+    );
+    Ok(())
+}
 
 pub(crate) trait SaveQuantisedExport {
     fn save_quantised_export<W: std::io::Write>(

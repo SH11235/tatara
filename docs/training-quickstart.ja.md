@@ -125,6 +125,13 @@ KingRank9 を使う場合は末尾を次のように置き換える:
 `handmajor4` は双方にある場合を 3 に分ける。bucket 数は軸の帯数の積 (最大 64) で、
 `--num-buckets` を指定する場合は一致が必要。`--progress-coeff` は併用できない。
 
+`--ft-weight-qat` を指定すると、forward には `.bin` に書き出す FT の整数値を
+`QA = 127` で割った値を使う。factorizer の畳み込み後に 127 倍し、中間値は偶数側に
+丸める。駒の FT 重みと FT bias は i16 の範囲 `[-32768, 32767]`、Threat の FT 重みは
+対称な i8 の範囲 `[-127, 127]` に収める。`--ft-fp16` の場合は、この値を FP16 で保持する。
+勾配で更新する FP32 master は raw checkpoint に保存する。オプションの重みクランプは
+指定された間隔で別途適用する。LayerStack と、活性化が CReLU または Pairwise の Simple に対応する。
+
 native CUDA backend の `--ft-weight-clamp-i8` を指定すると、畳み込み後の駒 FT 重みを
 各 superbatch の終了時に `[-1, 1]` に収める。
 `--ft-weight-clamp-i8-interval <steps>` で optimizer の N 更新ごとに変更できる

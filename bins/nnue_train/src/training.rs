@@ -343,6 +343,7 @@ pub(crate) fn validate_rescore_cli(
         .into());
     }
     if cli.ft_fp16
+        || cli.ft_weight_qat
         || layerstack.ft_fp16_out
         || cli.fp16_opt_state
         || cli.all_optim
@@ -350,7 +351,7 @@ pub(crate) fn validate_rescore_cli(
     {
         return Err(
             "--rescore-input cannot be combined with --tf32 / --ft-fp16 / --ft-fp16-out / \
-             --fp16-opt-state / --all-optim; rescore labels are produced with the strict \
+             --fp16-opt-state / --all-optim / --ft-weight-qat; rescore labels are produced with the strict \
              FP32 forward path"
                 .into(),
         );
@@ -1358,6 +1359,9 @@ pub(crate) fn run_training(
     // forward 用 FT weight (`--ft-fp16` の mirror / factorizer の comb) を学習
     // 開始時の `ft_w` (init / --init-from / --resume いずれか) と一度同期する。
     // 以降は optimizer (mirror) または step 末の fold (comb) が維持する。
+    if cli.ft_weight_qat {
+        trainer.enable_ft_weight_qat()?;
+    }
     trainer.sync_ft_forward_weights()?;
 
     if let Some(rescore_input) = &cli.rescore_input {
@@ -2394,6 +2398,7 @@ fn build_experiment_params(
         weight_decay: finite_or_zero(cli.weight_decay),
         ft_weight_decay: trainer.optim_groups.map(|groups| groups.ft.weight_decay),
         ft_weight_clamp_i8: cli.ft_weight_clamp_i8.then_some(true),
+        ft_weight_qat: cli.ft_weight_qat.then_some(true),
         threat_weight_clamp_i8: cli.threat_weight_clamp_i8.then_some(true),
         ft_weight_clamp_i8_interval: cli.ft_weight_clamp_interval(),
         dense_weight_decay: trainer.optim_groups.map(|groups| groups.dense.weight_decay),
@@ -2829,6 +2834,9 @@ pub(crate) fn run_simple_training(
             .into()
         },
     )?;
+    if cli.ft_weight_qat && activation.qa() != nnue_format::layerstack_weights::QA {
+        return Err("--ft-weight-qat requires an FT export scale of 127".into());
+    }
     // FT factorizer は default ON で `--no-ft-factorize` が opt-out。Simple の feature set は
     // threat / effect bucket を持たないので mode は Base 固定 (piece-input 仮想行のみ)。仮想行を
     // 持つ .bin は無いため `--init-from` とは排他で auto-suppress する。量子化 .bin は仮想行を
@@ -3006,6 +3014,9 @@ pub(crate) fn run_simple_training(
     // `ft_w` (init / --init-from / --resume いずれか) から一度同期する。以降は factorizer
     // の comb は step 末の fold、`--ft-fp16` mirror は optimizer が維持する。factorizer 無効
     // かつ `--ft-fp16` 未指定なら no-op。
+    if cli.ft_weight_qat {
+        trainer.enable_ft_weight_qat()?;
+    }
     trainer.sync_ft_forward_weights()?;
 
     let start_superbatch = shared.start_superbatch(
@@ -3981,7 +3992,7 @@ mod tests {
     }
 
     #[test]
-    fn ft_weight_clamps_are_recorded_in_experiment_json_and_recipe() {
+    fn ft_weight_options_are_recorded_in_experiment_json_and_recipe() {
         let dir =
             std::env::temp_dir().join(format!("tatara-ft-clamp-params-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -4027,6 +4038,13 @@ mod tests {
         assert!(json["params"].get("ft_weight_clamp_i8").is_none());
         assert!(json["params"].get("threat_weight_clamp_i8").is_none());
         assert!(json["params"].get("ft_weight_clamp_i8_interval").is_none());
+
+        assert!(!parse(&[]).ft_weight_qat);
+        assert!(json["params"].get("ft_weight_qat").is_none());
+        assert!(parse(&["--ft-weight-qat"]).ft_weight_qat);
+        let qat = build(&["--ft-weight-qat"]);
+        assert_eq!(read(&qat)["params"]["ft_weight_qat"], true);
+        assert_ne!(disabled.recipe_fingerprint(), qat.recipe_fingerprint());
 
         let default_interval = build(&["--ft-weight-clamp-i8"]);
         let json = read(&default_interval);

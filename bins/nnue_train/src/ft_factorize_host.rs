@@ -28,6 +28,8 @@ pub(crate) fn kernel_mode(feature_set: &FeatureSetSpec) -> u32 {
     }
 }
 
+pub(crate) const FT_FOLD_QAT: u32 = 1 << 31;
+
 /// effect bucket 数 `nb` と mode を kernel の 1 引数へ pack する (下位 16bit=nb、上位=mode)。
 pub(crate) fn kernel_pack(nb: usize, mode: u32) -> u32 {
     (nb as u32) | (mode << 16)
@@ -91,18 +93,18 @@ fn params(feature_set: &FeatureSetSpec) -> (usize, usize, usize, usize, u32) {
 /// には対応 piece-input 仮想行を、threat 実行には pair 仮想行を畳み込み base 形状
 /// (`ft_in * ft_out`) の comb を上書きする。caller が factorizer 有効を保証する。
 pub(crate) fn launch_ft_fold(
-    stream: &Arc<CudaStream>,
-    module: &Arc<CudaModule>,
+    (stream, module): (&Arc<CudaStream>, &Arc<CudaModule>),
     feature_set: &FeatureSetSpec,
     ft_out: usize,
     master: &DeviceBuffer<f32>,
     comb: FoldComb<'_>,
     threat_pair_starts: &DeviceBuffer<u32>,
+    qat: u32,
 ) -> Result<(), Box<dyn std::error::Error>> {
     debug_assert!(feature_set.ft_factorize());
     let (stream, module) = (stream.clone(), module.clone());
     let (base_ft_in, ft_in, pi, nb, mode) = params(feature_set);
-    let fold_mode = kernel_pack(nb, mode);
+    let fold_mode = kernel_pack(nb, mode) | (qat * FT_FOLD_QAT);
     let bounds = ft_bounds(base_ft_in, ft_in);
     let n = ft_in * ft_out;
     match comb {
