@@ -975,7 +975,10 @@ pub(crate) struct Cli {
     /// Clamp merged LayerStack piece FT weights to [-1, 1] during training and in exported nets.
     #[arg(long, global = true)]
     pub(crate) ft_weight_clamp_i8: bool,
-    /// Optimizer steps between piece FT clamps. Zero clamps at every superbatch boundary.
+    /// Clamp merged LayerStack Threat weights to [-1, 1] during training and in exported nets.
+    #[arg(long, global = true)]
+    pub(crate) threat_weight_clamp_i8: bool,
+    /// Optimizer steps between enabled piece FT and Threat clamps. Zero clamps at every superbatch boundary.
     #[arg(long, global = true)]
     pub(crate) ft_weight_clamp_i8_interval: Option<u64>,
     /// Weight decay override for the dense param group (the L1/L1 shared/L2/L3
@@ -1258,7 +1261,7 @@ pub(crate) struct Cli {
 impl Cli {
     #[cfg(any(feature = "gpu", test))]
     pub(crate) fn ft_weight_clamp_interval(&self) -> Option<u64> {
-        self.ft_weight_clamp_i8
+        (self.ft_weight_clamp_i8 || self.threat_weight_clamp_i8)
             .then_some(self.ft_weight_clamp_i8_interval.unwrap_or_default())
     }
 

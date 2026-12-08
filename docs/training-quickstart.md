@@ -152,6 +152,15 @@ as-is. Each `.bin` export clamps a copy of the merged piece FT weights and
 writes i16 values with `QA = 127`. The option works with FT factorization and
 `--ft-fp16`.
 
+On the native CUDA backend, `--threat-weight-clamp-i8` bounds merged Threat
+weights to `[-127/QA, 127/QA]` for both full-width and packed Threat rows.
+It requires `--threat-profile` and can be used independently or together with
+`--ft-weight-clamp-i8`. The `--ft-weight-clamp-i8-interval` setting controls
+both clamps, including Threat-only runs. During training, the clamp moves the
+real rows and preserves the factorizer rows. Each `.bin` export clamps a copy
+of the merged Threat weights and verifies the raw i8 range. Raw checkpoints
+store the training weights as-is.
+
 Use `--init-from <net.bin> --init-ft-only --freeze-ft` to load and fix the FT
 (including Threat and PSQT) while initializing the output layers with
 `--init-l1` / `--init-l1-shared` / `--init-l2` / `--init-l3`. Match the source

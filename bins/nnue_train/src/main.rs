@@ -161,7 +161,7 @@ fn main() -> std::process::ExitCode {
             cli.validate_score_sources()?;
             cli.validate_wdl_jitter()?;
             cli.validate_data_args(&argv)?;
-            training::validate_ft_weight_clamp(&cli).map_err(str::to_owned)?;
+            training::validate_ft_weight_clamp(&cli)?;
             Ok(head)
         })
         .map_err(Into::into)

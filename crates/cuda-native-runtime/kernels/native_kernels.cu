@@ -614,6 +614,30 @@ __device__ __forceinline__ unsigned long long ft_piece_virtual_row(
     return mode == 2 ? piece * nb + feature % nb : piece;
 }
 
+__device__ __forceinline__ unsigned long long ft_threat_partner_index(
+    unsigned long long feature,
+    unsigned int column,
+    unsigned int width,
+    unsigned long long virtual_base,
+    const unsigned int* pair_starts,
+    unsigned long long pair_len
+) {
+    if (pair_len < 2) {
+        return ~0ULL;
+    }
+    unsigned long long pair = 0;
+    unsigned long long end = pair_len - 1;
+    while (pair + 1 < end) {
+        const auto mid = (pair + end) / 2;
+        if (pair_starts[mid] <= feature) {
+            pair = mid;
+        } else {
+            end = mid;
+        }
+    }
+    return virtual_base + pair * width + column;
+}
+
 // Index of the factorizer virtual weight folded into real FT element (feature, column), or
 // `~0ULL` when the feature has no virtual partner. Shared by the fold kernels and the fused FT
 // optimizer so both resolve the same virtual row.
@@ -634,24 +658,11 @@ __device__ __forceinline__ unsigned long long ft_fold_partner_index(
         const auto virtual_row = ft_piece_virtual_row(feature, piece_inputs, effect_bucket_factorize);
         return (static_cast<unsigned long long>(ft_in) + virtual_row) * ft_out + column;
     }
-    if (threat_pair_starts_len >= 2) {
-        const unsigned long long relative = feature - base_ft_in;
-        unsigned long long low = 0;
-        unsigned long long high = threat_pair_starts_len - 1;
-        while (low + 1 < high) {
-            const unsigned long long middle = (low + high) / 2;
-            if (threat_pair_starts[middle] <= relative) {
-                low = middle;
-            } else {
-                high = middle;
-            }
-        }
-        const unsigned long long base_virtual_rows = mode == 2
-            ? static_cast<unsigned long long>(piece_inputs) * nb
-            : piece_inputs;
-        return (static_cast<unsigned long long>(ft_in) + base_virtual_rows + low) * ft_out + column;
-    }
-    return ~0ULL;
+    const unsigned long long base_virtual_rows = mode == 2
+        ? static_cast<unsigned long long>(piece_inputs) * nb
+        : piece_inputs;
+    return ft_threat_partner_index(feature - base_ft_in, column, ft_out,
+        (ft_in + base_virtual_rows) * ft_out, threat_pair_starts, threat_pair_starts_len);
 }
 
 extern "C" __global__ void ft_fold_virtual(
@@ -723,7 +734,7 @@ extern "C" __global__ void ft_fold_virtual_f16(
     combined[i] = __float2half_rn(value);
 }
 
-__device__ __forceinline__ bool clamp_piece_ft_weight(
+__device__ __forceinline__ bool clamp_ft_weight(
     float& real, float shared, float bound, bool& invalid
 ) {
     if (!isfinite(real) || !isfinite(shared)) {
@@ -742,6 +753,17 @@ __device__ __forceinline__ bool clamp_piece_ft_weight(
         return true;
     }
     return false;
+}
+
+__device__ __forceinline__ void count_ft_weight_clamps(
+    unsigned long long* counts, bool moved, bool invalid
+) {
+    const auto block_moved = __syncthreads_count(moved);
+    const auto block_invalid = __syncthreads_count(invalid);
+    if (threadIdx.x == 0) {
+        if (block_moved != 0) atomicAdd(counts, static_cast<unsigned long long>(block_moved));
+        if (block_invalid != 0) atomicAdd(counts + 1, static_cast<unsigned long long>(block_invalid));
+    }
 }
 
 extern "C" __global__ void clamp_piece_ft_weights(
@@ -764,18 +786,42 @@ extern "C" __global__ void clamp_piece_ft_weights(
         const auto partner = piece_inputs == 0 ? 0 : virtual_base
             + ft_piece_virtual_row(i / ft_out, piece_inputs, fold_mode) * ft_out + i % ft_out;
         const float shared = piece_inputs == 0 ? 0.0F : weights[partner];
-        moved = clamp_piece_ft_weight(weights[i], shared, bound, invalid);
+        moved = clamp_ft_weight(weights[i], shared, bound, invalid);
         if (clamp_slow != 0) {
             const float slow_shared = piece_inputs == 0 ? 0.0F : slow[partner];
-            clamp_piece_ft_weight(slow[i], slow_shared, bound, invalid);
+            clamp_ft_weight(slow[i], slow_shared, bound, invalid);
         }
     }
-    const auto block_moved = __syncthreads_count(moved);
-    const auto block_invalid = __syncthreads_count(invalid);
-    if (threadIdx.x == 0) {
-        if (block_moved != 0) atomicAdd(counts, static_cast<unsigned long long>(block_moved));
-        if (block_invalid != 0) atomicAdd(counts + 1, static_cast<unsigned long long>(block_invalid));
+    count_ft_weight_clamps(counts, moved, invalid);
+}
+
+extern "C" __global__ void clamp_threat_ft_weights(
+    float* weights, unsigned long long,
+    float* slow, unsigned long long,
+    unsigned long long* counts, unsigned long long,
+    const unsigned int* pair_starts, unsigned long long pair_len,
+    unsigned long long real_base,
+    unsigned long long real_end,
+    unsigned long long virtual_base,
+    unsigned int width,
+    unsigned int clamp_slow,
+    float bound
+) {
+    const auto i = static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const auto real = real_base + i;
+    bool moved = false;
+    bool invalid = false;
+    if (real < real_end) {
+        const auto partner = ft_threat_partner_index(
+            i / width, i % width, width, virtual_base, pair_starts, pair_len);
+        const float shared = partner == ~0ULL ? 0.0F : weights[partner];
+        moved = clamp_ft_weight(weights[real], shared, bound, invalid);
+        if (clamp_slow != 0) {
+            const float slow_shared = partner == ~0ULL ? 0.0F : slow[partner];
+            clamp_ft_weight(slow[real], slow_shared, bound, invalid);
+        }
     }
+    count_ft_weight_clamps(counts, moved, invalid);
 }
 
 // Real-row FT gradient for the virtual-row reduction. Rows with `active_rows[row] == 0` were not
@@ -4547,14 +4593,8 @@ extern "C" __global__ void partial_ft_fold(
     if (shape[6]) {
         unsigned long long partner;
         if (k < base_n) partner = real_n + ft_piece_virtual_row(k / rows, shape[5], 0) * rows + k % rows;
-        else {
-            unsigned long long f = (k - base_n) / width, pair = 0, end = pair_len - 1;
-            while (pair + 1 < end) {
-                unsigned long long mid = (pair + end) / 2;
-                if (f >= pairs[mid]) pair = mid; else end = mid;
-            }
-            partner = real_n + partial_ft_row_offset(shape[5], rows) + pair * width + (k - base_n) % width;
-        }
+        else partner = ft_threat_partner_index((k - base_n) / width, (k - base_n) % width, width,
+            real_n + partial_ft_row_offset(shape[5], rows), pairs, pair_len);
         value += weight[partner];
     }
     if (shape[7]) value = __half2float(__float2half_rn(value));
@@ -4580,13 +4620,8 @@ extern "C" __global__ void partial_ft_fold_to_fp16(
             if (!threat) {
                 virtual_start = real_n + ft_piece_virtual_row(feature, piece, 0) * rows;
             } else {
-                unsigned pair = 0, end = static_cast<unsigned>(pair_len) - 1;
-                while (pair + 1 < end) {
-                    const unsigned mid = (pair + end) / 2;
-                    if (feature - base >= pairs[mid]) pair = mid; else end = mid;
-                }
-                virtual_start = real_n + partial_ft_row_offset(piece, rows)
-                    + partial_ft_row_offset(pair, width);
+                virtual_start = ft_threat_partner_index(feature - base, 0, width,
+                    real_n + partial_ft_row_offset(piece, rows), pairs, pair_len);
             }
         }
         __syncthreads();

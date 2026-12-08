@@ -133,6 +133,13 @@ native CUDA backend の `--ft-weight-clamp-i8` を指定すると、畳み込み
 i16 値として保存する。
 FT factorizer や `--ft-fp16` と併用できる。
 
+native CUDA backend の `--threat-weight-clamp-i8` は、全幅と圧縮幅の Threat FT
+重みを畳み込み後に `[-127/QA, 127/QA]` に収める。`--threat-profile` が必要で、
+単独でも `--ft-weight-clamp-i8` と併用しても使える。間隔の指定には Threat のみを
+有効にした場合も `--ft-weight-clamp-i8-interval` を使う。学習中は実行の重みを
+調整し、因子分解の仮想行は保持する。`.bin` の書き出しでは畳み込み後のコピーを
+クランプし、raw i8 の範囲を検査する。raw checkpoint には学習中の重みをそのまま保存する。
+
 `--init-from <net.bin> --init-ft-only --freeze-ft` で FT (Threat・PSQT を含む) を
 読み込んで固定し、出力層を `--init-l1` / `--init-l1-shared` / `--init-l2` / `--init-l3`
 で初期化して学習できる。入力特徴と FT 幅は元の net に合わせる。
