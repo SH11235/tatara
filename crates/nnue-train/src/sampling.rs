@@ -18,12 +18,35 @@ pub struct Sampling {
     pub decided_score: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub decided_accept: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wld_skip: Option<WldSkip>,
     pub min_ply: Option<u16>,
     pub ply_keep_curve: Vec<(f64, f64)>,
     pub bucket_keep_rates: Option<Vec<f64>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub keep_bucket: Option<KeepBucket>,
     pub skip_seed: u64,
+}
+
+/// WRM target parameters for outcome-based sampling of the primary PSV teacher.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WldSkip {
+    pub target_offset: f32,
+    pub target_scaling: f32,
+}
+
+impl WldSkip {
+    pub(crate) fn keep_probability(self, score: i16, result: i8, tree_sample: bool) -> Option<f64> {
+        if tree_sample || matches!(result, 0 | crate::dataloader::EVAL_ONLY_GAME_RESULT) {
+            return None;
+        }
+        let win = f64::from(gpu_kernels::pointwise::loss_wrm::target_win_rate(
+            f32::from(score),
+            self.target_offset,
+            self.target_scaling,
+        ));
+        Some(if result > 0 { win } else { 1.0 - win })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -135,6 +158,7 @@ impl Default for Sampling {
             tree_sample_accept: 1.0,
             decided_score: None,
             decided_accept: None,
+            wld_skip: None,
             min_ply: None,
             ply_keep_curve: Vec::new(),
             bucket_keep_rates: None,
@@ -171,7 +195,8 @@ impl Sampling {
                 || self.min_ply.is_some()
                 || !self.ply_keep_curve.is_empty()
                 || self.bucket_keep_rates.is_some()
-                || self.decided_enabled())
+                || self.decided_enabled()
+                || self.wld_skip.is_some())
         {
             fields.insert("tree_sample_accept".into(), self.tree_sample_accept.into());
         } else {
@@ -206,6 +231,19 @@ impl Sampling {
             _ => {
                 return Err(error(
                     "--decided-score and --decided-accept require each other",
+                ));
+            }
+        }
+        if let Some(wld_skip) = self.wld_skip {
+            if !has_ply {
+                return Err(error("--wld-skip requires PSV primary training data"));
+            }
+            if !wld_skip.target_offset.is_finite() {
+                return Err(error("--wrm-target-offset must be finite for --wld-skip"));
+            }
+            if !wld_skip.target_scaling.is_finite() || wld_skip.target_scaling <= 0.0 {
+                return Err(error(
+                    "--wrm-target-scaling must be finite and > 0 for --wld-skip",
                 ));
             }
         }
@@ -287,6 +325,13 @@ impl Sampling {
         probability >= 1.0
             || (probability > 0.0
                 && sample_draw(self.skip_seed ^ 0xd1b54a32d192ed03, 0, epoch, record) < probability)
+    }
+
+    pub(crate) fn accepts_wld(&self, epoch: u64, record: u64, probability: f64) -> bool {
+        // Use a separate draw so this probability composes with the other sampling filters.
+        probability >= 1.0
+            || (probability > 0.0
+                && sample_draw(self.skip_seed ^ 0x8cb92baa3f3d8dd7, 0, epoch, record) < probability)
     }
 
     pub fn accepts(&self, teacher: u64, epoch: u64, record: u64, probability: f64) -> bool {
@@ -382,6 +427,53 @@ mod tests {
             sampling.settings(false),
             serde_json::from_str::<serde_json::Value>(legacy).unwrap()
         );
+    }
+
+    #[test]
+    fn wld_probability_uses_the_side_to_move_result_and_wrm_target() {
+        let model = WldSkip {
+            target_offset: 100.0,
+            target_scaling: 200.0,
+        };
+        let expected = 0.5 * (1.0 + 0.5 - 1.0 / (1.0 + 1.0_f64.exp()));
+        let win = model.keep_probability(100, 1, false).unwrap();
+        let loss = model.keep_probability(100, -1, false).unwrap();
+        assert!((win - expected).abs() < 1e-7);
+        assert_eq!(loss, 1.0 - win);
+        assert!((model.keep_probability(-100, -1, false).unwrap() - win).abs() < 1e-7);
+        assert!((model.keep_probability(-100, 1, false).unwrap() - loss).abs() < 1e-7);
+        assert!((model.keep_probability(0, 1, false).unwrap() - 0.5).abs() < 1e-7);
+
+        for (score, win) in [(i16::MIN, 0.0), (i16::MAX, 1.0)] {
+            assert_eq!(model.keep_probability(score, 1, false), Some(win));
+            assert_eq!(model.keep_probability(score, -1, false), Some(1.0 - win));
+            assert_eq!(model.keep_probability(score, 0, false), None);
+            assert_eq!(
+                model.keep_probability(score, crate::dataloader::EVAL_ONLY_GAME_RESULT, false),
+                None
+            );
+            assert_eq!(model.keep_probability(score, 1, true), None);
+        }
+    }
+
+    #[test]
+    fn wld_draw_is_deterministic_and_independent_of_game_sampling() {
+        let sampling = Sampling {
+            skip_seed: 42,
+            ..Default::default()
+        };
+        let decisions = |epoch| {
+            (0..10_000)
+                .map(|record| sampling.accepts_wld(epoch, record, 0.5))
+                .collect::<Vec<_>>()
+        };
+        let first = decisions(0);
+        assert_eq!(first, decisions(0));
+        assert_ne!(first, decisions(1));
+        let jointly_kept = (0..10_000)
+            .filter(|&record| first[record as usize] && sampling.accepts(0, 0, record, 0.5))
+            .count();
+        assert!((2300..2700).contains(&jointly_kept), "{jointly_kept}");
     }
 
     #[test]

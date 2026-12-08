@@ -213,6 +213,9 @@ Sampling is opt-in and applies only to training records; `--test-data` and
 | `--bucket-keep-rates r0,r1,...` | none | Probabilities in `[0,1]`, one per sampling bucket. Defaults to LayerStack routing buckets |
 | `--skip-seed N` | 0 | Fixed seed for stateless position sampling |
 | `--decided-score N` and `--decided-accept F` | off | Primary teacher only. Keep positions whose absolute target score is at least `N` with probability `F` in `[0, 1]`. Supply both options; `N` is in `[1, 32768]`. Omit both to disable. |
+| `--wld-skip` | off | Sample the primary PSV teacher according to how likely the target score makes the recorded result. Draws, records without a game result, marked tree samples and mixed teachers are exempt. |
+
+With `--wld-skip`, the WRM target win rate `p` uses the selected score after any clamping and the run’s `--wrm-target-offset` and `--wrm-target-scaling`, including with sigmoid loss. The loader keeps a side-to-move win with probability `p` and a loss with probability `1 - p`, using a separate deterministic draw. The `wld_kept` and `wld_skipped` counts cover only positions evaluated by this filter.
 
 For example, `--keep-rate 0.25 --min-ply 18 --ply-keep-curve
 "0:0.025,22:0.05,25.5:0.2,29.5:0.8,32:1"` combines random and early-ply skipping.

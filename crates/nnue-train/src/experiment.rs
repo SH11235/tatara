@@ -1509,6 +1509,37 @@ mod tests {
     }
 
     #[test]
+    fn experiment_json_records_wld_skip_and_its_target_parameters() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("experiment.json");
+        let mut doc = sample_doc();
+        let base = recipe_fingerprint(&doc.params, "teacher.psv");
+        let settings = crate::sampling::WldSkip {
+            target_offset: 190.0,
+            target_scaling: 260.0,
+        };
+        let mut sampling = crate::sampling::Sampling {
+            wld_skip: Some(settings),
+            ..Default::default()
+        };
+        doc.params.sampling = SamplingParams::new(false, sampling.clone());
+        let filtered = recipe_fingerprint(&doc.params, "teacher.psv");
+        assert_ne!(base, filtered);
+        sampling.wld_skip.as_mut().unwrap().target_scaling = 300.0;
+        let mut changed = doc.params.clone();
+        changed.sampling = SamplingParams::new(false, sampling);
+        assert_ne!(filtered, recipe_fingerprint(&changed, "teacher.psv"));
+
+        ExperimentLogger::new(path.clone(), doc).write().unwrap();
+        let json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(
+            json["params"]["sampling"]["wld_skip"],
+            serde_json::json!(settings)
+        );
+    }
+
+    #[test]
     fn optional_fields_are_omitted_when_none() {
         // commit / lineage / wrm_* なし、loss_kind sigmoid の doc。
         let mut params = sample_params();

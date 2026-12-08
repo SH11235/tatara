@@ -732,6 +732,141 @@ fn decided_filter_uses_selected_score_before_clamping_and_exempts_trees_and_mixe
 }
 
 #[test]
+fn wld_filter_uses_selected_psv_score_for_either_color_and_exempts_trees_and_mixes() {
+    let dir = tempfile::tempdir().unwrap();
+    let main = teacher(
+        dir.path(),
+        "main.psv",
+        &[-1000, 1000, -1000, 1000, 1000, 1000, 1000, 1000],
+    );
+    let mix = teacher(dir.path(), "mix.psv", &[1000]);
+    let mut bytes = std::fs::read(&main).unwrap();
+    for (record, (color, secondary, result, flags)) in bytes.chunks_exact_mut(40).zip([
+        (0, 1000_i16, 1, 0),
+        (1, -1000, -1_i8, 0),
+        (0, 1000, -1, 0),
+        (1, -1000, 1, 0),
+        (0, -1000, -1, 1),
+        (0, -1000, 0, 0),
+        (0, 1000, -1, 2),
+        (0, 1000, EVAL_ONLY_GAME_RESULT, 0),
+    ]) {
+        record[0] = (record[0] & !1) | color;
+        record[34..36].copy_from_slice(&secondary.to_le_bytes());
+        record[38] = result as u8;
+        record[39] = flags;
+    }
+    std::fs::write(&main, bytes).unwrap();
+    let mut bytes = std::fs::read(&mix).unwrap();
+    bytes[38] = (-1_i8) as u8;
+    std::fs::write(&mix, bytes).unwrap();
+
+    let mut primary = main_reader(&main, None, Some(500));
+    primary.tree_sample_eval_only = true;
+    primary.dual_label_psv = Some(DualLabelMode::Gated);
+    primary.configure_sampling(
+        crate::sampling::Sampling {
+            wld_skip: Some(crate::sampling::WldSkip {
+                target_offset: 0.0,
+                target_scaling: 1.0,
+            }),
+            ..Default::default()
+        },
+        None,
+    );
+    let mut mixed = MixedTeacherReader::new(primary, &[MixSource::new(mix, 0.2)], 0).unwrap();
+    let primary = &mut mixed.sources[0];
+    let mut actual = Vec::new();
+    while let Some(row) = primary.next_in_epoch().unwrap() {
+        actual.push((row.record_index, row.score(), row.tree_sample));
+    }
+    assert_eq!(
+        actual,
+        [
+            (0, 500, false),
+            (1, -500, false),
+            (5, -500, false),
+            (6, 500, true),
+            (7, 500, false)
+        ]
+    );
+    assert_eq!(primary.sampling_counts.wld_kept.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        primary.sampling_counts.wld_skipped.load(Ordering::Relaxed),
+        3
+    );
+    assert!(mixed.sources[1].sampling.wld_skip.is_none());
+    assert_eq!(mixed.sources[1].next().unwrap().score(), 500);
+}
+
+#[test]
+fn wld_filter_uses_the_clamped_score_and_can_exempt_tree_marks_without_relabeling() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = teacher(dir.path(), "main.psv", &[1000; 3]);
+    let mut bytes = std::fs::read(&path).unwrap();
+    for record in bytes.chunks_exact_mut(40) {
+        record[38] = 1;
+        record[39] = 0;
+    }
+    bytes[2 * 40 + 39] = TREE_SAMPLE_PADDING_BIT;
+    std::fs::write(&path, bytes).unwrap();
+
+    let mut reader = main_reader(&path, None, Some(500));
+    reader.configure_sampling(
+        crate::sampling::Sampling {
+            wld_skip: Some(crate::sampling::WldSkip {
+                target_offset: 750.0,
+                target_scaling: 1.0,
+            }),
+            ..Default::default()
+        },
+        None,
+    );
+    // The seed-0 draw rejects record 1 at the clamped score's probability of 0.5.
+    assert_eq!(reader.next_in_epoch().unwrap().unwrap().record_index, 0);
+    let marked = reader.next_in_epoch().unwrap().unwrap();
+    assert_eq!(marked.record_index, 2);
+    assert!(!marked.tree_sample);
+    let TeacherRecord::Psv(psv) = marked.record else {
+        panic!("expected PSV");
+    };
+    assert_eq!(psv.game_result(), 1);
+    assert!(reader.next_in_epoch().unwrap().is_none());
+}
+
+#[test]
+fn resumed_wld_filter_does_not_count_partial_epoch_as_barren() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = teacher(dir.path(), "main.psv", &[0]);
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[38] = 1;
+    bytes[39] = 0;
+    std::fs::write(&path, bytes).unwrap();
+
+    let open = || {
+        let mut reader = main_reader(&path, None, None);
+        reader.configure_sampling(
+            crate::sampling::Sampling {
+                wld_skip: Some(crate::sampling::WldSkip {
+                    target_offset: 0.0,
+                    target_scaling: 380.0,
+                }),
+                skip_seed: 3,
+                ..Default::default()
+            },
+            None,
+        );
+        reader
+    };
+    let mut uninterrupted = open();
+    assert_eq!(uninterrupted.next().unwrap().epoch, 0);
+    let mut resumed = open();
+    resumed.restore(&uninterrupted.position()).unwrap();
+    assert_eq!(uninterrupted.next().unwrap().epoch, 5);
+    assert_eq!(resumed.next().unwrap().epoch, 5);
+}
+
+#[test]
 fn resumed_decided_filter_does_not_count_partial_epoch_as_barren() {
     let dir = tempfile::tempdir().unwrap();
     let path = teacher(dir.path(), "decided.psv", &[1000]);
