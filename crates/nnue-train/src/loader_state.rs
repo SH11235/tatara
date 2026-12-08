@@ -1,8 +1,10 @@
 //! Versioned loader metadata stored alongside raw optimizer checkpoints.
-use std::io;
+use std::fs::File;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::artifact::artifact_bytes_identity;
 use crate::dataloader::TeacherPosition;
@@ -16,6 +18,38 @@ fn mix_teacher_id(index: usize) -> String {
 
 pub fn artifact_identity(path: &Path) -> io::Result<serde_json::Value> {
     Ok(artifact_bytes_identity(&std::fs::read(path)?))
+}
+
+/// Identity of a skip mask: name, size and the SHA-256 of the whole file.
+/// The file is streamed through a fixed-size buffer because it can be several GiB.
+pub fn skip_mask_identity(path: &Path) -> io::Result<serde_json::Value> {
+    let open_error = |err: io::Error| {
+        io::Error::new(
+            err.kind(),
+            format!("failed reading skip mask {}: {err}", path.display()),
+        )
+    };
+    let mut file = File::open(path).map_err(open_error)?;
+    let bytes = file.metadata().map_err(open_error)?.len();
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0; 8 * 1024 * 1024];
+    loop {
+        let read = file.read(&mut buffer).map_err(open_error)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    let sha256: String = hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Ok(serde_json::json!({
+        "name": path.file_name().map(|name| name.to_string_lossy()),
+        "bytes": bytes,
+        "sha256": sha256,
+    }))
 }
 
 /// How `--resume` treats the teacher input positions saved next to the checkpoint.

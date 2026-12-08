@@ -476,6 +476,7 @@ pub struct TrainingConfig {
     pub score_clamp_abs: Option<i16>,
     /// PSV の base score を差し替える sidecar または record 内 dual-label。
     pub score_source: Option<ScoreSource<PathBuf>>,
+    pub skip_mask: Option<PathBuf>,
     pub tree_sample_eval_only: bool,
     /// Independently cycling teachers sampled before window shuffle.
     pub mix_sources: Vec<crate::dataloader::MixSource>,
@@ -981,6 +982,9 @@ where
         "mix_rates": cfg.mix_sources.iter().map(|s| s.rate).collect::<Vec<_>>(),
         "mix_seed": if cfg.mix_sources.is_empty() { 0 } else { cfg.mix_seed },
     });
+    if let Some(path) = cfg.skip_mask.as_deref() {
+        settings["skip_mask"] = crate::loader_state::skip_mask_identity(path)?;
+    }
     let mix_drop = cfg
         .mix_sources
         .iter()
@@ -1092,6 +1096,7 @@ where
             num_buckets: cfg.num_buckets,
             train_end_offset,
             monitor_active: cfg.monitor_active_features,
+            skip_mask: cfg.skip_mask.as_deref(),
             labels: crate::dataloader::LabelOptions {
                 score_source: cfg.score_source.as_ref().map(ScoreSource::as_deref),
                 tree_sample_eval_only: cfg.tree_sample_eval_only,
@@ -1513,12 +1518,24 @@ where
         }
 
         if cfg.sampling.log_enabled
+            || cfg.skip_mask.is_some()
             || !cfg.sampling.is_default()
             || cfg
                 .mix_sources
                 .iter()
                 .any(|source| source.keep_rate.is_some())
         {
+            if cfg.skip_mask.is_some() {
+                let counts = loader.skipped_by_mask_counts();
+                for (teacher, count) in counts.iter().enumerate() {
+                    eprintln!(
+                        "[sampling] sb={sb} teacher={teacher} skipped_by_mask={count} (includes prefetch)"
+                    );
+                }
+                if let Some(log) = experiment.as_mut() {
+                    log.record_skipped_by_mask(counts);
+                }
+            }
             if cfg.sampling.skip_in_check {
                 let counts = loader.skipped_in_check_counts();
                 for (teacher, count) in counts.iter().enumerate() {
@@ -2417,6 +2434,7 @@ pub(crate) mod tests {
             sampling: Default::default(),
             score_clamp_abs: None,
             score_source: None,
+            skip_mask: None,
             mix_sources: Vec::new(),
             mix_seed: 0,
             tree_sample_eval_only: false,
@@ -2855,6 +2873,7 @@ pub(crate) mod tests {
             mix_seed: None,
             score_override: None,
             score_override_mask: None,
+            skip_mask: None,
             dual_label_psv: None,
             init_from: None,
             init_seed: None,
@@ -2900,6 +2919,110 @@ pub(crate) mod tests {
             Some(nnue_format::layerstack_weights::FV_SCALE),
         );
         ExperimentLogger::new(path, doc)
+    }
+
+    #[test]
+    fn skip_mask_records_counts_preserves_validation_and_checks_restore_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = sample_psv_path();
+        let mask = dir.path().join("skip.bin");
+        let bits = [[0xff; 6].as_slice(), &[0; 7]].concat();
+        std::fs::write(&mask, &bits).unwrap();
+        let lr = StepLR {
+            start: 1e-3,
+            gamma: 0.9,
+            step: 1,
+        };
+        let wdl = ConstantWDL { value: 0.0 };
+        let mut validation_loss = None;
+        for enabled in [false, true] {
+            let output = tempfile::tempdir_in(dir.path()).unwrap();
+            let json_path = output.path().join("experiment.json");
+            let cfg = TrainingConfig {
+                batch_size: 16,
+                output_dir: output.path().into(),
+                batches_per_superbatch: 1,
+                end_superbatch: 1,
+                save_rate: 1,
+                threads: 1,
+                test_data: Some(path.clone()),
+                test_positions: 96,
+                skip_mask: enabled.then(|| mask.clone()),
+                mix_sources: vec![crate::dataloader::MixSource::new(path.clone(), 0.25)],
+                ..base_cfg()
+            };
+            let mut backend = MockBackend::new().with_file_writes();
+            let mut logger = experiment_logger(json_path.clone(), "mask-filter");
+            run(
+                &mut backend,
+                std::slice::from_ref(&path),
+                &ShogiProgressKPAbs,
+                &lr,
+                &wdl,
+                &cfg,
+                Some(&mut logger),
+            )
+            .unwrap();
+            let value: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(json_path).unwrap()).unwrap();
+            let loss = value["history"][0]["test_loss"].as_f64().unwrap();
+            if enabled {
+                assert_eq!(Some(loss), validation_loss);
+                let counts = value["results"]["skipped_by_mask"].as_array().unwrap();
+                assert_eq!(counts.len(), 2);
+                assert!(counts[0].as_u64().unwrap() >= 48);
+                assert_eq!(counts[1], 0);
+            } else {
+                validation_loss = Some(loss);
+                assert!(value["results"].get("skipped_by_mask").is_none());
+            }
+
+            let mut resumed = TrainingConfig {
+                start_superbatch: 2,
+                end_superbatch: 2,
+                resume_checkpoint: Some(output.path().join("test-1.ckpt")),
+                ..cfg
+            };
+            let mut train = |cfg: &TrainingConfig| {
+                run(
+                    &mut backend,
+                    std::slice::from_ref(&path),
+                    &ShogiProgressKPAbs,
+                    &lr,
+                    &wdl,
+                    cfg,
+                    None,
+                )
+            };
+            resumed.skip_mask = (!enabled).then(|| mask.clone());
+            assert!(
+                train(&resumed)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("skip_mask")
+            );
+            resumed.skip_mask = enabled.then(|| mask.clone());
+            if enabled {
+                let mut changed = bits.clone();
+                changed[0] ^= 1;
+                std::fs::write(&mask, changed).unwrap();
+                assert!(
+                    train(&resumed)
+                        .unwrap_err()
+                        .to_string()
+                        .contains("skip_mask")
+                );
+                std::fs::write(&mask, &bits).unwrap();
+            }
+            train(&resumed).unwrap();
+
+            resumed.skip_mask = (!enabled).then(|| mask.clone());
+            resumed.resume_input = crate::loader_state::ResumeInput::Restart;
+            train(&resumed).unwrap();
+            resumed.resume_input = crate::loader_state::ResumeInput::Restore;
+            resumed.resume_superbatch_override = true;
+            train(&resumed).unwrap();
+        }
     }
 
     #[test]

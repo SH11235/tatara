@@ -1340,6 +1340,7 @@ pub(crate) fn run_training(
         sampling: cli.sampling(),
         score_clamp_abs: cli.score_clamp_abs,
         score_source: cli.score_source().map(ScoreSource::to_path_buf),
+        skip_mask: cli.skip_mask.clone(),
         mix_sources: cli.mix_sources(),
         mix_seed: cli.mix_seed,
         tree_sample_eval_only: cli.tree_sample_eval_only,
@@ -1521,7 +1522,7 @@ pub(crate) fn run_training(
         teacher_shuffle,
         &lr_scheduler,
         fv_scale,
-    );
+    )?;
     println!("[train] experiment log: {}", experiment.path().display());
     if let Some(decay) = cli.l1_shared_weight_decay {
         println!("[train] l1_shared_weight_decay={decay}");
@@ -2350,9 +2351,9 @@ fn build_experiment_params(
     teacher_shuffle: bool,
     lr_schedule: &LrSchedulerEnum,
     trainer: ExperimentTrainerParams,
-) -> Params {
+) -> std::io::Result<Params> {
     let is_wrm = cli.win_rate_model;
-    Params {
+    Ok(Params {
         qat: trainer.qat,
         trainer_build: Some(crate::build_identity::trainer_build()),
         trainer_backend: Some(crate::build_identity::runtime_backend().into()),
@@ -2444,6 +2445,11 @@ fn build_experiment_params(
         mix_seed: (!cli.mix_data.is_empty()).then_some(cli.mix_seed),
         score_override: cli.score_override.as_deref().map(file_basename),
         score_override_mask: cli.score_override_mask.as_deref().map(file_basename),
+        skip_mask: cli
+            .skip_mask
+            .as_deref()
+            .map(nnue_train::loader_state::skip_mask_identity)
+            .transpose()?,
         teacher_shuffle_buffer_mib,
         teacher_shuffle,
         teacher_shuffle_seed: cli.teacher_shuffle_seed,
@@ -2465,7 +2471,7 @@ fn build_experiment_params(
         ft_fp16_out: trainer.ft_fp16_out,
         fp16_opt_state: trainer.fp16_opt_state,
         threads: cli.threads,
-    }
+    })
 }
 
 /// 学習 run の experiment.json ロガーを CLI 設定から組み立てる。書き込み先は
@@ -2489,7 +2495,7 @@ pub(crate) fn build_experiment_logger(
     teacher_shuffle: bool,
     lr_schedule: &LrSchedulerEnum,
     fv_scale: Option<i32>,
-) -> ExperimentLogger {
+) -> std::io::Result<ExperimentLogger> {
     let start_secs = nnue_train::experiment::now_epoch_secs();
     // id 末尾に process id を付ける。同一 net_id / output で複数プロセスが同一
     // 秒に開始しても (sweep / retry script 等)、pid が異なるため experiment.json
@@ -2556,7 +2562,7 @@ pub(crate) fn build_experiment_logger(
             ft_fp16_out: layerstack.ft_fp16_out || cli.all_optim,
             fp16_opt_state: cli.fp16_opt_state || cli.all_optim,
         },
-    );
+    )?;
 
     let data_info = build_data_info(cli, data);
     let lineage = build_lineage(
@@ -2582,7 +2588,7 @@ pub(crate) fn build_experiment_logger(
         data_info,
         fv_scale,
     );
-    ExperimentLogger::new(json_path, doc)
+    Ok(ExperimentLogger::new(json_path, doc))
 }
 
 /// `--data` の raw record 数から `--test-tail-positions` 分を差し引いて
@@ -2637,7 +2643,7 @@ pub(crate) fn build_experiment_logger_simple(
     // export される `.bin` の実効値。入力 weight と CLI override の解決後に trainer
     // が保持する値を渡す。
     fv_scale: i32,
-) -> ExperimentLogger {
+) -> std::io::Result<ExperimentLogger> {
     let start_secs = nnue_train::experiment::now_epoch_secs();
     let net_id_compact = format!(
         "{}-{}-{}",
@@ -2694,7 +2700,7 @@ pub(crate) fn build_experiment_logger_simple(
             ft_fp16_out,
             fp16_opt_state,
         },
-    );
+    )?;
 
     let data_info = build_data_info(cli, data);
     let lineage = build_lineage(
@@ -2723,7 +2729,7 @@ pub(crate) fn build_experiment_logger_simple(
         data_info,
         Some(fv_scale),
     );
-    ExperimentLogger::new(json_path, doc)
+    Ok(ExperimentLogger::new(json_path, doc))
 }
 
 /// Simple アーキの層次元 preset 文字列 (`"<l1>x2-<l2>-<l3>"`、`<l1>` = FT 出力、
@@ -3062,6 +3068,7 @@ pub(crate) fn run_simple_training(
         sampling: cli.sampling(),
         score_clamp_abs: cli.score_clamp_abs,
         score_source: cli.score_source().map(ScoreSource::to_path_buf),
+        skip_mask: cli.skip_mask.clone(),
         mix_sources: cli.mix_sources(),
         mix_seed: cli.mix_seed,
         tree_sample_eval_only: cli.tree_sample_eval_only,
@@ -3103,7 +3110,7 @@ pub(crate) fn run_simple_training(
         tf32,
         &lr_scheduler,
         trainer.fv_scale(),
-    );
+    )?;
     println!("[train] experiment log: {}", experiment.path().display());
     if let Some(decay) = cli.l1_shared_weight_decay {
         println!("[train] l1_shared_weight_decay={decay}");
@@ -3970,7 +3977,8 @@ mod tests {
             false,
             &LrSchedulerEnum::Constant(nnue_train::schedule::ConstantLR { value: 0.001 }),
             None,
-        );
+        )
+        .unwrap();
         logger.write().expect("write experiment.json");
 
         let json: serde_json::Value =
@@ -4025,6 +4033,7 @@ mod tests {
                 &LrSchedulerEnum::Constant(nnue_train::schedule::ConstantLR { value: 0.001 }),
                 None,
             )
+            .unwrap()
         };
         let read = |logger: &ExperimentLogger| {
             logger.write().unwrap();
@@ -4154,7 +4163,8 @@ mod tests {
             false,
             &LrSchedulerEnum::Constant(nnue_train::schedule::ConstantLR { value: 0.001 }),
             effective,
-        );
+        )
+        .unwrap();
         logger.write().expect("write experiment.json");
 
         let json: serde_json::Value =

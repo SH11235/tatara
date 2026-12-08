@@ -223,6 +223,265 @@ fn skip_in_check_counts_only_rows_passing_reader_sampling() {
 }
 
 #[test]
+fn skip_mask_follows_physical_rows_across_files_ranges_epochs_and_restore() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["sample.psv", "sample.hcpe"] {
+        let fixture = fixture(name);
+        let format = teacher_format(&[&fixture]).unwrap();
+        let record_bytes = format.record_bytes();
+        let data = std::fs::read(&fixture).unwrap();
+        let records = data.len() / record_bytes as usize;
+        let mut parts = [dir.path().join("first"), dir.path().join("second")];
+        parts.iter_mut().for_each(|path| {
+            path.set_extension(fixture.extension().unwrap());
+        });
+        let split = 11 * record_bytes as usize;
+        std::fs::write(&parts[0], &data[..split]).unwrap();
+        std::fs::write(&parts[1], &data[split..]).unwrap();
+
+        let masked = |index| matches!(index % 16, 0 | 5 | 7 | 8 | 11);
+        let path = dir.path().join("skip.bin");
+        let mut bits = vec![0; records.div_ceil(8)];
+        for index in 0..records {
+            if masked(index) {
+                bits[index / 8] |= 1 << (index % 8);
+            }
+        }
+        std::fs::write(&path, bits).unwrap();
+
+        let make_reader = || {
+            let mut reader = PsvEpochReader::new_range(
+                &parts,
+                5 * record_bytes,
+                91 * record_bytes,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            reader.sampling.keep_rate = 0.65;
+            reader
+        };
+        let mut baseline = make_reader();
+        let mut filtered = make_reader();
+        filtered.set_skip_mask(&path).unwrap();
+        for reader in [&mut baseline, &mut filtered] {
+            reader
+                .restore(&TeacherPosition {
+                    next_record: 19,
+                    epoch: 3,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        let mut skipped = 0;
+        for _ in 0..3 {
+            let mut expected = Vec::new();
+            while let Some(record) = baseline.next_in_epoch().unwrap() {
+                if masked(record.record_index as usize) {
+                    skipped += 1;
+                } else {
+                    expected.push((record.record_index, record.score()));
+                }
+            }
+            let mut actual = Vec::new();
+            while let Some(record) = filtered.next_in_epoch().unwrap() {
+                actual.push((record.record_index, record.score()));
+            }
+            assert!(!expected.is_empty());
+            assert_eq!(actual, expected, "{name}");
+        }
+        assert!(skipped > 0);
+        assert_eq!(
+            filtered
+                .sampling_counts
+                .skipped_by_mask
+                .load(Ordering::Relaxed),
+            skipped
+        );
+    }
+}
+
+#[test]
+fn skip_mask_rejects_wrong_length_and_padding_before_reading_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("skip.bin");
+    let mut source = reader(Sampling::default());
+    for (bits, message) in [
+        (vec![0; 12], "expected 13 bytes"),
+        (vec![0; 14], "expected 13 bytes"),
+        ([&[0; 12][..], &[0x10]].concat(), "non-zero unused bits"),
+    ] {
+        std::fs::write(&path, bits).unwrap();
+        let error = source.set_skip_mask(&path).unwrap_err();
+        assert!(error.to_string().contains(message), "{error}");
+    }
+}
+
+#[test]
+fn skip_mask_counts_after_reader_sampling_before_check_and_leaves_mix_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("teacher.psv");
+    let fixture = std::fs::read(fixture("sample.psv")).unwrap();
+    let mut raw = reader(Sampling::default());
+    let mut checked = None;
+    let mut quiet = None;
+    while let Some(record) = raw.next_in_epoch().unwrap() {
+        let offset = record.record_index as usize * 40;
+        let bytes = &fixture[offset..offset + 40];
+        if shogi_features::threat::is_in_check(&record.decode().unwrap()) {
+            checked = Some(bytes);
+        } else {
+            quiet = Some(bytes);
+        }
+    }
+    let mut checked = checked.unwrap().to_vec();
+    let mut quiet = quiet.unwrap().to_vec();
+    checked[32..34].copy_from_slice(&1_i16.to_le_bytes());
+    quiet[32..34].copy_from_slice(&2_i16.to_le_bytes());
+    let mut high_score = quiet.clone();
+    high_score[32..34].copy_from_slice(&300_i16.to_le_bytes());
+    let data = [
+        &checked,
+        &checked,
+        &high_score,
+        &quiet,
+        &quiet,
+        &quiet,
+        &quiet,
+        &quiet,
+    ]
+    .into_iter()
+    .flat_map(|record| record.iter().copied())
+    .collect::<Vec<_>>()
+    .repeat(16);
+    std::fs::write(&path, &data).unwrap();
+
+    let mask = dir.path().join("skip.bin");
+    std::fs::write(&mask, [0x55; 16]).unwrap();
+    let sampling = Sampling {
+        keep_rate: 0.75,
+        skip_seed: 42,
+        ..Default::default()
+    };
+    let make_reader = || {
+        let mut source =
+            PsvEpochReader::new_range(&[&path], 0, data.len() as u64, Some(300), None, None)
+                .unwrap();
+        source.configure_sampling(sampling.clone(), None);
+        source
+    };
+    let mut baseline = make_reader();
+    let mut expected_main = Vec::new();
+    let mut skipped_by_mask = 0;
+    let mut skipped_in_check = 0;
+    let mut overlap = 0;
+    while let Some(record) = baseline.next_in_epoch().unwrap() {
+        let checked = shogi_features::threat::is_in_check(&record.decode().unwrap());
+        if record.record_index.is_multiple_of(2) {
+            skipped_by_mask += 1;
+            overlap += u64::from(checked);
+        } else if checked {
+            skipped_in_check += 1;
+        } else {
+            expected_main.push(record.score());
+        }
+    }
+    assert!(overlap > 0 && skipped_in_check > 0);
+    assert!(skipped_by_mask < 48 && !expected_main.is_empty());
+
+    let mut main = make_reader();
+    main.set_skip_mask(&mask).unwrap();
+    main.sampling.skip_in_check = true;
+    main.check_pool = Some(Arc::new(Mutex::new(
+        CheckPool::new(2, Arc::clone(&main.stop)).unwrap(),
+    )));
+    let mix = MixSource::new(path.clone(), 0.5);
+    let mut mixed = MixedTeacherReader::new(main, std::slice::from_ref(&mix), 0).unwrap();
+    let mut unmasked = make_reader();
+    unmasked.sampling.skip_in_check = true;
+    let mut baseline = MixedTeacherReader::new(unmasked, &[mix], 0).unwrap();
+
+    let [main, mix] = mixed.sources.as_mut_slice() else {
+        panic!("expected primary and mixed teachers");
+    };
+    assert_eq!(epoch_scores(main), expected_main);
+    assert_eq!(epoch_scores(mix), epoch_scores(&mut baseline.sources[1]));
+    assert_eq!(
+        main.sampling_counts.skipped_by_mask.load(Ordering::Relaxed),
+        skipped_by_mask
+    );
+    assert_eq!(
+        main.sampling_counts
+            .skipped_in_check
+            .load(Ordering::Relaxed),
+        skipped_in_check
+    );
+    assert_eq!(
+        mix.sampling_counts.skipped_by_mask.load(Ordering::Relaxed),
+        0
+    );
+}
+
+#[test]
+fn skip_mask_combines_with_score_sidecar_and_dual_label_tree_samples() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("tree.psv");
+    let mut bytes = std::fs::read(fixture("sample.psv")).unwrap();
+    bytes.truncate(9 * 40);
+    for record in bytes.chunks_exact_mut(40) {
+        record[34..36].copy_from_slice(&22_i16.to_le_bytes());
+        record[39] = 2;
+    }
+    std::fs::write(&data, &bytes).unwrap();
+    let scores = dir.path().join("scores.bin");
+    std::fs::write(&scores, 33_i16.to_le_bytes().repeat(9)).unwrap();
+    let preserve = dir.path().join("preserve.bin");
+    std::fs::write(&preserve, [0b0000_1001, 0]).unwrap();
+    let mask = dir.path().join("skip.bin");
+    std::fs::write(&mask, [0b0000_0101, 1]).unwrap();
+
+    for source in [
+        ScoreSource::Sidecar {
+            scores: scores.as_path(),
+            mask: Some(preserve.as_path()),
+        },
+        ScoreSource::DualLabel(DualLabelMode::All),
+    ] {
+        let mut reader = PsvEpochReader::new_range(
+            &[&data],
+            0,
+            bytes.len() as u64,
+            None,
+            None,
+            LabelOptions {
+                tree_sample_eval_only: true,
+                score_source: Some(source),
+            },
+        )
+        .unwrap();
+        reader.set_skip_mask(&mask).unwrap();
+        reader.sampling.keep_rate = 0.0;
+        let mut indices = Vec::new();
+        while let Some(row) = reader.next_in_epoch().unwrap() {
+            assert!(row.tree_sample);
+            match source {
+                ScoreSource::DualLabel(_) => assert_eq!(row.score(), 22),
+                ScoreSource::Sidecar { .. } if row.record_index == 3 => {
+                    assert_eq!(
+                        row.score(),
+                        i16::from_le_bytes([bytes[3 * 40 + 32], bytes[3 * 40 + 33]])
+                    );
+                }
+                ScoreSource::Sidecar { .. } => assert_eq!(row.score(), 33),
+            }
+            indices.push(row.record_index);
+        }
+        assert_eq!(indices, [1, 3, 4, 5, 6, 7]);
+    }
+}
+
+#[test]
 fn sampling_default_preserves_physical_stream_and_epoch_wrap() {
     let path = fixture("sample.psv");
     let mut physical = TeacherFileLoader::new_range(&[path], 0, 4000).unwrap();
@@ -604,6 +863,7 @@ fn bucket_assembly_preserves_sparse_rows_and_replays_partial_chunks() {
                         num_buckets: 9,
                         train_end_offset: 4000,
                         monitor_active: false,
+                        skip_mask: None,
                         labels: LabelOptions::default(),
                         teacher_shuffle_buffer_mib: 0,
                         teacher_shuffle: false,
@@ -759,6 +1019,7 @@ fn benchmark_skip_in_check_loader() {
                     num_buckets: 9,
                     train_end_offset: 80_000_000,
                     monitor_active: false,
+                    skip_mask: None,
                     labels: Default::default(),
                     teacher_shuffle_buffer_mib: window,
                     teacher_shuffle: true,
@@ -873,6 +1134,7 @@ fn parallel_checks_preserve_full_batches_across_resume_and_workers() {
                         num_buckets: 9,
                         train_end_offset: 4000,
                         monitor_active: false,
+                        skip_mask: None,
                         labels: Default::default(),
                         teacher_shuffle_buffer_mib: window,
                         teacher_shuffle: true,

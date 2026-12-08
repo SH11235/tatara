@@ -198,6 +198,7 @@ change for real training are:
 | `--transfer-radam-momentum` | off | Use with `--optimizer sgd --resume <RAdam .ckpt> --lr <SGD learning rate>`. Imports the unquantized weights and the first gradient moment. Starts the SGD step count, learning-rate schedule, and teacher input from the beginning. Confirm the source run used `--optimizer radam` and select a new output directory or net ID. |
 | `--score-drop-abs` | none | Exclude positions with `|score| >=` this value from the loss (rejects extreme evaluations near mate) |
 | `--skip-in-check` | off | Exclude positions where the side-to-move king is in check from every training teacher (PSV or HCPE), including mixed pools and tree samples. Validation data is unchanged. |
+| `--skip-mask <PATH>` | off | Exclude rows marked by an LSB-first bitmap from the primary training teacher. |
 | `--score-clamp-abs` | none | Saturate surviving positions' scores to `[-N, N]` (normalises teacher files whose encode variants clip at different ceilings) |
 | `--mix-data PATH` / `--mix-rate R` | none | Repeat in matching order to sample additional teachers; each finite rate is positive and their sum is less than 1. The remainder comes from the concatenated `--data` stream. All teachers must use the same format |
 | `--mix-seed` | 0 | Stateless teacher-selection seed, independent of the shuffle seed |
@@ -226,6 +227,16 @@ This preserves the logical resume cursor and sampling counts while results are b
 Each teacher buffers at most `1024 * threads` raw records and check results; decoded boards are not retained.
 Results are consumed in input order before mixing and shuffling, preserving batch order and resume cursors.
 The check pool is additional to the feature-extraction workers.
+
+`--skip-mask <PATH>` excludes marked rows from the primary `--data` teacher (PSV or HCPE), including tree samples.
+Concatenate the physical rows of the `--data` files in command-line order. Bit `k` of byte `j` marks row `8*j+k` (zero-based, least significant bit first).
+The file must contain exactly one byte per eight rows, rounded up, with unused bits in the last byte set to zero.
+The bitmap covers all `--data` rows, including any held-out tail. The filter only applies to training rows from those files.
+Mixed teachers and validation are unaffected. The mask can be used with either score override or dual-label PSV.
+After score and reader sampling filters, a marked row counts toward `skipped_by_mask` even if it is also in check. The count is taken before per-bucket keep rates, so it can include rows that bucket thinning would also drop.
+The `[sampling]` log and `results.skipped_by_mask` in `experiment.json` report per-teacher counts in the same order as `skipped_in_check`.
+Normal input restore checks the mask's presence, filename, size, and the SHA-256 of the whole file, which is read at startup (a few seconds per GiB).
+Use `--resume-input restart` or an explicit `--start-superbatch` to change the mask when resuming.
 
 Sampling is opt-in and applies only to training records; `--test-data` and
 `--test-tail-positions` are unaffected. Defaults preserve the original position stream.

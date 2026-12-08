@@ -92,6 +92,7 @@ fn open(setup: &Setup<'_>, resume: Option<&TeacherPosition>) -> BucketedPrefetch
             num_buckets: 9,
             train_end_offset: setup.train_end_offset,
             monitor_active: false,
+            skip_mask: None,
             labels: LabelOptions {
                 score_source: setup.score_source,
                 tree_sample_eval_only: false,
