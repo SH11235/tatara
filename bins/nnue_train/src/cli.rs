@@ -751,6 +751,12 @@ pub(crate) struct Cli {
     #[arg(long, global = true, value_name = "F")]
     pub(crate) decided_accept: Option<f64>,
 
+    /// Sample primary PSV training positions by WRM agreement with their game result.
+    /// Uses the target score and --wrm-target-offset / --wrm-target-scaling.
+    /// Draws, score-only rows, marked tree samples and --mix-data are exempt.
+    #[arg(long, global = true)]
+    pub(crate) wld_skip: bool,
+
     /// Inject weights from a quantised NNUE binary before training starts
     /// (pretrained start). Training runs with the FT factorizer disabled.
     /// The optimizer state (m/v/slow/step) is
@@ -906,14 +912,14 @@ pub(crate) struct Cli {
     /// Used only when `--win-rate-model` is set.
     #[arg(long, default_value_t = 600.0, global = true)]
     pub(crate) wrm_nnue2score: f32,
-    /// Center offset of the WRM target sigmoid (the score at which `target` is
-    /// 0.5, default 270). Used only when `--win-rate-model` is set.
+    /// Offset of the two symmetric WRM target sigmoid terms (default 270).
+    /// Used with --win-rate-model or --wld-skip.
     #[arg(long, default_value_t = 270.0, global = true)]
     pub(crate) wrm_target_offset: f32,
     /// Input scale of the WRM target sigmoid (inverse of steepness, default
     /// 380). The defaults 270/380 are tuned for the chess score distribution;
-    /// retune them if your score distribution differs. Used only when
-    /// `--win-rate-model` is set.
+    /// retune them if your score distribution differs. Used with
+    /// --win-rate-model or --wld-skip.
     #[arg(long, default_value_t = 380.0, global = true)]
     pub(crate) wrm_target_scaling: f32,
     /// Exponent of the WRM error term `|qf - target|^pow_exp` (default 2.0, plain
@@ -1434,6 +1440,9 @@ impl Cli {
             }
             _ => (false, 1),
         };
+        if self.wld_skip && self.data.is_empty() {
+            return Err("--wld-skip requires --data".into());
+        }
         let has_ply = !self
             .data
             .iter()
@@ -2150,12 +2159,17 @@ impl Cli {
                 || self.bucket_keep_rates.is_some()
                 || self.skip_seed.is_some()
                 || self.tree_sample_accept.is_some()
-                || self.decided_score.is_some(),
+                || self.decided_score.is_some()
+                || self.wld_skip,
             monitor_keep_buckets: self.monitor_keep_buckets,
             keep_rate: self.keep_rate.unwrap_or(1.0),
             tree_sample_accept: self.tree_sample_accept.unwrap_or(1.0),
             decided_score: self.decided_score,
             decided_accept: self.decided_accept,
+            wld_skip: self.wld_skip.then_some(nnue_train::sampling::WldSkip {
+                target_offset: self.wrm_target_offset,
+                target_scaling: self.wrm_target_scaling,
+            }),
             min_ply: self.min_ply,
             ply_keep_curve: self
                 .ply_keep_curve

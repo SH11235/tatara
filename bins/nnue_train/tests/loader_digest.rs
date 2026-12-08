@@ -96,6 +96,88 @@ fn decided_loader_digest_records_settings_and_preserves_disabled_stream() {
 }
 
 #[test]
+fn wld_loader_digest_validates_and_records_sampling_without_changing_the_default() {
+    let data = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../crates/shogi-format/tests/data/sample.psv");
+    let run = |data: Option<&Path>, before: &[&str], after: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_nnue-train"));
+        command
+            .args(before)
+            .args(["loader-digest", "--batch-size", "16", "--batches", "8"]);
+        if let Some(data) = data {
+            command.arg("--data").arg(data);
+        }
+        command.args(after).output().unwrap()
+    };
+    for (input, options, expected) in [
+        (None, &[][..], "--data"),
+        (Some(Path::new("sample.hcpe")), &[][..], "requires PSV"),
+        (
+            Some(data.as_path()),
+            &["--wrm-target-offset=NaN"][..],
+            "--wrm-target-offset",
+        ),
+        (
+            Some(data.as_path()),
+            &["--wrm-target-scaling=0"][..],
+            "--wrm-target-scaling",
+        ),
+        (
+            Some(data.as_path()),
+            &["--wrm-target-scaling=inf"][..],
+            "--wrm-target-scaling",
+        ),
+    ] {
+        let output = run(input, &["--wld-skip"], options);
+        assert!(!output.status.success());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains(expected), "{stderr}");
+    }
+
+    let digest_output = |before: &[&str], after: &[&str]| {
+        let output = run(Some(&data), before, after);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if before.contains(&"--wld-skip") || after.contains(&"--wld-skip") {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr.contains("wld_kept=") && stderr.contains("wld_skipped="),
+                "{stderr}"
+            );
+        }
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let original = digest_output(&[], &[]);
+    assert_eq!(
+        original.lines().last().unwrap(),
+        "digest=f6477a322d081471f06e5c18ee5764aabad339bb7edb0918964b3a1d7224904f batches=8 positions=128"
+    );
+    assert!(!original.contains("wld_skip"));
+    assert_eq!(
+        original,
+        digest_output(
+            &[],
+            &["--wrm-target-offset=190", "--wrm-target-scaling=260"]
+        )
+    );
+
+    let tuning = [
+        "--wrm-target-offset=190",
+        "--wrm-target-scaling=260",
+        "--skip-seed=42",
+    ];
+    let filtered = digest_output(&["--wld-skip"], &tuning);
+    assert!(
+        filtered.contains("[digest] wld_skip=true wrm_target_offset=190 wrm_target_scaling=260")
+    );
+    assert_ne!(original.lines().last(), filtered.lines().last());
+    assert_eq!(filtered, digest_output(&tuning, &["--wld-skip"]));
+}
+
+#[test]
 fn split_keep_bucket_options_preserve_loader_digest_and_monitoring() {
     let data = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../crates/shogi-format/tests/data/sample.psv");

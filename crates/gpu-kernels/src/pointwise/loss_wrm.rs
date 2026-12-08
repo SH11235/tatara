@@ -140,10 +140,7 @@ pub fn loss_wrm_cpu(
     let lambda = lambda.into();
     for i in 0..n {
         // target: WRM applied to raw cp score
-        let s = score[i];
-        let pt = (s - target_offset) / target_scaling;
-        let pmt = (-s - target_offset) / target_scaling;
-        let target_wrm = 0.5_f32 * (1.0_f32 + sigmoid_f32(pt) - sigmoid_f32(pmt));
+        let target_wrm = target_win_rate(score[i], target_offset, target_scaling);
         let lam = lambda.row_lambda(wdl[i], ignore_draws, i as u32);
         let target = lam * wdl[i] + (1.0_f32 - lam) * target_wrm;
 
@@ -193,11 +190,17 @@ fn wrm_weight(
     weight_boost_w1: f32,
     weight_boost_w2: f32,
 ) -> f32 {
-    let pt = (score - target_offset) / target_scaling;
-    let pmt = (-score - target_offset) / target_scaling;
-    let pf = 0.5_f32 * (1.0_f32 + sigmoid_f32(pt) - sigmoid_f32(pmt));
+    let pf = target_win_rate(score, target_offset, target_scaling);
     let wb_base = (pf - 0.5_f32) * (pf - 0.5_f32) * pf * (1.0_f32 - pf);
     1.0_f32 + (2.0_f32.powf(weight_boost_w1) - 1.0_f32) * wb_base.powf(weight_boost_w2)
+}
+
+/// Convert a side-to-move teacher score to its WRM target before blending the game result.
+#[inline]
+pub fn target_win_rate(score: f32, target_offset: f32, target_scaling: f32) -> f32 {
+    let pt = (score - target_offset) / target_scaling;
+    let pmt = (-score - target_offset) / target_scaling;
+    0.5_f32 * (1.0_f32 + sigmoid_f32(pt) - sigmoid_f32(pmt))
 }
 
 #[inline]

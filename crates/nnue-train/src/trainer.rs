@@ -1533,6 +1533,12 @@ where
                     "[sampling] sb={sb} teacher=0 decided_kept={kept} decided_skipped={skipped} (includes prefetch)"
                 );
             }
+            if cfg.sampling.wld_skip.is_some() {
+                let (kept, skipped) = loader.wld_sampling_counts();
+                eprintln!(
+                    "[sampling] sb={sb} teacher=0 wld_kept={kept} wld_skipped={skipped} (includes prefetch)"
+                );
+            }
             if let Some(counts) = loader.sampling_bucket_counts() {
                 let bucket_key = if cfg.sampling.keep_bucket.is_some() {
                     "keep_bucket"
@@ -5161,6 +5167,10 @@ pub(crate) mod tests {
                                 }),
                                 min_ply: psv.then_some(20),
                                 skip_seed: 17,
+                                wld_skip: psv.then_some(crate::sampling::WldSkip {
+                                    target_offset: 150.0,
+                                    target_scaling: 240.0,
+                                }),
                                 decided_score: Some(200),
                                 decided_accept: Some(0.6),
                                 ..Default::default()
@@ -5254,6 +5264,27 @@ pub(crate) mod tests {
                         resume_checkpoint: Some(checkpoint),
                         ..paused_cfg
                     };
+                    if let Some(settings) = cfg.sampling.wld_skip {
+                        assert_eq!(
+                            state.settings["sampling"]["wld_skip"],
+                            serde_json::json!(settings)
+                        );
+                        let mut changed = resumed_cfg.clone();
+                        changed.sampling.wld_skip.as_mut().unwrap().target_offset += 1.0;
+                        let error = run(
+                            &mut MockBackend::new(),
+                            &paths,
+                            &ShogiProgressKPAbs,
+                            &lr,
+                            &wdl,
+                            &changed,
+                            None,
+                        )
+                        .unwrap_err();
+                        assert!(error.to_string().contains("wld_skip"), "{error}");
+                    } else {
+                        assert!(state.settings["sampling"].get("wld_skip").is_none());
+                    }
                     if independent {
                         assert_eq!(
                             state.settings["bucket_inputs"]["mode"],

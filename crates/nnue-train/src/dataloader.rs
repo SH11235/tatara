@@ -1311,6 +1311,8 @@ struct SamplingCounts {
     kept: AtomicU64,
     decided_kept: AtomicU64,
     decided_skipped: AtomicU64,
+    wld_kept: AtomicU64,
+    wld_skipped: AtomicU64,
 }
 
 #[derive(Clone, Copy)]
@@ -1658,8 +1660,9 @@ impl PsvEpochReader {
         self.loader = TeacherFileLoader::new_range(&self.paths, offset, self.end_offset)?;
         self.record_index = position.next_record;
         self.epoch = position.epoch;
-        // A resumed suffix can contain no decided-filter survivors even when the full pass did.
-        self.partial_epoch = self.sampling.decided_enabled() && offset > self.start_offset;
+        // A resumed suffix can be empty even when the full pass contained survivors.
+        self.partial_epoch = (self.sampling.wld_skip.is_some() || self.sampling.decided_enabled())
+            && offset > self.start_offset;
         if let Some(scores) = &mut self.score_override {
             scores.seek_to(position.next_record)?;
         }
@@ -1797,6 +1800,27 @@ impl PsvEpochReader {
                         probability,
                     ) {
                         continue;
+                    }
+                    if let Some(wld_skip) = self.sampling.wld_skip
+                        && let TeacherRecord::Psv(psv) = &record
+                        && let Some(probability) = wld_skip.keep_probability(
+                            psv.score(),
+                            psv.game_result(),
+                            psv.as_bytes()[39] & TREE_SAMPLE_PADDING_BIT != 0,
+                        )
+                    {
+                        if !self
+                            .sampling
+                            .accepts_wld(self.epoch, record_index, probability)
+                        {
+                            self.sampling_counts
+                                .wld_skipped
+                                .fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        self.sampling_counts
+                            .wld_kept
+                            .fetch_add(1, Ordering::Relaxed);
                     }
                     if let Some(sampling) = &self.bucket_sampling {
                         sampling.register(self.epoch);
@@ -2047,6 +2071,7 @@ impl MixedTeacherReader {
                 None => crate::sampling::Sampling {
                     decided_score: None,
                     decided_accept: None,
+                    wld_skip: None,
                     ..main.sampling.clone()
                 },
             };
@@ -3127,6 +3152,16 @@ impl BucketedPrefetchedLoader {
             (
                 counts.decided_kept.load(Ordering::Relaxed),
                 counts.decided_skipped.load(Ordering::Relaxed),
+            )
+        })
+    }
+
+    /// Primary teacher's cumulative WLD filter decisions, excluding exempt rows.
+    pub fn wld_sampling_counts(&self) -> (u64, u64) {
+        self.sampling_counts.first().map_or((0, 0), |counts| {
+            (
+                counts.wld_kept.load(Ordering::Relaxed),
+                counts.wld_skipped.load(Ordering::Relaxed),
             )
         })
     }

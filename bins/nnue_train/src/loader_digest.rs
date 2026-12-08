@@ -50,6 +50,12 @@ pub(crate) fn run(cli: &Cli, args: &LoaderDigestArgs) -> Result<(), Box<dyn std:
     if let (Some(score), Some(accept)) = (sampling.decided_score, sampling.decided_accept) {
         println!("[digest] decided_score={score} decided_accept={accept}");
     }
+    if let Some(wld_skip) = sampling.wld_skip {
+        println!(
+            "[digest] wld_skip=true wrm_target_offset={} wrm_target_scaling={}",
+            wld_skip.target_offset, wld_skip.target_scaling
+        );
+    }
     if let Some(definition) = &sampling.keep_bucket {
         println!(
             "[digest] keep_bucket={}",
@@ -117,6 +123,10 @@ pub(crate) fn run(cli: &Cli, args: &LoaderDigestArgs) -> Result<(), Box<dyn std:
         loader.recycle((batch, buckets));
     }
 
+    if cli.wld_skip {
+        let (kept, skipped) = loader.wld_sampling_counts();
+        eprintln!("[sampling] teacher=0 wld_kept={kept} wld_skipped={skipped} (includes prefetch)");
+    }
     if args.throughput_only {
         let seconds = start_time.elapsed().as_secs_f64();
         println!(
