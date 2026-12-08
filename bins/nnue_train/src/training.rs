@@ -616,6 +616,28 @@ fn lock_sgd_transfer_destination(
     Ok(lock)
 }
 
+pub(crate) fn validate_ft_weight_clamp(cli: &crate::cli::Cli) -> Result<(), &'static str> {
+    if !cli.ft_weight_clamp_i8 {
+        if cli.ft_weight_clamp_i8_interval.is_some() {
+            return Err("--ft-weight-clamp-i8-interval requires --ft-weight-clamp-i8");
+        }
+        return Ok(());
+    }
+    if !matches!(cli.arch, crate::cli::ArchCommand::LayerStack(_)) {
+        return Err("--ft-weight-clamp-i8 requires layerstack");
+    }
+    if !cfg!(feature = "native") {
+        return Err("--ft-weight-clamp-i8 requires the native CUDA backend");
+    }
+    if cli.freeze_ft {
+        return Err("--ft-weight-clamp-i8 conflicts with --freeze-ft");
+    }
+    if cli.data.is_empty() || cli.eval_only || cli.rescore_input.is_some() || cli.threat_norm_dump {
+        return Err("--ft-weight-clamp-i8 requires training with --data");
+    }
+    Ok(())
+}
+
 #[cfg(feature = "gpu")]
 pub(crate) fn run_training(
     cli: &Cli,
@@ -1087,6 +1109,7 @@ pub(crate) fn run_training(
         )?;
     }
     trainer.set_freeze_ft(cli.freeze_ft);
+    trainer.ft_weight_clamp_i8_interval = cli.ft_weight_clamp_interval();
     if layerstack.stack_shared_delta {
         trainer.enable_stack_shared_delta()?;
     }
@@ -2333,6 +2356,8 @@ fn build_experiment_params(
         scale: finite_or_zero(cli.scale),
         weight_decay: finite_or_zero(cli.weight_decay),
         ft_weight_decay: trainer.optim_groups.map(|groups| groups.ft.weight_decay),
+        ft_weight_clamp_i8: cli.ft_weight_clamp_i8.then_some(true),
+        ft_weight_clamp_i8_interval: cli.ft_weight_clamp_interval(),
         dense_weight_decay: trainer.optim_groups.map(|groups| groups.dense.weight_decay),
         bias_weight_decay: trainer.optim_groups.map(|groups| groups.bias.weight_decay),
         ft_lr_mult: trainer.optim_groups.map(|groups| groups.ft.lr_mult),
@@ -3257,6 +3282,46 @@ mod shared_cli_tests {
     }
 
     #[test]
+    fn ft_weight_clamp_i8_cli_validation() {
+        let defaults = parse(&[]);
+        assert!(!defaults.ft_weight_clamp_i8);
+        assert_eq!(defaults.ft_weight_clamp_interval(), None);
+        assert!(validate_ft_weight_clamp(&defaults).is_ok());
+        for steps in ["0", "2"] {
+            let without_flag = parse(&["--ft-weight-clamp-i8-interval", steps]);
+            assert_eq!(
+                validate_ft_weight_clamp(&without_flag),
+                Err("--ft-weight-clamp-i8-interval requires --ft-weight-clamp-i8")
+            );
+        }
+        let simple = Cli::try_parse_from(["nnue-train", "simple", "--ft-weight-clamp-i8"]).unwrap();
+        assert_eq!(
+            validate_ft_weight_clamp(&simple),
+            Err("--ft-weight-clamp-i8 requires layerstack")
+        );
+
+        let enabled = parse(&["--ft-weight-clamp-i8", "--data", "teacher.psv"]);
+        if cfg!(feature = "native") {
+            assert!(validate_ft_weight_clamp(&enabled).is_ok());
+            let frozen = parse(&[
+                "--ft-weight-clamp-i8",
+                "--freeze-ft",
+                "--data",
+                "teacher.psv",
+            ]);
+            assert_eq!(
+                validate_ft_weight_clamp(&frozen),
+                Err("--ft-weight-clamp-i8 conflicts with --freeze-ft")
+            );
+        } else {
+            assert_eq!(
+                validate_ft_weight_clamp(&enabled),
+                Err("--ft-weight-clamp-i8 requires the native CUDA backend")
+            );
+        }
+    }
+
+    #[test]
     fn latest_checkpoint_rate_validates_range_and_training_mode() {
         assert_eq!(parse(&[]).latest_checkpoint_rate, None);
         for rate in ["0", "3", "4"] {
@@ -3792,6 +3857,91 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ft_weight_clamp_i8_is_recorded_in_experiment_json_and_recipe() {
+        let dir =
+            std::env::temp_dir().join(format!("tatara-ft-clamp-params-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let data = dir.join("teacher.psv");
+        std::fs::write(&data, [0u8; PSV_RECORD_BYTES as usize]).unwrap();
+        let build = |extra: &[&str]| {
+            let mut cli = parse(extra);
+            cli.output = dir.clone();
+            let ArchCommand::LayerStack(ref layerstack) = cli.arch else {
+                unreachable!()
+            };
+            build_experiment_logger(
+                &cli,
+                SamplingParams::default(),
+                layerstack,
+                nnue_format::LayerStackHead::SplitSkip,
+                crate::qat::QatMode::Off,
+                None,
+                BucketMode::ProgressKpAbs,
+                FeatureSet::HalfKaHmMerged.spec().with_ft_factorize(),
+                1,
+                None,
+                None,
+                std::slice::from_ref(&data),
+                0,
+                false,
+                &LrSchedulerEnum::Constant(nnue_train::schedule::ConstantLR { value: 0.001 }),
+                None,
+            )
+        };
+        let read = |logger: &ExperimentLogger| {
+            logger.write().unwrap();
+            serde_json::from_str::<serde_json::Value>(
+                &std::fs::read_to_string(logger.path()).unwrap(),
+            )
+            .unwrap()
+        };
+        let disabled = build(&[]);
+        let json = read(&disabled);
+        assert!(json["params"].get("ft_weight_clamp_i8").is_none());
+        assert!(json["params"].get("ft_weight_clamp_i8_interval").is_none());
+
+        let default_interval = build(&["--ft-weight-clamp-i8"]);
+        let json = read(&default_interval);
+        assert_eq!(json["params"]["ft_weight_clamp_i8"], true);
+        assert_eq!(json["params"]["ft_weight_clamp_i8_interval"], 0);
+        assert!(json["params"].get("save_rate").is_none());
+
+        let explicit = build(&[
+            "--ft-weight-clamp-i8",
+            "--ft-weight-clamp-i8-interval",
+            "42",
+        ]);
+        let json = read(&explicit);
+        assert_eq!(json["params"]["ft_weight_clamp_i8"], true);
+        assert_eq!(json["params"]["ft_weight_clamp_i8_interval"], 42);
+        let different_save_rate = build(&[
+            "--ft-weight-clamp-i8",
+            "--ft-weight-clamp-i8-interval",
+            "42",
+            "--save-rate",
+            "100",
+            "--latest-checkpoint-rate",
+            "5",
+        ]);
+        let json = read(&different_save_rate);
+        assert!(json["params"].get("save_rate").is_none());
+        assert!(json["params"].get("latest_checkpoint_rate").is_none());
+        assert_eq!(
+            explicit.recipe_fingerprint(),
+            different_save_rate.recipe_fingerprint()
+        );
+        assert_ne!(
+            disabled.recipe_fingerprint(),
+            default_interval.recipe_fingerprint()
+        );
+        assert_ne!(
+            default_interval.recipe_fingerprint(),
+            explicit.recipe_fingerprint()
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// `results.fv_scale` は builder に渡された実効値 (trainer が export に使う値) を

@@ -333,6 +333,11 @@ pub trait TrainerBackend {
         Ok(0.0)
     }
 
+    /// Apply any optimizer maintenance scheduled at the superbatch boundary.
+    fn finish_superbatch(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+
     /// 1 batch 分の **forward + loss のみ** を実行する (backward / optimizer step
     /// なし、weight は一切更新しない)。held-out validation 用。
     ///
@@ -1389,6 +1394,7 @@ where
                 run_start.elapsed().as_secs_f64(),
             ));
         }
+        backend.finish_superbatch()?;
         live_control.poll(&control_path);
         if live_control.pause_requested && sb >= effective_target {
             println!("[control] ignoring pause request because training has completed");
@@ -2792,6 +2798,8 @@ pub(crate) mod tests {
             scale: 290.0,
             weight_decay: 0.0,
             ft_weight_decay: None,
+            ft_weight_clamp_i8: None,
+            ft_weight_clamp_i8_interval: None,
             dense_weight_decay: None,
             bias_weight_decay: None,
             ft_lr_mult: None,

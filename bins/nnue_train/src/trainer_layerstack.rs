@@ -1796,6 +1796,9 @@ pub(crate) struct GpuTrainer {
 
     // FT (single, shared across perspectives)
     ft_w: DeviceBuffer<f32>,
+    pub(crate) ft_weight_clamp_i8_interval: Option<u64>,
+    #[cfg(feature = "native")]
+    ft_weight_clamp_counts: DeviceBuffer<u64>,
     /// 1st/2nd moment。既定 `f32`、`--fp16-opt-state` で `f16` ([`MomentBuf`])。
     ft_w_m: MomentBuf,
     ft_w_v: MomentBuf,
@@ -3075,6 +3078,9 @@ impl GpuTrainer {
             ft_norm_sums: DeviceBuffer::<f64>::zeroed(&stream, ft_out)?,
             #[cfg(feature = "native")]
             ft_norm_sums_current: false,
+            ft_weight_clamp_i8_interval: None,
+            #[cfg(feature = "native")]
+            ft_weight_clamp_counts: DeviceBuffer::<u64>::zeroed(&stream, 2)?,
             forward_only,
         };
         // forward 用 FT weight (mirror / comb) を初期重みと同期し、構築直後から
@@ -4318,6 +4324,80 @@ impl GpuTrainer {
             }?;
         }
         Ok(())
+    }
+
+    fn clamp_ft_weights_i8(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        #[cfg(not(feature = "native"))]
+        return Err("--ft-weight-clamp-i8 requires the native CUDA backend".into());
+
+        #[cfg(feature = "native")]
+        {
+            let ft_out = self.ws.ft_out;
+            let piece_rows = self.feature_set.ft_in() - self.feature_set.threat_dims();
+            let piece_elements = piece_rows * ft_out;
+            let virtual_base = self.feature_set.ft_weight_len(ft_out);
+            let (_, piece_inputs, fold_mode) = if self.feature_set.ft_factorize() {
+                ft_factorize_host::fold_kernel_args(&self.feature_set)
+            } else {
+                (0, 0, 0)
+            };
+            memset_zero(&self.stream, &self.ft_weight_clamp_counts)?;
+            let clamp_slow = self.optimizer.uses_lookahead() && !self.forward_only;
+            let bound = 127.0 / nnue_format::layerstack_weights::QA as f32;
+            // SAFETY: piece rows are contiguous and precede the virtual block in both
+            // buffers. Only Ranger training has its slow buffer read and written.
+            unsafe {
+                cuda_launch! {
+                    kernel: clamp_piece_ft_weights,
+                    stream: self.stream,
+                    module: self.module,
+                    config: cfg_partial_ft_1d(piece_elements),
+                    args: [slice_mut(self.ft_w), slice_mut(self.ft_w_slow),
+                           slice_mut(self.ft_weight_clamp_counts),
+                           piece_elements as u64, virtual_base as u64, ft_out as u32,
+                           piece_inputs, fold_mode, u32::from(clamp_slow), bound]
+                }
+            }?;
+            let counts = self.ft_weight_clamp_counts.to_host_vec(&self.stream)?;
+            if counts[1] != 0 {
+                return Err(format!(
+                    "piece FT clamp encountered non-finite weights at {} elements",
+                    counts[1]
+                )
+                .into());
+            }
+            if counts[0] != 0 {
+                self.ft_norm_sums_current = false;
+            }
+            self.sync_ft_forward_weights()?;
+            let fraction = counts[0] as f64 / piece_elements as f64;
+            println!(
+                "[train] piece FT clamp step={} moved={}/{} ({:.6}%)",
+                self.step_count,
+                counts[0],
+                piece_elements,
+                100.0 * fraction,
+            );
+            Ok(())
+        }
+    }
+
+    fn finish_clamp_superbatch(&mut self) -> std::io::Result<()> {
+        if self.ft_weight_clamp_i8_interval == Some(0) {
+            self.clamp_ft_weights_i8()
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    fn weights_for_export(&self) -> Result<LayerStackWeights, Box<dyn std::error::Error>> {
+        let mut weights = self.to_layerstack_weights()?;
+        if self.ft_weight_clamp_i8_interval.is_some() {
+            let moved = weights.clamp_piece_ft_i8()?;
+            println!("[train] piece FT export clamp moved={moved}");
+            weights.verify_piece_ft_i8_range()?;
+        }
+        Ok(weights)
     }
 
     pub(crate) fn sync_ft_forward_weights(&mut self) -> Result<(), Box<dyn std::error::Error>> {
@@ -7491,7 +7571,12 @@ impl GpuTrainer {
         }
         // factorizer: master (`ft_w`) の本 step の全更新 (norm loss / radam /
         // lookahead) が確定した後、次 step の forward が読む comb を再生成する。
-        if !self.freeze_ft {
+        if self
+            .ft_weight_clamp_i8_interval
+            .is_some_and(|interval| interval != 0 && self.step_count.is_multiple_of(interval))
+        {
+            self.clamp_ft_weights_i8()?;
+        } else if !self.freeze_ft {
             if self.partial_threat() {
                 #[cfg(feature = "native")]
                 let fold_written = ft_fused && self.partial_fold_fused();
@@ -7541,7 +7626,8 @@ trainer_backend_impl! {
     trainer: GpuTrainer,
     feature_set: feature_set,
     batch: bucketed,
-    weights: to_layerstack_weights,
+    weights: weights_for_export,
+    finish_superbatch: finish_clamp_superbatch,
     step_error: "GpuTrainer::step failed: {}",
     validate_error: "GpuTrainer::validate failed: {}",
     flush_error: "GpuTrainer::loss_ring.flush_pending_loss failed: {}",
@@ -7552,6 +7638,337 @@ trainer_backend_impl! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn ft_weight_clamp_i8_preserves_virtual_rows_and_syncs_forward()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use nnue_train::trainer::TrainerBackend;
+        use shogi_features::{EffectBucketConfig, FeatureSet, FtFactorizeMode, ThreatProfile};
+
+        let ctx = crate::tests::gpu_test_context::test_cuda_context()?;
+        let base = FeatureSet::HalfKaHmMerged.spec();
+        let effect = base.with_effect_bucket_config(EffectBucketConfig::KINGFIXED_2X2);
+        let compact = base
+            .with_threat_profile(ThreatProfile::CrossSide)
+            .with_threat_width(32);
+        for (spec, half, host) in [
+            (base.with_ft_factorize(), false, false),
+            (
+                effect.with_ft_factorize_mode(FtFactorizeMode::PoolEffectBuckets),
+                false,
+                false,
+            ),
+            (
+                effect.with_ft_factorize_mode(FtFactorizeMode::PerEffectBucket),
+                true,
+                true,
+            ),
+            (compact.with_ft_factorize(), true, false),
+            (base, true, false),
+        ] {
+            let width = 128;
+            let mut trainer = GpuTrainer::new(
+                &ctx,
+                16,
+                width,
+                16,
+                32,
+                LayerStackHead::SplitSkip,
+                2,
+                BucketMode::ProgressKpAbs,
+                PrecisionFlags {
+                    ft_fp16: half,
+                    ft_state_host: host,
+                    ..PrecisionFlags::default()
+                },
+                spec,
+                OptimizerKind::Ranger,
+                OptimGroupConfig::resolve(0.0, None, None, None, None, None, None),
+                None,
+                None,
+                &LayerStackInit::default_uniform(),
+            )?;
+            let piece_elements = (spec.ft_in() - spec.threat_dims()) * width;
+            let virtual_base = spec.ft_weight_len(width);
+            let mut master = vec![0.0; spec.train_ft_weight_len(width)];
+            master[..6].copy_from_slice(&[1.25, -1.25, 0.25, -0.0, 0.9, -0.9]);
+            if spec.threat_dims() != 0 {
+                master[piece_elements] = 2.0;
+                *master.last_mut().unwrap() = -2.0;
+            }
+            if spec.ft_factorize() {
+                master[virtual_base..virtual_base + 6]
+                    .copy_from_slice(&[0.04, -0.04, -0.25, -0.0, 0.25, -0.25]);
+                let (feature, partner) = match spec.effect_bucket_config() {
+                    Some(config) => {
+                        let feature = config.nb + 1;
+                        let partner =
+                            if spec.ft_factorize_mode() == FtFactorizeMode::PerEffectBucket {
+                                feature
+                            } else {
+                                1
+                            };
+                        (feature, partner)
+                    }
+                    None => (spec.piece_inputs() + 1, 1),
+                };
+                master[feature * width] = 0.9;
+                master[virtual_base + partner * width] = 0.375;
+            }
+            let mut slow = master.clone();
+            slow[..2].copy_from_slice(&[-2.0, 2.0]);
+            if spec.ft_factorize() {
+                slow[virtual_base..virtual_base + 2].copy_from_slice(&[0.375, -0.625]);
+            }
+            let merged_before =
+                nnue_format::layerstack_weights::coalesce_ft_factorized(&spec, width, &master);
+            trainer.ft_w.copy_from_host(&trainer.stream, &master)?;
+            trainer.ft_w_slow.copy_from_host(&trainer.stream, &slow)?;
+            assert!(
+                trainer
+                    .to_layerstack_weights()?
+                    .verify_piece_ft_i8_range()
+                    .is_err()
+            );
+
+            trainer.ft_weight_clamp_i8_interval = Some(0);
+            trainer.finish_superbatch()?;
+            let exported = trainer.to_layerstack_weights()?;
+            exported.verify_piece_ft_i8_range()?;
+            let clamped = trainer.ft_w.to_host_vec(&trainer.stream)?;
+            let clamped_slow = trainer.ft_w_slow.to_host_vec(&trainer.stream)?;
+            let merged_slow = nnue_format::layerstack_weights::coalesce_ft_factorized(
+                &spec,
+                width,
+                &clamped_slow,
+            );
+            for (i, &value) in exported.ft_w[..piece_elements].iter().enumerate() {
+                assert!((-1.0..=1.0).contains(&value), "piece element {i}: {value}");
+                assert!((-1.0..=1.0).contains(&merged_slow[i]));
+                if (-1.0..=1.0).contains(&merged_before[i]) {
+                    assert_eq!(clamped[i].to_bits(), master[i].to_bits());
+                }
+            }
+            for i in piece_elements..master.len() {
+                assert_eq!(clamped[i].to_bits(), master[i].to_bits());
+                assert_eq!(clamped_slow[i].to_bits(), slow[i].to_bits());
+            }
+            if half {
+                let mirror = trainer
+                    .partial_ft_w_h
+                    .as_ref()
+                    .or(trainer.ft_w_h.as_ref())
+                    .unwrap();
+                let mirror = mirror.to_host_vec(&trainer.stream)?;
+                for (&actual, &expected) in mirror.iter().zip(&exported.ft_w) {
+                    assert_eq!(actual.to_bits(), (expected as f16).to_bits());
+                }
+                assert_eq!(mirror.len(), exported.ft_w.len());
+            } else {
+                assert_eq!(
+                    trainer
+                        .ft_w_fold32
+                        .as_ref()
+                        .unwrap()
+                        .to_host_vec(&trainer.stream)?,
+                    exported.ft_w
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn ft_weight_clamp_i8_uses_optimizer_steps_or_superbatch_boundaries()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use nnue_train::trainer::TrainerBackend;
+        use shogi_features::FeatureSet;
+
+        let ctx = crate::tests::gpu_test_context::test_cuda_context()?;
+        let spec = FeatureSet::HalfKp.spec();
+        let mut trainer = GpuTrainer::new(
+            &ctx,
+            16,
+            128,
+            16,
+            32,
+            LayerStackHead::SplitSkip,
+            2,
+            BucketMode::ProgressKpAbs,
+            PrecisionFlags::default(),
+            spec,
+            OptimizerKind::RAdam,
+            OptimGroupConfig::resolve(0.0, None, None, None, None, None, None),
+            None,
+            None,
+            &LayerStackInit::default_uniform(),
+        )?;
+        let batch = BatchData::smoke_dummy(16, spec);
+        let loss = LossKind::Sigmoid { scale: 1.0 };
+        let mut master = trainer.ft_w.to_host_vec(&trainer.stream)?;
+        master[0] = 1.25;
+        trainer.ft_w.copy_from_host(&trainer.stream, &master)?;
+        trainer.ft_weight_clamp_i8_interval = Some(2);
+
+        trainer.step(&batch.as_ref(), 0.0, 0.0, loss)?;
+        trainer.finish_superbatch()?;
+        assert_eq!(trainer.to_layerstack_weights()?.ft_w[0], 1.25);
+        trainer.step(&batch.as_ref(), 0.0, 0.0, loss)?;
+        assert_eq!(trainer.to_layerstack_weights()?.ft_w[0], 1.0);
+        assert_eq!(
+            trainer
+                .ft_weight_clamp_counts
+                .to_host_vec(&trainer.stream)?,
+            [1, 0]
+        );
+
+        trainer.ft_w.copy_from_host(&trainer.stream, &master)?;
+        trainer.ft_weight_clamp_i8_interval = Some(0);
+        trainer.step(&batch.as_ref(), 0.0, 0.0, loss)?;
+        assert_eq!(trainer.to_layerstack_weights()?.ft_w[0], 1.25);
+        trainer.finish_superbatch()?;
+        assert_eq!(trainer.to_layerstack_weights()?.ft_w[0], 1.0);
+        assert_eq!(
+            trainer
+                .ft_weight_clamp_counts
+                .to_host_vec(&trainer.stream)?,
+            [1, 0]
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn ft_weight_clamp_i8_saves_leave_live_weights_untouched()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use nnue_train::trainer::{OutputFormat, TrainerBackend};
+        use shogi_features::FeatureSet;
+
+        let ctx = crate::tests::gpu_test_context::test_cuda_context()?;
+        let spec = FeatureSet::HalfKaHmMerged.spec().with_ft_factorize();
+        let width = 128;
+        let mut trainer = GpuTrainer::new(
+            &ctx,
+            16,
+            width,
+            16,
+            32,
+            LayerStackHead::SplitSkip,
+            2,
+            BucketMode::ProgressKpAbs,
+            PrecisionFlags {
+                ft_fp16: true,
+                ..PrecisionFlags::default()
+            },
+            spec,
+            OptimizerKind::Ranger,
+            OptimGroupConfig::resolve(0.0, None, None, None, None, None, None),
+            None,
+            None,
+            &LayerStackInit::default_uniform(),
+        )?;
+        trainer.ft_weight_clamp_i8_interval = Some(2);
+        trainer.step(
+            &BatchData::smoke_dummy(16, spec).as_ref(),
+            0.0,
+            0.0,
+            LossKind::Sigmoid { scale: 1.0 },
+        )?;
+
+        let mut master = vec![0.0; spec.train_ft_weight_len(width)];
+        master[..3].copy_from_slice(&[0.875, -1.25, -0.0]);
+        master[spec.ft_weight_len(width)] = 0.375;
+        let mut slow = master.clone();
+        slow[0] = -2.0;
+        trainer.ft_w.copy_from_host(&trainer.stream, &master)?;
+        trainer.ft_w_slow.copy_from_host(&trainer.stream, &slow)?;
+        trainer.sync_ft_forward_weights()?;
+
+        let read_forward_bits =
+            |trainer: &GpuTrainer| -> Result<Vec<u16>, Box<dyn std::error::Error>> {
+                Ok(trainer
+                    .ft_w_h
+                    .as_ref()
+                    .unwrap()
+                    .to_host_vec(&trainer.stream)?
+                    .into_iter()
+                    .map(f16::to_bits)
+                    .collect())
+            };
+        let forward = read_forward_bits(&trainer)?;
+        let assert_live_weights = |trainer: &GpuTrainer| -> Result<(), Box<dyn std::error::Error>> {
+            for (buffer, expected) in [(&trainer.ft_w, &master), (&trainer.ft_w_slow, &slow)] {
+                let actual = buffer.to_host_vec(&trainer.stream)?;
+                assert!(
+                    actual
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .eq(expected.iter().map(|v| v.to_bits()))
+                );
+            }
+            assert_eq!(read_forward_bits(trainer)?, forward);
+            Ok(())
+        };
+
+        let path = std::env::temp_dir().join(format!("tatara-ft-clamp-{}.bin", std::process::id()));
+        trainer.save_checkpoint(&path, None, OutputFormat::Tatara)?;
+        assert_live_weights(&trainer)?;
+        let saved = LayerStackWeights::load_quantised(
+            &mut std::fs::File::open(&path)?,
+            spec.without_ft_factorize(),
+            width,
+            16,
+            32,
+            2,
+        )?;
+        std::fs::remove_file(&path)?;
+        saved.verify_piece_ft_i8_range()?;
+        assert_eq!(saved.ft_w[..2], [1.0, -1.0]);
+
+        let path = path.with_extension("ckpt");
+        trainer.save_raw_checkpoint(
+            &path,
+            1,
+            &CheckpointProducer::run_id_only("ft-clamp"),
+            None,
+        )?;
+        assert_live_weights(&trainer)?;
+        let zeros = vec![0.0; master.len()];
+        trainer.ft_w.copy_from_host(&trainer.stream, &zeros)?;
+        trainer.ft_w_slow.copy_from_host(&trainer.stream, &zeros)?;
+        trainer.sync_ft_forward_weights()?;
+        trainer.load_raw_checkpoint(&path, false)?;
+        trainer.sync_ft_forward_weights()?;
+        std::fs::remove_file(path)?;
+        assert_eq!(trainer.step_count, 1);
+        assert_live_weights(&trainer)?;
+
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            master[0] = value;
+            trainer.ft_w.copy_from_host(&trainer.stream, &master)?;
+            assert!(
+                trainer
+                    .weights_for_export()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("non-finite")
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn ft_weight_clamp_i8_launch_covers_wide_piece_blocks() {
+        let elements = 138_510 * 32_768;
+        let config = cfg_partial_ft_1d(elements);
+        assert_eq!(
+            config.grid_dim.0 as usize,
+            elements.div_ceil(config.block_dim.0 as usize)
+        );
+    }
 
     #[test]
     #[cfg(feature = "native")]

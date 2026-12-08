@@ -760,6 +760,54 @@ pub struct LayerStackWeights {
 }
 
 impl LayerStackWeights {
+    /// Clamp the merged piece FT to the signed i8 range at the export quantization scale.
+    pub fn clamp_piece_ft_i8(&mut self) -> io::Result<usize> {
+        let n = piece_ft_rows(&self.feature_set) * self.ft_b.len();
+        let piece_weights = self.ft_w.get_mut(..n).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "incomplete piece FT weight block",
+            )
+        })?;
+        let bound = 127.0 / QA as f32;
+        let mut moved = 0;
+        for (i, value) in piece_weights.iter_mut().enumerate() {
+            if !value.is_finite() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("piece FT weight {i} is non-finite ({value})"),
+                ));
+            }
+            let clamped = value.clamp(-bound, bound);
+            moved += usize::from(clamped != *value);
+            *value = clamped;
+        }
+        Ok(moved)
+    }
+
+    /// Check the merged piece FT using the i16 export quantization scale.
+    pub fn verify_piece_ft_i8_range(&self) -> io::Result<()> {
+        let n = piece_ft_rows(&self.feature_set) * self.ft_b.len();
+        let piece_weights = self.ft_w.get(..n).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "incomplete piece FT weight block",
+            )
+        })?;
+        for (i, &value) in piece_weights.iter().enumerate() {
+            let quantised = (f64::from(QA) * f64::from(value)).round();
+            if !(-127.0..=127.0).contains(&quantised) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "piece FT weight {i} ({value}) quantizes to {quantised} outside [-127, 127]"
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn write_quantised_header<W: Write>(
         &self,
         writer: &mut W,
@@ -1852,6 +1900,63 @@ fn warn_if_i8_clamp_saturates(name: &str, values: &[f32], scale: f64) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ft_weight_clamp_i8_export_clamps_only_finite_piece_weights() {
+        use super::{LayerStackWeights, QA, piece_ft_rows};
+        use shogi_features::{FeatureSet, ThreatProfile};
+
+        let spec = FeatureSet::HalfKaHmMerged
+            .spec()
+            .with_threat_profile(ThreatProfile::CrossSide);
+        let mut net = LayerStackWeights::zeroed(spec, 4, 4, 4, 2);
+        let bound = 127.0 / QA as f32;
+        let threat_start = piece_ft_rows(&spec) * 4;
+        net.ft_w[..4].copy_from_slice(&[bound + 0.001, -2.0, -0.0, 0.5]);
+        net.ft_w[threat_start] = 2.0;
+
+        assert_eq!(net.clamp_piece_ft_i8().unwrap(), 2);
+        assert_eq!(net.ft_w[..4], [bound, -bound, -0.0, 0.5]);
+        assert_eq!(net.ft_w[2].to_bits(), (-0.0_f32).to_bits());
+        assert_eq!(net.ft_w[threat_start], 2.0);
+        net.verify_piece_ft_i8_range().unwrap();
+        assert_eq!(net.clamp_piece_ft_i8().unwrap(), 0);
+
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            net.ft_w[0] = value;
+            let error = net.clamp_piece_ft_i8().unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+            assert!(error.to_string().contains("non-finite"));
+        }
+    }
+
+    #[test]
+    fn ft_weight_clamp_i8_export_checks_piece_quantization_only() {
+        use super::{LayerStackWeights, QA, piece_ft_rows};
+        use shogi_features::{FeatureSet, ThreatProfile};
+
+        let spec = FeatureSet::HalfKaHmMerged
+            .spec()
+            .with_threat_profile(ThreatProfile::CrossSide);
+        let mut net = LayerStackWeights::zeroed(spec, 4, 4, 4, 2);
+        net.ft_w[..2].copy_from_slice(&[1.0, -1.0]);
+        net.ft_w[piece_ft_rows(&spec) * 4] = 2.0;
+        net.verify_piece_ft_i8_range().unwrap();
+
+        net.ft_w[0] = 127.4 / QA as f32;
+        net.verify_piece_ft_i8_range().unwrap();
+        for value in [
+            127.6 / QA as f32,
+            -127.6 / QA as f32,
+            f32::NAN,
+            f32::INFINITY,
+        ] {
+            net.ft_w[0] = value;
+            let error = net.verify_piece_ft_i8_range().unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+            assert!(error.to_string().contains("piece FT weight 0"));
+        }
+    }
+
     #[test]
     fn coalesce_ft_factorized_folds_virtual_rows() {
         use shogi_features::FeatureSet;

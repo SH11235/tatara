@@ -297,6 +297,10 @@ pub struct Params {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ft_weight_decay: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub ft_weight_clamp_i8: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ft_weight_clamp_i8_interval: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub dense_weight_decay: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bias_weight_decay: Option<f32>,
@@ -1208,6 +1212,8 @@ mod tests {
             scale: 290.0,
             weight_decay: 0.0,
             ft_weight_decay: None,
+            ft_weight_clamp_i8: None,
+            ft_weight_clamp_i8_interval: None,
             dense_weight_decay: None,
             bias_weight_decay: None,
             ft_lr_mult: None,
