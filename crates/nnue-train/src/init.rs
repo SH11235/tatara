@@ -267,7 +267,7 @@ fn group_seed(init_seed: u64, group: u64) -> u64 {
         value ^ (value >> 31)
     }
 
-    let seed = splitmix64(init_seed.wrapping_add(group.wrapping_mul(0x9e37_79b9_7f4a_7c15)));
+    let seed = splitmix64(init_seed ^ splitmix64(group));
     // Xorshift needs a nonzero state. Group zero is reserved for this fallback.
     if seed == 0 {
         splitmix64(init_seed)

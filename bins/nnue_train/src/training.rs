@@ -450,6 +450,9 @@ impl SharedCliValidation {
 
 pub(crate) fn validate_init_seed(cli: &crate::cli::Cli) -> Result<(), String> {
     if cli.init_seed.is_some() && cli.init_from.is_some() && !cli.init_ft_only {
+        if matches!(cli.arch, crate::cli::ArchCommand::Simple(_)) {
+            return Err("--init-seed has no effect with --init-from on simple".to_string());
+        }
         return Err("--init-seed with --init-from requires --init-ft-only".to_string());
     }
     Ok(())
