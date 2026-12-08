@@ -606,14 +606,6 @@ impl SimpleGpuTrainer {
         })
     }
 
-    /// forward が読む FT weight buffer (`ft_w_h` mirror / factorizer の comb) を現在の
-    /// `ft_w` (FP32 master) から再生成する。
-    ///
-    /// 構築直後の初期同期と、master を後から上書きする経路 (`--init-from` / `--resume`
-    /// の load 後) の再同期が役目。学習中は factorizer 無効 + `--ft-fp16` の mirror を
-    /// optimizer (`radam_step_fp16_mirror`) が step ごとに書き、factorizer 有効時の comb は
-    /// 毎 step 末の [`launch_ft_fold`](Self::launch_ft_fold) が維持する。どちらにも該当
-    /// しない構成 (FP32 + factorizer 無効) は forward が master を直接読むため no-op。
     pub(crate) fn enable_ft_weight_qat(&mut self) -> Result<(), Box<dyn std::error::Error>> {
         if self.id.activation.qa() != nnue_format::layerstack_weights::QA {
             return Err("--ft-weight-qat requires an FT export scale of 127".into());
@@ -625,13 +617,25 @@ impl SimpleGpuTrainer {
         Ok(())
     }
 
+    fn ft_mirror_qat(&self) -> u32 {
+        FT_QAT_PIECE_ONLY * u32::from(self.ft_b_qat.is_some())
+    }
+
     fn sync_ft_qat_bias(&self) -> Result<(), Box<dyn std::error::Error>> {
         if let Some(bias) = &self.ft_b_qat {
-            copy_ft_qat(&self.stream, &self.module, &self.ft_b, bias)?;
+            copy_ft_qat(&self.stream, &self.module, &self.ft_b, bias, bias.len())?;
         }
         Ok(())
     }
 
+    /// forward が読む FT weight buffer (`ft_w_h` mirror / factorizer の comb) を現在の
+    /// `ft_w` (FP32 master) から再生成する。
+    ///
+    /// 構築直後の初期同期と、master を後から上書きする経路 (`--init-from` / `--resume`
+    /// の load 後) の再同期が役目。学習中は factorizer 無効 + `--ft-fp16` の mirror を
+    /// optimizer (`radam_step_fp16_mirror`) が step ごとに書き、factorizer 有効時の comb は
+    /// 毎 step 末の [`launch_ft_fold`](Self::launch_ft_fold) が維持する。どちらにも該当
+    /// しない構成 (FP32 + factorizer 無効 + QAT 無効) は forward が master を直接読むため no-op。
     pub(crate) fn sync_ft_forward_weights(&mut self) -> Result<(), Box<dyn std::error::Error>> {
         self.sync_ft_qat_bias()?;
         self.sync_ft_forward_weight_copy()
@@ -641,6 +645,7 @@ impl SimpleGpuTrainer {
         if self.id.feature_set.ft_factorize() {
             return self.launch_ft_fold();
         }
+        let mirror_qat = self.ft_mirror_qat();
         if let Some(mut ft_w_h) = self.ft_w_h.as_mut() {
             let ft_w_n = self.ws.ft_in * self.id.ft_out;
             unsafe {
@@ -651,11 +656,11 @@ impl SimpleGpuTrainer {
                     stream: self.stream,
                     module: self.module,
                     config: cfg_1d(ft_w_n),
-                    args: [slice(self.ft_w), slice_mut(ft_w_h), ft_w_n as u32, u32::from(self.ft_b_qat.is_some())]
+                    args: [slice(self.ft_w), slice_mut(ft_w_h), ft_w_n as u32, mirror_qat]
                 }
             }?;
         } else if let Some(comb) = &self.ft_w_fold32 {
-            copy_ft_qat(&self.stream, &self.module, &self.ft_w, comb)?;
+            copy_ft_qat(&self.stream, &self.module, &self.ft_w, comb, comb.len())?;
         }
         Ok(())
     }
@@ -2419,6 +2424,7 @@ impl SimpleGpuTrainer {
         // radam で更新し、forward comb は step 末の fold が master から再生成する。
         let ft_factorize = self.id.feature_set.ft_factorize();
         let ft_w_n = (self.id.feature_set.train_ft_in() * ft_out) as u32;
+        let mirror_qat = self.ft_mirror_qat();
         let ft_b_n = ft_out as u32;
         let l1_w_n = (self.id.combined_dim() * l1_out) as u32;
         let l1_b_n = l1_out as u32;
@@ -2506,7 +2512,7 @@ impl SimpleGpuTrainer {
                             args: [slice_mut(self.ft_w), slice_mut(ft_w_m), slice_mut(ft_w_v),
                                    slice_mut(self.ft_w_grad), slice_mut(ft_w_h), lr, step_size, denom,
                                    decay, beta1, beta2, optimizer_eps, W_CLAMP_NONE_MIN, W_CLAMP_NONE_MAX,
-                                   FT_OPT_M_SCALE, FT_OPT_V_SCALE, ft_w_n, u32::from(self.ft_b_qat.is_some())]
+                                   FT_OPT_M_SCALE, FT_OPT_V_SCALE, ft_w_n, mirror_qat]
                         }
                     }?;
                 } else {
@@ -2535,7 +2541,7 @@ impl SimpleGpuTrainer {
                             config: cfg_1d(ft_w_n as usize),
                             args: [slice_mut(self.ft_w), slice_mut(ft_w_m), slice_mut(ft_w_v),
                                    slice_mut(self.ft_w_grad), slice_mut(ft_w_h), lr, step_size, denom,
-                                   decay, beta1, beta2, optimizer_eps, W_CLAMP_NONE_MIN, W_CLAMP_NONE_MAX, ft_w_n, u32::from(self.ft_b_qat.is_some())]
+                                   decay, beta1, beta2, optimizer_eps, W_CLAMP_NONE_MIN, W_CLAMP_NONE_MAX, ft_w_n, mirror_qat]
                         }
                     }?;
                 } else {
@@ -2641,7 +2647,7 @@ impl SimpleGpuTrainer {
                         kernel: ranger_lookahead_lerp_fp16_mirror, stream: self.stream, module: self.module,
                         config: cfg_1d(ft_w_n as usize),
                         args: [slice_mut(self.ft_w), slice_mut(self.ft_w_slow), slice_mut(ft_w_h),
-                               RANGER_ALPHA, ft_w_n, u32::from(self.ft_b_qat.is_some())]
+                               RANGER_ALPHA, ft_w_n, mirror_qat]
                     }
                 }?;
             } else {

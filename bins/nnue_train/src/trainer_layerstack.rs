@@ -87,6 +87,8 @@ pub(super) const FT_FUSED_ACCUMULATE_NORMS: u32 = 1 << 6;
 pub(super) const FT_FUSED_OUT_PACKED_F16: u32 = 1 << 7;
 #[cfg(feature = "native")]
 const FT_FUSED_QAT: u32 = 1 << 8;
+#[cfg(feature = "native")]
+const FT_FUSED_THREAT: u32 = 1 << 9;
 /// A few row visits per column keep enough blocks in flight for memory parallelism.
 #[cfg(feature = "native")]
 const FT_FUSED_ELEMENTS_PER_THREAD: usize = 4;
@@ -1338,8 +1340,8 @@ impl GpuTrainer {
             0
         };
         let width = self.feature_set.threat_width(ft_out);
-        let piece_rows = self.feature_set.ft_in() - self.feature_set.threat_dims();
-        let real_piece_end = piece_rows * ft_out;
+        let real_piece_end = self.ft_threat_start();
+        let piece_rows = real_piece_end / ft_out;
         let virtual_piece_end = if ft_factorize {
             real_n + self.feature_set.piece_inputs() * ft_out
         } else {
@@ -1356,7 +1358,10 @@ impl GpuTrainer {
                 (real_piece_end, real_n, packed_output, width, threat_lr),
             ]
         } else {
-            let split = if self.optim_groups.ft_piece_lr_mult == self.optim_groups.threat_lr_mult {
+            let split_for_qat = self.ft_b_qat.is_some() && self.feature_set.threat_dims() != 0;
+            let split = if !split_for_qat
+                && self.optim_groups.ft_piece_lr_mult == self.optim_groups.threat_lr_mult
+            {
                 real_n
             } else {
                 real_piece_end
@@ -1373,13 +1378,16 @@ impl GpuTrainer {
                 continue;
             }
             let mut launch_flags = flags | out;
+            let starts_at_threat = begin == real_piece_end && begin < real_n;
             if out != 0 && self.ft_b_qat.is_some() {
                 launch_flags |= FT_FUSED_QAT;
+                if starts_at_threat {
+                    launch_flags |= FT_FUSED_THREAT;
+                }
             }
             if begin >= real_n {
                 launch_flags &= !FT_FUSED_ACTIVE_ROWS;
             }
-            let starts_at_threat = begin == real_piece_end && begin < real_n;
             let active_row_base = if starts_at_threat {
                 piece_rows as u32
             } else {
@@ -1552,7 +1560,7 @@ impl GpuTrainer {
                             W_CLAMP_NONE_MIN, W_CLAMP_NONE_MAX, FT_OPT_M_SCALE, FT_OPT_V_SCALE,
                             self.ft_w.len() as u32, d.indices.len() as u32,
                             i32::from(self.fp16_opt_state),
-                            i32::from(self.ft_w_h.is_some() && !self.feature_set.ft_factorize()), u32::from(self.ft_b_qat.is_some())]
+                            i32::from(self.ft_w_h.is_some() && !self.feature_set.ft_factorize()), self.ft_mirror_qat()]
                     }
                 }
             }};
@@ -4465,9 +4473,21 @@ impl GpuTrainer {
         Ok(())
     }
 
+    fn ft_threat_start(&self) -> usize {
+        (self.feature_set.ft_in() - self.feature_set.threat_dims()) * self.ws.ft_out
+    }
+
+    fn ft_mirror_qat(&self) -> u32 {
+        if self.ft_b_qat.is_some() {
+            u32::try_from(self.ft_threat_start()).unwrap_or(FT_QAT_PIECE_ONLY)
+        } else {
+            0
+        }
+    }
+
     fn sync_ft_qat_bias(&self) -> Result<(), Box<dyn std::error::Error>> {
         if let Some(bias) = &self.ft_b_qat {
-            copy_ft_qat(&self.stream, &self.module, &self.ft_b, bias)?;
+            copy_ft_qat(&self.stream, &self.module, &self.ft_b, bias, bias.len())?;
         }
         Ok(())
     }
@@ -4484,6 +4504,7 @@ impl GpuTrainer {
         if self.feature_set.ft_factorize() {
             return self.launch_ft_fold();
         }
+        let mirror_qat = self.ft_mirror_qat();
         if let Some(mut ft_w_h) = self.ft_w_h.as_mut() {
             let ft_w_n = self.feature_set.train_ft_weight_len(self.ws.ft_out);
             unsafe {
@@ -4494,11 +4515,17 @@ impl GpuTrainer {
                     stream: self.stream,
                     module: self.module,
                     config: cfg_1d(ft_w_n),
-                    args: [slice(self.ft_w), slice_mut(ft_w_h), ft_w_n as u32, u32::from(self.ft_b_qat.is_some())]
+                    args: [slice(self.ft_w), slice_mut(ft_w_h), ft_w_n as u32, mirror_qat]
                 }
             }?;
         } else if let Some(comb) = &self.ft_w_fold32 {
-            copy_ft_qat(&self.stream, &self.module, &self.ft_w, comb)?;
+            copy_ft_qat(
+                &self.stream,
+                &self.module,
+                &self.ft_w,
+                comb,
+                self.ft_threat_start(),
+            )?;
         }
         Ok(())
     }
@@ -7096,6 +7123,7 @@ impl GpuTrainer {
             };
         }
 
+        let mirror_qat = self.ft_mirror_qat();
         // Precision diagnostics are keyed by the step count after the increment.
         #[cfg(feature = "native")]
         let ft_fused = self.ft_fused_optimizer_applies(self.step_count + 1);
@@ -7298,7 +7326,7 @@ impl GpuTrainer {
                                 args: [slice_mut(self.ft_w), slice_mut(ft_w_m), slice_mut(ft_w_v),
                                        slice_mut(self.ft_w_grad), slice_mut(ft_w_h), ft_lr, step_size, denom,
                                        ft_wd, beta1, beta2, optimizer_eps, W_CLAMP_NONE_MIN, W_CLAMP_NONE_MAX,
-                                       FT_OPT_M_SCALE, FT_OPT_V_SCALE, ft_w_n as u32, u32::from(self.ft_b_qat.is_some())]
+                                       FT_OPT_M_SCALE, FT_OPT_V_SCALE, ft_w_n as u32, mirror_qat]
                             }
                         }?;
                     } else {
@@ -7327,7 +7355,7 @@ impl GpuTrainer {
                                 stream: self.stream, module: self.module, config: cfg_1d(ft_w_n),
                                 args: [slice_mut(self.ft_w), slice_mut(ft_w_m), slice_mut(ft_w_v),
                                        slice_mut(self.ft_w_grad), slice_mut(ft_w_h), ft_lr, step_size, denom,
-                                       ft_wd, beta1, beta2, optimizer_eps, W_CLAMP_NONE_MIN, W_CLAMP_NONE_MAX, ft_w_n as u32, u32::from(self.ft_b_qat.is_some())]
+                                       ft_wd, beta1, beta2, optimizer_eps, W_CLAMP_NONE_MIN, W_CLAMP_NONE_MAX, ft_w_n as u32, mirror_qat]
                             }
                         }?;
                     } else {
@@ -7599,7 +7627,7 @@ impl GpuTrainer {
                         kernel: ranger_lookahead_lerp_fp16_mirror,
                         stream: self.stream, module: self.module, config: cfg_1d(ft_w_n),
                         args: [slice_mut(self.ft_w), slice_mut(self.ft_w_slow), slice_mut(ft_w_h),
-                               RANGER_ALPHA, ft_w_n as u32, u32::from(self.ft_b_qat.is_some())]
+                               RANGER_ALPHA, ft_w_n as u32, mirror_qat]
                     }
                 }?;
             } else {
@@ -7737,6 +7765,8 @@ mod tests {
         for (spec, half) in [
             (base, false),
             (base, true),
+            (threat, false),
+            (threat, true),
             (threat.with_ft_factorize(), false),
             (threat.with_ft_factorize(), true),
             (partial.with_ft_factorize(), false),
@@ -7782,31 +7812,23 @@ mod tests {
                 if spec.ft_factorize() {
                     let virtual_threat = real + spec.piece_inputs() * width;
                     master[virtual_threat..virtual_threat + 4].copy_from_slice(&merged);
+                    master[threat_start + 4..threat_start + 6].copy_from_slice(&[0.875, -0.875]);
+                    master[virtual_threat + 4..virtual_threat + 6]
+                        .copy_from_slice(&[0.875, -0.875]);
                 }
             }
-            let bias = vec![0.013; width];
+            let mut bias = vec![0.013; width];
+            bias[..4].copy_from_slice(&[1.5, -1.5, 300.0, -300.0]);
             trainer.ft_w.copy_from_host(&trainer.stream, &master)?;
             trainer.ft_w_slow.copy_from_host(&trainer.stream, &master)?;
             trainer.ft_b.copy_from_host(&trainer.stream, &bias)?;
             trainer.enable_ft_weight_qat()?;
             trainer.sync_ft_forward_weights()?;
 
-            let qa_value = |v: f32| (v * 127.0).round_ties_even().clamp(-32768.0, 32767.0);
-            let forward_value = |q| {
-                let v = q / 127.0;
-                if half { (v as f16) as f32 } else { v }
-            };
+            let forward_value = |v: f32| if half { (v as f16) as f32 } else { v };
             let check_copy = |trainer: &GpuTrainer| -> Result<(), Box<dyn std::error::Error>> {
                 let (forward, _) = trainer.ft_forward_state_to_host_for_test()?;
                 let forward = forward.unwrap();
-                let raw = trainer.to_layerstack_weights()?;
-                for &i in &cols {
-                    assert_eq!(
-                        forward[i],
-                        forward_value(qa_value(raw.ft_w[i])),
-                        "FT index {i}"
-                    );
-                }
                 let export = trainer.weights_for_export()?;
                 let mut bytes = Vec::new();
                 export.save_quantised(&mut bytes, None)?;
@@ -7818,22 +7840,13 @@ mod tests {
                     32,
                     2,
                 )?;
-                for &i in &cols {
-                    let mut q = qa_value(raw.ft_w[i]);
-                    if spec.threat_dims() > 0 && i >= threat_start {
-                        q = q.clamp(-127.0, 127.0);
-                    }
-                    assert_eq!(loaded.ft_w[i], q / 127.0);
-                    if q == qa_value(raw.ft_w[i]) {
-                        assert_eq!(
-                            forward[i],
-                            if half {
-                                (loaded.ft_w[i] as f16) as f32
-                            } else {
-                                loaded.ft_w[i]
-                            }
-                        );
-                    }
+                assert_eq!(forward.len(), loaded.ft_w.len());
+                for (i, (&actual, &exported)) in forward.iter().zip(&loaded.ft_w).enumerate() {
+                    assert_eq!(
+                        actual.to_bits(),
+                        forward_value(exported).to_bits(),
+                        "FT index {i}"
+                    );
                 }
                 assert_eq!(
                     trainer
@@ -7841,9 +7854,23 @@ mod tests {
                         .as_ref()
                         .unwrap()
                         .to_host_vec(&trainer.stream)?,
-                    vec![qa_value(bias[0]) / 127.0; width],
+                    loaded.ft_b,
                 );
-                assert_eq!(loaded.ft_b, vec![qa_value(bias[0]) / 127.0; width]);
+                assert_eq!(
+                    &loaded.ft_b[..4],
+                    &[
+                        190.0 / 127.0,
+                        -190.0 / 127.0,
+                        32767.0 / 127.0,
+                        -32768.0 / 127.0
+                    ]
+                );
+                if spec.threat_dims() != 0 {
+                    assert_eq!(
+                        &loaded.ft_w[threat_start + 4..threat_start + 6],
+                        &[1.0, -1.0]
+                    );
+                }
                 Ok(())
             };
             check_copy(&trainer)?;

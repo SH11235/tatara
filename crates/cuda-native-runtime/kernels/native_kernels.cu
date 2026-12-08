@@ -665,9 +665,12 @@ __device__ __forceinline__ unsigned long long ft_fold_partner_index(
         (ft_in + base_virtual_rows) * ft_out, threat_pair_starts, threat_pair_starts_len);
 }
 
-__device__ __forceinline__ float ft_qat_value(float value) {
+__device__ __forceinline__ float ft_qat_value(float value, bool threat) {
+    const float lower = threat ? -127.0F : -32768.0F;
+    const float upper = threat ? 127.0F : 32767.0F;
     const float q = rintf(value * 127.0F);
-    const float bounded = q < -32768.0F ? -32768.0F : (q > 32767.0F ? 32767.0F : q);
+    if (q == 0.0F || isnan(q)) return 0.0F;
+    const float bounded = q < lower ? lower : (q > upper ? upper : q);
     // Correct the reciprocal product to match division for every i16 value.
     constexpr float inverse = 1.0F / 127.0F;
     const float estimate = bounded * inverse;
@@ -675,12 +678,18 @@ __device__ __forceinline__ float ft_qat_value(float value) {
     return __fmaf_rn(residual, inverse, estimate);
 }
 
+// Mirror kernels use zero for disabled QAT and otherwise the first Threat element.
+__device__ __forceinline__ float ft_qat_mirror(float value, unsigned int qat, unsigned int index) {
+    return qat ? ft_qat_value(value, index >= qat) : value;
+}
+
 extern "C" __global__ void ft_qat_copy(
-    const float* source, unsigned long long, float* destination, unsigned long long n
+    const float* source, unsigned long long, float* destination, unsigned long long n,
+    unsigned long long threat_start
 ) {
     const auto i = static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < n) {
-        destination[i] = ft_qat_value(source[i]);
+        destination[i] = ft_qat_value(source[i], i >= threat_start);
     }
 }
 
@@ -717,7 +726,10 @@ extern "C" __global__ void ft_fold_virtual(
     if (partner != ~0ULL) {
         value += weights[partner];
     }
-    combined[i] = (effect_bucket_factorize & FT_FOLD_QAT) ? ft_qat_value(value) : value;
+    if (effect_bucket_factorize & FT_FOLD_QAT) {
+        value = ft_qat_value(value, feature >= base_ft_in);
+    }
+    combined[i] = value;
 }
 
 extern "C" __global__ void ft_fold_virtual_f16(
@@ -751,7 +763,10 @@ extern "C" __global__ void ft_fold_virtual_f16(
     if (partner != ~0ULL) {
         value += weights[partner];
     }
-    combined[i] = __float2half_rn((effect_bucket_factorize & FT_FOLD_QAT) ? ft_qat_value(value) : value);
+    if (effect_bucket_factorize & FT_FOLD_QAT) {
+        value = ft_qat_value(value, feature >= base_ft_in);
+    }
+    combined[i] = __float2half_rn(value);
 }
 
 __device__ __forceinline__ bool clamp_ft_weight(
@@ -1259,7 +1274,7 @@ extern "C" __global__ void cast_f32_to_f16(
 ) {
     const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
-        destination[i] = __float2half_rn(qat ? ft_qat_value(source[i]) : source[i]);
+        destination[i] = __float2half_rn(ft_qat_mirror(source[i], qat, i));
     }
 }
 
@@ -2190,7 +2205,7 @@ __device__ __forceinline__ void native_radam_step_fp16(
         record[7] = p;
     }
     if (Mirror) {
-        mirror[i] = __float2half_rn(qat ? ft_qat_value(p) : p);
+        mirror[i] = __float2half_rn(ft_qat_mirror(p, qat, i));
     }
 }
 
@@ -2356,7 +2371,7 @@ extern "C" __global__ void ranger_lookahead_lerp_fp16_mirror(
         const float value = alpha * weights[i] + (1.0F - alpha) * slow_weights[i];
         weights[i] = value;
         slow_weights[i] = value;
-        mirror[i] = __float2half_rn(qat ? ft_qat_value(value) : value);
+        mirror[i] = __float2half_rn(ft_qat_mirror(value, qat, i));
     }
 }
 
@@ -2398,7 +2413,8 @@ __device__ __forceinline__ void ft_optimizer_store4(__half* destination, const f
 //
 // flags: bit 0 = FP16 moment storage, bit 1 = norm-loss, bit 2 = lookahead,
 // bit 3 = active-row mask, bits 4..5 = forward output (0 none, 1 FP16 mirror, 2 FP16 comb,
-// 3 FP32 comb), bit 6 = norm accumulation, bit 7 = packed fold.
+// 3 FP32 comb), bit 6 = norm accumulation, bit 7 = packed fold,
+// bit 8 = FT QAT, bit 9 = Threat rows for QAT.
 // A 16-block residency target caps register pressure to avoid local-memory spills.
 extern "C" __global__ __launch_bounds__(FT_FUSED_BLOCK_THREADS, 16) void ft_fused_optimizer_step(
     float* weights,
@@ -2559,7 +2575,7 @@ extern "C" __global__ __launch_bounds__(FT_FUSED_BLOCK_THREADS, 16) void ft_fuse
         if ((flags & 256U) != 0) {
             #pragma unroll
             for (unsigned int lane = 0; lane < 4; ++lane) {
-                w4[lane] = ft_qat_value(w4[lane]);
+                w4[lane] = ft_qat_value(w4[lane], (flags & 512U) != 0);
             }
         }
         if (output_mode == 1U || output_mode == 2U) {
@@ -4629,7 +4645,7 @@ extern "C" __global__ void partial_ft_fold(
             real_n + partial_ft_row_offset(shape[5], rows), pairs, pair_len);
         value += weight[partner];
     }
-    if (qat) value = ft_qat_value(value);
+    if (qat) value = ft_qat_value(value, k >= base_n);
     if (shape[7]) value = __half2float(__float2half_rn(value));
     comb[k] = value;
 }
@@ -4663,7 +4679,7 @@ extern "C" __global__ void partial_ft_fold_to_fp16(
     for (unsigned col = threadIdx.x; col < row_width; col += blockDim.x) {
         float value = weight[start + col];
         if (factorized) value = __fadd_rn(value, weight[virtual_start + col]);
-        comb[start + col] = __float2half_rn(qat ? ft_qat_value(value) : value);
+        comb[start + col] = __float2half_rn(qat ? ft_qat_value(value, threat) : value);
     }
 }
 

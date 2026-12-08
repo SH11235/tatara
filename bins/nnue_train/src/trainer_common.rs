@@ -10,11 +10,14 @@ use crate::kernel_module::*;
 #[cfg(feature = "oxide")]
 use crate::kernels::*;
 
+pub(crate) const FT_QAT_PIECE_ONLY: u32 = u32::MAX;
+
 pub(crate) fn copy_ft_qat(
     stream: &Arc<CudaStream>,
     module: &Arc<CudaModule>,
     source: &DeviceBuffer<f32>,
     destination: &DeviceBuffer<f32>,
+    threat_start: usize,
 ) -> Result<(), Box<dyn std::error::Error>> {
     debug_assert_eq!(source.len(), destination.len());
     let mut config = cfg_1d(1);
@@ -23,7 +26,7 @@ pub(crate) fn copy_ft_qat(
     unsafe {
         cuda_launch! {
             kernel: ft_qat_copy, stream: stream, module: module, config: config,
-            args: [slice(source), slice(destination)]
+            args: [slice(source), slice(destination), threat_start as u64]
         }
     }?;
     Ok(())
@@ -48,7 +51,7 @@ fn ft_qat_export_preserves_ties_and_format_bounds() -> std::io::Result<()> {
         .with_threat_profile(ThreatProfile::CrossSide);
     let mut net = LayerStackWeights::zeroed(spec, 4, 4, 4, 2);
     let threat_start = spec.base_ft_in() * 4;
-    net.ft_b.copy_from_slice(&[1.5, -1.5, 0.5, -0.5]);
+    net.ft_b.copy_from_slice(&[1.5, -1.5, 300.0, -300.0]);
     net.ft_w[..4].copy_from_slice(&[1.5, -1.5, 300.0, -300.0]);
     net.ft_w[threat_start..threat_start + 4].copy_from_slice(&[1.75, -1.75, 0.5, -0.5]);
     round_ft_for_export(&mut net.ft_w, &mut net.ft_b);
@@ -56,7 +59,7 @@ fn ft_qat_export_preserves_ties_and_format_bounds() -> std::io::Result<()> {
     net.save_quantised(&mut bytes, None)?;
     let decoded = LayerStackWeights::load_quantised(&mut bytes.as_slice(), spec, 4, 4, 4, 2)?;
     let dequant = |q: [i16; 4]| q.map(|v| f32::from(v) / 127.0);
-    assert_eq!(decoded.ft_b, dequant([190, -190, 64, -64]));
+    assert_eq!(decoded.ft_b, dequant([190, -190, 32767, -32768]));
     assert_eq!(decoded.ft_w[..4], dequant([190, -190, 32767, -32768]));
     assert_eq!(
         decoded.ft_w[threat_start..threat_start + 4],

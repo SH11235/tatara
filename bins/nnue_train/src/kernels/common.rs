@@ -6,13 +6,18 @@ use cuda_device::{DisjointSlice, SharedArray, kernel, thread};
 use gpu_kernels::pointwise::wdl_jitter::jittered_lambda;
 
 #[inline(always)]
-pub(super) fn ft_qat_value(value: f32, qat: u32) -> f32 {
-    if qat == 0 {
-        return value;
-    }
+pub(super) fn ft_qat_value(value: f32, threat: bool) -> f32 {
+    let (min, max) = if threat {
+        (-127.0, 127.0)
+    } else {
+        (-32768.0, 32767.0)
+    };
     let q = (value * 127.0).round_ties_even();
-    let q = if q < -32768.0 { -32768.0 } else { q };
-    let q = if q > 32767.0 { 32767.0 } else { q };
+    if q == 0.0 || q.is_nan() {
+        return 0.0;
+    }
+    let q = if q < min { min } else { q };
+    let q = if q > max { max } else { q };
     // Correct the reciprocal product to match division for every i16 value.
     let inverse = 1.0 / 127.0;
     let estimate = q * inverse;
@@ -20,12 +25,22 @@ pub(super) fn ft_qat_value(value: f32, qat: u32) -> f32 {
     residual.mul_add(inverse, estimate)
 }
 
+// Mirror kernels use zero for disabled QAT and otherwise the first Threat element.
+#[inline(always)]
+fn ft_qat_mirror(value: f32, qat: u32, index: usize) -> f32 {
+    if qat == 0 {
+        value
+    } else {
+        ft_qat_value(value, index >= qat as usize)
+    }
+}
+
 #[kernel]
-pub fn ft_qat_copy(src: &[f32], mut dst: DisjointSlice<f32>) {
+pub fn ft_qat_copy(src: &[f32], mut dst: DisjointSlice<f32>, threat_start: u64) {
     let i = thread::index_1d();
     let index = i.get();
     if let Some(cell) = dst.get_mut(i) {
-        *cell = ft_qat_value(src[index], 1);
+        *cell = ft_qat_value(src[index], index as u64 >= threat_start);
     }
 }
 
@@ -410,7 +425,7 @@ macro_rules! radam_finish {
         // kernel 冒頭で `i < n` を確認し、各 thread は自分の `i` のみ書く。
         let mirror_ptr = $mirror.as_mut_ptr();
         unsafe {
-            mirror_ptr.add($i).write(ft_qat_value($p_clamped, $qat) as f16);
+            mirror_ptr.add($i).write(ft_qat_mirror($p_clamped, $qat, $i) as f16);
         }
     };
 }
@@ -802,7 +817,7 @@ pub fn ranger_lookahead_lerp_fp16_mirror(
         unsafe {
             mirror_ptr
                 .add(i.get())
-                .write(ft_qat_value(new_w, qat) as f16);
+                .write(ft_qat_mirror(new_w, qat, i.get()) as f16);
         }
     }
 }
@@ -996,7 +1011,9 @@ pub fn cast_f32_to_f16(src: &[f32], mut dst: DisjointSlice<f16>, n: u32, qat: u3
     let v = src[i.get()];
     let dst_ptr = dst.as_mut_ptr();
     unsafe {
-        dst_ptr.add(i.get()).write(ft_qat_value(v, qat) as f16);
+        dst_ptr
+            .add(i.get())
+            .write(ft_qat_mirror(v, qat, i.get()) as f16);
     }
 }
 
@@ -1064,9 +1081,14 @@ pub fn ft_fold_virtual(
     } else {
         w[i.get()]
     };
+    let v = if qat != 0 {
+        ft_qat_value(v, feature >= base_ft_in as usize)
+    } else {
+        v
+    };
     let comb_ptr = comb.as_mut_ptr();
     unsafe {
-        comb_ptr.add(i.get()).write(ft_qat_value(v, qat));
+        comb_ptr.add(i.get()).write(v);
     }
 }
 
@@ -1134,9 +1156,14 @@ pub fn ft_fold_virtual_f16(
     } else {
         w[i.get()]
     };
+    let v = if qat != 0 {
+        ft_qat_value(v, feature >= base_ft_in as usize)
+    } else {
+        v
+    };
     let comb_ptr = comb.as_mut_ptr();
     unsafe {
-        comb_ptr.add(i.get()).write(ft_qat_value(v, qat) as f16);
+        comb_ptr.add(i.get()).write(v as f16);
     }
 }
 

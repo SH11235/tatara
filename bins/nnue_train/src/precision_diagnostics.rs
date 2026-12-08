@@ -258,6 +258,9 @@ mod tests {
                                 a.push_scalar(i32::from(half));
                                 a.push_scalar(i32::from(mirror));
                             }
+                            if observe || mirror {
+                                a.push_scalar(0_u32);
+                            }
                             let kernel = if observe {
                                 "precision_radam_step"
                             } else {

@@ -69,9 +69,12 @@ Cuda-oxide, oxide-parity, rescore, PSQT, and optional L2/L3 shared-delta are rej
 QAT is enabled. Ordinary L1 shared weights are supported.
 
 - FT accumulation and pairwise calculation use floating-point arithmetic.
-  `--ft-weight-qat` additionally rounds the merged FT weights and bias onto the
-  1/127 grid. Dense QAT floors the combined FT output onto that grid before the
-  dense layers.
+  `--ft-weight-qat` uses the FT integers stored in the `.bin` export divided by
+  `QA = 127` for the forward pass. It multiplies the merged FT weights and bias
+  by 127, rounds ties to even, and saturates piece FT weights and FT bias to
+  i16 `[-32768, 32767]` and Threat FT weights to symmetric i8 `[-127, 127]`.
+  FP16 mirrors store these dequantized values in FP16. Dense QAT floors the
+  combined FT output onto the 1/127 grid before the dense layers.
 - L1 bucket and shared parameters are summed in f32 before one quantization, as
   in export. Dense weights use f64 scaling, half-away rounding and i8 clipping
   to [-128,127] at scale 64. Biases use scale 8128 and i32 clipping.

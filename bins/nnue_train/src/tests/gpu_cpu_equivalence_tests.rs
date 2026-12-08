@@ -4591,11 +4591,18 @@ fn inverse_index_pipeline_fp16_matches_cpu() -> Result<(), Box<dyn std::error::E
 fn ft_qat_half_reference(weights: &[f32], qat: u32) -> Vec<f32> {
     weights
         .iter()
-        .map(|&w| {
+        .enumerate()
+        .map(|(i, &w)| {
             let forward = if qat == 0 {
                 w
             } else {
-                (w * 127.0).round_ties_even().clamp(-32768.0, 32767.0) / 127.0
+                let (min, max) = if i >= qat as usize {
+                    (-127, 127)
+                } else {
+                    (i16::MIN, i16::MAX)
+                };
+                let q = ((w * 127.0).round_ties_even() as i16).clamp(min, max);
+                f32::from(q) / 127.0
             };
             (forward as f16) as f32
         })
@@ -4612,7 +4619,7 @@ fn cast_f32_to_f16_matches_host_cast() -> Result<(), Box<dyn std::error::Error>>
     let mut src = deterministic_floats(257, 9.0);
     src.extend_from_slice(&[70000.0, -70000.0, 65504.0, 1e-8, -1e-8, f32::NAN]);
     let n = src.len();
-    for qat in [0_u32, 1] {
+    for qat in [0, u32::MAX, (n / 2) as u32] {
         let expected = ft_qat_half_reference(&src, qat);
 
         let src_dev = DeviceBuffer::from_host(&stream, &src)?;
@@ -5236,7 +5243,8 @@ fn radam_step_matches_cpu() -> Result<(), Box<dyn std::error::Error>> {
 fn radam_step_fp16_mirror_matches_cpu() -> Result<(), Box<dyn std::error::Error>> {
     let (_ctx, module, stream) = open_module()?;
     let n = 259_usize;
-    let (weights, m, v, grad) = radam_fixture(n);
+    let (mut weights, m, v, grad) = radam_fixture(n);
+    weights[n - 2..].copy_from_slice(&[1.75, -1.75]);
     let (step_size, denom) = radam_compute_step_size_denom(1000, BETA1, BETA2, N_SMA_THRESHOLD);
     let lr = 8.75e-4_f32;
     let decay = RANGER_DEFAULTS.decay;
@@ -5262,7 +5270,7 @@ fn radam_step_fp16_mirror_matches_cpu() -> Result<(), Box<dyn std::error::Error>
         n,
     );
 
-    for qat in [0_u32, 1] {
+    for qat in [0, u32::MAX, (n / 2) as u32] {
         let mut w_dev = DeviceBuffer::from_host(&stream, &weights)?;
         let mut m_dev = DeviceBuffer::from_host(&stream, &m)?;
         let mut v_dev = DeviceBuffer::from_host(&stream, &v)?;
@@ -5469,7 +5477,8 @@ fn radam_step_f16state_matches_mimic() -> Result<(), Box<dyn std::error::Error>>
 fn radam_step_f16state_mirror_matches_mimic() -> Result<(), Box<dyn std::error::Error>> {
     let (_ctx, module, stream) = open_module()?;
     let n = 131_usize;
-    let (weights, m_h, v_h, grads) = f16state_fixture(n);
+    let (mut weights, m_h, v_h, grads) = f16state_fixture(n);
+    weights[n - 2..].copy_from_slice(&[1.75, -1.75]);
     let (step_size, denom) = radam_compute_step_size_denom(1000, BETA1, BETA2, N_SMA_THRESHOLD);
     let lr = 8.75e-4_f32;
     let decay = RANGER_DEFAULTS.decay;
@@ -5497,7 +5506,7 @@ fn radam_step_f16state_mirror_matches_mimic() -> Result<(), Box<dyn std::error::
         n,
     );
 
-    for qat in [0_u32, 1] {
+    for qat in [0, u32::MAX, (n / 2) as u32] {
         let mut w_dev = DeviceBuffer::from_host(&stream, &weights)?;
         let mut m_dev = DeviceBuffer::from_host(&stream, &m_h)?;
         let mut v_dev = DeviceBuffer::from_host(&stream, &v_h)?;
@@ -5577,13 +5586,15 @@ fn ranger_lookahead_lerp_matches_cpu() -> Result<(), Box<dyn std::error::Error>>
 fn ranger_lookahead_lerp_fp16_mirror_matches_cpu() -> Result<(), Box<dyn std::error::Error>> {
     let (_ctx, module, stream) = open_module()?;
     let n = 257_usize;
-    let weights = deterministic_floats(n, 27.0);
-    let slow = deterministic_floats(n, 29.0);
+    let mut weights = deterministic_floats(n, 27.0);
+    let mut slow = deterministic_floats(n, 29.0);
+    slow[n - 2..].copy_from_slice(&[1.75, -1.75]);
+    weights[n - 2..].copy_from_slice(&[1.75, -1.75]);
     let mut w_cpu = weights.clone();
     let mut s_cpu = slow.clone();
     ranger_lookahead_lerp_cpu(&mut w_cpu, &mut s_cpu, RANGER_ALPHA, n);
 
-    for qat in [0_u32, 1] {
+    for qat in [0, u32::MAX, (n / 2) as u32] {
         let mut w_dev = DeviceBuffer::from_host(&stream, &weights)?;
         let mut s_dev = DeviceBuffer::from_host(&stream, &slow)?;
         let mut mirror_dev = DeviceBuffer::<f16>::zeroed(&stream, n)?;

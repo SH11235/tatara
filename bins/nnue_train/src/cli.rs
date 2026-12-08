@@ -985,8 +985,8 @@ pub(crate) struct Cli {
     /// Clamp merged LayerStack piece FT weights to [-1, 1] during training and in exported nets.
     #[arg(long, global = true)]
     pub(crate) ft_weight_clamp_i8: bool,
-    /// Round effective FT weights and bias to the 1/127 grid during training.
-    #[arg(long)]
+    /// Use export-quantized FT weights and bias in the training forward pass.
+    #[arg(long, global = true)]
     pub(crate) ft_weight_qat: bool,
     /// Clamp merged LayerStack Threat weights to [-1, 1] during training and in exported nets.
     #[arg(long, global = true)]
