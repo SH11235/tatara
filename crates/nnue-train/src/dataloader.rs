@@ -1964,6 +1964,13 @@ impl PsvEpochReader {
                     if let Some(after_record) = &mut self.after_record {
                         after_record();
                     }
+                    // Check workers decode every read-ahead record, so a decode failure must
+                    // surface even when the filters below would drop the record.
+                    let in_check = in_check
+                        .map(|result| {
+                            result.map_err(|error| self.record_error(error, record_index))
+                        })
+                        .transpose()?;
                     // Sidecar indices are based on the complete data file. Applying the
                     // replacement before filtering matches a materialized variant.
                     if let Some(score_override) = &mut self.score_override {
@@ -2073,9 +2080,7 @@ impl PsvEpochReader {
                     }
                     if self.sampling.skip_in_check
                         && match in_check {
-                            Some(result) => {
-                                result.map_err(|error| self.record_error(error, record_index))?
-                            }
+                            Some(result) => result,
                             None => shogi_features::threat::is_in_check(&record.decode()?),
                         }
                     {

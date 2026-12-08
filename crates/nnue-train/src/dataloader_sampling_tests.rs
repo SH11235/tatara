@@ -1003,6 +1003,14 @@ fn failed_check_pool_never_reads_another_teacher() {
 
 #[test]
 fn parallel_decode_panic_reports_file_and_record() {
+    // The broken record's score is -1, so a drop threshold of 1 filters it out before the
+    // in-check decision; the decode failure must still be reported.
+    for score_drop_abs in [None, Some(1)] {
+        parallel_decode_panic_reports_file_and_record_with(score_drop_abs);
+    }
+}
+
+fn parallel_decode_panic_reports_file_and_record_with(score_drop_abs: Option<i32>) {
     let dir = tempfile::tempdir().unwrap();
     let first = dir.path().join("first.psv");
     let broken = dir.path().join("broken.psv");
@@ -1011,6 +1019,7 @@ fn parallel_decode_panic_reports_file_and_record() {
     let mut source =
         PsvEpochReader::new_range(&[&first, &broken], 0, 4040, None, None, None).unwrap();
     source.sampling.skip_in_check = true;
+    source.score_drop_abs = score_drop_abs;
     source.check_pool = Some(Arc::new(Mutex::new(
         CheckPool::with_checker(4, Arc::clone(&source.stop), |record| {
             assert_ne!(record.score(), -1, "injected decode panic");
