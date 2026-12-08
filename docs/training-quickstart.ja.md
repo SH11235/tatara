@@ -125,6 +125,13 @@ KingRank9 を使う場合は末尾を次のように置き換える:
 `handmajor4` は双方にある場合を 3 に分ける。bucket 数は軸の帯数の積 (最大 64) で、
 `--num-buckets` を指定する場合は一致が必要。`--progress-coeff` は併用できない。
 
+native CUDA backend の `--ft-weight-clamp-i8` を指定すると、畳み込み後の駒 FT 重みを
+各 superbatch の終了時と保存前に `[-1, 1]` に収める。
+`--ft-weight-clamp-i8-interval <steps>` で optimizer の N 更新ごとに変更できる
+(0 は superbatch ごと)。checkpoint の保存時は更新間隔にかかわらずクランプする。
+書き出しは i16、`QA = 127` のまま。
+FT factorizer や `--ft-fp16` と併用できる。
+
 `--init-from <net.bin> --init-ft-only --freeze-ft` で FT (Threat・PSQT を含む) を
 読み込んで固定し、出力層を `--init-l1` / `--init-l1-shared` / `--init-l2` / `--init-l3`
 で初期化して学習できる。入力特徴と FT 幅は元の net に合わせる。

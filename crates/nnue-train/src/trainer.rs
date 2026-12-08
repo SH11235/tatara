@@ -333,6 +333,11 @@ pub trait TrainerBackend {
         Ok(0.0)
     }
 
+    /// Apply any optimizer maintenance scheduled at the superbatch boundary.
+    fn finish_superbatch(&mut self, _saving: bool) -> io::Result<()> {
+        Ok(())
+    }
+
     /// 1 batch 分の **forward + loss のみ** を実行する (backward / optimizer step
     /// なし、weight は一切更新しない)。held-out validation 用。
     ///
@@ -1374,7 +1379,6 @@ where
         // (同期 readback の default 実装は `0.0` を返すので no-op)。
         sb_loss += backend.flush_pending_loss()?;
 
-        let sb_secs = sb_start.elapsed().as_secs_f64().max(1e-9);
         let mean_loss = if sb_positions == 0 {
             f64::NAN
         } else {
@@ -1412,6 +1416,16 @@ where
                 log.record_control(sb, None, true);
             }
         }
+
+        let saved = sb.is_multiple_of(cfg.save_rate) || sb == effective_target;
+        let mut save_latest = latest.as_mut().filter(|_| {
+            !saved
+                && cfg
+                    .latest_checkpoint_rate
+                    .is_some_and(|rate| sb.is_multiple_of(rate))
+        });
+        backend.finish_superbatch(saved || save_latest.is_some())?;
+        let sb_secs = sb_start.elapsed().as_secs_f64().max(1e-9);
 
         let pos_per_sec = sb_positions as f64 / sb_secs;
         let remaining_positions = positions_per_sb.saturating_mul((effective_target - sb) as u64);
@@ -1547,13 +1561,6 @@ where
             );
         }
 
-        let saved = sb.is_multiple_of(cfg.save_rate) || sb == effective_target;
-        let mut save_latest = latest.as_mut().filter(|_| {
-            !saved
-                && cfg
-                    .latest_checkpoint_rate
-                    .is_some_and(|rate| sb.is_multiple_of(rate))
-        });
         if saved || save_latest.is_some() {
             let mut loader_state = crate::loader_state::LoaderState::from_position(
                 sb,
@@ -2792,6 +2799,10 @@ pub(crate) mod tests {
             scale: 290.0,
             weight_decay: 0.0,
             ft_weight_decay: None,
+            ft_weight_clamp_i8: None,
+            ft_weight_clamp_i8_interval: None,
+            save_rate: None,
+            latest_checkpoint_rate: None,
             dense_weight_decay: None,
             bias_weight_decay: None,
             ft_lr_mult: None,
