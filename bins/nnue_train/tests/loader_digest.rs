@@ -28,6 +28,14 @@ fn decided_loader_digest_records_settings_and_preserves_disabled_stream() {
             "--decided-score",
         ),
         (
+            &["--decided-score", "0", "--decided-accept", "0.3"][..],
+            "--decided-score",
+        ),
+        (
+            &["--decided-score", "32769", "--decided-accept", "0.3"][..],
+            "--decided-score",
+        ),
+        (
             &["--decided-score", "1000", "--decided-accept", "NaN"][..],
             "--decided-accept",
         ),
@@ -66,7 +74,7 @@ fn decided_loader_digest_records_settings_and_preserves_disabled_stream() {
         original,
         "digest=f6477a322d081471f06e5c18ee5764aabad339bb7edb0918964b3a1d7224904f batches=8 positions=128"
     );
-    for (score, accept) in [("0", "0"), ("1000", "1")] {
+    for (score, accept) in [("32768", "0"), ("1000", "1")] {
         assert_eq!(
             digest(
                 &[],

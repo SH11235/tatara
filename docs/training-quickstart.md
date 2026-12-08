@@ -203,7 +203,7 @@ Sampling is opt-in and applies only to training records; `--test-data` and
 | `--ply-keep-curve POINTS` | none | Comma-separated `ply:probability` points, strictly increasing nonnegative plies and probabilities in `[0,1]`; invalid for HCPE |
 | `--bucket-keep-rates r0,r1,...` | none | Probabilities in `[0,1]`, one per sampling bucket. Defaults to LayerStack routing buckets |
 | `--skip-seed N` | 0 | Fixed seed for stateless position sampling |
-| `--decided-score N` and `--decided-accept F` | off | Primary teacher only. Keep positions whose absolute target score is at least `N` with probability `F` in `[0, 1]`. Supply both options. `N=0` disables the filter. |
+| `--decided-score N` and `--decided-accept F` | off | Primary teacher only. Keep positions whose absolute target score is at least `N` with probability `F` in `[0, 1]`. Supply both options; `N` is in `[1, 32768]`. Omit both to disable. |
 
 For example, `--keep-rate 0.25 --min-ply 18 --ply-keep-curve
 "0:0.025,22:0.05,25.5:0.2,29.5:0.8,32:1"` combines random and early-ply skipping.

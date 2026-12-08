@@ -742,8 +742,8 @@ pub(crate) struct Cli {
 
     /// Primary training teacher only. Apply --decided-accept at or above this absolute
     /// target score, before clamping. With --tree-sample-eval-only, marked samples
-    /// are exempt. 0 disables the filter.
-    #[arg(long, global = true, value_name = "N", value_parser = clap::value_parser!(i32).range(0..))]
+    /// are exempt. N is in [1, 32768] (the largest |score| of a PSV record).
+    #[arg(long, global = true, value_name = "N", value_parser = clap::value_parser!(i32).range(1..=32768))]
     pub(crate) decided_score: Option<i32>,
 
     /// Keep eligible primary teacher positions with probability F in [0, 1].

@@ -184,7 +184,7 @@ spec routing は対応する reader が必要。
 | `--ply-keep-curve POINTS` | なし | `手数:確率` をカンマで区切る。手数は非負・昇順、確率は `[0,1]`。HCPE では指定不可 |
 | `--bucket-keep-rates r0,r1,...` | なし | 間引き用 bucket 順に `[0,1]` の確率を指定。既定は LayerStack のルーティング bucket |
 | `--skip-seed N` | 0 | 状態を持たない採否判定の固定 seed |
-| `--decided-score N` と `--decided-accept F` | 無効 | 主教師のみ。学習に使う評価値の絶対値が `N` 以上の局面を確率 `F`（`[0, 1]`）で残します。両方を指定し、`N=0` で無効にします。 |
+| `--decided-score N` と `--decided-accept F` | 無効 | 主教師のみ。学習に使う評価値の絶対値が `N` 以上の局面を確率 `F`（`[0, 1]`）で残します。両方を指定します (`N` は `[1, 32768]`)。無効にするときは両方を省きます。 |
 
 例: `--keep-rate 0.25 --min-ply 18 --ply-keep-curve
 "0:0.025,22:0.05,25.5:0.2,29.5:0.8,32:1"`。

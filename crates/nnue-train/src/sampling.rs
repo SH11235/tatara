@@ -195,8 +195,8 @@ impl Sampling {
         }
         match (self.decided_score, self.decided_accept) {
             (Some(score), Some(rate)) => {
-                if score < 0 {
-                    return Err(error("--decided-score must be nonnegative"));
+                if !(1..=32768).contains(&score) {
+                    return Err(error("--decided-score must be in [1, 32768]"));
                 }
                 if !valid_rate(rate) {
                     return Err(error("--decided-accept must be finite and in [0, 1]"));
@@ -401,12 +401,14 @@ mod tests {
                 assert_eq!(sampling.decided_probability(score, false), None);
             }
         }
-        let disabled = Sampling {
-            decided_score: Some(0),
-            decided_accept: Some(0.0),
-            ..Default::default()
-        };
-        assert_eq!(disabled.decided_probability(i16::MAX, false), None);
+        for score in [0, 32769] {
+            let invalid = Sampling {
+                decided_score: Some(score),
+                decided_accept: Some(0.5),
+                ..Default::default()
+            };
+            assert!(invalid.validate(false, false, 1).is_err(), "{score}");
+        }
     }
 
     #[test]
