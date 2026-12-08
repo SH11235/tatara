@@ -448,6 +448,13 @@ impl SharedCliValidation {
     }
 }
 
+pub(crate) fn validate_init_seed(cli: &crate::cli::Cli) -> Result<(), String> {
+    if cli.init_seed.is_some() && cli.init_from.is_some() && !cli.init_ft_only {
+        return Err("--init-seed with --init-from requires --init-ft-only".to_string());
+    }
+    Ok(())
+}
+
 #[cfg(any(feature = "gpu", test))]
 fn validate_shared_cli(
     cli: &Cli,
@@ -2180,7 +2187,8 @@ pub(crate) fn init_summary_for_log(cli: &Cli) -> Option<String> {
 /// LayerStack の weight 初期化 spec を CLI から組み立てる (既定値 + per-layer override)。
 #[cfg(feature = "gpu")]
 pub(crate) fn build_layerstack_init_spec(cli: &Cli) -> LayerStackInit {
-    let mut spec = LayerStackInit::default_uniform();
+    let mut spec =
+        LayerStackInit::uniform_with_seed(cli.init_seed.filter(|_| cli.resume.is_none()));
     if let Some(ov) = cli.init_ft {
         spec.apply_weight_override(WeightLayer::Ft, ov);
     }
@@ -2203,7 +2211,7 @@ pub(crate) fn build_layerstack_init_spec(cli: &Cli) -> LayerStackInit {
 /// Simple では error。
 #[cfg(feature = "gpu")]
 pub(crate) fn build_simple_init_spec(cli: &Cli) -> Result<SimpleInit, Box<dyn std::error::Error>> {
-    let mut spec = SimpleInit::default_uniform();
+    let mut spec = SimpleInit::uniform_with_seed(cli.init_seed.filter(|_| cli.resume.is_none()));
     if let Some(ov) = cli.init_ft {
         spec.apply_weight_override(WeightLayer::Ft, ov)?;
     }
@@ -2406,6 +2414,7 @@ fn build_experiment_params(
         teacher_shuffle_seed: cli.teacher_shuffle_seed,
         dual_label_psv: dual_label_param(cli),
         init_from: cli.init_from.as_deref().map(file_basename),
+        init_seed: cli.init_seed,
         freeze_ft: cli.freeze_ft,
         init_ft_only: cli.init_ft_only,
         init_preset: init_summary_for_log(cli),
@@ -3322,6 +3331,37 @@ mod shared_cli_tests {
     }
 
     #[test]
+    fn init_seed_cli_accepts_u64_and_checks_weight_loading_modes() {
+        assert!(parse(&[]).init_seed.is_none());
+        for arch in ["layerstack", "simple"] {
+            let cli =
+                Cli::try_parse_from(["nnue-train", arch, "--init-seed", "18446744073709551615"])
+                    .expect("valid seed");
+            assert_eq!(cli.init_seed, Some(u64::MAX));
+            for bad in ["-1", "18446744073709551616", "abc"] {
+                let arg = format!("--init-seed={bad}");
+                assert!(Cli::try_parse_from(["nnue-train", arch, &arg]).is_err());
+            }
+        }
+        let cli = parse(&["--init-seed", "42", "--init-from", "base.bin"]);
+        assert!(
+            validate_init_seed(&cli)
+                .unwrap_err()
+                .contains("--init-ft-only")
+        );
+        let cli = parse(&[
+            "--init-seed",
+            "42",
+            "--init-from",
+            "base.bin",
+            "--init-ft-only",
+        ]);
+        assert!(validate_init_seed(&cli).is_ok());
+        let cli = parse(&["--init-seed", "42", "--resume", "base.ckpt"]);
+        assert!(validate_init_seed(&cli).is_ok());
+    }
+
+    #[test]
     fn latest_checkpoint_rate_validates_range_and_training_mode() {
         assert_eq!(parse(&[]).latest_checkpoint_rate, None);
         for rate in ["0", "3", "4"] {
@@ -3810,6 +3850,8 @@ mod tests {
         let out_str = out.to_str().expect("utf8 path");
         let cli = Cli::try_parse_from([
             "nnue-trainer",
+            "--init-seed",
+            "42",
             "--output",
             out_str,
             "layerstack",
@@ -3851,6 +3893,7 @@ mod tests {
         );
         assert_eq!(json["params"]["qat"], "dense");
         assert_eq!(json["params"]["qat_warmup_steps"], 100);
+        assert_eq!(json["params"]["init_seed"], 42);
         assert!(
             layerstack.qat.is_none(),
             "metadata uses the inherited effective mode"
@@ -3996,6 +4039,7 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(logger.path()).expect("read json"))
                 .expect("parse json");
         assert_eq!(json["results"]["fv_scale"], serde_json::json!(effective));
+        assert!(json["params"].get("init_seed").is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

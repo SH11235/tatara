@@ -13,6 +13,8 @@
 //! は `±0.01` 一様初期化と bit-identical な列を返すよう実装してあり、unit
 //! test (`uniform_abs_is_bit_identical_to_reference_xorshift`) が保証する。
 
+use shogi_features::FeatureSetSpec;
+
 /// 重みをサンプリングする確率分布。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Dist {
@@ -174,8 +176,22 @@ pub fn sample(shape: WeightShape, init: &LayerInit) -> Vec<f32> {
         shape.n
     };
 
-    let mut rng = XorShift::new(init.seed);
     let mut block = Vec::with_capacity(block_len);
+    append_samples(&mut block, block_len, init, mag);
+
+    if init.per_bucket_repeat && shape.num_buckets > 1 {
+        let mut out = Vec::with_capacity(shape.n);
+        for _ in 0..shape.num_buckets {
+            out.extend_from_slice(&block);
+        }
+        out
+    } else {
+        block
+    }
+}
+
+fn append_samples(block: &mut Vec<f32>, block_len: usize, init: &LayerInit, mag: f32) {
+    let mut rng = XorShift::new(init.seed);
     match init.dist {
         Dist::Uniform => {
             for _ in 0..block_len {
@@ -196,20 +212,42 @@ pub fn sample(shape: WeightShape, init: &LayerInit) -> Vec<f32> {
         }
         Dist::Zeroed => unreachable!("handled above"),
     }
-
-    if init.per_bucket_repeat && shape.num_buckets > 1 {
-        let mut out = Vec::with_capacity(shape.n);
-        for _ in 0..shape.num_buckets {
-            out.extend_from_slice(&block);
-        }
-        out
-    } else {
-        block
-    }
 }
 
-// 既定初期化の group 別固定 seed。`--init-{ft,l1,...}` override を併用しても seed は
-// この固定値を保つので、同じ override 指定なら常に同じ初期重み列を再現する。
+/// Sample the real FT rows and append zeroed factorizer rows.
+pub fn sample_ft(
+    features: FeatureSetSpec,
+    ft_out: usize,
+    init: &LayerInit,
+    threat_seed: Option<u64>,
+) -> Vec<f32> {
+    let real_len = features.ft_weight_len(ft_out);
+    let train_len = features.train_ft_weight_len(ft_out);
+    if init.dist == Dist::Zeroed {
+        return vec![0.0; train_len];
+    }
+
+    let mut weights = Vec::with_capacity(train_len);
+    let mag = resolve_scale(init.scale, features.ft_in());
+    if let Some(seed) = threat_seed
+        && features.threat_dims() > 0
+    {
+        let base_len = (features.ft_in() - features.threat_dims()) * ft_out;
+        append_samples(&mut weights, base_len, init, mag);
+        append_samples(
+            &mut weights,
+            real_len - base_len,
+            &LayerInit { seed, ..*init },
+            mag,
+        );
+    } else {
+        append_samples(&mut weights, real_len, init, mag);
+    }
+    weights.resize(train_len, 0.0);
+    weights
+}
+
+// The fixed defaults also identify the groups when deriving seeds from --init-seed.
 const DEFAULT_LS_SEEDS: [u64; 5] = [0x100, 0x101, 0x102, 0x103, 0x104];
 const DEFAULT_SIMPLE_SEEDS: [u64; 8] = [
     0x5071_e001,
@@ -221,6 +259,22 @@ const DEFAULT_SIMPLE_SEEDS: [u64; 8] = [
     0x5071_e007,
     0x5071_e008,
 ];
+
+fn group_seed(init_seed: u64, group: u64) -> u64 {
+    fn splitmix64(mut value: u64) -> u64 {
+        value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        value ^ (value >> 31)
+    }
+
+    let seed = splitmix64(init_seed.wrapping_add(group.wrapping_mul(0x9e37_79b9_7f4a_7c15)));
+    // Xorshift needs a nonzero state. Group zero is reserved for this fallback.
+    if seed == 0 {
+        splitmix64(init_seed)
+    } else {
+        seed
+    }
+}
 
 const DEFAULT_HALF_WIDTH: f32 = 0.01;
 
@@ -240,6 +294,7 @@ pub struct LayerStackInit {
     pub l2_b: LayerInit,
     pub l3_w: LayerInit,
     pub l3_b: LayerInit,
+    pub threat_seed: Option<u64>,
 }
 
 impl LayerStackInit {
@@ -250,22 +305,29 @@ impl LayerStackInit {
     /// で 73,305)、固定半値幅では初期活性が CReLU の上限に張り付いて学習初期の勾配が失われる
     /// ため。L1/L2/L3 は fan_in が小さく、固定半値幅でも飽和しない。
     pub fn default_uniform() -> Self {
+        Self::uniform_with_seed(None)
+    }
+
+    pub fn uniform_with_seed(init_seed: Option<u64>) -> Self {
+        let [ft, l1, l1_shared, l2, l3] =
+            DEFAULT_LS_SEEDS.map(|group| init_seed.map_or(group, |seed| group_seed(seed, group)));
         Self {
-            ft_w: LayerInit::uniform_fan_in(DEFAULT_FAN_IN_GAIN, false, DEFAULT_LS_SEEDS[0]),
+            ft_w: LayerInit::uniform_fan_in(DEFAULT_FAN_IN_GAIN, false, ft),
             ft_b: LayerInit::zeroed(),
-            l1_w: LayerInit::uniform_abs(DEFAULT_HALF_WIDTH, DEFAULT_LS_SEEDS[1]),
+            l1_w: LayerInit::uniform_abs(DEFAULT_HALF_WIDTH, l1),
             l1_b: LayerInit::zeroed(),
-            l1_shared_weight: LayerInit::uniform_abs(DEFAULT_HALF_WIDTH, DEFAULT_LS_SEEDS[2]),
+            l1_shared_weight: LayerInit::uniform_abs(DEFAULT_HALF_WIDTH, l1_shared),
             l1_shared_bias: LayerInit::zeroed(),
-            l2_w: LayerInit::uniform_abs(DEFAULT_HALF_WIDTH, DEFAULT_LS_SEEDS[3]),
+            l2_w: LayerInit::uniform_abs(DEFAULT_HALF_WIDTH, l2),
             l2_b: LayerInit::zeroed(),
-            l3_w: LayerInit::uniform_abs(DEFAULT_HALF_WIDTH, DEFAULT_LS_SEEDS[4]),
+            l3_w: LayerInit::uniform_abs(DEFAULT_HALF_WIDTH, l3),
             l3_b: LayerInit::zeroed(),
+            threat_seed: init_seed.map(|seed| group_seed(seed, 0x105)),
         }
     }
 
     /// CLI override (重み側のみ) を該当 group に適用する。`per_bucket_repeat` と
-    /// `seed` は既定値を保ち、`dist` / `scale` だけ差し替える。
+    /// `seed` は保ち、`dist` / `scale` だけ差し替える。
     pub fn apply_weight_override(&mut self, layer: WeightLayer, ov: LayerInitOverride) {
         let target = match layer {
             WeightLayer::Ft => &mut self.ft_w,
@@ -289,20 +351,28 @@ pub struct SimpleInit {
     pub l2_b: LayerInit,
     pub l3_w: LayerInit,
     pub l3_b: LayerInit,
+    pub threat_seed: Option<u64>,
 }
 
 impl SimpleInit {
     /// 既定初期化: weight・bias とも `[-0.01, 0.01]` 一様 (固定 seed)。
     pub fn default_uniform() -> Self {
+        Self::uniform_with_seed(None)
+    }
+
+    pub fn uniform_with_seed(init_seed: Option<u64>) -> Self {
+        let [ft_w, ft_b, l1_w, l1_b, l2_w, l2_b, l3_w, l3_b] = DEFAULT_SIMPLE_SEEDS
+            .map(|group| init_seed.map_or(group, |seed| group_seed(seed, group)));
         Self {
-            ft_w: LayerInit::uniform_abs(DEFAULT_HALF_WIDTH, DEFAULT_SIMPLE_SEEDS[0]),
-            ft_b: LayerInit::uniform_abs(DEFAULT_HALF_WIDTH, DEFAULT_SIMPLE_SEEDS[1]),
-            l1_w: LayerInit::uniform_abs(DEFAULT_HALF_WIDTH, DEFAULT_SIMPLE_SEEDS[2]),
-            l1_b: LayerInit::uniform_abs(DEFAULT_HALF_WIDTH, DEFAULT_SIMPLE_SEEDS[3]),
-            l2_w: LayerInit::uniform_abs(DEFAULT_HALF_WIDTH, DEFAULT_SIMPLE_SEEDS[4]),
-            l2_b: LayerInit::uniform_abs(DEFAULT_HALF_WIDTH, DEFAULT_SIMPLE_SEEDS[5]),
-            l3_w: LayerInit::uniform_abs(DEFAULT_HALF_WIDTH, DEFAULT_SIMPLE_SEEDS[6]),
-            l3_b: LayerInit::uniform_abs(DEFAULT_HALF_WIDTH, DEFAULT_SIMPLE_SEEDS[7]),
+            ft_w: LayerInit::uniform_abs(DEFAULT_HALF_WIDTH, ft_w),
+            ft_b: LayerInit::uniform_abs(DEFAULT_HALF_WIDTH, ft_b),
+            l1_w: LayerInit::uniform_abs(DEFAULT_HALF_WIDTH, l1_w),
+            l1_b: LayerInit::uniform_abs(DEFAULT_HALF_WIDTH, l1_b),
+            l2_w: LayerInit::uniform_abs(DEFAULT_HALF_WIDTH, l2_w),
+            l2_b: LayerInit::uniform_abs(DEFAULT_HALF_WIDTH, l2_b),
+            l3_w: LayerInit::uniform_abs(DEFAULT_HALF_WIDTH, l3_w),
+            l3_b: LayerInit::uniform_abs(DEFAULT_HALF_WIDTH, l3_b),
+            threat_seed: init_seed.map(|seed| group_seed(seed, 0x5071_e009)),
         }
     }
 
@@ -449,6 +519,129 @@ mod tests {
             v.push((u * 2.0 - 1.0) * scale);
         }
         v
+    }
+
+    #[test]
+    fn default_architecture_weights_match_fixed_seeds_bit_for_bit() {
+        let shape = WeightShape::flat(64, 256);
+        let ls = LayerStackInit::uniform_with_seed(None);
+        let simple = SimpleInit::uniform_with_seed(None);
+        for (init, seed, scale) in [
+            (ls.ft_w, 0x100, 0.0625),
+            (ls.l1_w, 0x101, 0.01),
+            (ls.l1_shared_weight, 0x102, 0.01),
+            (ls.l2_w, 0x103, 0.01),
+            (ls.l3_w, 0x104, 0.01),
+            (simple.ft_w, 0x5071_e001, 0.01),
+            (simple.ft_b, 0x5071_e002, 0.01),
+            (simple.l1_w, 0x5071_e003, 0.01),
+            (simple.l1_b, 0x5071_e004, 0.01),
+            (simple.l2_w, 0x5071_e005, 0.01),
+            (simple.l2_b, 0x5071_e006, 0.01),
+            (simple.l3_w, 0x5071_e007, 0.01),
+            (simple.l3_b, 0x5071_e008, 0.01),
+        ] {
+            let expected = reference_xorshift_init(seed, shape.n, scale);
+            for (actual, expected) in sample(shape, &init).into_iter().zip(expected) {
+                assert_eq!(actual.to_bits(), expected.to_bits(), "group {seed:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_seed_changes_each_randomized_group_and_is_reproducible() {
+        fn groups(seed: Option<u64>) -> [LayerInit; 13] {
+            let ls = LayerStackInit::uniform_with_seed(seed);
+            let simple = SimpleInit::uniform_with_seed(seed);
+            [
+                ls.ft_w,
+                ls.l1_w,
+                ls.l1_shared_weight,
+                ls.l2_w,
+                ls.l3_w,
+                simple.ft_w,
+                simple.ft_b,
+                simple.l1_w,
+                simple.l1_b,
+                simple.l2_w,
+                simple.l2_b,
+                simple.l3_w,
+                simple.l3_b,
+            ]
+        }
+
+        let shape = WeightShape::flat(64, 256);
+        let seeded = groups(Some(0));
+        let repeated = groups(Some(0));
+        let changed = groups(Some(u64::MAX));
+        let defaults = groups(None);
+        let mut seeds = std::collections::BTreeSet::new();
+        for (index, group) in seeded.iter().enumerate() {
+            assert!(seeds.insert(group.seed));
+            let actual = sample(shape, group);
+            assert_eq!(actual, sample(shape, &repeated[index]));
+            assert_ne!(actual, sample(shape, &changed[index]));
+            assert_ne!(actual, sample(shape, &defaults[index]));
+        }
+    }
+
+    #[test]
+    fn seeded_ft_uses_a_separate_threat_stream_and_zero_factorizer_rows() {
+        use shogi_features::{FeatureSet, ThreatProfile};
+
+        let features = FeatureSet::HalfKaHmMerged
+            .spec()
+            .with_threat_profile(ThreatProfile::CrossSide)
+            .with_threat_width(2)
+            .with_ft_factorize();
+        let ft_out = 4;
+        let base_len = features.base_ft_in() * ft_out;
+        let real_len = features.ft_weight_len(ft_out);
+        let run_seed = Some(73);
+        let ls = LayerStackInit::uniform_with_seed(run_seed);
+        let simple = SimpleInit::uniform_with_seed(run_seed);
+        let mut ls_override = ls;
+        ls_override.apply_weight_override(
+            WeightLayer::Ft,
+            parse_layer_init_spec("normal:abs:0.02").unwrap(),
+        );
+        assert_eq!(ls_override.ft_w.seed, ls.ft_w.seed);
+        for (default, seeded, threat_seed) in [
+            (
+                LayerStackInit::default_uniform().ft_w,
+                ls_override.ft_w,
+                ls.threat_seed,
+            ),
+            (
+                SimpleInit::default_uniform().ft_w,
+                simple.ft_w,
+                simple.threat_seed,
+            ),
+        ] {
+            let legacy = sample_ft(features, ft_out, &default, None);
+            let shape = |n| WeightShape::flat(n, features.ft_in());
+            assert_eq!(&legacy[..real_len], sample(shape(real_len), &default));
+            let actual = sample_ft(features, ft_out, &seeded, threat_seed);
+            assert_eq!(&actual[..base_len], sample(shape(base_len), &seeded));
+            let threat_init = LayerInit {
+                seed: threat_seed.unwrap(),
+                ..seeded
+            };
+            assert_ne!(threat_init.seed, seeded.seed);
+            assert_eq!(
+                &actual[base_len..real_len],
+                sample(shape(real_len - base_len), &threat_init)
+            );
+            assert_eq!(actual.len(), features.train_ft_weight_len(ft_out));
+            assert!(actual.len() > real_len);
+            for weights in [&legacy, &actual] {
+                assert!(
+                    weights[real_len..]
+                        .iter()
+                        .all(|weight| weight.to_bits() == 0)
+                );
+            }
+        }
     }
 
     #[test]
