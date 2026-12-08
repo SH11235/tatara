@@ -665,6 +665,27 @@ __device__ __forceinline__ unsigned long long ft_fold_partner_index(
         (ft_in + base_virtual_rows) * ft_out, threat_pair_starts, threat_pair_starts_len);
 }
 
+__device__ __forceinline__ float ft_qat_value(float value) {
+    const float q = rintf(value * 127.0F);
+    const float bounded = q < -32768.0F ? -32768.0F : (q > 32767.0F ? 32767.0F : q);
+    // Correct the reciprocal product to match division for every i16 value.
+    constexpr float inverse = 1.0F / 127.0F;
+    const float estimate = bounded * inverse;
+    const float residual = __fmaf_rn(-127.0F, estimate, bounded);
+    return __fmaf_rn(residual, inverse, estimate);
+}
+
+extern "C" __global__ void ft_qat_copy(
+    const float* source, unsigned long long, float* destination, unsigned long long n
+) {
+    const auto i = static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) {
+        destination[i] = ft_qat_value(source[i]);
+    }
+}
+
+constexpr unsigned int FT_FOLD_QAT = 1U << 31;
+
 extern "C" __global__ void ft_fold_virtual(
     const float* weights,
     unsigned long long,
@@ -691,15 +712,14 @@ extern "C" __global__ void ft_fold_virtual(
     float value = weights[i];
     const unsigned long long partner = ft_fold_partner_index(
         feature, column, threat_pair_starts, threat_pair_starts_len, base_ft_in, ft_in, ft_out,
-        piece_inputs, effect_bucket_factorize
+        piece_inputs, effect_bucket_factorize & ~FT_FOLD_QAT
     );
     if (partner != ~0ULL) {
         value += weights[partner];
     }
-    combined[i] = value;
+    combined[i] = (effect_bucket_factorize & FT_FOLD_QAT) ? ft_qat_value(value) : value;
 }
 
-// Match export's FP32 scaling and clamp, then round ties away from zero.
 extern "C" __global__ void ft_fold_virtual_f16(
     const float* weights,
     unsigned long long,
@@ -726,12 +746,12 @@ extern "C" __global__ void ft_fold_virtual_f16(
     float value = weights[i];
     const unsigned long long partner = ft_fold_partner_index(
         feature, column, threat_pair_starts, threat_pair_starts_len, base_ft_in, ft_in, ft_out,
-        piece_inputs, effect_bucket_factorize
+        piece_inputs, effect_bucket_factorize & ~FT_FOLD_QAT
     );
     if (partner != ~0ULL) {
         value += weights[partner];
     }
-    combined[i] = __float2half_rn(value);
+    combined[i] = __float2half_rn((effect_bucket_factorize & FT_FOLD_QAT) ? ft_qat_value(value) : value);
 }
 
 __device__ __forceinline__ bool clamp_ft_weight(
@@ -1234,11 +1254,12 @@ extern "C" __global__ void cast_f32_to_f16(
     unsigned long long,
     __half* destination,
     unsigned long long,
-    unsigned int n
+    unsigned int n,
+    unsigned int qat
 ) {
     const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
-        destination[i] = __float2half_rn(source[i]);
+        destination[i] = __float2half_rn(qat ? ft_qat_value(source[i]) : source[i]);
     }
 }
 
@@ -2102,7 +2123,7 @@ __device__ __forceinline__ void native_radam_step_fp16(
     unsigned int n,
     const unsigned int* sample_indices = nullptr,
     unsigned int sample_count = 0,
-    float* observations = nullptr
+    float* observations = nullptr, unsigned int qat = 0
 ) {
     const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) {
@@ -2169,7 +2190,7 @@ __device__ __forceinline__ void native_radam_step_fp16(
         record[7] = p;
     }
     if (Mirror) {
-        mirror[i] = __float2half_rn(p);
+        mirror[i] = __float2half_rn(qat ? ft_qat_value(p) : p);
     }
 }
 
@@ -2183,27 +2204,28 @@ extern "C" __global__ void precision_radam_step(
     float* observations, unsigned long long,
     float learning_rate, float step_size, int denom, float decay, float beta1, float beta2,
     float epsilon, float min_weight, float max_weight, float m_scale, float v_scale,
-    unsigned int n, unsigned int samples, int half_state, int write_mirror
+    unsigned int n, unsigned int samples, int half_state, int write_mirror,
+    unsigned int qat
 ) {
     if (half_state) {
         if (write_mirror) {
             native_radam_step_fp16<true, true, true>(weights, momentum, velocity, gradient, mirror,
                 learning_rate, step_size, denom, decay, beta1, beta2, epsilon, min_weight, max_weight,
-                m_scale, v_scale, n, indices, samples, observations);
+                m_scale, v_scale, n, indices, samples, observations, qat);
         } else {
             native_radam_step_fp16<true, false, true>(weights, momentum, velocity, gradient, mirror,
                 learning_rate, step_size, denom, decay, beta1, beta2, epsilon, min_weight, max_weight,
-                m_scale, v_scale, n, indices, samples, observations);
+                m_scale, v_scale, n, indices, samples, observations, qat);
         }
     } else {
         if (write_mirror) {
             native_radam_step_fp16<false, true, true>(weights, momentum, velocity, gradient, mirror,
                 learning_rate, step_size, denom, decay, beta1, beta2, epsilon, min_weight, max_weight,
-                1.0F, 1.0F, n, indices, samples, observations);
+                1.0F, 1.0F, n, indices, samples, observations, qat);
         } else {
             native_radam_step_fp16<false, false, true>(weights, momentum, velocity, gradient, mirror,
                 learning_rate, step_size, denom, decay, beta1, beta2, epsilon, min_weight, max_weight,
-                1.0F, 1.0F, n, indices, samples, observations);
+                1.0F, 1.0F, n, indices, samples, observations, qat);
             const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
             // Match the FP32 non-mirror entry point's gradient-clear contract.
             if (i < n) gradient[i] = 0.0F;
@@ -2247,12 +2269,13 @@ extern "C" __global__ void radam_step_fp16_mirror(
     float epsilon,
     float min_weight,
     float max_weight,
-    unsigned int n
+    unsigned int n,
+    unsigned int qat
 ) {
     native_radam_step_fp16<false, true>(
         weights, momentum, velocity, gradient, mirror, learning_rate, step_size,
         use_variance_denom, decay, beta1, beta2, epsilon, min_weight, max_weight,
-        1.0F, 1.0F, n
+        1.0F, 1.0F, n, nullptr, 0, nullptr, qat
     );
 }
 
@@ -2307,12 +2330,13 @@ extern "C" __global__ void radam_step_f16state_mirror(
     float max_weight,
     float momentum_scale,
     float velocity_scale,
-    unsigned int n
+    unsigned int n,
+    unsigned int qat
 ) {
     native_radam_step_fp16<true, true>(
         weights, momentum, velocity, gradient, mirror, learning_rate, step_size,
         use_variance_denom, decay, beta1, beta2, epsilon, min_weight, max_weight,
-        momentum_scale, velocity_scale, n
+        momentum_scale, velocity_scale, n, nullptr, 0, nullptr, qat
     );
 }
 
@@ -2324,14 +2348,15 @@ extern "C" __global__ void ranger_lookahead_lerp_fp16_mirror(
     __half* mirror,
     unsigned long long,
     float alpha,
-    unsigned int n
+    unsigned int n,
+    unsigned int qat
 ) {
     const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
         const float value = alpha * weights[i] + (1.0F - alpha) * slow_weights[i];
         weights[i] = value;
         slow_weights[i] = value;
-        mirror[i] = __float2half_rn(value);
+        mirror[i] = __float2half_rn(qat ? ft_qat_value(value) : value);
     }
 }
 
@@ -2514,10 +2539,9 @@ extern "C" __global__ __launch_bounds__(FT_FUSED_BLOCK_THREADS, 16) void ft_fuse
             ft_optimizer_store4(slow_weights + i, slow4);
         }
         // Packed launches pass a row-to-partner map and a virtual block offset.
-        const unsigned long long partner = output_mode >= 2U
+        const unsigned long long partner = output_mode >= 2U && piece_inputs != 0
             ? ((flags & 128U) != 0
-                ? (piece_inputs == 0 ? ~0ULL
-                    : ft_bounds + static_cast<unsigned long long>(fold_rows[row]) * ft_out + column)
+                ? ft_bounds + static_cast<unsigned long long>(fold_rows[row]) * ft_out + column
                 : ft_fold_partner_index(row, column, fold_rows, fold_rows_len,
                     static_cast<unsigned int>(ft_bounds), static_cast<unsigned int>(ft_bounds >> 32),
                     ft_out, piece_inputs, effect_bucket_factorize))
@@ -2530,6 +2554,12 @@ extern "C" __global__ __launch_bounds__(FT_FUSED_BLOCK_THREADS, 16) void ft_fuse
         for (unsigned int lane = 0; lane < 4; ++lane) {
             if (partner != ~0ULL) {
                 w4[lane] = __fadd_rn(w4[lane], partner4[lane]);
+            }
+        }
+        if ((flags & 256U) != 0) {
+            #pragma unroll
+            for (unsigned int lane = 0; lane < 4; ++lane) {
+                w4[lane] = ft_qat_value(w4[lane]);
             }
         }
         if (output_mode == 1U || output_mode == 2U) {
@@ -4583,7 +4613,9 @@ static_assert(partial_ft_row_offset(138510, 32768) == 4538695680ULL);
 
 extern "C" __global__ void partial_ft_fold(
     const float* weight, unsigned long long, const unsigned* pairs, unsigned long long pair_len,
-    const unsigned* shape, unsigned long long, float* comb, unsigned long long n) {
+    const unsigned* shape, unsigned long long, float* comb, unsigned long long n,
+    unsigned int qat
+) {
     unsigned long long k = static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (k >= n) return;
     unsigned rows = shape[0], width = shape[3];
@@ -4597,13 +4629,15 @@ extern "C" __global__ void partial_ft_fold(
             real_n + partial_ft_row_offset(shape[5], rows), pairs, pair_len);
         value += weight[partner];
     }
+    if (qat) value = ft_qat_value(value);
     if (shape[7]) value = __half2float(__float2half_rn(value));
     comb[k] = value;
 }
 
 extern "C" __global__ void partial_ft_fold_to_fp16(
     const float* weight, unsigned long long, const unsigned* pairs, unsigned long long pair_len,
-    const unsigned* shape, unsigned long long, __half* comb, unsigned long long
+    const unsigned* shape, unsigned long long, __half* comb, unsigned long long,
+    unsigned int qat
 ) {
     const unsigned feature = blockIdx.x;
     const unsigned rows = shape[0], base = shape[1], width = shape[3], piece = shape[5];
@@ -4629,7 +4663,7 @@ extern "C" __global__ void partial_ft_fold_to_fp16(
     for (unsigned col = threadIdx.x; col < row_width; col += blockDim.x) {
         float value = weight[start + col];
         if (factorized) value = __fadd_rn(value, weight[virtual_start + col]);
-        comb[start + col] = __float2half_rn(value);
+        comb[start + col] = __float2half_rn(qat ? ft_qat_value(value) : value);
     }
 }
 

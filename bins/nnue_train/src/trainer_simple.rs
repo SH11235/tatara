@@ -253,6 +253,7 @@ pub(crate) struct SimpleGpuTrainer {
     /// base 形状 `ft_in * ft_out` の f32)。`ft_w_h` の f16 comb と同役で、FP32 forward が
     /// `ft_w` (train 形状 master) の代わりにこれを読む。毎 step 末の fold が再生成する。
     ft_w_fold32: Option<DeviceBuffer<f32>>,
+    ft_b_qat: Option<DeviceBuffer<f32>>,
     /// fold/reduce kernel に渡す threat within-pair prefix table (Simple の base feature
     /// set は threat 行を持たないので実質 sentinel `[0]`、factorizer の virtual 対応を
     /// piece-input 行に限定する)。factorizer 無効でも 1 要素確保する。
@@ -580,6 +581,7 @@ impl SimpleGpuTrainer {
             } else {
                 None
             },
+            ft_b_qat: None,
             ft_w_fold32: if ft_factorize && !precision.ft_fp16 {
                 Some(DeviceBuffer::<f32>::zeroed(&stream, ft_in * ft_out)?)
             } else {
@@ -612,7 +614,30 @@ impl SimpleGpuTrainer {
     /// optimizer (`radam_step_fp16_mirror`) が step ごとに書き、factorizer 有効時の comb は
     /// 毎 step 末の [`launch_ft_fold`](Self::launch_ft_fold) が維持する。どちらにも該当
     /// しない構成 (FP32 + factorizer 無効) は forward が master を直接読むため no-op。
+    pub(crate) fn enable_ft_weight_qat(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        if self.id.activation.qa() != nnue_format::layerstack_weights::QA {
+            return Err("--ft-weight-qat requires an FT export scale of 127".into());
+        }
+        if !self.ft_fp16 && self.ft_w_fold32.is_none() {
+            self.ft_w_fold32 = Some(DeviceBuffer::zeroed(&self.stream, self.ft_w.len())?);
+        }
+        self.ft_b_qat = Some(DeviceBuffer::zeroed(&self.stream, self.ft_b.len())?);
+        Ok(())
+    }
+
+    fn sync_ft_qat_bias(&self) -> Result<(), Box<dyn std::error::Error>> {
+        if let Some(bias) = &self.ft_b_qat {
+            copy_ft_qat(&self.stream, &self.module, &self.ft_b, bias)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn sync_ft_forward_weights(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        self.sync_ft_qat_bias()?;
+        self.sync_ft_forward_weight_copy()
+    }
+
+    fn sync_ft_forward_weight_copy(&mut self) -> Result<(), Box<dyn std::error::Error>> {
         if self.id.feature_set.ft_factorize() {
             return self.launch_ft_fold();
         }
@@ -626,9 +651,11 @@ impl SimpleGpuTrainer {
                     stream: self.stream,
                     module: self.module,
                     config: cfg_1d(ft_w_n),
-                    args: [slice(self.ft_w), slice_mut(ft_w_h), ft_w_n as u32]
+                    args: [slice(self.ft_w), slice_mut(ft_w_h), ft_w_n as u32, u32::from(self.ft_b_qat.is_some())]
                 }
             }?;
+        } else if let Some(comb) = &self.ft_w_fold32 {
+            copy_ft_qat(&self.stream, &self.module, &self.ft_w, comb)?;
         }
         Ok(())
     }
@@ -656,13 +683,13 @@ impl SimpleGpuTrainer {
             )
         };
         ft_factorize_host::launch_ft_fold(
-            &self.stream,
-            &self.module,
+            (&self.stream, &self.module),
             &self.id.feature_set,
             self.id.ft_out,
             &self.ft_w,
             comb,
             &self.threat_pair_starts,
+            u32::from(self.ft_b_qat.is_some()),
         )
     }
 
@@ -875,6 +902,7 @@ impl SimpleGpuTrainer {
         loss: LossKind,
         inputs_uploaded_externally: bool,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        let ft_bias = self.ft_b_qat.as_ref().unwrap_or(&self.ft_b);
         let mut prof_t0 = if std::env::var_os("NNUE_TRAIN_STEP_PROFILE").is_some() {
             self.stream.synchronize()?;
             Some(std::time::Instant::now())
@@ -1098,7 +1126,7 @@ impl SimpleGpuTrainer {
                             kernel: simple_bias_act_fwd_fp16_in_crelu,
                             stream: self.stream, module: self.module, config: cfg_1d(ft_n),
                             args: [
-                                slice(ft_stm_out_h), slice(self.ft_b),
+                                slice(ft_stm_out_h), slice(ft_bias),
                                 slice_mut(self.ws.combined), l1_in_u32, 0_u32, b_u32, ft_out_u32
                             ]
                         }
@@ -1115,7 +1143,7 @@ impl SimpleGpuTrainer {
                             kernel: simple_bias_act_fwd_fp16_in_crelu,
                             stream: self.stream, module: self.module, config: cfg_1d(ft_n),
                             args: [
-                                slice(ft_nstm_out_h), slice(self.ft_b),
+                                slice(ft_nstm_out_h), slice(ft_bias),
                                 slice_mut(self.ws.combined), l1_in_u32, ft_out_u32, b_u32, ft_out_u32
                             ]
                         }
@@ -1134,7 +1162,7 @@ impl SimpleGpuTrainer {
                             kernel: simple_bias_act_fwd_fp16_in_screlu,
                             stream: self.stream, module: self.module, config: cfg_1d(ft_n),
                             args: [
-                                slice(ft_stm_out_h), slice(self.ft_b),
+                                slice(ft_stm_out_h), slice(ft_bias),
                                 slice_mut(self.ws.combined), l1_in_u32, 0_u32, b_u32, ft_out_u32
                             ]
                         }
@@ -1151,7 +1179,7 @@ impl SimpleGpuTrainer {
                             kernel: simple_bias_act_fwd_fp16_in_screlu,
                             stream: self.stream, module: self.module, config: cfg_1d(ft_n),
                             args: [
-                                slice(ft_nstm_out_h), slice(self.ft_b),
+                                slice(ft_nstm_out_h), slice(ft_bias),
                                 slice_mut(self.ws.combined), l1_in_u32, ft_out_u32, b_u32, ft_out_u32
                             ]
                         }
@@ -1177,7 +1205,7 @@ impl SimpleGpuTrainer {
                             kernel: ft_post_perspective_fwd_fp16,
                             stream: self.stream, module: self.module, config: cfg_1d(ft_n),
                             args: [
-                                slice(ft_stm_out_h), slice(ft_nstm_out_h), slice(self.ft_b),
+                                slice(ft_stm_out_h), slice(ft_nstm_out_h), slice(ft_bias),
                                 slice_mut(self.ws.combined), b_u32, ft_out_u32, FT_POST_SCALE
                             ]
                         }
@@ -1201,7 +1229,7 @@ impl SimpleGpuTrainer {
                             stream: self.stream, module: self.module, config: cfg_1d(ft_n),
                             args: [
                                 slice_mut(self.ws.ft_stm_out),
-                                slice(self.ft_b),
+                                slice(ft_bias),
                                 slice_mut(self.ws.combined),
                                 b_u32, ft_out_u32, 0_u32
                             ]
@@ -1215,7 +1243,7 @@ impl SimpleGpuTrainer {
                             stream: self.stream, module: self.module, config: cfg_1d(ft_n),
                             args: [
                                 slice_mut(self.ws.ft_nstm_out),
-                                slice(self.ft_b),
+                                slice(ft_bias),
                                 slice_mut(self.ws.combined),
                                 b_u32, ft_out_u32, ft_out_u32
                             ]
@@ -1231,7 +1259,7 @@ impl SimpleGpuTrainer {
                             stream: self.stream, module: self.module, config: cfg_1d(ft_n),
                             args: [
                                 slice_mut(self.ws.ft_stm_out),
-                                slice(self.ft_b),
+                                slice(ft_bias),
                                 slice_mut(self.ws.combined),
                                 b_u32, ft_out_u32, 0_u32
                             ]
@@ -1245,7 +1273,7 @@ impl SimpleGpuTrainer {
                             stream: self.stream, module: self.module, config: cfg_1d(ft_n),
                             args: [
                                 slice_mut(self.ws.ft_nstm_out),
-                                slice(self.ft_b),
+                                slice(ft_bias),
                                 slice_mut(self.ws.combined),
                                 b_u32, ft_out_u32, ft_out_u32
                             ]
@@ -1267,7 +1295,7 @@ impl SimpleGpuTrainer {
                             args: [
                                 slice(self.ws.ft_stm_out),
                                 slice(self.ws.ft_nstm_out),
-                                slice(self.ft_b),
+                                slice(ft_bias),
                                 slice_mut(self.ws.combined),
                                 b_u32, ft_out_u32, FT_POST_SCALE
                             ]
@@ -1528,6 +1556,7 @@ impl SimpleGpuTrainer {
         &mut self,
         b: usize,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        let ft_bias = self.ft_b_qat.as_ref().unwrap_or(&self.ft_b);
         let mut prof_t0 = if std::env::var_os("NNUE_TRAIN_STEP_PROFILE").is_some() {
             self.stream.synchronize()?;
             Some(std::time::Instant::now())
@@ -1828,7 +1857,7 @@ impl SimpleGpuTrainer {
                             kernel: simple_act_grad_to_fp16_crelu_with_scale,
                             stream: self.stream, module: self.module, config: cfg_1d(ft_n),
                             args: [
-                                slice(ft_stm_out_h), slice(self.ft_b),
+                                slice(ft_stm_out_h), slice(ft_bias),
                                 slice(self.ws.dcombined), l1_in_u32, 0_u32, slice_mut(dft_stm_out_h),
                                 slice(self.fp16_clamp_counter),
                                 b_u32, ft_out_u32, dft_scale
@@ -1852,7 +1881,7 @@ impl SimpleGpuTrainer {
                             kernel: simple_act_grad_to_fp16_crelu_with_scale,
                             stream: self.stream, module: self.module, config: cfg_1d(ft_n),
                             args: [
-                                slice(ft_nstm_out_h), slice(self.ft_b),
+                                slice(ft_nstm_out_h), slice(ft_bias),
                                 slice(self.ws.dcombined), l1_in_u32, ft_out_u32, slice_mut(dft_nstm_out_h),
                                 slice(self.fp16_clamp_counter),
                                 b_u32, ft_out_u32, dft_scale
@@ -1883,7 +1912,7 @@ impl SimpleGpuTrainer {
                             kernel: simple_act_grad_to_fp16_screlu_with_scale,
                             stream: self.stream, module: self.module, config: cfg_1d(ft_n),
                             args: [
-                                slice(ft_stm_out_h), slice(self.ft_b),
+                                slice(ft_stm_out_h), slice(ft_bias),
                                 slice(self.ws.dcombined), l1_in_u32, 0_u32, slice_mut(dft_stm_out_h),
                                 slice(self.fp16_clamp_counter),
                                 b_u32, ft_out_u32, dft_scale
@@ -1907,7 +1936,7 @@ impl SimpleGpuTrainer {
                             kernel: simple_act_grad_to_fp16_screlu_with_scale,
                             stream: self.stream, module: self.module, config: cfg_1d(ft_n),
                             args: [
-                                slice(ft_nstm_out_h), slice(self.ft_b),
+                                slice(ft_nstm_out_h), slice(ft_bias),
                                 slice(self.ws.dcombined), l1_in_u32, ft_out_u32, slice_mut(dft_nstm_out_h),
                                 slice(self.fp16_clamp_counter),
                                 b_u32, ft_out_u32, dft_scale
@@ -1942,7 +1971,7 @@ impl SimpleGpuTrainer {
                             kernel: ft_post_perspective_grad_fp16,
                             stream: self.stream, module: self.module, config: cfg_1d(ft_n / 2),
                             args: [slice(self.ws.dcombined), slice(ft_stm_out_h),
-                                   slice(self.ft_b), slice_mut(dft_stm_out_h),
+                                   slice(ft_bias), slice_mut(dft_stm_out_h),
                                    slice(self.ft_b_grad), slice(self.fp16_clamp_counter),
                                    b_u32, ft_out_u32,
                                    0_u32, l1_in_u32, FT_POST_SCALE, dft_scale]
@@ -1965,7 +1994,7 @@ impl SimpleGpuTrainer {
                             kernel: ft_post_perspective_grad_fp16,
                             stream: self.stream, module: self.module, config: cfg_1d(ft_n / 2),
                             args: [slice(self.ws.dcombined), slice(ft_nstm_out_h),
-                                   slice(self.ft_b), slice_mut(dft_nstm_out_h),
+                                   slice(ft_bias), slice_mut(dft_nstm_out_h),
                                    slice(self.ft_b_grad), slice(self.fp16_clamp_counter),
                                    b_u32, ft_out_u32,
                                    ft_out_u32 / 2, l1_in_u32, FT_POST_SCALE, dft_scale]
@@ -2038,7 +2067,7 @@ impl SimpleGpuTrainer {
                             kernel: ft_post_perspective_grad,
                             stream: self.stream, module: self.module, config: cfg_1d(ft_n / 2),
                             args: [slice(self.ws.dcombined), slice(self.ws.ft_stm_out),
-                                   slice(self.ft_b), slice_mut(self.ws.dft_stm_out),
+                                   slice(ft_bias), slice_mut(self.ws.dft_stm_out),
                                    slice(self.ft_b_grad), b_u32, ft_out_u32,
                                    0_u32, l1_in_u32, FT_POST_SCALE]
                         }
@@ -2050,7 +2079,7 @@ impl SimpleGpuTrainer {
                             kernel: ft_post_perspective_grad,
                             stream: self.stream, module: self.module, config: cfg_1d(ft_n / 2),
                             args: [slice(self.ws.dcombined), slice(self.ws.ft_nstm_out),
-                                   slice(self.ft_b), slice_mut(self.ws.dft_nstm_out),
+                                   slice(ft_bias), slice_mut(self.ws.dft_nstm_out),
                                    slice(self.ft_b_grad), b_u32, ft_out_u32,
                                    ft_out_u32 / 2, l1_in_u32, FT_POST_SCALE]
                         }
@@ -2477,7 +2506,7 @@ impl SimpleGpuTrainer {
                             args: [slice_mut(self.ft_w), slice_mut(ft_w_m), slice_mut(ft_w_v),
                                    slice_mut(self.ft_w_grad), slice_mut(ft_w_h), lr, step_size, denom,
                                    decay, beta1, beta2, optimizer_eps, W_CLAMP_NONE_MIN, W_CLAMP_NONE_MAX,
-                                   FT_OPT_M_SCALE, FT_OPT_V_SCALE, ft_w_n]
+                                   FT_OPT_M_SCALE, FT_OPT_V_SCALE, ft_w_n, u32::from(self.ft_b_qat.is_some())]
                         }
                     }?;
                 } else {
@@ -2506,7 +2535,7 @@ impl SimpleGpuTrainer {
                             config: cfg_1d(ft_w_n as usize),
                             args: [slice_mut(self.ft_w), slice_mut(ft_w_m), slice_mut(ft_w_v),
                                    slice_mut(self.ft_w_grad), slice_mut(ft_w_h), lr, step_size, denom,
-                                   decay, beta1, beta2, optimizer_eps, W_CLAMP_NONE_MIN, W_CLAMP_NONE_MAX, ft_w_n]
+                                   decay, beta1, beta2, optimizer_eps, W_CLAMP_NONE_MIN, W_CLAMP_NONE_MAX, ft_w_n, u32::from(self.ft_b_qat.is_some())]
                         }
                     }?;
                 } else {
@@ -2612,7 +2641,7 @@ impl SimpleGpuTrainer {
                         kernel: ranger_lookahead_lerp_fp16_mirror, stream: self.stream, module: self.module,
                         config: cfg_1d(ft_w_n as usize),
                         args: [slice_mut(self.ft_w), slice_mut(self.ft_w_slow), slice_mut(ft_w_h),
-                               RANGER_ALPHA, ft_w_n]
+                               RANGER_ALPHA, ft_w_n, u32::from(self.ft_b_qat.is_some())]
                     }
                 }?;
             } else {
@@ -2692,9 +2721,10 @@ impl SimpleGpuTrainer {
         }
         // factorizer: master (`ft_w`) の本 step の全更新 (radam / lookahead) が確定した後、
         // 次 step の forward が読む comb を再生成する。
-        if ft_factorize {
-            self.launch_ft_fold()?;
+        if ft_factorize || self.ft_w_fold32.is_some() {
+            self.sync_ft_forward_weight_copy()?;
         }
+        self.sync_ft_qat_bias()?;
         Ok(())
     }
 
@@ -2765,6 +2795,14 @@ impl SimpleGpuTrainer {
             l3_w,
             l3_b,
         })
+    }
+
+    fn weights_for_export(&self) -> Result<SimpleWeights, Box<dyn std::error::Error>> {
+        let mut weights = self.to_simple_weights()?;
+        if self.ft_b_qat.is_some() {
+            round_ft_for_export(&mut weights.ft_w, &mut weights.ft_b);
+        }
+        Ok(weights)
     }
 
     /// `SimpleWeights` を device 上に upload して現在の重み・lookahead slow を置き換える。
@@ -3102,7 +3140,7 @@ trainer_backend_impl! {
     trainer: SimpleGpuTrainer,
     feature_set: id.feature_set,
     batch: bucketless,
-    weights: to_simple_weights,
+    weights: weights_for_export,
     step_error: "SimpleGpuTrainer::step failed: {}",
     validate_error: "SimpleGpuTrainer::validate failed: {}",
     flush_error: "SimpleGpuTrainer::loss_ring.flush_pending_loss failed: {}",

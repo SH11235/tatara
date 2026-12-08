@@ -74,7 +74,7 @@ fn partial_threat_gpu_matches_cpu_forward_backward() -> Result<(), Box<dyn std::
                 unsafe {
                     cuda_launch! {
                         kernel: partial_ft_fold, stream: stream, module: module, config: cfg_1d(real_n),
-                        args: [slice(w), slice(pair_dev), slice(shape_dev), slice(comb)]
+                        args: [slice(w), slice(pair_dev), slice(shape_dev), slice(comb), 0_u32]
                     }
                 }?;
                 let out = DeviceBuffer::<f32>::zeroed(&stream, 2 * rows)?;
@@ -114,7 +114,7 @@ fn partial_threat_gpu_matches_cpu_forward_backward() -> Result<(), Box<dyn std::
                                 config: gpu_runtime::LaunchConfig {
                                     grid_dim: (5, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0,
                                 },
-                                args: [slice(w), slice(pair_dev), slice(shape_dev), slice(comb_h)]
+                                args: [slice(w), slice(pair_dev), slice(shape_dev), slice(comb_h), 0_u32]
                             }
                         }?;
                         let folded_bits: Vec<u16> = comb
@@ -993,7 +993,7 @@ where
                             block_dim: (128, 1, 1),
                             shared_mem_bytes: 0,
                         },
-                        args: [slice(*w), slice(pair_starts), slice(shape), slice_mut(*comb)]
+                        args: [slice(*w), slice(pair_starts), slice(shape), slice_mut(*comb), 0_u32]
                     }?;
                 }
                 cuda_launch! {

@@ -144,6 +144,13 @@ does. `handmajor4` separates both sides holding a major piece into value 3.
 The bucket count is the product of axis sizes (at most 64). An explicit
 `--num-buckets` must match; `--progress-coeff` is rejected.
 
+`--ft-weight-qat` rounds the merged piece and Threat FT weights and the FT bias
+to the `1/127` grid (ties to even) for the forward pass. Gradients update the
+FP32 masters, which raw checkpoints preserve. Forward rounding uses the i16
+range independently of the optional i8 clamps. The `.bin` format stays the same,
+including its i8 range for Threat rows. The flag supports LayerStack and Simple
+with CReLU or Pairwise, and can be combined with `--ft-fp16`.
+
 On the native CUDA backend, `--ft-weight-clamp-i8` bounds the merged piece FT
 weights to `[-1, 1]` at every superbatch boundary. Set
 `--ft-weight-clamp-i8-interval <steps>` to clamp every N optimizer steps

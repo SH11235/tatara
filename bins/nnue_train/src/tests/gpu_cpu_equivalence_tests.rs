@@ -4588,6 +4588,20 @@ fn inverse_index_pipeline_fp16_matches_cpu() -> Result<(), Box<dyn std::error::E
     Ok(())
 }
 
+fn ft_qat_half_reference(weights: &[f32], qat: u32) -> Vec<f32> {
+    weights
+        .iter()
+        .map(|&w| {
+            let forward = if qat == 0 {
+                w
+            } else {
+                (w * 127.0).round_ties_even().clamp(-32768.0, 32767.0) / 127.0
+            };
+            (forward as f16) as f32
+        })
+        .collect()
+}
+
 // -- cast_f32_to_f16 ------------------------------------------------------
 
 /// GPU の round-to-nearest f32→f16 変換が host の `as f16` cast と一致する。
@@ -4598,31 +4612,33 @@ fn cast_f32_to_f16_matches_host_cast() -> Result<(), Box<dyn std::error::Error>>
     let mut src = deterministic_floats(257, 9.0);
     src.extend_from_slice(&[70000.0, -70000.0, 65504.0, 1e-8, -1e-8, f32::NAN]);
     let n = src.len();
-    let (_, expected) = quantize_f16(&src);
+    for qat in [0_u32, 1] {
+        let expected = ft_qat_half_reference(&src, qat);
 
-    let src_dev = DeviceBuffer::from_host(&stream, &src)?;
-    let mut dst_dev = DeviceBuffer::<f16>::zeroed(&stream, n)?;
-    unsafe {
-        // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
-        // stream の完了を待つ同期点まで生存する device allocation。
-        cuda_launch! {
-            kernel: cast_f32_to_f16, stream: stream, module: module, config: cfg_1d(n),
-            args: [slice(src_dev), slice_mut(dst_dev), n as u32]
-        }
-    }?;
-    stream.synchronize()?;
-    let got: Vec<f32> = dst_dev
-        .to_host_vec(&stream)?
-        .iter()
-        .map(|&x| x as f32)
-        .collect();
-    // ±inf を含むため差分比較でなく値同値で比較する (NaN は payload 非規定なので
-    // is_nan のみ確認)。
-    for (i, (&g, &c)) in got.iter().zip(expected.iter()).enumerate() {
-        if c.is_nan() {
-            assert!(g.is_nan(), "cast_f32_to_f16[{i}]: cpu=NaN but gpu={g}");
-        } else {
-            assert_eq!(g, c, "cast_f32_to_f16[{i}]");
+        let src_dev = DeviceBuffer::from_host(&stream, &src)?;
+        let mut dst_dev = DeviceBuffer::<f16>::zeroed(&stream, n)?;
+        unsafe {
+            // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+            // stream の完了を待つ同期点まで生存する device allocation。
+            cuda_launch! {
+                kernel: cast_f32_to_f16, stream: stream, module: module, config: cfg_1d(n),
+                args: [slice(src_dev), slice_mut(dst_dev), n as u32, qat]
+            }
+        }?;
+        stream.synchronize()?;
+        let got: Vec<f32> = dst_dev
+            .to_host_vec(&stream)?
+            .iter()
+            .map(|&x| x as f32)
+            .collect();
+        // ±inf を含むため差分比較でなく値同値で比較する (NaN は payload 非規定なので
+        // is_nan のみ確認)。
+        for (i, (&g, &c)) in got.iter().zip(expected.iter()).enumerate() {
+            if c.is_nan() {
+                assert!(g.is_nan(), "cast_f32_to_f16[{i}]: cpu=NaN but gpu={g}");
+            } else {
+                assert_eq!(g, c, "cast_f32_to_f16[{i}]");
+            }
         }
     }
     Ok(())
@@ -5246,46 +5262,48 @@ fn radam_step_fp16_mirror_matches_cpu() -> Result<(), Box<dyn std::error::Error>
         n,
     );
 
-    let mut w_dev = DeviceBuffer::from_host(&stream, &weights)?;
-    let mut m_dev = DeviceBuffer::from_host(&stream, &m)?;
-    let mut v_dev = DeviceBuffer::from_host(&stream, &v)?;
-    let mut g_dev = DeviceBuffer::from_host(&stream, &grad)?;
-    let mut mirror_dev = DeviceBuffer::<f16>::zeroed(&stream, n)?;
-    unsafe {
-        // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
-        // stream の完了を待つ同期点まで生存する device allocation。
-        cuda_launch! {
-            kernel: radam_step_fp16_mirror, stream: stream, module: module, config: cfg_1d(n),
-            args: [slice_mut(w_dev), slice_mut(m_dev), slice_mut(v_dev), slice_mut(g_dev),
-                   slice_mut(mirror_dev),
-                   lr, step_size, denom, decay, BETA1, BETA2, EPS,
-                   W_CLAMP_NONE_MIN, W_CLAMP_NONE_MAX, n as u32]
-        }
-    }?;
-    stream.synchronize()?;
-    let w_gpu = w_dev.to_host_vec(&stream)?;
-    assert_close("radam_step_fp16_mirror weights", &w_gpu, &w_cpu, TOL);
-    assert_close(
-        "radam_step_fp16_mirror m",
-        &m_dev.to_host_vec(&stream)?,
-        &m_cpu,
-        TOL,
-    );
-    assert_close(
-        "radam_step_fp16_mirror v",
-        &v_dev.to_host_vec(&stream)?,
-        &v_cpu,
-        TOL,
-    );
-    // mirror は GPU 確定 weight の f16 量子化と同値のはず (GPU weight から host で
-    // 再量子化して比較、量子化器の差を排除)。
-    let mirror: Vec<f32> = mirror_dev
-        .to_host_vec(&stream)?
-        .iter()
-        .map(|&x| x as f32)
-        .collect();
-    let (_, w_gpu_q) = quantize_f16(&w_gpu);
-    assert_close("radam_step_fp16_mirror mirror", &mirror, &w_gpu_q, 0.0);
+    for qat in [0_u32, 1] {
+        let mut w_dev = DeviceBuffer::from_host(&stream, &weights)?;
+        let mut m_dev = DeviceBuffer::from_host(&stream, &m)?;
+        let mut v_dev = DeviceBuffer::from_host(&stream, &v)?;
+        let mut g_dev = DeviceBuffer::from_host(&stream, &grad)?;
+        let mut mirror_dev = DeviceBuffer::<f16>::zeroed(&stream, n)?;
+        unsafe {
+            // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+            // stream の完了を待つ同期点まで生存する device allocation。
+            cuda_launch! {
+                kernel: radam_step_fp16_mirror, stream: stream, module: module, config: cfg_1d(n),
+                args: [slice_mut(w_dev), slice_mut(m_dev), slice_mut(v_dev), slice_mut(g_dev),
+                       slice_mut(mirror_dev),
+                       lr, step_size, denom, decay, BETA1, BETA2, EPS,
+                       W_CLAMP_NONE_MIN, W_CLAMP_NONE_MAX, n as u32, qat]
+            }
+        }?;
+        stream.synchronize()?;
+        let w_gpu = w_dev.to_host_vec(&stream)?;
+        assert_close("radam_step_fp16_mirror weights", &w_gpu, &w_cpu, TOL);
+        assert_close(
+            "radam_step_fp16_mirror m",
+            &m_dev.to_host_vec(&stream)?,
+            &m_cpu,
+            TOL,
+        );
+        assert_close(
+            "radam_step_fp16_mirror v",
+            &v_dev.to_host_vec(&stream)?,
+            &v_cpu,
+            TOL,
+        );
+        // mirror は GPU 確定 weight の f16 量子化と同値のはず (GPU weight から host で
+        // 再量子化して比較、量子化器の差を排除)。
+        let mirror: Vec<f32> = mirror_dev
+            .to_host_vec(&stream)?
+            .iter()
+            .map(|&x| x as f32)
+            .collect();
+        let w_gpu_q = ft_qat_half_reference(&w_gpu, qat);
+        assert_close("radam_step_fp16_mirror mirror", &mirror, &w_gpu_q, 0.0);
+    }
     Ok(())
 }
 
@@ -5479,47 +5497,49 @@ fn radam_step_f16state_mirror_matches_mimic() -> Result<(), Box<dyn std::error::
         n,
     );
 
-    let mut w_dev = DeviceBuffer::from_host(&stream, &weights)?;
-    let mut m_dev = DeviceBuffer::from_host(&stream, &m_h)?;
-    let mut v_dev = DeviceBuffer::from_host(&stream, &v_h)?;
-    let mut g_dev = DeviceBuffer::from_host(&stream, &grads[0])?;
-    let mut mirror_dev = DeviceBuffer::<f16>::zeroed(&stream, n)?;
-    unsafe {
-        // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
-        // stream の完了を待つ同期点まで生存する device allocation。
-        cuda_launch! {
-            kernel: radam_step_f16state_mirror, stream: stream, module: module, config: cfg_1d(n),
-            args: [slice_mut(w_dev), slice_mut(m_dev), slice_mut(v_dev), slice_mut(g_dev),
-                   slice_mut(mirror_dev),
-                   lr, step_size, denom, decay, BETA1, BETA2, EPS,
-                   W_CLAMP_NONE_MIN, W_CLAMP_NONE_MAX,
-                   FT_OPT_M_SCALE, FT_OPT_V_SCALE, n as u32]
-        }
-    }?;
-    stream.synchronize()?;
-    let w_gpu = w_dev.to_host_vec(&stream)?;
-    assert_close("radam_step_f16state_mirror weights", &w_gpu, &w_cpu, TOL);
-    let m_gpu: Vec<f32> = m_dev
-        .to_host_vec(&stream)?
-        .iter()
-        .map(|&x| x as f32)
-        .collect();
-    let m_exp: Vec<f32> = m_cpu.iter().map(|&x| x as f32).collect();
-    assert_close_rel("radam_step_f16state_mirror m", &m_gpu, &m_exp, 2e-3);
-    let v_gpu: Vec<f32> = v_dev
-        .to_host_vec(&stream)?
-        .iter()
-        .map(|&x| x as f32)
-        .collect();
-    let v_exp: Vec<f32> = v_cpu.iter().map(|&x| x as f32).collect();
-    assert_close_rel("radam_step_f16state_mirror v", &v_gpu, &v_exp, 2e-3);
-    let mirror: Vec<f32> = mirror_dev
-        .to_host_vec(&stream)?
-        .iter()
-        .map(|&x| x as f32)
-        .collect();
-    let (_, w_gpu_q) = quantize_f16(&w_gpu);
-    assert_close("radam_step_f16state_mirror mirror", &mirror, &w_gpu_q, 0.0);
+    for qat in [0_u32, 1] {
+        let mut w_dev = DeviceBuffer::from_host(&stream, &weights)?;
+        let mut m_dev = DeviceBuffer::from_host(&stream, &m_h)?;
+        let mut v_dev = DeviceBuffer::from_host(&stream, &v_h)?;
+        let mut g_dev = DeviceBuffer::from_host(&stream, &grads[0])?;
+        let mut mirror_dev = DeviceBuffer::<f16>::zeroed(&stream, n)?;
+        unsafe {
+            // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+            // stream の完了を待つ同期点まで生存する device allocation。
+            cuda_launch! {
+                kernel: radam_step_f16state_mirror, stream: stream, module: module, config: cfg_1d(n),
+                args: [slice_mut(w_dev), slice_mut(m_dev), slice_mut(v_dev), slice_mut(g_dev),
+                       slice_mut(mirror_dev),
+                       lr, step_size, denom, decay, BETA1, BETA2, EPS,
+                       W_CLAMP_NONE_MIN, W_CLAMP_NONE_MAX,
+                       FT_OPT_M_SCALE, FT_OPT_V_SCALE, n as u32, qat]
+            }
+        }?;
+        stream.synchronize()?;
+        let w_gpu = w_dev.to_host_vec(&stream)?;
+        assert_close("radam_step_f16state_mirror weights", &w_gpu, &w_cpu, TOL);
+        let m_gpu: Vec<f32> = m_dev
+            .to_host_vec(&stream)?
+            .iter()
+            .map(|&x| x as f32)
+            .collect();
+        let m_exp: Vec<f32> = m_cpu.iter().map(|&x| x as f32).collect();
+        assert_close_rel("radam_step_f16state_mirror m", &m_gpu, &m_exp, 2e-3);
+        let v_gpu: Vec<f32> = v_dev
+            .to_host_vec(&stream)?
+            .iter()
+            .map(|&x| x as f32)
+            .collect();
+        let v_exp: Vec<f32> = v_cpu.iter().map(|&x| x as f32).collect();
+        assert_close_rel("radam_step_f16state_mirror v", &v_gpu, &v_exp, 2e-3);
+        let mirror: Vec<f32> = mirror_dev
+            .to_host_vec(&stream)?
+            .iter()
+            .map(|&x| x as f32)
+            .collect();
+        let w_gpu_q = ft_qat_half_reference(&w_gpu, qat);
+        assert_close("radam_step_f16state_mirror mirror", &mirror, &w_gpu_q, 0.0);
+    }
     Ok(())
 }
 
@@ -5563,45 +5583,47 @@ fn ranger_lookahead_lerp_fp16_mirror_matches_cpu() -> Result<(), Box<dyn std::er
     let mut s_cpu = slow.clone();
     ranger_lookahead_lerp_cpu(&mut w_cpu, &mut s_cpu, RANGER_ALPHA, n);
 
-    let mut w_dev = DeviceBuffer::from_host(&stream, &weights)?;
-    let mut s_dev = DeviceBuffer::from_host(&stream, &slow)?;
-    let mut mirror_dev = DeviceBuffer::<f16>::zeroed(&stream, n)?;
-    unsafe {
-        // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
-        // stream の完了を待つ同期点まで生存する device allocation。
-        cuda_launch! {
-            kernel: ranger_lookahead_lerp_fp16_mirror, stream: stream, module: module,
-            config: cfg_1d(n),
-            args: [slice_mut(w_dev), slice_mut(s_dev), slice_mut(mirror_dev),
-                   RANGER_ALPHA, n as u32]
-        }
-    }?;
-    stream.synchronize()?;
-    let w_gpu = w_dev.to_host_vec(&stream)?;
-    assert_close(
-        "ranger_lookahead_lerp_fp16_mirror weights",
-        &w_gpu,
-        &w_cpu,
-        TOL,
-    );
-    assert_close(
-        "ranger_lookahead_lerp_fp16_mirror slow",
-        &s_dev.to_host_vec(&stream)?,
-        &s_cpu,
-        TOL,
-    );
-    let mirror: Vec<f32> = mirror_dev
-        .to_host_vec(&stream)?
-        .iter()
-        .map(|&x| x as f32)
-        .collect();
-    let (_, w_gpu_q) = quantize_f16(&w_gpu);
-    assert_close(
-        "ranger_lookahead_lerp_fp16_mirror mirror",
-        &mirror,
-        &w_gpu_q,
-        0.0,
-    );
+    for qat in [0_u32, 1] {
+        let mut w_dev = DeviceBuffer::from_host(&stream, &weights)?;
+        let mut s_dev = DeviceBuffer::from_host(&stream, &slow)?;
+        let mut mirror_dev = DeviceBuffer::<f16>::zeroed(&stream, n)?;
+        unsafe {
+            // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+            // stream の完了を待つ同期点まで生存する device allocation。
+            cuda_launch! {
+                kernel: ranger_lookahead_lerp_fp16_mirror, stream: stream, module: module,
+                config: cfg_1d(n),
+                args: [slice_mut(w_dev), slice_mut(s_dev), slice_mut(mirror_dev),
+                       RANGER_ALPHA, n as u32, qat]
+            }
+        }?;
+        stream.synchronize()?;
+        let w_gpu = w_dev.to_host_vec(&stream)?;
+        assert_close(
+            "ranger_lookahead_lerp_fp16_mirror weights",
+            &w_gpu,
+            &w_cpu,
+            TOL,
+        );
+        assert_close(
+            "ranger_lookahead_lerp_fp16_mirror slow",
+            &s_dev.to_host_vec(&stream)?,
+            &s_cpu,
+            TOL,
+        );
+        let mirror: Vec<f32> = mirror_dev
+            .to_host_vec(&stream)?
+            .iter()
+            .map(|&x| x as f32)
+            .collect();
+        let w_gpu_q = ft_qat_half_reference(&w_gpu, qat);
+        assert_close(
+            "ranger_lookahead_lerp_fp16_mirror mirror",
+            &mirror,
+            &w_gpu_q,
+            0.0,
+        );
+    }
     Ok(())
 }
 

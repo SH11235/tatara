@@ -68,9 +68,10 @@ This is **partial dense QAT** on the native CUDA backend (Linux or Windows).
 Cuda-oxide, oxide-parity, rescore, PSQT, and optional L2/L3 shared-delta are rejected when
 QAT is enabled. Ordinary L1 shared weights are supported.
 
-- FT weights, factorizer folding, accumulator and pairwise calculation retain the
-  existing floating-point training path. Its combined output is floored onto the
-  1/127 grid before dense layers. This does not emulate integer FT accumulation.
+- FT accumulation and pairwise calculation use floating-point arithmetic.
+  `--ft-weight-qat` additionally rounds the merged FT weights and bias onto the
+  1/127 grid. Dense QAT floors the combined FT output onto that grid before the
+  dense layers.
 - L1 bucket and shared parameters are summed in f32 before one quantization, as
   in export. Dense weights use f64 scaling, half-away rounding and i8 clipping
   to [-128,127] at scale 64. Biases use scale 8128 and i32 clipping.

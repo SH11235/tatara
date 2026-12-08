@@ -1,8 +1,33 @@
 //! 共通 / 損失 / optimizer kernel。
 
+use crate::ft_factorize_host::FT_FOLD_QAT;
 use cuda_device::atomic::{AtomicOrdering, DeviceAtomicF32, DeviceAtomicF64, DeviceAtomicU32};
 use cuda_device::{DisjointSlice, SharedArray, kernel, thread};
 use gpu_kernels::pointwise::wdl_jitter::jittered_lambda;
+
+#[inline(always)]
+pub(super) fn ft_qat_value(value: f32, qat: u32) -> f32 {
+    if qat == 0 {
+        return value;
+    }
+    let q = (value * 127.0).round_ties_even();
+    let q = if q < -32768.0 { -32768.0 } else { q };
+    let q = if q > 32767.0 { 32767.0 } else { q };
+    // Correct the reciprocal product to match division for every i16 value.
+    let inverse = 1.0 / 127.0;
+    let estimate = q * inverse;
+    let residual = (-127.0_f32).mul_add(estimate, q);
+    residual.mul_add(inverse, estimate)
+}
+
+#[kernel]
+pub fn ft_qat_copy(src: &[f32], mut dst: DisjointSlice<f32>) {
+    let i = thread::index_1d();
+    let index = i.get();
+    if let Some(cell) = dst.get_mut(i) {
+        *cell = ft_qat_value(src[index], 1);
+    }
+}
 
 /// SCReLU activation gradient (fused)。
 ///
@@ -364,10 +389,10 @@ macro_rules! radam_finish {
         $i:ident,
         $g_ref:ident,
         $p_clamped:ident
-        $(, $mirror:ident)?
+        $(, $mirror:ident, $qat:ident)?
     ) => {
         radam_finish!(@grad $grad_mode, $g_ref);
-        radam_finish!(@mirror $mirror_mode, $i, $p_clamped $(, $mirror)?);
+        radam_finish!(@mirror $mirror_mode, $i, $p_clamped $(, $mirror, $qat)?);
     };
     (@grad reset, $g_ref:ident) => {
         *$g_ref = 0.0_f32;
@@ -380,12 +405,12 @@ macro_rules! radam_finish {
     };
     (@mirror no_mirror, $i:ident, $p_clamped:ident) => {
     };
-    (@mirror mirror, $i:ident, $p_clamped:ident, $mirror:ident) => {
+    (@mirror mirror, $i:ident, $p_clamped:ident, $mirror:ident, $qat:ident) => {
         // SAFETY: `mirror` は他の buffer と同要素数で別 alloc (caller 保証)。
         // kernel 冒頭で `i < n` を確認し、各 thread は自分の `i` のみ書く。
         let mirror_ptr = $mirror.as_mut_ptr();
         unsafe {
-            mirror_ptr.add($i).write($p_clamped as f16);
+            mirror_ptr.add($i).write(ft_qat_value($p_clamped, $qat) as f16);
         }
     };
 }
@@ -409,7 +434,7 @@ macro_rules! radam_step_body {
         $n:ident,
         $i:ident;
         $state:ident $(, $m_scale:ident, $v_scale:ident)?;
-        $grad_mode:ident, $mirror_mode:ident $(, $mirror:ident)?
+        $grad_mode:ident, $mirror_mode:ident $(, $mirror:ident, $qat:ident)?
     ) => {
         if $i.get() >= $n as usize {
             return;
@@ -460,7 +485,7 @@ macro_rules! radam_step_body {
                 i,
                 g_ref,
                 p_clamped
-                $(, $mirror)?
+                $(, $mirror, $qat)?
             );
         }
     };
@@ -523,12 +548,13 @@ pub fn radam_step_fp16_mirror(
     min_w: f32,
     max_w: f32,
     n: u32,
+    qat: u32,
 ) {
     let i = thread::index_1d();
     radam_step_body!(
         weights, m, v, grad, lr, step_size, denom, decay, beta1, beta2, eps, min_w, max_w, n, i;
         f32;
-        keep_grad, mirror, mirror
+        keep_grad, mirror, mirror, qat
     );
 }
 
@@ -712,12 +738,13 @@ pub fn radam_step_f16state_mirror(
     m_scale: f32,
     v_scale: f32,
     n: u32,
+    qat: u32,
 ) {
     let i = thread::index_1d();
     radam_step_body!(
         weights, m, v, grad, lr, step_size, denom, decay, beta1, beta2, eps, min_w, max_w, n, i;
         f16, m_scale, v_scale;
-        keep_grad, mirror, mirror
+        keep_grad, mirror, mirror, qat
     );
 }
 
@@ -758,6 +785,7 @@ pub fn ranger_lookahead_lerp_fp16_mirror(
     mut mirror: DisjointSlice<f16>,
     alpha: f32,
     n: u32,
+    qat: u32,
 ) {
     let i = thread::index_1d();
     if i.get() >= n as usize {
@@ -772,7 +800,9 @@ pub fn ranger_lookahead_lerp_fp16_mirror(
         *s_ref = new_w;
         let mirror_ptr = mirror.as_mut_ptr();
         unsafe {
-            mirror_ptr.add(i.get()).write(new_w as f16);
+            mirror_ptr
+                .add(i.get())
+                .write(ft_qat_value(new_w, qat) as f16);
         }
     }
 }
@@ -957,7 +987,7 @@ pub fn sparse_ft_forward_fp16_out(
 /// 1 thread = 1 要素、`dst` は thread ごとに disjoint な cell へ書く
 /// ([`DisjointSlice`] で mutable な device 出力として受ける)。
 #[kernel]
-pub fn cast_f32_to_f16(src: &[f32], mut dst: DisjointSlice<f16>, n: u32) {
+pub fn cast_f32_to_f16(src: &[f32], mut dst: DisjointSlice<f16>, n: u32, qat: u32) {
     let i = thread::index_1d();
     if i.get() >= n as usize {
         return;
@@ -966,7 +996,7 @@ pub fn cast_f32_to_f16(src: &[f32], mut dst: DisjointSlice<f16>, n: u32) {
     let v = src[i.get()];
     let dst_ptr = dst.as_mut_ptr();
     unsafe {
-        dst_ptr.add(i.get()).write(v as f16);
+        dst_ptr.add(i.get()).write(ft_qat_value(v, qat) as f16);
     }
 }
 
@@ -998,7 +1028,8 @@ pub fn ft_fold_virtual(
     let ft_out_u = ft_out as usize;
     let pi_u = piece_inputs as usize;
     let nb = effect_bucket_factorize & 0xffff;
-    let mode = effect_bucket_factorize >> 16;
+    let qat = effect_bucket_factorize >> 31;
+    let mode = (effect_bucket_factorize & !FT_FOLD_QAT) >> 16;
     let nb_u = nb as usize;
     let feature = i.get() / ft_out_u;
     let ri = i.get() - feature * ft_out_u;
@@ -1035,7 +1066,7 @@ pub fn ft_fold_virtual(
     };
     let comb_ptr = comb.as_mut_ptr();
     unsafe {
-        comb_ptr.add(i.get()).write(v);
+        comb_ptr.add(i.get()).write(ft_qat_value(v, qat));
     }
 }
 
@@ -1067,7 +1098,8 @@ pub fn ft_fold_virtual_f16(
     let ft_out_u = ft_out as usize;
     let pi_u = piece_inputs as usize;
     let nb = effect_bucket_factorize & 0xffff;
-    let mode = effect_bucket_factorize >> 16;
+    let qat = effect_bucket_factorize >> 31;
+    let mode = (effect_bucket_factorize & !FT_FOLD_QAT) >> 16;
     let nb_u = nb as usize;
     let feature = i.get() / ft_out_u;
     let ri = i.get() - feature * ft_out_u;
@@ -1104,7 +1136,7 @@ pub fn ft_fold_virtual_f16(
     };
     let comb_ptr = comb.as_mut_ptr();
     unsafe {
-        comb_ptr.add(i.get()).write(v as f16);
+        comb_ptr.add(i.get()).write(ft_qat_value(v, qat) as f16);
     }
 }
 
