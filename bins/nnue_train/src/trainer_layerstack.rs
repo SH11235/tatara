@@ -4479,7 +4479,9 @@ impl GpuTrainer {
 
     fn ft_mirror_qat(&self) -> u32 {
         if self.ft_b_qat.is_some() {
-            u32::try_from(self.ft_threat_start()).unwrap_or(FT_QAT_PIECE_ONLY)
+            // Mirror kernels index elements with u32, so a larger boundary cannot be launched either.
+            u32::try_from(self.ft_threat_start())
+                .expect("FT QAT mirror requires the Threat boundary to fit in u32")
         } else {
             0
         }
@@ -7907,12 +7909,9 @@ mod tests {
             {
                 let fast = (-0.03_f32).mul_add(grad[i], master[i]);
                 let expected = RANGER_ALPHA * fast + (1.0 - RANGER_ALPHA) * master[i];
-                // The kernel may contract the lookahead blend into an FMA, so allow one f32 rounding.
-                assert!(
-                    (updated[i] - expected).abs() <= f32::EPSILON * expected.abs().max(1.0),
-                    "master index {i}: {} != {expected}",
-                    updated[i]
-                );
+                // The kernel may contract the lookahead blend into an FMA, so allow a few ULPs.
+                let ulps = (updated[i].to_bits() as i64 - expected.to_bits() as i64).abs();
+                assert!(ulps <= 2, "master index {i}: {} != {expected}", updated[i]);
             }
         }
         Ok(())
