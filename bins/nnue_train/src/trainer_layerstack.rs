@@ -7907,7 +7907,12 @@ mod tests {
             {
                 let fast = (-0.03_f32).mul_add(grad[i], master[i]);
                 let expected = RANGER_ALPHA * fast + (1.0 - RANGER_ALPHA) * master[i];
-                assert_eq!(updated[i], expected, "master index {i}");
+                // The kernel may contract the lookahead blend into an FMA, so allow one f32 rounding.
+                assert!(
+                    (updated[i] - expected).abs() <= f32::EPSILON * expected.abs().max(1.0),
+                    "master index {i}: {} != {expected}",
+                    updated[i]
+                );
             }
         }
         Ok(())
