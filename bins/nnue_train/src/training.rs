@@ -827,6 +827,18 @@ pub(crate) fn run_training(
     };
 
     validate_ft_row_lr_mults(cli, layerstack, feature_set)?;
+    // The forward-copy refresh after a clamp (fold / FP16 mirror) launches with a 32-bit element count,
+    // so a larger FT would keep reading pre-clamp weights in the next forward pass.
+    if (cli.ft_weight_clamp_i8 || cli.threat_weight_clamp_i8)
+        && feature_set.train_ft_weight_len(layerstack.ft_out) > u32::MAX as usize
+    {
+        return Err(format!(
+            "--ft-weight-clamp-i8 / --threat-weight-clamp-i8 support at most {} FT weight elements (got {})",
+            u32::MAX,
+            feature_set.train_ft_weight_len(layerstack.ft_out)
+        )
+        .into());
+    }
     let bucket_mode = validate_bucket_mode(layerstack)?;
     validate_output_format(cli.output_format, bucket_mode)?;
     let midpoint_bucket = layerstack.num_buckets() / 2;
