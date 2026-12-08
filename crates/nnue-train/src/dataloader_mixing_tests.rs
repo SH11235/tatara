@@ -1070,6 +1070,15 @@ fn delivered_teacher_mix_is_weighted_by_bucket_acceptance() {
 
 #[test]
 fn sampled_mixed_window_resume_crosses_windows_without_losing_records() {
+    assert_sampled_mixed_resume(false);
+}
+
+#[test]
+fn checked_mixed_window_resume_crosses_windows_without_losing_records() {
+    assert_sampled_mixed_resume(true);
+}
+
+fn assert_sampled_mixed_resume(skip_in_check: bool) {
     let dir = tempfile::tempdir().unwrap();
     let primary = teacher(dir.path(), "primary.psv", &(1..=2000).collect::<Vec<_>>());
     let mut sources = [
@@ -1092,6 +1101,17 @@ fn sampled_mixed_window_resume_crosses_windows_without_losing_records() {
     ];
     sources[0].keep_rate = Some(0.6);
     for path in [&primary, &sources[0].path, &sources[1].path] {
+        if skip_in_check {
+            let fixture = std::fs::read(
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../shogi-format/tests/data/sample.psv"),
+            )
+            .unwrap();
+            let mut bytes = std::fs::read(path).unwrap();
+            for (index, record) in bytes.chunks_exact_mut(40).enumerate() {
+                record[..32].copy_from_slice(&fixture[(index % 100) * 40..(index % 100) * 40 + 32]);
+            }
+            std::fs::write(path, bytes).unwrap();
+        }
         mark_tree_samples(path, 4);
     }
     let open = |workers, window_mib, batch_size, position: Option<&TeacherPosition>| {
@@ -1099,6 +1119,7 @@ fn sampled_mixed_window_resume_crosses_windows_without_losing_records() {
             &[&primary],
             BucketedLoaderOptions {
                 sampling: crate::sampling::Sampling {
+                    skip_in_check,
                     keep_rate: 0.8,
                     tree_sample_accept: 0.35,
                     bucket_keep_rates: Some(vec![0.7; 9]),

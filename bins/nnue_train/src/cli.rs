@@ -695,6 +695,10 @@ pub(crate) struct Cli {
     #[arg(long, global = true)]
     pub(crate) score_drop_abs: Option<i32>,
 
+    /// Exclude positions where the side-to-move king is in check from all training teachers, including tree samples. Check detection uses --threads parallel workers with bounded read-ahead over all rows before sampling. Exclusion counts follow score and keep-rate/ply filters and include prefetched epochs. Validation data is unchanged. Normal input restore rejects changes; --resume-input restart and explicit --start-superbatch allow changes. Old checkpoints without a loader sidecar only warn.
+    #[arg(long, global = true)]
+    pub(crate) skip_in_check: bool,
+
     /// Saturate the teacher score of surviving positions to `[-N, N]` (applied
     /// after the `--score-drop-abs` filter when set, so e.g. mate stamps are
     /// dropped, not clamped; without that filter they are clamped into range).
@@ -2153,6 +2157,7 @@ pub(crate) struct SimpleArgs {
 impl Cli {
     pub(crate) fn sampling(&self) -> nnue_train::sampling::Sampling {
         nnue_train::sampling::Sampling {
+            skip_in_check: self.skip_in_check,
             log_enabled: self.keep_rate.is_some()
                 || self.min_ply.is_some()
                 || self.ply_keep_curve.is_some()

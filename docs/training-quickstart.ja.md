@@ -167,6 +167,7 @@ spec routing は対応する reader が必要。
 | `--init-seed <u64>` | 組み込みのシード | `layerstack` と `simple` の乱数による重み初期化のシード。乱数を使う `--init-*` の指定にも適用する。`--init-from` との併用には `--init-ft-only` が必要で、新しく初期化する出力層に適用する。`--resume` ではチェックポイントの重みを読み込み、レシピの照合には元のシードを再指定する。 |
 | `--transfer-radam-momentum` | off | `--optimizer sgd --resume <RAdam の .ckpt> --lr <SGD の初期学習率>` と併用する。量子化前の重みと勾配の一次モーメントを引き継ぎ、SGD の更新回数・学習率スケジュール・教師の読み位置を最初から始める。元の run が `--optimizer radam` だったことを確認し、新しい出力先または net ID を指定する。 |
 | `--score-drop-abs` | なし | `|score| >=` この値の局面を loss から除外する (詰み近傍の極端な評価値を弾く) |
+| `--skip-in-check` | off | 手番側の玉に王手がかかっている局面を、主教師・mix プール・tree-sample を含む全学習教師 (PSV・HCPE) から除く。検証用データには適用しない。 |
 | `--score-clamp-abs` | なし | drop を生き残った局面の score を `[-N, N]` に飽和させる (教師の clip 上限違いを単一上限へ正規化する) |
 | `--mix-data PATH` / `--mix-rate R` | なし | 対応する順序で繰り返し、別の教師を指定比率で混ぜる。各 R は有限の正数で、合計は 1 未満。残りは `--data` を指定順につないだ主の教師から取る。全教師の形式は同一であること |
 | `--mix-seed` | 0 | 教師の選択に使う状態を持たない乱数の seed。shuffle の seed とは独立 |
@@ -180,6 +181,22 @@ spec routing は対応する reader が必要。
 | `--num-buckets` (`layerstack`) | 8(`kingrank9` は 9) | `progresskpabs` / `progresskpabsq16` では `[1, 64]` の整数で、各局面を `min(N-1, floor(progress * N))` へ routing する。`kingrank9` では 9 固定。9 bucket の checkpoint / `.bin` から `--resume` / `--init-from` するときは `--num-buckets 9` を指定する |
 
 ### 学習局面の間引き
+
+`--skip-in-check` は score による除外と keep-rate / ply の間引きの後、bucket の間引きの前に適用します。
+有効時は `experiment.json` の `params.sampling.skip_in_check` に記録し、省略時は off です。
+通常の入力 restore では checkpoint と値が異なる場合に拒否します。
+`--resume-input restart` と明示の `--start-superbatch` は変更を許可し、
+loader sidecar のない古い checkpoint は警告のみとします。除外件数は `[sampling]` log と
+`results.skipped_in_check` に主教師、mix プールの順で記録します。
+件数は先読み・epoch の再読み込みを含み、起動ごとにゼロから数えます。
+score のフィルタや keep-rate / ply の間引きで除外した行は含みません。
+
+王手判定は全教師で共有する `--threads` 本の worker で並列に行い、window なしでも同じ経路を使います。
+判定自体は間引き前の全行に対して行い、score や keep-rate / ply で捨てる行も decode します。
+結果の先読みと論理的な再開位置・件数の更新を分離しているため、keep-rate を下げても王手判定の decode 数は減りません。
+教師ごとに最大 `1024 * threads` 件の生 record と判定結果を先読みし、decode した盤面は保持しません。
+結果は入力順に消費してから mix・shuffle するため、batch の順序と resume の位置を維持します。
+判定用の worker は特徴抽出用の worker とは別に起動します。
 
 間引きは明示指定時だけ学習データに適用します。`--test-data` と
 `--test-tail-positions` の検証局面には適用しません。既定では元の局面列を維持します。

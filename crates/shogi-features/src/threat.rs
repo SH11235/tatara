@@ -457,6 +457,121 @@ pub fn for_each_attack<F: FnMut(Square)>(
     walk_attacks(pt, color, from, &mut callback, |sq| occ.is_occupied(sq.0));
 }
 
+/// Whether the side-to-move king is attacked. A missing king is not in check.
+pub fn is_in_check(board: &ShogiBoard) -> bool {
+    use PieceType::*;
+    let king = match board.side_to_move {
+        Color::Black => board.black_king_sq,
+        Color::White => board.white_king_sq,
+    };
+    if !king.is_valid() {
+        return false;
+    }
+    let enemy = board.side_to_move.opponent();
+    let forward = if enemy == Color::Black { -1 } else { 1 };
+    let at = |df: i8, dr: i8| {
+        let file = king.file() as i8 + df;
+        let rank = king.rank() as i8 + dr;
+        if (0..9).contains(&file) && (0..9).contains(&rank) {
+            Some(board.board[Square::new(file as u8, rank as u8).index()])
+        } else {
+            Option::None
+        }
+    };
+    const DIRECTIONS: [(i8, i8); 8] = [
+        (-1, -1),
+        (0, -1),
+        (1, -1),
+        (-1, 0),
+        (1, 0),
+        (-1, 1),
+        (0, 1),
+        (1, 1),
+    ];
+    for (df, dr) in DIRECTIONS {
+        if let Some(piece) = at(df, dr)
+            && piece.color == enemy
+        {
+            let attacks = match piece.piece_type {
+                Pawn => df == 0 && dr == -forward,
+                Silver => dr == -forward || (df != 0 && dr == forward),
+                Gold | ProPawn | ProLance | ProKnight | ProSilver => {
+                    dr == -forward || df == 0 || dr == 0
+                }
+                Horse | Dragon | King => true,
+                _ => false,
+            };
+            if attacks {
+                return true;
+            }
+        }
+    }
+    for df in [-1, 1] {
+        if let Some(piece) = at(df, -2 * forward)
+            && piece.color == enemy
+            && piece.piece_type == Knight
+        {
+            return true;
+        }
+    }
+    for (df, dr) in DIRECTIONS {
+        let mut distance = 1;
+        while let Some(piece) = at(df * distance, dr * distance) {
+            if !piece.is_none() {
+                if piece.color == enemy {
+                    let orthogonal = df == 0 || dr == 0;
+                    if match piece.piece_type {
+                        Rook | Dragon => orthogonal,
+                        Bishop | Horse => !orthogonal,
+                        Lance => df == 0 && dr == -forward,
+                        _ => false,
+                    } {
+                        return true;
+                    }
+                }
+                break;
+            }
+            distance += 1;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+fn is_in_check_reference(board: &ShogiBoard) -> bool {
+    let Some(king) = board
+        .board
+        .iter()
+        .position(|piece| piece.color == board.side_to_move && piece.piece_type == PieceType::King)
+    else {
+        return false;
+    };
+    let occupied = Occupied::from_board(board);
+    board.board.iter().enumerate().any(|(from, piece)| {
+        if piece.is_none() || piece.color == board.side_to_move {
+            return false;
+        }
+        // Threat edges exclude kings, but check detection must include their attacks.
+        if piece.piece_type == PieceType::King {
+            let from = Square(from as u8);
+            let king = Square(king as u8);
+            return from.file().abs_diff(king.file()) <= 1
+                && from.rank().abs_diff(king.rank()) <= 1;
+        }
+        let mut attacked = false;
+        for_each_attack(
+            piece.piece_type,
+            piece.color,
+            Square(from as u8),
+            &occupied,
+            |to| {
+                attacked |= to.index() == king;
+            },
+        );
+        attacked
+    })
+}
+
 // =============================================================================
 // from_offset / attack_order table
 // =============================================================================
@@ -880,6 +995,165 @@ impl ThreatIndexer {
 mod tests {
     use super::*;
     use shogi_format::types::Piece;
+
+    #[test]
+    fn check_detection_matches_reference_on_all_fixtures() {
+        use shogi_format::{HuffmanCodedPosAndEval, PackedSfenValue};
+        for bytes in include_bytes!("../../shogi-format/tests/data/sample.psv").chunks_exact(40) {
+            let mut record = PackedSfenValue::default();
+            record.as_bytes_mut().copy_from_slice(bytes);
+            let board = record.decode();
+            assert_eq!(is_in_check(&board), is_in_check_reference(&board));
+        }
+        for bytes in include_bytes!("../../shogi-format/tests/data/sample.hcpe").chunks_exact(38) {
+            let mut record = HuffmanCodedPosAndEval::default();
+            record.as_bytes_mut().copy_from_slice(bytes);
+            let board = record.decode().unwrap();
+            assert_eq!(is_in_check(&board), is_in_check_reference(&board));
+        }
+    }
+
+    #[test]
+    fn check_detection_matches_reference_on_random_boards() {
+        let mut seed = 0x8d13_fa42_79b5_c601_u64;
+        let mut random = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for sample in 0..50_000 {
+            let mut board = ShogiBoard::default();
+            for piece in &mut board.board {
+                let value = random();
+                let pt = PieceType::from_u8((value % 15) as u8);
+                if value % 4 != 0 && pt != PieceType::King {
+                    *piece = Piece::new(
+                        if value & 16 == 0 {
+                            Color::Black
+                        } else {
+                            Color::White
+                        },
+                        pt,
+                    );
+                }
+            }
+            board.black_king_sq = Square((random() % 81) as u8);
+            board.white_king_sq =
+                Square(((u64::from(board.black_king_sq.0) + 1 + random() % 80) % 81) as u8);
+            board.board[board.black_king_sq.index()] = Piece::new(Color::Black, PieceType::King);
+            board.board[board.white_king_sq.index()] = Piece::new(Color::White, PieceType::King);
+            for side in [Color::Black, Color::White] {
+                board.side_to_move = side;
+                assert_eq!(
+                    is_in_check(&board),
+                    is_in_check_reference(&board),
+                    "sample={sample} side={side:?}"
+                );
+            }
+        }
+        for square in [81, 255] {
+            let board = ShogiBoard {
+                black_king_sq: Square(square),
+                ..Default::default()
+            };
+            assert!(!is_in_check(&board));
+        }
+    }
+
+    #[test]
+    fn check_detection_covers_piece_moves_for_both_sides() {
+        use PieceType::*;
+        let cases = [
+            (Pawn, (0, -1), (0, 1)),
+            (Knight, (1, -2), (1, 2)),
+            (Lance, (0, -3), (0, 3)),
+            (Bishop, (3, -3), (0, -2)),
+            (Rook, (0, -3), (2, -2)),
+            (Horse, (0, -1), (0, -2)),
+            (Horse, (3, -3), (2, -1)),
+            (Dragon, (1, -1), (2, -2)),
+            (Dragon, (0, -3), (1, -2)),
+            (Silver, (1, 1), (0, 1)),
+            (Gold, (0, 1), (1, 1)),
+            (ProPawn, (0, 1), (1, 1)),
+            (ProLance, (0, 1), (1, 1)),
+            (ProKnight, (0, 1), (1, 1)),
+            (ProSilver, (0, 1), (1, 1)),
+            (King, (1, 1), (2, 2)),
+        ];
+        for color in [Color::Black, Color::White] {
+            for (piece_type, hit, miss) in cases {
+                for (offset, expected) in [(hit, true), (miss, false)] {
+                    let direction = if color == Color::Black { 1 } else { -1 };
+                    let king = Square::new(
+                        (4 + offset.0 * direction) as u8,
+                        (4 + offset.1 * direction) as u8,
+                    );
+                    let mut board = ShogiBoard {
+                        side_to_move: color.opponent(),
+                        ..Default::default()
+                    };
+                    board.board[Square::new(4, 4).index()] = Piece::new(color, piece_type);
+                    board.board[king.index()] = Piece::new(color.opponent(), King);
+                    match color.opponent() {
+                        Color::Black => board.black_king_sq = king,
+                        Color::White => board.white_king_sq = king,
+                    }
+                    assert_eq!(
+                        is_in_check(&board),
+                        expected,
+                        "{color:?} {piece_type:?} {offset:?}"
+                    );
+                    board.side_to_move = color;
+                    if piece_type != King {
+                        assert!(!is_in_check(&board), "missing side-to-move king");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn check_detection_respects_slider_blockers_of_either_color() {
+        for attacker in [Color::Black, Color::White] {
+            for piece_type in [
+                PieceType::Lance,
+                PieceType::Bishop,
+                PieceType::Rook,
+                PieceType::Horse,
+                PieceType::Dragon,
+            ] {
+                let diagonal = matches!(piece_type, PieceType::Bishop | PieceType::Horse);
+                let square = |distance: u8| {
+                    let sq = Square::new(if diagonal { 4 + distance } else { 4 }, 4 - distance);
+                    if attacker == Color::Black {
+                        sq
+                    } else {
+                        sq.inverse()
+                    }
+                };
+                let mut board = ShogiBoard {
+                    side_to_move: attacker.opponent(),
+                    ..Default::default()
+                };
+                board.board[square(0).index()] = Piece::new(attacker, piece_type);
+                board.board[square(3).index()] = Piece::new(attacker.opponent(), PieceType::King);
+                match attacker.opponent() {
+                    Color::Black => board.black_king_sq = square(3),
+                    Color::White => board.white_king_sq = square(3),
+                }
+                assert!(is_in_check(&board));
+                for blocker in [attacker, attacker.opponent()] {
+                    board.board[square(1).index()] = Piece::new(blocker, PieceType::Pawn);
+                    assert!(
+                        !is_in_check(&board),
+                        "{attacker:?} {piece_type:?} {blocker:?}"
+                    );
+                }
+            }
+        }
+    }
 
     // -- table / dims --------------------------------------------------------
 

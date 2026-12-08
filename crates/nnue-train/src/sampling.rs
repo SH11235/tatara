@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Sampling {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub skip_in_check: bool,
     /// Runtime logging opt-in, excluded from sampling decisions and recipe identity.
     #[serde(skip)]
     pub log_enabled: bool,
@@ -152,6 +154,7 @@ impl KeepBucket {
 impl Default for Sampling {
     fn default() -> Self {
         Self {
+            skip_in_check: false,
             log_enabled: false,
             monitor_keep_buckets: false,
             keep_rate: 1.0,
@@ -421,6 +424,7 @@ mod tests {
     fn sampling_default_serialization_preserves_loader_settings_bytes() {
         let legacy = r#"{"keep_rate":1.0,"min_ply":null,"ply_keep_curve":[],"bucket_keep_rates":null,"skip_seed":0}"#;
         let sampling: Sampling = serde_json::from_str(legacy).unwrap();
+        assert!(!sampling.skip_in_check);
         assert_eq!(sampling.tree_sample_accept, 1.0);
         assert_eq!(serde_json::to_string(&sampling).unwrap(), legacy);
         assert_eq!(

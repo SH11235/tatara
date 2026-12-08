@@ -188,6 +188,7 @@ change for real training are:
 | `--init-seed <u64>` | Built-in seeds | Sets the random initialization of `layerstack` and `simple`, including random `--init-*` overrides. With `--init-from`, requires `--init-ft-only` and seeds the new output layers. On `--resume`, repeat the original seed for recipe matching. The checkpoint supplies the weights. |
 | `--transfer-radam-momentum` | off | Use with `--optimizer sgd --resume <RAdam .ckpt> --lr <SGD learning rate>`. Imports the unquantized weights and the first gradient moment. Starts the SGD step count, learning-rate schedule, and teacher input from the beginning. Confirm the source run used `--optimizer radam` and select a new output directory or net ID. |
 | `--score-drop-abs` | none | Exclude positions with `|score| >=` this value from the loss (rejects extreme evaluations near mate) |
+| `--skip-in-check` | off | Exclude positions where the side-to-move king is in check from every training teacher (PSV or HCPE), including mixed pools and tree samples. Validation data is unchanged. |
 | `--score-clamp-abs` | none | Saturate surviving positions' scores to `[-N, N]` (normalises teacher files whose encode variants clip at different ceilings) |
 | `--mix-data PATH` / `--mix-rate R` | none | Repeat in matching order to sample additional teachers; each finite rate is positive and their sum is less than 1. The remainder comes from the concatenated `--data` stream. All teachers must use the same format |
 | `--mix-seed` | 0 | Stateless teacher-selection seed, independent of the shuffle seed |
@@ -201,6 +202,21 @@ change for real training are:
 | `--num-buckets` (`layerstack`) | 8 (9 for `kingrank9`) | In `progresskpabs` / `progresskpabsq16` mode, an integer in `[1, 64]`; positions route to `min(N-1, floor(progress * N))`. In `kingrank9` mode this must be 9. Pass `--num-buckets 9` to `--resume` / `--init-from` a 9-bucket checkpoint or `.bin` |
 
 ### Training position sampling
+
+`--skip-in-check` applies its exclusions after score exclusion and keep-rate/ply sampling, before bucket sampling. Its value is
+recorded as `params.sampling.skip_in_check` in `experiment.json` when enabled;
+an absent value means off. Normal input restore rejects a different value. `--resume-input restart` and an explicit
+`--start-superbatch` allow changes; old checkpoints without a loader sidecar only warn.
+The `[sampling]` log and `results.skipped_in_check` record exclusions per teacher
+(main teacher first, then mixed pools). Counts include prefetch and repeated epochs,
+start at zero for each invocation, and exclude rows already dropped by score or keep-rate/ply sampling.
+
+Check detection uses a shared pool of `--threads` workers, including when the shuffle window is disabled.
+Detection runs on all raw rows before sampling, including rows that score or keep-rate/ply filters will discard.
+This preserves the logical resume cursor and sampling counts while results are buffered; reducing keep-rate does not reduce check decoding work.
+Each teacher buffers at most `1024 * threads` raw records and check results; decoded boards are not retained.
+Results are consumed in input order before mixing and shuffling, preserving batch order and resume cursors.
+The check pool is additional to the feature-extraction workers.
 
 Sampling is opt-in and applies only to training records; `--test-data` and
 `--test-tail-positions` are unaffected. Defaults preserve the original position stream.
