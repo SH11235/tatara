@@ -441,8 +441,8 @@ macro_rules! trainer_backend_impl {
             }
 
             $(
-                fn finish_superbatch(&mut self, saving: bool) -> std::io::Result<()> {
-                    self.$finish_superbatch(saving)
+                fn finish_superbatch(&mut self) -> std::io::Result<()> {
+                    self.$finish_superbatch()
                 }
             )?
 

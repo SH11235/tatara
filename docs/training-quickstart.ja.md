@@ -126,10 +126,11 @@ KingRank9 を使う場合は末尾を次のように置き換える:
 `--num-buckets` を指定する場合は一致が必要。`--progress-coeff` は併用できない。
 
 native CUDA backend の `--ft-weight-clamp-i8` を指定すると、畳み込み後の駒 FT 重みを
-各 superbatch の終了時と保存前に `[-1, 1]` に収める。
+各 superbatch の終了時に `[-1, 1]` に収める。
 `--ft-weight-clamp-i8-interval <steps>` で optimizer の N 更新ごとに変更できる
-(0 は superbatch ごと)。checkpoint の保存時は更新間隔にかかわらずクランプする。
-書き出しは i16、`QA = 127` のまま。
+(0 は superbatch ごと)。raw checkpoint には学習中の重みをそのまま保存する。
+`.bin` に書き出すときは、畳み込み後の駒 FT 重みのコピーをクランプし、`QA = 127` の
+i16 値として保存する。
 FT factorizer や `--ft-fp16` と併用できる。
 
 `--init-from <net.bin> --init-ft-only --freeze-ft` で FT (Threat・PSQT を含む) を

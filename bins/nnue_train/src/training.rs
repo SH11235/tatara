@@ -2311,8 +2311,6 @@ fn build_experiment_params(
     trainer: ExperimentTrainerParams,
 ) -> Params {
     let is_wrm = cli.win_rate_model;
-    let clamp_interval = cli.ft_weight_clamp_interval();
-    let clamps_at_saves = clamp_interval.is_some_and(|steps| steps != 0);
     Params {
         qat: trainer.qat,
         trainer_build: Some(crate::build_identity::trainer_build()),
@@ -2359,9 +2357,7 @@ fn build_experiment_params(
         weight_decay: finite_or_zero(cli.weight_decay),
         ft_weight_decay: trainer.optim_groups.map(|groups| groups.ft.weight_decay),
         ft_weight_clamp_i8: cli.ft_weight_clamp_i8.then_some(true),
-        ft_weight_clamp_i8_interval: clamp_interval,
-        save_rate: clamps_at_saves.then_some(cli.save_rate),
-        latest_checkpoint_rate: cli.latest_checkpoint_rate.filter(|_| clamps_at_saves),
+        ft_weight_clamp_i8_interval: cli.ft_weight_clamp_interval(),
         dense_weight_decay: trainer.optim_groups.map(|groups| groups.dense.weight_decay),
         bias_weight_decay: trainer.optim_groups.map(|groups| groups.bias.weight_decay),
         ft_lr_mult: trainer.optim_groups.map(|groups| groups.ft.lr_mult),
@@ -3921,7 +3917,6 @@ mod tests {
         let json = read(&explicit);
         assert_eq!(json["params"]["ft_weight_clamp_i8"], true);
         assert_eq!(json["params"]["ft_weight_clamp_i8_interval"], 42);
-        assert!(json["params"]["save_rate"].is_number());
         let different_save_rate = build(&[
             "--ft-weight-clamp-i8",
             "--ft-weight-clamp-i8-interval",
@@ -3932,9 +3927,9 @@ mod tests {
             "5",
         ]);
         let json = read(&different_save_rate);
-        assert_eq!(json["params"]["save_rate"], 100);
-        assert_eq!(json["params"]["latest_checkpoint_rate"], 5);
-        assert_ne!(
+        assert!(json["params"].get("save_rate").is_none());
+        assert!(json["params"].get("latest_checkpoint_rate").is_none());
+        assert_eq!(
             explicit.recipe_fingerprint(),
             different_save_rate.recipe_fingerprint()
         );

@@ -956,7 +956,7 @@ pub(crate) struct Cli {
     /// single --weight-decay path.
     #[arg(long, global = true)]
     pub(crate) ft_weight_decay: Option<f32>,
-    /// Clamp merged LayerStack piece FT weights to [-1, 1] during training and before saving.
+    /// Clamp merged LayerStack piece FT weights to [-1, 1] during training and in exported nets.
     #[arg(long, global = true)]
     pub(crate) ft_weight_clamp_i8: bool,
     /// Optimizer steps between piece FT clamps. Zero clamps at every superbatch boundary.

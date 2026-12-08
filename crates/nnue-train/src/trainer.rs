@@ -334,7 +334,7 @@ pub trait TrainerBackend {
     }
 
     /// Apply any optimizer maintenance scheduled at the superbatch boundary.
-    fn finish_superbatch(&mut self, _saving: bool) -> io::Result<()> {
+    fn finish_superbatch(&mut self) -> io::Result<()> {
         Ok(())
     }
 
@@ -1379,6 +1379,7 @@ where
         // (同期 readback の default 実装は `0.0` を返すので no-op)。
         sb_loss += backend.flush_pending_loss()?;
 
+        let sb_secs = sb_start.elapsed().as_secs_f64().max(1e-9);
         let mean_loss = if sb_positions == 0 {
             f64::NAN
         } else {
@@ -1393,6 +1394,7 @@ where
                 run_start.elapsed().as_secs_f64(),
             ));
         }
+        backend.finish_superbatch()?;
         live_control.poll(&control_path);
         if live_control.pause_requested && sb >= effective_target {
             println!("[control] ignoring pause request because training has completed");
@@ -1416,16 +1418,6 @@ where
                 log.record_control(sb, None, true);
             }
         }
-
-        let saved = sb.is_multiple_of(cfg.save_rate) || sb == effective_target;
-        let mut save_latest = latest.as_mut().filter(|_| {
-            !saved
-                && cfg
-                    .latest_checkpoint_rate
-                    .is_some_and(|rate| sb.is_multiple_of(rate))
-        });
-        backend.finish_superbatch(saved || save_latest.is_some())?;
-        let sb_secs = sb_start.elapsed().as_secs_f64().max(1e-9);
 
         let pos_per_sec = sb_positions as f64 / sb_secs;
         let remaining_positions = positions_per_sb.saturating_mul((effective_target - sb) as u64);
@@ -1561,6 +1553,13 @@ where
             );
         }
 
+        let saved = sb.is_multiple_of(cfg.save_rate) || sb == effective_target;
+        let mut save_latest = latest.as_mut().filter(|_| {
+            !saved
+                && cfg
+                    .latest_checkpoint_rate
+                    .is_some_and(|rate| sb.is_multiple_of(rate))
+        });
         if saved || save_latest.is_some() {
             let mut loader_state = crate::loader_state::LoaderState::from_position(
                 sb,
@@ -2801,8 +2800,6 @@ pub(crate) mod tests {
             ft_weight_decay: None,
             ft_weight_clamp_i8: None,
             ft_weight_clamp_i8_interval: None,
-            save_rate: None,
-            latest_checkpoint_rate: None,
             dense_weight_decay: None,
             bias_weight_decay: None,
             ft_lr_mult: None,

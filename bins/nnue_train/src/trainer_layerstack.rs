@@ -1797,7 +1797,8 @@ pub(crate) struct GpuTrainer {
     // FT (single, shared across perspectives)
     ft_w: DeviceBuffer<f32>,
     pub(crate) ft_weight_clamp_i8_interval: Option<u64>,
-    last_ft_weight_clamp_step: Option<u64>,
+    #[cfg(feature = "native")]
+    ft_weight_clamp_counts: DeviceBuffer<u64>,
     /// 1st/2nd moment。既定 `f32`、`--fp16-opt-state` で `f16` ([`MomentBuf`])。
     ft_w_m: MomentBuf,
     ft_w_v: MomentBuf,
@@ -3078,7 +3079,8 @@ impl GpuTrainer {
             #[cfg(feature = "native")]
             ft_norm_sums_current: false,
             ft_weight_clamp_i8_interval: None,
-            last_ft_weight_clamp_step: None,
+            #[cfg(feature = "native")]
+            ft_weight_clamp_counts: DeviceBuffer::<u64>::zeroed(&stream, 2)?,
             forward_only,
         };
         // forward 用 FT weight (mirror / comb) を初期重みと同期し、構築直後から
@@ -3454,7 +3456,6 @@ impl GpuTrainer {
             }
             _ => {}
         }
-        self.last_ft_weight_clamp_step = None;
         self.ft_w = DeviceBuffer::from_host(&self.stream, &w.ft_w)?;
         self.ft_b = DeviceBuffer::from_host(&self.stream, &w.ft_b)?;
         #[cfg(feature = "native")]
@@ -3794,7 +3795,7 @@ impl GpuTrainer {
     /// は arch identity と group 列 ([`Self::raw_ckpt_group_sources`]、PSQT 無し 10 /
     /// 有り 11 group) を組んで渡すだけ。
     pub(crate) fn save_raw_checkpoint(
-        &mut self,
+        &self,
         path: &Path,
         superbatch: usize,
         producer: &CheckpointProducer,
@@ -3813,7 +3814,6 @@ impl GpuTrainer {
         // PSQT 有り ckpt は `[..., num_buckets, num_buckets]` (5 dims) で PSQT 無し
         // (4 dims) と弁別する。PSQT 無し ckpt を PSQT 有り設定で `--resume` すると
         // `topo_count` 不一致で reject される (PSQT bootstrap path は `--init-from`)。
-        self.clamp_ft_weights_i8()?;
         let topology = self.checkpoint_topology();
         save_raw_checkpoint_file(
             path,
@@ -3909,7 +3909,6 @@ impl GpuTrainer {
         // optimizer state (`m` / `v` / `slow`) を持たないため weight のみ載せ、
         // state は 0-byte のまま維持する (file 側は全 group を読了・検証済み)。
         let (ftw_w, ftw_m, ftw_v, ftw_slow) = &loaded[0];
-        self.last_ft_weight_clamp_step = None;
         upload_into(&self.stream, &mut self.ft_w, ftw_w)?;
         #[cfg(feature = "native")]
         {
@@ -4328,12 +4327,6 @@ impl GpuTrainer {
     }
 
     fn clamp_ft_weights_i8(&mut self) -> Result<(), Box<dyn std::error::Error>> {
-        if self.ft_weight_clamp_i8_interval.is_none()
-            || self.last_ft_weight_clamp_step == Some(self.step_count)
-        {
-            return Ok(());
-        }
-
         #[cfg(not(feature = "native"))]
         return Err("--ft-weight-clamp-i8 requires the native CUDA backend".into());
 
@@ -4348,7 +4341,7 @@ impl GpuTrainer {
             } else {
                 (0, 0, 0)
             };
-            let mut counts = DeviceBuffer::<u64>::zeroed(&self.stream, 2)?;
+            memset_zero(&self.stream, &self.ft_weight_clamp_counts)?;
             let clamp_slow = self.optimizer.uses_lookahead() && !self.forward_only;
             let bound = 127.0 / nnue_format::layerstack_weights::QA as f32;
             // SAFETY: piece rows are contiguous and precede the virtual block in both
@@ -4359,12 +4352,13 @@ impl GpuTrainer {
                     stream: self.stream,
                     module: self.module,
                     config: cfg_partial_ft_1d(piece_elements),
-                    args: [slice_mut(self.ft_w), slice_mut(self.ft_w_slow), slice_mut(counts),
+                    args: [slice_mut(self.ft_w), slice_mut(self.ft_w_slow),
+                           slice_mut(self.ft_weight_clamp_counts),
                            piece_elements as u64, virtual_base as u64, ft_out as u32,
                            piece_inputs, fold_mode, u32::from(clamp_slow), bound]
                 }
             }?;
-            let counts = counts.to_host_vec(&self.stream)?;
+            let counts = self.ft_weight_clamp_counts.to_host_vec(&self.stream)?;
             if counts[1] != 0 {
                 return Err(format!(
                     "piece FT clamp encountered non-finite weights at {} elements",
@@ -4376,7 +4370,6 @@ impl GpuTrainer {
                 self.ft_norm_sums_current = false;
             }
             self.sync_ft_forward_weights()?;
-            self.last_ft_weight_clamp_step = Some(self.step_count);
             let fraction = counts[0] as f64 / piece_elements as f64;
             println!(
                 "[train] piece FT clamp step={} moved={}/{} ({:.6}%)",
@@ -4389,18 +4382,19 @@ impl GpuTrainer {
         }
     }
 
-    fn finish_clamp_superbatch(&mut self, saving: bool) -> std::io::Result<()> {
-        if saving || self.ft_weight_clamp_i8_interval == Some(0) {
+    fn finish_clamp_superbatch(&mut self) -> std::io::Result<()> {
+        if self.ft_weight_clamp_i8_interval == Some(0) {
             self.clamp_ft_weights_i8()
                 .map_err(|e| std::io::Error::other(e.to_string()))?;
         }
         Ok(())
     }
 
-    fn weights_for_export(&mut self) -> Result<LayerStackWeights, Box<dyn std::error::Error>> {
-        self.clamp_ft_weights_i8()?;
-        let weights = self.to_layerstack_weights()?;
+    fn weights_for_export(&self) -> Result<LayerStackWeights, Box<dyn std::error::Error>> {
+        let mut weights = self.to_layerstack_weights()?;
         if self.ft_weight_clamp_i8_interval.is_some() {
+            let moved = weights.clamp_piece_ft_i8()?;
+            println!("[train] piece FT export clamp moved={moved}");
             weights.verify_piece_ft_i8_range()?;
         }
         Ok(weights)
@@ -7649,7 +7643,7 @@ mod tests {
     #[test]
     fn ft_weight_clamp_i8_preserves_virtual_rows_and_syncs_forward()
     -> Result<(), Box<dyn std::error::Error>> {
-        use nnue_train::trainer::{OutputFormat, TrainerBackend};
+        use nnue_train::trainer::TrainerBackend;
         use shogi_features::{EffectBucketConfig, FeatureSet, FtFactorizeMode, ThreatProfile};
 
         let ctx = crate::tests::gpu_test_context::test_cuda_context()?;
@@ -7738,20 +7732,8 @@ mod tests {
                     .is_err()
             );
 
-            trainer.ft_weight_clamp_i8_interval = Some(100);
-            let path =
-                std::env::temp_dir().join(format!("tatara-ft-clamp-{}.bin", std::process::id()));
-            trainer.save_checkpoint(&path, None, OutputFormat::Tatara)?;
-            let saved = LayerStackWeights::load_quantised(
-                &mut std::fs::File::open(&path)?,
-                spec.without_ft_factorize(),
-                width,
-                16,
-                32,
-                2,
-            )?;
-            std::fs::remove_file(path)?;
-            saved.verify_piece_ft_i8_range()?;
+            trainer.ft_weight_clamp_i8_interval = Some(0);
+            trainer.finish_superbatch()?;
             let exported = trainer.to_layerstack_weights()?;
             exported.verify_piece_ft_i8_range()?;
             let clamped = trainer.ft_w.to_host_vec(&trainer.stream)?;
@@ -7831,26 +7813,139 @@ mod tests {
         trainer.ft_weight_clamp_i8_interval = Some(2);
 
         trainer.step(&batch.as_ref(), 0.0, 0.0, loss)?;
-        trainer.finish_superbatch(false)?;
+        trainer.finish_superbatch()?;
         assert_eq!(trainer.to_layerstack_weights()?.ft_w[0], 1.25);
         trainer.step(&batch.as_ref(), 0.0, 0.0, loss)?;
         assert_eq!(trainer.to_layerstack_weights()?.ft_w[0], 1.0);
+        assert_eq!(
+            trainer
+                .ft_weight_clamp_counts
+                .to_host_vec(&trainer.stream)?,
+            [1, 0]
+        );
 
         trainer.ft_w.copy_from_host(&trainer.stream, &master)?;
         trainer.ft_weight_clamp_i8_interval = Some(0);
         trainer.step(&batch.as_ref(), 0.0, 0.0, loss)?;
         assert_eq!(trainer.to_layerstack_weights()?.ft_w[0], 1.25);
-        trainer.finish_superbatch(false)?;
+        trainer.finish_superbatch()?;
         assert_eq!(trainer.to_layerstack_weights()?.ft_w[0], 1.0);
+        assert_eq!(
+            trainer
+                .ft_weight_clamp_counts
+                .to_host_vec(&trainer.stream)?,
+            [1, 0]
+        );
+        Ok(())
+    }
 
+    #[cfg(feature = "native")]
+    #[test]
+    fn ft_weight_clamp_i8_saves_leave_live_weights_untouched()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use nnue_train::trainer::{OutputFormat, TrainerBackend};
+        use shogi_features::FeatureSet;
+
+        let ctx = crate::tests::gpu_test_context::test_cuda_context()?;
+        let spec = FeatureSet::HalfKaHmMerged.spec().with_ft_factorize();
+        let width = 128;
+        let mut trainer = GpuTrainer::new(
+            &ctx,
+            16,
+            width,
+            16,
+            32,
+            LayerStackHead::SplitSkip,
+            2,
+            BucketMode::ProgressKpAbs,
+            PrecisionFlags {
+                ft_fp16: true,
+                ..PrecisionFlags::default()
+            },
+            spec,
+            OptimizerKind::Ranger,
+            OptimGroupConfig::resolve(0.0, None, None, None, None, None, None),
+            None,
+            None,
+            &LayerStackInit::default_uniform(),
+        )?;
+        trainer.ft_weight_clamp_i8_interval = Some(2);
+        trainer.step(
+            &BatchData::smoke_dummy(16, spec).as_ref(),
+            0.0,
+            0.0,
+            LossKind::Sigmoid { scale: 1.0 },
+        )?;
+
+        let mut master = vec![0.0; spec.train_ft_weight_len(width)];
+        master[..3].copy_from_slice(&[0.875, -1.25, -0.0]);
+        master[spec.ft_weight_len(width)] = 0.375;
+        let mut slow = master.clone();
+        slow[0] = -2.0;
         trainer.ft_w.copy_from_host(&trainer.stream, &master)?;
-        trainer.ft_weight_clamp_i8_interval = Some(10);
-        trainer.step(&batch.as_ref(), 0.0, 0.0, loss)?;
-        trainer.finish_superbatch(true)?;
-        assert_eq!(trainer.to_layerstack_weights()?.ft_w[0], 1.0);
+        trainer.ft_w_slow.copy_from_host(&trainer.stream, &slow)?;
+        trainer.sync_ft_forward_weights()?;
 
-        trainer.step(&batch.as_ref(), 0.0, 0.0, loss)?;
-        for value in [f32::INFINITY, f32::NEG_INFINITY] {
+        let read_forward_bits =
+            |trainer: &GpuTrainer| -> Result<Vec<u16>, Box<dyn std::error::Error>> {
+                Ok(trainer
+                    .ft_w_h
+                    .as_ref()
+                    .unwrap()
+                    .to_host_vec(&trainer.stream)?
+                    .into_iter()
+                    .map(f16::to_bits)
+                    .collect())
+            };
+        let forward = read_forward_bits(&trainer)?;
+        let assert_live_weights = |trainer: &GpuTrainer| -> Result<(), Box<dyn std::error::Error>> {
+            for (buffer, expected) in [(&trainer.ft_w, &master), (&trainer.ft_w_slow, &slow)] {
+                let actual = buffer.to_host_vec(&trainer.stream)?;
+                assert!(
+                    actual
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .eq(expected.iter().map(|v| v.to_bits()))
+                );
+            }
+            assert_eq!(read_forward_bits(trainer)?, forward);
+            Ok(())
+        };
+
+        let path = std::env::temp_dir().join(format!("tatara-ft-clamp-{}.bin", std::process::id()));
+        trainer.save_checkpoint(&path, None, OutputFormat::Tatara)?;
+        assert_live_weights(&trainer)?;
+        let saved = LayerStackWeights::load_quantised(
+            &mut std::fs::File::open(&path)?,
+            spec.without_ft_factorize(),
+            width,
+            16,
+            32,
+            2,
+        )?;
+        std::fs::remove_file(&path)?;
+        saved.verify_piece_ft_i8_range()?;
+        assert_eq!(saved.ft_w[..2], [1.0, -1.0]);
+
+        let path = path.with_extension("ckpt");
+        trainer.save_raw_checkpoint(
+            &path,
+            1,
+            &CheckpointProducer::run_id_only("ft-clamp"),
+            None,
+        )?;
+        assert_live_weights(&trainer)?;
+        let zeros = vec![0.0; master.len()];
+        trainer.ft_w.copy_from_host(&trainer.stream, &zeros)?;
+        trainer.ft_w_slow.copy_from_host(&trainer.stream, &zeros)?;
+        trainer.sync_ft_forward_weights()?;
+        trainer.load_raw_checkpoint(&path, false)?;
+        trainer.sync_ft_forward_weights()?;
+        std::fs::remove_file(path)?;
+        assert_eq!(trainer.step_count, 1);
+        assert_live_weights(&trainer)?;
+
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             master[0] = value;
             trainer.ft_w.copy_from_host(&trainer.stream, &master)?;
             assert!(

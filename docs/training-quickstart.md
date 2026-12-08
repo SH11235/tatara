@@ -145,11 +145,12 @@ The bucket count is the product of axis sizes (at most 64). An explicit
 `--num-buckets` must match; `--progress-coeff` is rejected.
 
 On the native CUDA backend, `--ft-weight-clamp-i8` bounds the merged piece FT
-weights to `[-1, 1]` at every superbatch boundary and before saving. Set
-`--ft-weight-clamp-i8-interval <steps>` to clamp every N optimizer steps instead
-(0 selects superbatch boundaries). Checkpoint saves can trigger extra clamps
-during training. Export still uses i16 with `QA = 127`, and the option works
-with FT factorization and `--ft-fp16`.
+weights to `[-1, 1]` at every superbatch boundary. Set
+`--ft-weight-clamp-i8-interval <steps>` to clamp every N optimizer steps
+(0 selects superbatch boundaries). Raw checkpoints store the training weights
+as-is. Each `.bin` export clamps a copy of the merged piece FT weights and
+writes i16 values with `QA = 127`. The option works with FT factorization and
+`--ft-fp16`.
 
 Use `--init-from <net.bin> --init-ft-only --freeze-ft` to load and fix the FT
 (including Threat and PSQT) while initializing the output layers with
