@@ -213,9 +213,9 @@ Sampling is opt-in and applies only to training records; `--test-data` and
 | `--bucket-keep-rates r0,r1,...` | none | Probabilities in `[0,1]`, one per sampling bucket. Defaults to LayerStack routing buckets |
 | `--skip-seed N` | 0 | Fixed seed for stateless position sampling |
 | `--decided-score N` and `--decided-accept F` | off | Primary teacher only. Keep positions whose absolute target score is at least `N` with probability `F` in `[0, 1]`. Supply both options; `N` is in `[1, 32768]`. Omit both to disable. |
-| `--wld-skip` | off | Sample the primary PSV teacher according to how likely the target score makes the recorded result. Draws, records without a game result, marked tree samples and mixed teachers are exempt. |
+| `--wld-skip` | off | Sample the primary PSV teacher by how well the target score agrees with the recorded result. Draws, records without a game result, tree-sample-marked records (whether or not `--tree-sample-eval-only` is set) and mixed teachers are exempt. |
 
-With `--wld-skip`, the WRM target win rate `p` uses the selected score after any clamping and the run’s `--wrm-target-offset` and `--wrm-target-scaling`, including with sigmoid loss. The loader keeps a side-to-move win with probability `p` and a loss with probability `1 - p`, using a separate deterministic draw. The `wld_kept` and `wld_skipped` counts cover only positions evaluated by this filter.
+With `--wld-skip`, the WRM target `p` (an expected score that counts half of a draw, not a pure win probability) uses the selected score after any clamping and the run’s `--wrm-target-offset` and `--wrm-target-scaling`, including with sigmoid loss. The loader keeps a side-to-move win with probability `p` and a loss with probability `1 - p`, using a separate deterministic draw. The `wld_kept` and `wld_skipped` counts cover only positions evaluated by this filter. Unlike `--decided-score`, which reads the score before clamping and exempts marked records only with `--tree-sample-eval-only`, this filter reads the clamped score (the one the loss uses) and always exempts marked records, because their stored results are not game outcomes.
 
 For example, `--keep-rate 0.25 --min-ply 18 --ply-keep-curve
 "0:0.025,22:0.05,25.5:0.2,29.5:0.8,32:1"` combines random and early-ply skipping.
