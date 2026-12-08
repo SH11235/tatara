@@ -769,20 +769,7 @@ impl LayerStackWeights {
                 "incomplete piece FT weight block",
             )
         })?;
-        let bound = 127.0 / QA as f32;
-        let mut moved = 0;
-        for (i, value) in piece_weights.iter_mut().enumerate() {
-            if !value.is_finite() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("piece FT weight {i} is non-finite ({value})"),
-                ));
-            }
-            let clamped = value.clamp(-bound, bound);
-            moved += usize::from(clamped != *value);
-            *value = clamped;
-        }
-        Ok(moved)
+        clamp_ft_i8(piece_weights, "piece FT")
     }
 
     /// Check the merged piece FT using the i16 export quantization scale.
@@ -794,18 +781,38 @@ impl LayerStackWeights {
                 "incomplete piece FT weight block",
             )
         })?;
-        for (i, &value) in piece_weights.iter().enumerate() {
-            let quantised = (f64::from(QA) * f64::from(value)).round();
-            if !(-127.0..=127.0).contains(&quantised) {
-                return Err(io::Error::new(
+        verify_ft_i8_range(piece_weights, "piece FT")
+    }
+
+    /// Clamp the merged Threat FT to the range representable by the raw i8 export.
+    pub fn clamp_threat_ft_i8(&mut self) -> io::Result<usize> {
+        let range = self.threat_ft_weight_range();
+        let threat_weights = self.ft_w.get_mut(range).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "incomplete Threat FT weight block",
+            )
+        })?;
+        clamp_ft_i8(threat_weights, "Threat FT")
+    }
+
+    /// Check all merged Threat weights before raw i8 export.
+    pub fn verify_threat_ft_i8_range(&self) -> io::Result<()> {
+        let threat_weights = self
+            .ft_w
+            .get(self.threat_ft_weight_range())
+            .ok_or_else(|| {
+                io::Error::new(
                     io::ErrorKind::InvalidData,
-                    format!(
-                        "piece FT weight {i} ({value}) quantizes to {quantised} outside [-127, 127]"
-                    ),
-                ));
-            }
-        }
-        Ok(())
+                    "incomplete Threat FT weight block",
+                )
+            })?;
+        verify_ft_i8_range(threat_weights, "Threat FT")
+    }
+
+    fn threat_ft_weight_range(&self) -> std::ops::Range<usize> {
+        let ft_out = self.ft_b.len();
+        piece_ft_rows(&self.feature_set) * ft_out..self.feature_set.ft_weight_len(ft_out)
     }
 
     fn write_quantised_header<W: Write>(
@@ -1758,6 +1765,36 @@ impl LayerStackWeights {
     }
 }
 
+fn clamp_ft_i8(weights: &mut [f32], name: &str) -> io::Result<usize> {
+    let bound = 127.0 / QA as f32;
+    let mut moved = 0;
+    for (i, value) in weights.iter_mut().enumerate() {
+        if !value.is_finite() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{name} weight {i} is non-finite ({value})"),
+            ));
+        }
+        let clamped = value.clamp(-bound, bound);
+        moved += usize::from(clamped != *value);
+        *value = clamped;
+    }
+    Ok(moved)
+}
+
+fn verify_ft_i8_range(weights: &[f32], name: &str) -> io::Result<()> {
+    for (i, &value) in weights.iter().enumerate() {
+        let quantised = (f64::from(QA) * f64::from(value)).round();
+        if !(-127.0..=127.0).contains(&quantised) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{name} weight {i} ({value}) quantizes to {quantised} outside [-127, 127]"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn clamp_i8(v: f64) -> i8 {
     if v < -128.0 {
         -128
@@ -1955,6 +1992,53 @@ mod tests {
             assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
             assert!(error.to_string().contains("piece FT weight 0"));
         }
+    }
+
+    #[test]
+    fn threat_weight_clamp_i8_export_checks_and_clamps_packed_threat_weights() {
+        use super::{LayerStackWeights, QA, piece_ft_rows};
+        use shogi_features::{FeatureSet, ThreatProfile};
+
+        let spec = FeatureSet::HalfKaHmMerged
+            .spec()
+            .with_threat_profile(ThreatProfile::CrossSide)
+            .with_threat_width(2);
+        let mut net = LayerStackWeights::zeroed(spec, 4, 4, 4, 2);
+        let start = piece_ft_rows(&spec) * 4;
+        let last = net.ft_w.len() - 1;
+        net.ft_w[0] = 2.0;
+        net.ft_w[start..start + 4].copy_from_slice(&[127.4 / QA as f32, -1.0, -0.0, 0.5]);
+        net.verify_threat_ft_i8_range().unwrap();
+        for value in [
+            127.6 / QA as f32,
+            -128.0 / QA as f32,
+            f32::NAN,
+            f32::INFINITY,
+        ] {
+            net.ft_w[last] = value;
+            let error = net.verify_threat_ft_i8_range().unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+            assert!(error.to_string().contains("Threat FT weight"));
+        }
+        let error = net.clamp_threat_ft_i8().unwrap_err();
+        assert!(error.to_string().contains("non-finite"));
+
+        net.ft_w[start] = 2.0;
+        net.ft_w[last] = -2.0;
+        assert_eq!(net.clamp_threat_ft_i8().unwrap(), 2);
+        assert_eq!(net.ft_w[0], 2.0);
+        assert_eq!(net.ft_w[start..start + 4], [1.0, -1.0, -0.0, 0.5]);
+        assert_eq!(net.ft_w[start + 2].to_bits(), (-0.0_f32).to_bits());
+        assert_eq!(net.ft_w[last], -1.0);
+        net.verify_threat_ft_i8_range().unwrap();
+        assert_eq!(net.clamp_threat_ft_i8().unwrap(), 0);
+
+        let mut bytes = Vec::new();
+        net.save_quantised(&mut bytes, None).unwrap();
+        let loaded = LayerStackWeights::load_quantised(&mut &bytes[..], spec, 4, 4, 4, 2).unwrap();
+        assert_eq!(loaded.ft_w[0], 2.0);
+        assert_eq!(loaded.ft_w[start..start + 2], [1.0, -1.0]);
+        assert_eq!(loaded.ft_w[last], -1.0);
     }
 
     #[test]

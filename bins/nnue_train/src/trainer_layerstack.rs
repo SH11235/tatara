@@ -1796,6 +1796,8 @@ pub(crate) struct GpuTrainer {
 
     // FT (single, shared across perspectives)
     ft_w: DeviceBuffer<f32>,
+    pub(crate) ft_weight_clamp_i8: bool,
+    pub(crate) threat_weight_clamp_i8: bool,
     pub(crate) ft_weight_clamp_i8_interval: Option<u64>,
     #[cfg(feature = "native")]
     ft_weight_clamp_counts: DeviceBuffer<u64>,
@@ -3075,6 +3077,8 @@ impl GpuTrainer {
             ft_norm_sums: DeviceBuffer::<f64>::zeroed(&stream, ft_out)?,
             #[cfg(feature = "native")]
             ft_norm_sums_current: false,
+            ft_weight_clamp_i8: false,
+            threat_weight_clamp_i8: false,
             ft_weight_clamp_i8_interval: None,
             #[cfg(feature = "native")]
             ft_weight_clamp_counts: DeviceBuffer::<u64>::zeroed(&stream, 2)?,
@@ -4325,58 +4329,92 @@ impl GpuTrainer {
 
     fn clamp_ft_weights_i8(&mut self) -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(not(feature = "native"))]
-        return Err("--ft-weight-clamp-i8 requires the native CUDA backend".into());
+        return Err("FT weight clamping requires the native CUDA backend".into());
 
         #[cfg(feature = "native")]
         {
             let ft_out = self.ws.ft_out;
             let piece_rows = self.feature_set.ft_in() - self.feature_set.threat_dims();
             let piece_elements = piece_rows * ft_out;
-            let virtual_base = self.feature_set.ft_weight_len(ft_out);
-            let (_, piece_inputs, fold_mode) = if self.feature_set.ft_factorize() {
-                ft_factorize_host::fold_kernel_args(&self.feature_set)
-            } else {
-                (0, 0, 0)
-            };
-            memset_zero(&self.stream, &self.ft_weight_clamp_counts)?;
+            let real_end = self.feature_set.ft_weight_len(ft_out);
             let clamp_slow = self.optimizer.uses_lookahead() && !self.forward_only;
             let bound = 127.0 / nnue_format::layerstack_weights::QA as f32;
-            // SAFETY: piece rows are contiguous and precede the virtual block in both
-            // buffers. Only Ranger training has its slow buffer read and written.
-            unsafe {
-                cuda_launch! {
-                    kernel: clamp_piece_ft_weights,
-                    stream: self.stream,
-                    module: self.module,
-                    config: cfg_partial_ft_1d(piece_elements),
-                    args: [slice_mut(self.ft_w), slice_mut(self.ft_w_slow),
-                           slice_mut(self.ft_weight_clamp_counts),
-                           piece_elements as u64, virtual_base as u64, ft_out as u32,
-                           piece_inputs, fold_mode, u32::from(clamp_slow), bound]
-                }
-            }?;
-            let counts = self.ft_weight_clamp_counts.to_host_vec(&self.stream)?;
-            if counts[1] != 0 {
-                return Err(format!(
-                    "piece FT clamp encountered non-finite weights at {} elements",
-                    counts[1]
-                )
-                .into());
+            if self.ft_weight_clamp_i8 {
+                let (_, piece_inputs, fold_mode) = if self.feature_set.ft_factorize() {
+                    ft_factorize_host::fold_kernel_args(&self.feature_set)
+                } else {
+                    (0, 0, 0)
+                };
+                memset_zero(&self.stream, &self.ft_weight_clamp_counts)?;
+                // SAFETY: piece rows are contiguous and precede the virtual block in both
+                // buffers. Only Ranger training has its slow buffer read and written.
+                unsafe {
+                    cuda_launch! {
+                        kernel: clamp_piece_ft_weights,
+                        stream: self.stream,
+                        module: self.module,
+                        config: cfg_partial_ft_1d(piece_elements),
+                        args: [slice_mut(self.ft_w), slice_mut(self.ft_w_slow),
+                               slice_mut(self.ft_weight_clamp_counts),
+                               piece_elements as u64, real_end as u64, ft_out as u32,
+                               piece_inputs, fold_mode, u32::from(clamp_slow), bound]
+                    }
+                }?;
+                self.read_ft_clamp_counts("piece FT", piece_elements)?;
             }
-            if counts[0] != 0 {
-                self.ft_norm_sums_current = false;
+            if self.threat_weight_clamp_i8 {
+                let width = self.feature_set.threat_width(ft_out);
+                let threat_elements = real_end - piece_elements;
+                let pair_rows = self.threat_pair_starts.len() - 1;
+                let virtual_base = self.feature_set.train_ft_weight_len(ft_out) - pair_rows * width;
+                memset_zero(&self.stream, &self.ft_weight_clamp_counts)?;
+                // SAFETY: only the real Threat block is writable. The pair table indexes
+                // the trailing virtual Threat rows. The slow buffer has the same layout
+                // when Ranger training enables its access.
+                unsafe {
+                    cuda_launch! {
+                        kernel: clamp_threat_ft_weights,
+                        stream: self.stream,
+                        module: self.module,
+                        config: cfg_partial_ft_1d(threat_elements),
+                        args: [slice_mut(self.ft_w), slice_mut(self.ft_w_slow),
+                               slice_mut(self.ft_weight_clamp_counts), slice(self.threat_pair_starts),
+                               piece_elements as u64, real_end as u64, virtual_base as u64,
+                               width as u32, u32::from(clamp_slow), bound]
+                    }
+                }?;
+                self.read_ft_clamp_counts("Threat FT", threat_elements)?;
             }
-            self.sync_ft_forward_weights()?;
-            let fraction = counts[0] as f64 / piece_elements as f64;
-            println!(
-                "[train] piece FT clamp step={} moved={}/{} ({:.6}%)",
-                self.step_count,
-                counts[0],
-                piece_elements,
-                100.0 * fraction,
-            );
-            Ok(())
+            self.sync_ft_forward_weights()
         }
+    }
+
+    #[cfg(feature = "native")]
+    fn read_ft_clamp_counts(
+        &mut self,
+        name: &str,
+        elements: usize,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let counts = self.ft_weight_clamp_counts.to_host_vec(&self.stream)?;
+        if counts[1] != 0 {
+            return Err(format!(
+                "{name} clamp encountered non-finite weights at {} elements",
+                counts[1]
+            )
+            .into());
+        }
+        if counts[0] != 0 {
+            self.ft_norm_sums_current = false;
+        }
+        let fraction = counts[0] as f64 / elements as f64;
+        println!(
+            "[train] {name} clamp step={} moved={}/{} ({:.6}%)",
+            self.step_count,
+            counts[0],
+            elements,
+            100.0 * fraction,
+        );
+        Ok(())
     }
 
     fn finish_clamp_superbatch(&mut self) -> std::io::Result<()> {
@@ -4389,10 +4427,15 @@ impl GpuTrainer {
 
     fn weights_for_export(&self) -> Result<LayerStackWeights, Box<dyn std::error::Error>> {
         let mut weights = self.to_layerstack_weights()?;
-        if self.ft_weight_clamp_i8_interval.is_some() {
+        if self.ft_weight_clamp_i8 {
             let moved = weights.clamp_piece_ft_i8()?;
             println!("[train] piece FT export clamp moved={moved}");
             weights.verify_piece_ft_i8_range()?;
+        }
+        if self.threat_weight_clamp_i8 {
+            let moved = weights.clamp_threat_ft_i8()?;
+            println!("[train] Threat FT export clamp moved={moved}");
+            weights.verify_threat_ft_i8_range()?;
         }
         Ok(weights)
     }
@@ -7638,7 +7681,7 @@ mod tests {
 
     #[cfg(feature = "native")]
     #[test]
-    fn ft_weight_clamp_i8_preserves_virtual_rows_and_syncs_forward()
+    fn ft_weight_clamps_preserve_virtual_rows_and_sync_forward()
     -> Result<(), Box<dyn std::error::Error>> {
         use nnue_train::trainer::TrainerBackend;
         use shogi_features::{EffectBucketConfig, FeatureSet, FtFactorizeMode, ThreatProfile};
@@ -7646,13 +7689,13 @@ mod tests {
         let ctx = crate::tests::gpu_test_context::test_cuda_context()?;
         let base = FeatureSet::HalfKaHmMerged.spec();
         let effect = base.with_effect_bucket_config(EffectBucketConfig::KINGFIXED_2X2);
-        let compact = base
-            .with_threat_profile(ThreatProfile::CrossSide)
-            .with_threat_width(32);
-        for (spec, half, host) in [
-            (base.with_ft_factorize(), false, false),
+        let threat = base.with_threat_profile(ThreatProfile::CrossSide);
+        let compact = threat.with_threat_width(32);
+        for (spec, half, host, clamp_threat) in [
+            (base.with_ft_factorize(), false, false, false),
             (
                 effect.with_ft_factorize_mode(FtFactorizeMode::PoolEffectBuckets),
+                false,
                 false,
                 false,
             ),
@@ -7660,9 +7703,16 @@ mod tests {
                 effect.with_ft_factorize_mode(FtFactorizeMode::PerEffectBucket),
                 true,
                 true,
+                false,
             ),
-            (compact.with_ft_factorize(), true, false),
-            (base, true, false),
+            (compact.with_ft_factorize(), true, false, false),
+            (base, true, false, false),
+            (threat.with_ft_factorize(), false, false, true),
+            (threat.with_ft_factorize(), true, false, true),
+            (compact.with_ft_factorize(), false, false, true),
+            (compact.with_ft_factorize(), true, true, true),
+            (compact, true, false, true),
+            (threat, false, false, true),
         ] {
             let width = 128;
             let mut trainer = GpuTrainer::new(
@@ -7690,9 +7740,12 @@ mod tests {
             let virtual_base = spec.ft_weight_len(width);
             let mut master = vec![0.0; spec.train_ft_weight_len(width)];
             master[..6].copy_from_slice(&[1.25, -1.25, 0.25, -0.0, 0.9, -0.9]);
+            let threat_width = spec.threat_width(width);
+            let pair_starts = spec.threat_factorize_pair_starts();
             if spec.threat_dims() != 0 {
-                master[piece_elements] = 2.0;
-                *master.last_mut().unwrap() = -2.0;
+                master[piece_elements..piece_elements + 4]
+                    .copy_from_slice(&[2.0, -2.0, -0.0, 0.25]);
+                master[virtual_base - 1] = -1.25;
             }
             if spec.ft_factorize() {
                 master[virtual_base..virtual_base + 6]
@@ -7713,13 +7766,33 @@ mod tests {
                 master[feature * width] = 0.9;
                 master[virtual_base + partner * width] = 0.375;
             }
+            if !pair_starts.is_empty() {
+                let virtual_threat_base = master.len() - (pair_starts.len() - 1) * threat_width;
+                for pair in [0, pair_starts.len() / 2, pair_starts.len() - 2] {
+                    let end = piece_elements + pair_starts[pair + 1] * threat_width;
+                    let shared = virtual_threat_base + pair * threat_width;
+                    master[end - 2..end].copy_from_slice(&[0.875, -0.875]);
+                    master[shared + threat_width - 2..shared + threat_width]
+                        .copy_from_slice(&[0.375, -0.375]);
+                }
+            }
             let mut slow = master.clone();
             slow[..2].copy_from_slice(&[-2.0, 2.0]);
             if spec.ft_factorize() {
                 slow[virtual_base..virtual_base + 2].copy_from_slice(&[0.375, -0.625]);
             }
+            if spec.threat_dims() != 0 {
+                slow[piece_elements..piece_elements + 2].copy_from_slice(&[-2.0, 2.0]);
+                if !pair_starts.is_empty() {
+                    let virtual_threat_base = master.len() - (pair_starts.len() - 1) * threat_width;
+                    slow[virtual_threat_base..virtual_threat_base + 2]
+                        .copy_from_slice(&[0.375, -0.625]);
+                }
+            }
             let merged_before =
                 nnue_format::layerstack_weights::coalesce_ft_factorized(&spec, width, &master);
+            let merged_slow_before =
+                nnue_format::layerstack_weights::coalesce_ft_factorized(&spec, width, &slow);
             trainer.ft_w.copy_from_host(&trainer.stream, &master)?;
             trainer.ft_w_slow.copy_from_host(&trainer.stream, &slow)?;
             assert!(
@@ -7729,10 +7802,29 @@ mod tests {
                     .is_err()
             );
 
+            trainer.ft_weight_clamp_i8 = !clamp_threat;
+            trainer.threat_weight_clamp_i8 = clamp_threat;
             trainer.ft_weight_clamp_i8_interval = Some(0);
+            if clamp_threat {
+                assert!(
+                    trainer
+                        .to_layerstack_weights()?
+                        .verify_threat_ft_i8_range()
+                        .is_err()
+                );
+                let exported = trainer.weights_for_export()?;
+                exported.verify_threat_ft_i8_range()?;
+                assert!(exported.verify_piece_ft_i8_range().is_err());
+            }
             trainer.finish_superbatch()?;
             let exported = trainer.to_layerstack_weights()?;
-            exported.verify_piece_ft_i8_range()?;
+            let clamped_range = if clamp_threat {
+                exported.verify_threat_ft_i8_range()?;
+                piece_elements..virtual_base
+            } else {
+                exported.verify_piece_ft_i8_range()?;
+                0..piece_elements
+            };
             let clamped = trainer.ft_w.to_host_vec(&trainer.stream)?;
             let clamped_slow = trainer.ft_w_slow.to_host_vec(&trainer.stream)?;
             let merged_slow = nnue_format::layerstack_weights::coalesce_ft_factorized(
@@ -7740,16 +7832,21 @@ mod tests {
                 width,
                 &clamped_slow,
             );
-            for (i, &value) in exported.ft_w[..piece_elements].iter().enumerate() {
-                assert!((-1.0..=1.0).contains(&value), "piece element {i}: {value}");
-                assert!((-1.0..=1.0).contains(&merged_slow[i]));
-                if (-1.0..=1.0).contains(&merged_before[i]) {
+            for i in 0..master.len() {
+                let selected = clamped_range.contains(&i);
+                if selected {
+                    assert!((-1.0..=1.0).contains(&exported.ft_w[i]), "FT element {i}");
+                    assert!(
+                        (-1.0..=1.0).contains(&merged_slow[i]),
+                        "slow FT element {i}"
+                    );
+                }
+                if !selected || (-1.0..=1.0).contains(&merged_before[i]) {
                     assert_eq!(clamped[i].to_bits(), master[i].to_bits());
                 }
-            }
-            for i in piece_elements..master.len() {
-                assert_eq!(clamped[i].to_bits(), master[i].to_bits());
-                assert_eq!(clamped_slow[i].to_bits(), slow[i].to_bits());
+                if !selected || (-1.0..=1.0).contains(&merged_slow_before[i]) {
+                    assert_eq!(clamped_slow[i].to_bits(), slow[i].to_bits());
+                }
             }
             if half {
                 let mirror = trainer
@@ -7767,7 +7864,7 @@ mod tests {
                     trainer
                         .ft_w_fold32
                         .as_ref()
-                        .unwrap()
+                        .unwrap_or(&trainer.ft_w)
                         .to_host_vec(&trainer.stream)?,
                     exported.ft_w
                 );
@@ -7781,10 +7878,14 @@ mod tests {
     fn ft_weight_clamp_i8_uses_optimizer_steps_or_superbatch_boundaries()
     -> Result<(), Box<dyn std::error::Error>> {
         use nnue_train::trainer::TrainerBackend;
-        use shogi_features::FeatureSet;
+        use shogi_features::{FeatureSet, ThreatProfile};
 
         let ctx = crate::tests::gpu_test_context::test_cuda_context()?;
-        let spec = FeatureSet::HalfKp.spec();
+        let spec = FeatureSet::HalfKaHmMerged
+            .spec()
+            .with_threat_profile(ThreatProfile::CrossSide)
+            .with_threat_width(32);
+        let threat_start = spec.base_ft_in() * 128;
         let mut trainer = GpuTrainer::new(
             &ctx,
             16,
@@ -7806,14 +7907,21 @@ mod tests {
         let loss = LossKind::Sigmoid { scale: 1.0 };
         let mut master = trainer.ft_w.to_host_vec(&trainer.stream)?;
         master[0] = 1.25;
+        master[threat_start] = -1.25;
         trainer.ft_w.copy_from_host(&trainer.stream, &master)?;
+        trainer.ft_weight_clamp_i8 = true;
+        trainer.threat_weight_clamp_i8 = true;
         trainer.ft_weight_clamp_i8_interval = Some(2);
 
+        let first_weights = |trainer: &GpuTrainer| -> Result<[f32; 2], Box<dyn std::error::Error>> {
+            let weights = trainer.to_layerstack_weights()?;
+            Ok([weights.ft_w[0], weights.ft_w[threat_start]])
+        };
         trainer.step(&batch.as_ref(), 0.0, 0.0, loss)?;
         trainer.finish_superbatch()?;
-        assert_eq!(trainer.to_layerstack_weights()?.ft_w[0], 1.25);
+        assert_eq!(first_weights(&trainer)?, [1.25, -1.25]);
         trainer.step(&batch.as_ref(), 0.0, 0.0, loss)?;
-        assert_eq!(trainer.to_layerstack_weights()?.ft_w[0], 1.0);
+        assert_eq!(first_weights(&trainer)?, [1.0, -1.0]);
         assert_eq!(
             trainer
                 .ft_weight_clamp_counts
@@ -7824,9 +7932,9 @@ mod tests {
         trainer.ft_w.copy_from_host(&trainer.stream, &master)?;
         trainer.ft_weight_clamp_i8_interval = Some(0);
         trainer.step(&batch.as_ref(), 0.0, 0.0, loss)?;
-        assert_eq!(trainer.to_layerstack_weights()?.ft_w[0], 1.25);
+        assert_eq!(first_weights(&trainer)?, [1.25, -1.25]);
         trainer.finish_superbatch()?;
-        assert_eq!(trainer.to_layerstack_weights()?.ft_w[0], 1.0);
+        assert_eq!(first_weights(&trainer)?, [1.0, -1.0]);
         assert_eq!(
             trainer
                 .ft_weight_clamp_counts
@@ -7841,11 +7949,16 @@ mod tests {
     fn ft_weight_clamp_i8_saves_leave_live_weights_untouched()
     -> Result<(), Box<dyn std::error::Error>> {
         use nnue_train::trainer::{OutputFormat, TrainerBackend};
-        use shogi_features::FeatureSet;
+        use shogi_features::{FeatureSet, ThreatProfile};
 
         let ctx = crate::tests::gpu_test_context::test_cuda_context()?;
-        let spec = FeatureSet::HalfKaHmMerged.spec().with_ft_factorize();
+        let spec = FeatureSet::HalfKaHmMerged
+            .spec()
+            .with_threat_profile(ThreatProfile::CrossSide)
+            .with_threat_width(32)
+            .with_ft_factorize();
         let width = 128;
+        let threat_start = spec.base_ft_in() * width;
         let mut trainer = GpuTrainer::new(
             &ctx,
             16,
@@ -7866,6 +7979,8 @@ mod tests {
             None,
             &LayerStackInit::default_uniform(),
         )?;
+        trainer.ft_weight_clamp_i8 = true;
+        trainer.threat_weight_clamp_i8 = true;
         trainer.ft_weight_clamp_i8_interval = Some(2);
         trainer.step(
             &BatchData::smoke_dummy(16, spec).as_ref(),
@@ -7877,6 +7992,7 @@ mod tests {
         let mut master = vec![0.0; spec.train_ft_weight_len(width)];
         master[..3].copy_from_slice(&[0.875, -1.25, -0.0]);
         master[spec.ft_weight_len(width)] = 0.375;
+        master[threat_start..threat_start + 2].copy_from_slice(&[-1.25, 1.5]);
         let mut slow = master.clone();
         slow[0] = -2.0;
         trainer.ft_w.copy_from_host(&trainer.stream, &master)?;
@@ -7886,7 +8002,7 @@ mod tests {
         let read_forward_bits =
             |trainer: &GpuTrainer| -> Result<Vec<u16>, Box<dyn std::error::Error>> {
                 Ok(trainer
-                    .ft_w_h
+                    .partial_ft_w_h
                     .as_ref()
                     .unwrap()
                     .to_host_vec(&trainer.stream)?
@@ -7922,7 +8038,9 @@ mod tests {
         )?;
         std::fs::remove_file(&path)?;
         saved.verify_piece_ft_i8_range()?;
+        saved.verify_threat_ft_i8_range()?;
         assert_eq!(saved.ft_w[..2], [1.0, -1.0]);
+        assert_eq!(saved.ft_w[threat_start..threat_start + 2], [-1.0, 1.0]);
 
         let path = path.with_extension("ckpt");
         trainer.save_raw_checkpoint(
@@ -7943,7 +8061,7 @@ mod tests {
         assert_live_weights(&trainer)?;
 
         for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-            master[0] = value;
+            master[threat_start] = value;
             trainer.ft_w.copy_from_host(&trainer.stream, &master)?;
             assert!(
                 trainer

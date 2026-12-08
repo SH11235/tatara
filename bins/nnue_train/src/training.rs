@@ -626,24 +626,36 @@ fn lock_sgd_transfer_destination(
     Ok(lock)
 }
 
-pub(crate) fn validate_ft_weight_clamp(cli: &crate::cli::Cli) -> Result<(), &'static str> {
-    if !cli.ft_weight_clamp_i8 {
+pub(crate) fn validate_ft_weight_clamp(cli: &crate::cli::Cli) -> Result<(), String> {
+    let flag = if cli.threat_weight_clamp_i8 {
+        "--threat-weight-clamp-i8"
+    } else if cli.ft_weight_clamp_i8 {
+        "--ft-weight-clamp-i8"
+    } else {
         if cli.ft_weight_clamp_i8_interval.is_some() {
-            return Err("--ft-weight-clamp-i8-interval requires --ft-weight-clamp-i8");
+            return Err(
+                "--ft-weight-clamp-i8-interval requires --ft-weight-clamp-i8 or --threat-weight-clamp-i8"
+                    .into(),
+            );
         }
         return Ok(());
-    }
-    if !matches!(cli.arch, crate::cli::ArchCommand::LayerStack(_)) {
-        return Err("--ft-weight-clamp-i8 requires layerstack");
+    };
+    let crate::cli::ArchCommand::LayerStack(layerstack) = &cli.arch else {
+        return Err(format!("{flag} requires layerstack"));
+    };
+    if cli.threat_weight_clamp_i8 && layerstack.threat_profile == "off" {
+        return Err(format!(
+            "{flag} requires Threat features (--threat-profile)"
+        ));
     }
     if !cfg!(feature = "native") {
-        return Err("--ft-weight-clamp-i8 requires the native CUDA backend");
+        return Err(format!("{flag} requires the native CUDA backend"));
     }
     if cli.freeze_ft {
-        return Err("--ft-weight-clamp-i8 conflicts with --freeze-ft");
+        return Err(format!("{flag} conflicts with --freeze-ft"));
     }
     if cli.data.is_empty() || cli.eval_only || cli.rescore_input.is_some() || cli.threat_norm_dump {
-        return Err("--ft-weight-clamp-i8 requires training with --data");
+        return Err(format!("{flag} requires training with --data"));
     }
     Ok(())
 }
@@ -815,6 +827,18 @@ pub(crate) fn run_training(
     };
 
     validate_ft_row_lr_mults(cli, layerstack, feature_set)?;
+    // The forward-copy refresh after a clamp (fold / FP16 mirror) launches with a 32-bit element count,
+    // so a larger FT would keep reading pre-clamp weights in the next forward pass.
+    if (cli.ft_weight_clamp_i8 || cli.threat_weight_clamp_i8)
+        && feature_set.train_ft_weight_len(layerstack.ft_out) > u32::MAX as usize
+    {
+        return Err(format!(
+            "--ft-weight-clamp-i8 / --threat-weight-clamp-i8 support at most {} FT weight elements (got {})",
+            u32::MAX,
+            feature_set.train_ft_weight_len(layerstack.ft_out)
+        )
+        .into());
+    }
     let bucket_mode = validate_bucket_mode(layerstack)?;
     validate_output_format(cli.output_format, bucket_mode)?;
     let midpoint_bucket = layerstack.num_buckets() / 2;
@@ -1119,6 +1143,8 @@ pub(crate) fn run_training(
         )?;
     }
     trainer.set_freeze_ft(cli.freeze_ft);
+    trainer.ft_weight_clamp_i8 = cli.ft_weight_clamp_i8;
+    trainer.threat_weight_clamp_i8 = cli.threat_weight_clamp_i8;
     trainer.ft_weight_clamp_i8_interval = cli.ft_weight_clamp_interval();
     if layerstack.stack_shared_delta {
         trainer.enable_stack_shared_delta()?;
@@ -2368,6 +2394,7 @@ fn build_experiment_params(
         weight_decay: finite_or_zero(cli.weight_decay),
         ft_weight_decay: trainer.optim_groups.map(|groups| groups.ft.weight_decay),
         ft_weight_clamp_i8: cli.ft_weight_clamp_i8.then_some(true),
+        threat_weight_clamp_i8: cli.threat_weight_clamp_i8.then_some(true),
         ft_weight_clamp_i8_interval: cli.ft_weight_clamp_interval(),
         dense_weight_decay: trainer.optim_groups.map(|groups| groups.dense.weight_decay),
         bias_weight_decay: trainer.optim_groups.map(|groups| groups.bias.weight_decay),
@@ -3297,19 +3324,20 @@ mod shared_cli_tests {
     fn ft_weight_clamp_i8_cli_validation() {
         let defaults = parse(&[]);
         assert!(!defaults.ft_weight_clamp_i8);
+        assert!(!defaults.threat_weight_clamp_i8);
         assert_eq!(defaults.ft_weight_clamp_interval(), None);
         assert!(validate_ft_weight_clamp(&defaults).is_ok());
         for steps in ["0", "2"] {
             let without_flag = parse(&["--ft-weight-clamp-i8-interval", steps]);
             assert_eq!(
-                validate_ft_weight_clamp(&without_flag),
-                Err("--ft-weight-clamp-i8-interval requires --ft-weight-clamp-i8")
+                validate_ft_weight_clamp(&without_flag).unwrap_err(),
+                "--ft-weight-clamp-i8-interval requires --ft-weight-clamp-i8 or --threat-weight-clamp-i8"
             );
         }
         let simple = Cli::try_parse_from(["nnue-train", "simple", "--ft-weight-clamp-i8"]).unwrap();
         assert_eq!(
-            validate_ft_weight_clamp(&simple),
-            Err("--ft-weight-clamp-i8 requires layerstack")
+            validate_ft_weight_clamp(&simple).unwrap_err(),
+            "--ft-weight-clamp-i8 requires layerstack"
         );
 
         let enabled = parse(&["--ft-weight-clamp-i8", "--data", "teacher.psv"]);
@@ -3322,13 +3350,60 @@ mod shared_cli_tests {
                 "teacher.psv",
             ]);
             assert_eq!(
-                validate_ft_weight_clamp(&frozen),
-                Err("--ft-weight-clamp-i8 conflicts with --freeze-ft")
+                validate_ft_weight_clamp(&frozen).unwrap_err(),
+                "--ft-weight-clamp-i8 conflicts with --freeze-ft"
             );
         } else {
             assert_eq!(
-                validate_ft_weight_clamp(&enabled),
-                Err("--ft-weight-clamp-i8 requires the native CUDA backend")
+                validate_ft_weight_clamp(&enabled).unwrap_err(),
+                "--ft-weight-clamp-i8 requires the native CUDA backend"
+            );
+        }
+    }
+
+    #[test]
+    fn threat_weight_clamp_i8_cli_validation() {
+        let simple =
+            Cli::try_parse_from(["nnue-train", "simple", "--threat-weight-clamp-i8"]).unwrap();
+        assert_eq!(
+            validate_ft_weight_clamp(&simple).unwrap_err(),
+            "--threat-weight-clamp-i8 requires layerstack"
+        );
+        let no_threat = parse(&["--threat-weight-clamp-i8", "--data", "teacher.psv"]);
+        assert_eq!(
+            validate_ft_weight_clamp(&no_threat).unwrap_err(),
+            "--threat-weight-clamp-i8 requires Threat features (--threat-profile)"
+        );
+        let args = [
+            "nnue-train",
+            "layerstack",
+            "--threat-profile",
+            "cross-side",
+            "--threat-weight-clamp-i8",
+            "--data",
+            "teacher.psv",
+        ];
+        let defaults = Cli::try_parse_from(args).unwrap();
+        assert_eq!(defaults.ft_weight_clamp_interval(), Some(0));
+        let periodic = Cli::try_parse_from(
+            args.into_iter()
+                .chain(["--ft-weight-clamp-i8-interval", "7"]),
+        )
+        .unwrap();
+        assert_eq!(periodic.ft_weight_clamp_interval(), Some(7));
+        assert!(!periodic.ft_weight_clamp_i8);
+        if cfg!(feature = "native") {
+            assert!(validate_ft_weight_clamp(&defaults).is_ok());
+            assert!(validate_ft_weight_clamp(&periodic).is_ok());
+            let frozen = Cli::try_parse_from(args.into_iter().chain(["--freeze-ft"])).unwrap();
+            assert_eq!(
+                validate_ft_weight_clamp(&frozen).unwrap_err(),
+                "--threat-weight-clamp-i8 conflicts with --freeze-ft"
+            );
+        } else {
+            assert_eq!(
+                validate_ft_weight_clamp(&defaults).unwrap_err(),
+                "--threat-weight-clamp-i8 requires the native CUDA backend"
             );
         }
     }
@@ -3906,7 +3981,7 @@ mod tests {
     }
 
     #[test]
-    fn ft_weight_clamp_i8_is_recorded_in_experiment_json_and_recipe() {
+    fn ft_weight_clamps_are_recorded_in_experiment_json_and_recipe() {
         let dir =
             std::env::temp_dir().join(format!("tatara-ft-clamp-params-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -3926,7 +4001,10 @@ mod tests {
                 crate::qat::QatMode::Off,
                 None,
                 BucketMode::ProgressKpAbs,
-                FeatureSet::HalfKaHmMerged.spec().with_ft_factorize(),
+                FeatureSet::HalfKaHmMerged
+                    .spec()
+                    .with_threat_profile(ThreatProfile::CrossSide)
+                    .with_ft_factorize(),
                 1,
                 None,
                 None,
@@ -3947,13 +4025,36 @@ mod tests {
         let disabled = build(&[]);
         let json = read(&disabled);
         assert!(json["params"].get("ft_weight_clamp_i8").is_none());
+        assert!(json["params"].get("threat_weight_clamp_i8").is_none());
         assert!(json["params"].get("ft_weight_clamp_i8_interval").is_none());
 
         let default_interval = build(&["--ft-weight-clamp-i8"]);
         let json = read(&default_interval);
         assert_eq!(json["params"]["ft_weight_clamp_i8"], true);
         assert_eq!(json["params"]["ft_weight_clamp_i8_interval"], 0);
+        assert!(json["params"].get("threat_weight_clamp_i8").is_none());
         assert!(json["params"].get("save_rate").is_none());
+
+        let threat_only = build(&["--threat-weight-clamp-i8"]);
+        let json = read(&threat_only);
+        assert_eq!(json["params"]["threat_weight_clamp_i8"], true);
+        assert!(json["params"].get("ft_weight_clamp_i8").is_none());
+        assert_eq!(json["params"]["ft_weight_clamp_i8_interval"], 0);
+        assert_ne!(
+            threat_only.recipe_fingerprint(),
+            disabled.recipe_fingerprint()
+        );
+        assert_ne!(
+            threat_only.recipe_fingerprint(),
+            default_interval.recipe_fingerprint()
+        );
+
+        let both = build(&["--ft-weight-clamp-i8", "--threat-weight-clamp-i8"]);
+        let json = read(&both);
+        assert_eq!(json["params"]["threat_weight_clamp_i8"], true);
+        assert_eq!(json["params"]["ft_weight_clamp_i8"], true);
+        assert_eq!(json["params"]["ft_weight_clamp_i8_interval"], 0);
+        assert_ne!(both.recipe_fingerprint(), threat_only.recipe_fingerprint());
 
         let explicit = build(&[
             "--ft-weight-clamp-i8",
