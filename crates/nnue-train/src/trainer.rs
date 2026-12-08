@@ -1527,6 +1527,12 @@ where
             }
             let (read, kept) = loader.sampling_counts();
             eprintln!("[sampling] sb={sb} cumulative read={read} kept={kept} (includes prefetch)");
+            if cfg.sampling.decided_enabled() {
+                let (kept, skipped) = loader.decided_sampling_counts();
+                eprintln!(
+                    "[sampling] sb={sb} teacher=0 decided_kept={kept} decided_skipped={skipped} (includes prefetch)"
+                );
+            }
             if let Some(counts) = loader.sampling_bucket_counts() {
                 let bucket_key = if cfg.sampling.keep_bucket.is_some() {
                     "keep_bucket"
@@ -5154,6 +5160,8 @@ pub(crate) mod tests {
                                 }),
                                 min_ply: psv.then_some(20),
                                 skip_seed: 17,
+                                decided_score: Some(200),
+                                decided_accept: Some(0.6),
                                 ..Default::default()
                             }
                         } else {
@@ -5231,6 +5239,8 @@ pub(crate) mod tests {
                     );
                     assert_eq!(state.teachers.len(), if combined { 3 } else { 1 });
                     if combined {
+                        assert_eq!(state.settings["sampling"]["decided_score"], 200);
+                        assert_eq!(state.settings["sampling"]["decided_accept"], 0.6);
                         assert!(
                             state.teachers[0].position.ordinal > 0
                                 || state.teachers[0].position.window_offset > 0
@@ -5303,6 +5313,7 @@ pub(crate) mod tests {
                         let mut changed = resumed_cfg.clone();
                         changed.mix_sources[0].score_drop_abs = Some(1001);
                         changed.mix_sources[0].keep_rate = Some(0.8);
+                        changed.sampling.decided_accept = Some(0.5);
                         if cfg.tree_sample_eval_only {
                             assert_eq!(state.settings["sampling"]["tree_sample_accept"], 1.0);
                             changed.sampling.tree_sample_accept = 0.25;
@@ -5320,10 +5331,13 @@ pub(crate) mod tests {
                         assert!(error.to_string().contains("loader state does not match"));
                         assert!(error.to_string().contains("mix_score_drop_abs"));
                         assert!(error.to_string().contains("mix_keep_rate"));
+                        assert!(error.to_string().contains("decided_accept"));
                         if cfg.tree_sample_eval_only {
                             assert!(error.to_string().contains("tree_sample_accept"));
                         }
                     } else {
+                        assert!(state.settings["sampling"].get("decided_score").is_none());
+                        assert!(state.settings["sampling"].get("decided_accept").is_none());
                         assert!(state.settings.get("mix_score_drop_abs").is_none());
                         assert!(state.settings.get("mix_keep_rate").is_none());
                     }

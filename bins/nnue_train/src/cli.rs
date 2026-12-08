@@ -740,6 +740,17 @@ pub(crate) struct Cli {
     )]
     pub(crate) tree_sample_accept: Option<f64>,
 
+    /// Primary training teacher only. Apply --decided-accept at or above this absolute
+    /// target score, before clamping. With --tree-sample-eval-only, marked samples
+    /// are exempt. 0 disables the filter.
+    #[arg(long, global = true, value_name = "N", value_parser = clap::value_parser!(i32).range(0..))]
+    pub(crate) decided_score: Option<i32>,
+
+    /// Keep eligible primary teacher positions with probability F in [0, 1].
+    /// Specify together with --decided-score.
+    #[arg(long, global = true, value_name = "F")]
+    pub(crate) decided_accept: Option<f64>,
+
     /// Inject weights from a quantised NNUE binary before training starts
     /// (pretrained start). Training runs with the FT factorizer disabled.
     /// The optimizer state (m/v/slow/step) is
@@ -2135,10 +2146,13 @@ impl Cli {
                 || self.ply_keep_curve.is_some()
                 || self.bucket_keep_rates.is_some()
                 || self.skip_seed.is_some()
-                || self.tree_sample_accept.is_some(),
+                || self.tree_sample_accept.is_some()
+                || self.decided_score.is_some(),
             monitor_keep_buckets: self.monitor_keep_buckets,
             keep_rate: self.keep_rate.unwrap_or(1.0),
             tree_sample_accept: self.tree_sample_accept.unwrap_or(1.0),
+            decided_score: self.decided_score,
+            decided_accept: self.decided_accept,
             min_ply: self.min_ply,
             ply_keep_curve: self
                 .ply_keep_curve

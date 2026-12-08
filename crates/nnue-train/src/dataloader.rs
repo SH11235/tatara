@@ -1309,6 +1309,8 @@ pub const MAX_BARREN_PASSES: u32 = 5;
 struct SamplingCounts {
     read: AtomicU64,
     kept: AtomicU64,
+    decided_kept: AtomicU64,
+    decided_skipped: AtomicU64,
 }
 
 #[derive(Clone, Copy)]
@@ -1332,6 +1334,7 @@ struct EpochSampling {
     pending: u64,
     kept: u64,
     closed: bool,
+    full_pass: bool,
 }
 
 #[derive(Default)]
@@ -1350,7 +1353,11 @@ impl BucketProgress {
             .is_some_and(|(_, e)| e.closed && e.pending == 0)
         {
             let (_, epoch) = self.epochs.pop_first().unwrap();
-            self.barren = if epoch.kept == 0 { self.barren + 1 } else { 0 };
+            self.barren = if epoch.full_pass && epoch.kept == 0 {
+                self.barren + 1
+            } else {
+                0
+            };
             if self.barren >= MAX_BARREN_PASSES {
                 self.failed = true;
                 break;
@@ -1431,9 +1438,11 @@ impl BucketSampling {
             .or_default()
             .pending += 1;
     }
-    fn close(&self, epoch: u64) -> io::Result<()> {
+    fn close(&self, epoch: u64, full_pass: bool) -> io::Result<()> {
         let mut progress = self.progress.lock().expect("sampling mutex poisoned");
-        progress.epochs.entry(epoch).or_default().closed = true;
+        let entry = progress.epochs.entry(epoch).or_default();
+        entry.closed = true;
+        entry.full_pass = full_pass;
         progress.check()
     }
     fn independent_decision(
@@ -1568,6 +1577,7 @@ struct PsvEpochReader {
     score_clamp_abs: Option<i16>,
     /// 直近の reopen 以降に実際に返した (= drop されなかった) position 数。
     pushed_this_epoch: u64,
+    partial_epoch: bool,
     /// 1 epoch 丸ごと 0 push だった連続回数。
     barren_passes: u32,
     stop: Arc<AtomicBool>,
@@ -1629,6 +1639,7 @@ impl PsvEpochReader {
             score_drop_abs,
             score_clamp_abs,
             pushed_this_epoch: 0,
+            partial_epoch: false,
             barren_passes: 0,
             stop: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
@@ -1647,6 +1658,8 @@ impl PsvEpochReader {
         self.loader = TeacherFileLoader::new_range(&self.paths, offset, self.end_offset)?;
         self.record_index = position.next_record;
         self.epoch = position.epoch;
+        // A resumed suffix can contain no decided-filter survivors even when the full pass did.
+        self.partial_epoch = self.sampling.decided_enabled() && offset > self.start_offset;
         if let Some(scores) = &mut self.score_override {
             scores.seek_to(position.next_record)?;
         }
@@ -1737,6 +1750,33 @@ impl PsvEpochReader {
                     {
                         continue;
                     }
+                    if let Some(probability) = self
+                        .sampling
+                        .decided_probability(record.score(), tree_sample)
+                    {
+                        if matches!(record, TeacherRecord::Psv(psv) if self.sampling.min_ply.is_some_and(|min| psv.game_ply() <= min))
+                            || !self.sampling.accepts(
+                                u64::from(self.teacher),
+                                self.epoch,
+                                record_index,
+                                self.sampling.keep_rate,
+                            )
+                        {
+                            continue;
+                        }
+                        if !self
+                            .sampling
+                            .accepts_decided(self.epoch, record_index, probability)
+                        {
+                            self.sampling_counts
+                                .decided_skipped
+                                .fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        self.sampling_counts
+                            .decided_kept
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
                     // `--score-clamp-abs c` 指定時: 生き残った position の score を
                     // `[-c, c]` に飽和させる。drop 判定の後に適用する (先に clamp
                     // すると `|score| >= drop` の詰み stamp が clamp されて drop を
@@ -1778,10 +1818,11 @@ impl PsvEpochReader {
                         after_eof();
                     }
                     self.check_cancelled()?;
+                    let full_pass = !self.partial_epoch;
                     if let Some(sampling) = &self.bucket_sampling {
-                        sampling.close(self.epoch)?;
+                        sampling.close(self.epoch, full_pass)?;
                     }
-                    if self.pushed_this_epoch == 0 {
+                    if full_pass && self.pushed_this_epoch == 0 {
                         self.barren_passes += 1;
                         if self.barren_passes >= MAX_BARREN_PASSES {
                             return Err(io::Error::other(format!(
@@ -1798,6 +1839,7 @@ impl PsvEpochReader {
                         self.barren_passes = 0;
                     }
                     self.pushed_this_epoch = 0;
+                    self.partial_epoch = false;
                     self.loader = TeacherFileLoader::new_range(
                         &self.paths,
                         self.start_offset,
@@ -1996,17 +2038,17 @@ impl MixedTeacherReader {
                 .map_err(|_| io::Error::other("too many mixed teachers (maximum 65535)"))?;
             let sampling = match mix.keep_rate {
                 Some(keep_rate) => crate::sampling::Sampling {
-                    monitor_keep_buckets: false,
                     keep_rate,
-                    min_ply: None,
-                    ply_keep_curve: Vec::new(),
-                    bucket_keep_rates: None,
-                    keep_bucket: None,
                     skip_seed: main.sampling.skip_seed,
                     tree_sample_accept: main.sampling.tree_sample_accept,
                     log_enabled: main.sampling.log_enabled,
+                    ..Default::default()
                 },
-                None => main.sampling.clone(),
+                None => crate::sampling::Sampling {
+                    decided_score: None,
+                    decided_accept: None,
+                    ..main.sampling.clone()
+                },
             };
             let keep_bucket = main
                 .bucket_sampling
@@ -3077,6 +3119,16 @@ impl BucketedPrefetchedLoader {
                 )
             })
             .collect()
+    }
+
+    /// Primary teacher's cumulative decided-filter survivors and skips, including prefetch.
+    pub(crate) fn decided_sampling_counts(&self) -> (u64, u64) {
+        self.sampling_counts.first().map_or((0, 0), |counts| {
+            (
+                counts.decided_kept.load(Ordering::Relaxed),
+                counts.decided_skipped.load(Ordering::Relaxed),
+            )
+        })
     }
 
     /// Bucket reads count decoded candidates after reader filters; counts include prefetch.

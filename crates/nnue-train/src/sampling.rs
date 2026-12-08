@@ -14,6 +14,10 @@ pub struct Sampling {
     pub keep_rate: f64,
     #[serde(skip_serializing_if = "is_one")]
     pub tree_sample_accept: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decided_score: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decided_accept: Option<f64>,
     pub min_ply: Option<u16>,
     pub ply_keep_curve: Vec<(f64, f64)>,
     pub bucket_keep_rates: Option<Vec<f64>>,
@@ -129,6 +133,8 @@ impl Default for Sampling {
             monitor_keep_buckets: false,
             keep_rate: 1.0,
             tree_sample_accept: 1.0,
+            decided_score: None,
+            decided_accept: None,
             min_ply: None,
             ply_keep_curve: Vec::new(),
             bucket_keep_rates: None,
@@ -164,7 +170,8 @@ impl Sampling {
                 || self.keep_rate != 1.0
                 || self.min_ply.is_some()
                 || !self.ply_keep_curve.is_empty()
-                || self.bucket_keep_rates.is_some())
+                || self.bucket_keep_rates.is_some()
+                || self.decided_enabled())
         {
             fields.insert("tree_sample_accept".into(), self.tree_sample_accept.into());
         } else {
@@ -185,6 +192,22 @@ impl Sampling {
         }
         if !valid_rate(self.tree_sample_accept) {
             return Err(error("--tree-sample-accept must be finite and in [0, 1]"));
+        }
+        match (self.decided_score, self.decided_accept) {
+            (Some(score), Some(rate)) => {
+                if score < 0 {
+                    return Err(error("--decided-score must be nonnegative"));
+                }
+                if !valid_rate(rate) {
+                    return Err(error("--decided-accept must be finite and in [0, 1]"));
+                }
+            }
+            (None, None) => {}
+            _ => {
+                return Err(error(
+                    "--decided-score and --decided-accept require each other",
+                ));
+            }
         }
         if !has_ply && (self.min_ply.is_some() || !self.ply_keep_curve.is_empty()) {
             return Err(error(
@@ -247,6 +270,25 @@ impl Sampling {
         self.ply_keep_curve.last().unwrap().1
     }
 
+    pub(crate) fn decided_enabled(&self) -> bool {
+        self.decided_score.is_some_and(|threshold| threshold > 0)
+    }
+
+    pub(crate) fn decided_probability(&self, score: i16, tree_sample: bool) -> Option<f64> {
+        let threshold = self.decided_score?;
+        if tree_sample || threshold <= 0 || i32::from(score).abs() < threshold {
+            return None;
+        }
+        self.decided_accept
+    }
+
+    pub(crate) fn accepts_decided(&self, epoch: u64, record: u64, probability: f64) -> bool {
+        // A separate seed keeps the decided draw independent of the shared game sampling draw.
+        probability >= 1.0
+            || (probability > 0.0
+                && sample_draw(self.skip_seed ^ 0xd1b54a32d192ed03, 0, epoch, record) < probability)
+    }
+
     pub fn accepts(&self, teacher: u64, epoch: u64, record: u64, probability: f64) -> bool {
         if probability >= 1.0 {
             return true;
@@ -258,9 +300,13 @@ impl Sampling {
     }
 
     pub(crate) fn draw(&self, teacher: u64, epoch: u64, record: u64) -> f64 {
-        let hash = mix(mix(mix(mix(self.skip_seed) ^ teacher) ^ epoch) ^ record);
-        (hash >> 11) as f64 * (1.0 / ((1u64 << 53) as f64))
+        sample_draw(self.skip_seed, teacher, epoch, record)
     }
+}
+
+fn sample_draw(seed: u64, teacher: u64, epoch: u64, record: u64) -> f64 {
+    let hash = mix(mix(mix(mix(seed) ^ teacher) ^ epoch) ^ record);
+    (hash >> 11) as f64 * (1.0 / ((1u64 << 53) as f64))
 }
 
 fn is_one(rate: &f64) -> bool {
@@ -332,6 +378,55 @@ mod tests {
         let sampling: Sampling = serde_json::from_str(legacy).unwrap();
         assert_eq!(sampling.tree_sample_accept, 1.0);
         assert_eq!(serde_json::to_string(&sampling).unwrap(), legacy);
+        assert_eq!(
+            sampling.settings(false),
+            serde_json::from_str::<serde_json::Value>(legacy).unwrap()
+        );
+    }
+
+    #[test]
+    fn decided_filter_handles_threshold_endpoints_and_tree_samples() {
+        for rate in [0.0, 1.0] {
+            let sampling = Sampling {
+                decided_score: Some(1000),
+                decided_accept: Some(rate),
+                ..Default::default()
+            };
+            for score in [i16::MIN, -1000, 1000, i16::MAX] {
+                let probability = sampling.decided_probability(score, false).unwrap();
+                assert_eq!(sampling.accepts_decided(0, 0, probability), rate == 1.0);
+                assert_eq!(sampling.decided_probability(score, true), None);
+            }
+            for score in [-999, 0, 999] {
+                assert_eq!(sampling.decided_probability(score, false), None);
+            }
+        }
+        let disabled = Sampling {
+            decided_score: Some(0),
+            decided_accept: Some(0.0),
+            ..Default::default()
+        };
+        assert_eq!(disabled.decided_probability(i16::MAX, false), None);
+    }
+
+    #[test]
+    fn decided_draw_is_reproducible_and_independent_of_game_sampling() {
+        let sampling = Sampling {
+            skip_seed: 42,
+            ..Default::default()
+        };
+        let decisions = |epoch| {
+            (0..10_000)
+                .map(|record| sampling.accepts_decided(epoch, record, 0.5))
+                .collect::<Vec<_>>()
+        };
+        let first = decisions(0);
+        assert_eq!(first, decisions(0));
+        assert_ne!(first, decisions(1));
+        let jointly_kept = (0..10_000)
+            .filter(|&record| first[record as usize] && sampling.accepts(0, 0, record, 0.5))
+            .count();
+        assert!((2300..2700).contains(&jointly_kept), "{jointly_kept}");
     }
 
     #[test]
