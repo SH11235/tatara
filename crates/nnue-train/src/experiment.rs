@@ -436,6 +436,9 @@ pub struct DataInfo {
 /// run 全体の集約結果。
 #[derive(Debug, Clone, Serialize)]
 pub struct Results {
+    /// In-check exclusions after reader sampling per teacher, including prefetch and rereads.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skipped_in_check: Option<Vec<u64>>,
     pub training_time_seconds: u64,
     pub fv_scale: Option<i32>,
     /// `control.json` で適用された実効終了 superbatch。control 未適用なら省略。
@@ -575,6 +578,7 @@ impl ExperimentDoc {
             params,
             data,
             results: Results {
+                skipped_in_check: None,
                 training_time_seconds: 0,
                 fv_scale,
                 target_superbatches: None,
@@ -608,6 +612,10 @@ pub struct ExperimentLogger {
 }
 
 impl ExperimentLogger {
+    pub fn record_skipped_in_check(&mut self, counts: Vec<u64>) {
+        self.doc.results.skipped_in_check = Some(counts);
+    }
+
     /// `path` に書き出すロガーを作る。`path` 末尾は run 一意なファイル名。
     pub fn new(path: PathBuf, doc: ExperimentDoc) -> Self {
         Self {
@@ -865,6 +873,10 @@ mod tests {
         let base = sample_params();
         let original = recipe_fingerprint(&base, "teacher.psv");
         let variants = [
+            crate::sampling::Sampling {
+                skip_in_check: true,
+                ..Default::default()
+            },
             crate::sampling::Sampling {
                 keep_rate: 0.25,
                 ..Default::default()

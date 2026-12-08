@@ -635,6 +635,8 @@ impl HcpeFileLoader {
 pub(crate) struct TeacherFileLoader {
     current: TeacherFileRange,
     rest: std::vec::IntoIter<(PathBuf, u64, u64)>,
+    #[cfg(test)]
+    after_physical_record: Option<Box<dyn FnMut() + Send>>,
 }
 
 enum TeacherFileRange {
@@ -680,18 +682,33 @@ impl TeacherFileLoader {
         Ok(Self {
             current: TeacherFileRange::open(first)?,
             rest,
+            #[cfg(test)]
+            after_physical_record: None,
         })
     }
 
     pub(crate) fn next_record(&mut self) -> io::Result<Option<TeacherRecord>> {
+        self.next_record_cancellable(None)
+    }
+
+    fn next_record_cancellable(
+        &mut self,
+        stop: Option<&AtomicBool>,
+    ) -> io::Result<Option<TeacherRecord>> {
         loop {
+            check_input_cancelled(stop)?;
             let record = match &mut self.current {
                 TeacherFileRange::Psv(loader) => loader.next_psv()?.map(TeacherRecord::Psv),
                 TeacherFileRange::Hcpe(loader) => loader.next_record()?.map(TeacherRecord::Hcpe),
             };
             if record.is_some() {
+                #[cfg(test)]
+                if let Some(after_record) = &mut self.after_physical_record {
+                    after_record();
+                }
                 return Ok(record);
             }
+            check_input_cancelled(stop)?;
             let Some(next) = self.rest.next() else {
                 return Ok(None);
             };
@@ -1313,6 +1330,7 @@ struct SamplingCounts {
     decided_skipped: AtomicU64,
     wld_kept: AtomicU64,
     wld_skipped: AtomicU64,
+    skipped_in_check: AtomicU64,
 }
 
 #[derive(Clone, Copy)]
@@ -1545,6 +1563,206 @@ pub struct TeacherPosition {
     pub bucket_skip: usize,
 }
 
+type CheckedRecords = std::collections::VecDeque<(TeacherRecord, io::Result<bool>)>;
+
+fn check_input_cancelled(stop: Option<&AtomicBool>) -> io::Result<()> {
+    if stop.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
+        Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "teacher input cancelled",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+fn check_panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_owned()
+    } else {
+        "non-string panic payload".to_owned()
+    }
+}
+
+struct CheckWorker {
+    input: Option<mpsc::Sender<Vec<TeacherRecord>>>,
+    output: mpsc::Receiver<Vec<(TeacherRecord, io::Result<bool>)>>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl CheckWorker {
+    fn stopped_error(&mut self) -> io::Error {
+        self.input.take();
+        let message = match self.handle.take().map(|handle| handle.join()) {
+            Some(Err(payload)) => {
+                format!("check worker panicked: {}", check_panic_message(payload))
+            }
+            _ => "check worker stopped".to_owned(),
+        };
+        io::Error::other(message)
+    }
+}
+
+struct CheckPool {
+    workers: Vec<CheckWorker>,
+    stop: Arc<AtomicBool>,
+    failure: Option<(io::ErrorKind, String)>,
+}
+
+impl Drop for CheckPool {
+    fn drop(&mut self) {
+        for worker in &mut self.workers {
+            worker.input.take();
+        }
+        for worker in &mut self.workers {
+            if let Some(handle) = worker.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+impl CheckPool {
+    fn new(threads: usize, stop: Arc<AtomicBool>) -> io::Result<Self> {
+        Self::with_checker(threads, stop, |record| {
+            record
+                .decode()
+                .map(|board| shogi_features::threat::is_in_check(&board))
+        })
+    }
+
+    fn with_checker(
+        threads: usize,
+        stop: Arc<AtomicBool>,
+        checker: impl Fn(&TeacherRecord) -> io::Result<bool>
+        + Send
+        + Sync
+        + std::panic::RefUnwindSafe
+        + 'static,
+    ) -> io::Result<Self> {
+        let checker = Arc::new(checker);
+        let mut pool = Self {
+            workers: Vec::new(),
+            stop,
+            failure: None,
+        };
+        for _ in 0..threads.max(1) {
+            let (input, jobs) = mpsc::channel::<Vec<TeacherRecord>>();
+            let (results, output) = mpsc::channel();
+            let stop = Arc::clone(&pool.stop);
+            let checker = Arc::clone(&checker);
+            let handle = thread::Builder::new()
+                .name("teacher-check".into())
+                .spawn(move || {
+                    while let Ok(records) = jobs.recv() {
+                        let mut checked = Vec::with_capacity(records.len());
+                        for record in records {
+                            if stop.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            let result = std::panic::catch_unwind(|| checker(&record))
+                                .unwrap_or_else(|payload| {
+                                    Err(io::Error::new(
+                                        io::ErrorKind::InvalidData,
+                                        format!(
+                                            "check worker panicked: {}",
+                                            check_panic_message(payload)
+                                        ),
+                                    ))
+                                });
+                            checked.push((record, result));
+                        }
+                        if results.send(checked).is_err() {
+                            break;
+                        }
+                    }
+                })?;
+            pool.workers.push(CheckWorker {
+                input: Some(input),
+                output,
+                handle: Some(handle),
+            });
+        }
+        Ok(pool)
+    }
+
+    fn read(
+        &mut self,
+        loader: &mut TeacherFileLoader,
+    ) -> io::Result<(CheckedRecords, Option<io::Error>)> {
+        if let Some((kind, message)) = &self.failure {
+            return Err(io::Error::new(*kind, message.clone()));
+        }
+        let result = self.read_inner(loader);
+        if let Err(error) = &result {
+            self.failure = Some((error.kind(), error.to_string()));
+        }
+        result
+    }
+
+    fn read_inner(
+        &mut self,
+        loader: &mut TeacherFileLoader,
+    ) -> io::Result<(CheckedRecords, Option<io::Error>)> {
+        check_input_cancelled(Some(&self.stop))?;
+        let mut jobs = 0;
+        let mut read_error = None;
+        for worker in &mut self.workers {
+            let mut records = Vec::with_capacity(1024);
+            for _ in 0..1024 {
+                check_input_cancelled(Some(&self.stop))?;
+                match loader.next_record_cancellable(Some(&self.stop)) {
+                    Ok(Some(record)) => records.push(record),
+                    Ok(None) => break,
+                    Err(error) => {
+                        read_error = Some(error);
+                        break;
+                    }
+                }
+            }
+            check_input_cancelled(Some(&self.stop))?;
+            if records.is_empty() {
+                break;
+            }
+            if worker
+                .input
+                .as_ref()
+                .expect("live check worker")
+                .send(records)
+                .is_err()
+            {
+                check_input_cancelled(Some(&self.stop))?;
+                return Err(worker.stopped_error());
+            }
+            jobs += 1;
+            if read_error.is_some() {
+                break;
+            }
+        }
+        let mut checked = std::collections::VecDeque::new();
+        for worker in &mut self.workers[..jobs] {
+            loop {
+                check_input_cancelled(Some(&self.stop))?;
+                match worker.output.recv_timeout(Duration::from_millis(10)) {
+                    Ok(records) => {
+                        checked.extend(records);
+                        break;
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        check_input_cancelled(Some(&self.stop))?;
+                        return Err(worker.stopped_error());
+                    }
+                }
+            }
+        }
+        check_input_cancelled(Some(&self.stop))?;
+        Ok((checked, read_error))
+    }
+}
+
 /// 教師 file (PSV / HCPE) を逐次読み、EOF で同 file を開き直して次 epoch とする stream
 /// reader。`--score-drop-abs` の近似 skip (`|score| >= t` を捨てる) と空 file の
 /// 無限ループ防止 (`MAX_BARREN_PASSES`) を内包する。bucket 計算は **行わない**
@@ -1553,10 +1771,14 @@ pub struct TeacherPosition {
 ///
 /// `next()` は常に「使える record」を返すか barren-error を返す (epoch は無限に
 /// wrap するので「終わり」は無い)。
-/// keep-rate / ply の間引きは decode 前に行い、bucket 判定用の識別情報は
+/// keep-rate / ply の間引きは王手判定結果の適用前に行い、bucket 判定用の識別情報は
 /// shuffle を通して worker へ渡す。bucket の採否は返却後に worker が判定し、
 /// bucket による全 drop も worker の完了時に検出する。
 struct PsvEpochReader {
+    check_pool: Option<Arc<Mutex<CheckPool>>>,
+    // Read-ahead must not advance the logical cursor used by resume or sampling.
+    checked_records: CheckedRecords,
+    checked_read_error: Option<io::Error>,
     path: PathBuf,
     paths: Vec<PathBuf>,
     record_bytes: u64,
@@ -1620,6 +1842,9 @@ impl PsvEpochReader {
         };
         let record_bytes = format.record_bytes();
         Ok(Self {
+            check_pool: None,
+            checked_records: Default::default(),
+            checked_read_error: None,
             path,
             paths: paths
                 .iter()
@@ -1658,6 +1883,8 @@ impl PsvEpochReader {
             .filter(|offset| *offset >= self.start_offset && *offset <= self.end_offset)
             .ok_or_else(|| io::Error::other("loader position exceeds training range"))?;
         self.loader = TeacherFileLoader::new_range(&self.paths, offset, self.end_offset)?;
+        self.checked_records.clear();
+        self.checked_read_error = None;
         self.record_index = position.next_record;
         self.epoch = position.epoch;
         // A resumed suffix can be empty even when the full pass contained survivors.
@@ -1706,7 +1933,29 @@ impl PsvEpochReader {
     fn next_in_epoch(&mut self) -> io::Result<Option<IdentifiedRecord>> {
         loop {
             self.check_cancelled()?;
-            match self.loader.next_record()? {
+            let (next, in_check) = if let Some(pool) = &self.check_pool {
+                if self.checked_records.is_empty() {
+                    if let Some(error) = self.checked_read_error.take() {
+                        return Err(error);
+                    }
+                    (self.checked_records, self.checked_read_error) = pool
+                        .lock()
+                        .expect("check pool mutex poisoned")
+                        .read(&mut self.loader)?;
+                    if self.checked_records.is_empty()
+                        && let Some(error) = self.checked_read_error.take()
+                    {
+                        return Err(error);
+                    }
+                }
+                match self.checked_records.pop_front() {
+                    Some((record, checked)) => (Some(record), Some(checked)),
+                    None => (None, None),
+                }
+            } else {
+                (self.loader.next_record()?, None)
+            };
+            match next {
                 Some(mut record) => {
                     let record_index = self.record_index;
                     self.record_index += 1;
@@ -1822,6 +2071,19 @@ impl PsvEpochReader {
                             .wld_kept
                             .fetch_add(1, Ordering::Relaxed);
                     }
+                    if self.sampling.skip_in_check
+                        && match in_check {
+                            Some(result) => {
+                                result.map_err(|error| self.record_error(error, record_index))?
+                            }
+                            None => shogi_features::threat::is_in_check(&record.decode()?),
+                        }
+                    {
+                        self.sampling_counts
+                            .skipped_in_check
+                            .fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
                     if let Some(sampling) = &self.bucket_sampling {
                         sampling.register(self.epoch);
                     } else {
@@ -1878,6 +2140,27 @@ impl PsvEpochReader {
                 }
             }
         }
+    }
+
+    fn record_error(&self, error: io::Error, mut index: u64) -> io::Error {
+        for path in &self.paths {
+            if let Ok(bytes) = teacher_file_bytes(path) {
+                let records = bytes / self.record_bytes;
+                if index < records {
+                    return io::Error::new(
+                        error.kind(),
+                        format!(
+                            "{}: record {} (line {}): {error}",
+                            path.display(),
+                            index,
+                            index + 1
+                        ),
+                    );
+                }
+                index -= records;
+            }
+        }
+        io::Error::new(error.kind(), format!("{}: {error}", self.path.display()))
     }
 
     fn check_cancelled(&self) -> io::Result<()> {
@@ -2057,11 +2340,13 @@ impl MixedTeacherReader {
                     tree_sample_eval_only: main.tree_sample_eval_only,
                 },
             )?;
+            reader.check_pool = main.check_pool.clone();
             reader.stop = Arc::clone(&main.stop);
             reader.teacher = u16::try_from(sources.len())
                 .map_err(|_| io::Error::other("too many mixed teachers (maximum 65535)"))?;
             let sampling = match mix.keep_rate {
                 Some(keep_rate) => crate::sampling::Sampling {
+                    skip_in_check: main.sampling.skip_in_check,
                     keep_rate,
                     skip_seed: main.sampling.skip_seed,
                     tree_sample_accept: main.sampling.tree_sample_accept,
@@ -2521,9 +2806,9 @@ struct BucketAssembly {
 ///
 /// - **decode-once**: worker は `psv.decode()` した `ShogiBoard` を
 ///   `Batch::push_decoded` (feature 抽出) と [`BucketMode::bucket_board`] の両方に
-///   渡す。`pos.decode()` は 1 局面 1 回。
+///   渡す。王手除外が有効な場合は判定用 pool でも別途 decode する。
 /// - **並列パース**: worker は短い critical section (共有 reader を lock して
-///   `batch_size` 件の生 record を自前 scratch `Vec` に詰める; I/O は逐次・高速) の
+///   `batch_size` 件の生 record を自前 scratch `Vec` に詰める) の
 ///   外で decode + 特徴抽出を並列に行う。windowed reader では窓境界で lock 保持の
 ///   まま次窓完成を待ち得る (`Drop` は共通 stop flag で先に入力を止める)。`FeatureSetSpec` は
 ///   `Copy` の値型で、bucket mode も read-only なので thread 間共有できる。
@@ -2756,6 +3041,12 @@ impl BucketedPrefetchedLoader {
             score_clamp_abs,
             labels,
         )?;
+        if sampling.skip_in_check {
+            source.check_pool = Some(Arc::new(Mutex::new(CheckPool::new(
+                num_workers,
+                Arc::clone(&source.stop),
+            )?)));
+        }
         source.configure_sampling(sampling, keep_bucket.map(Arc::new));
         if let Some(position) = resume {
             if position.mixes.len() != mixes.len() {
@@ -2920,7 +3211,7 @@ impl BucketedPrefetchedLoader {
                     buckets.clear();
 
                     // 短い critical section: 共有 reader から batch_size 件を
-                    // scratch に詰める (I/O のみ、decode はしない)。
+                    // scratch に詰める。王手判定は専用 pool の結果を入力順に消費する。
                     let (sequence, mut before, position);
                     {
                         let mut guard = reader.lock().expect("reader mutex poisoned");
@@ -3164,6 +3455,14 @@ impl BucketedPrefetchedLoader {
                 counts.wld_skipped.load(Ordering::Relaxed),
             )
         })
+    }
+
+    /// In-check exclusions after reader sampling per teacher, including prefetch and epoch rereads.
+    pub fn skipped_in_check_counts(&self) -> Vec<u64> {
+        self.sampling_counts
+            .iter()
+            .map(|counts| counts.skipped_in_check.load(Ordering::Relaxed))
+            .collect()
     }
 
     /// Bucket reads count decoded candidates after reader filters; counts include prefetch.

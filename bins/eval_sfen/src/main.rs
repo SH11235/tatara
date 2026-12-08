@@ -648,6 +648,61 @@ mod tests {
     use shogi_features::ThreatProfile;
 
     #[test]
+    fn check_detection_on_game_sfens() {
+        let cases = [
+            (
+                "dense opening",
+                "lnsgkgsnl/1r5b1/p1ppppppp/1p7/9/2P4P1/PP1PPPP1P/1B5R1/LNSGKGSNL w - 4",
+                false,
+            ),
+            (
+                "horse diagonal",
+                "lnsgk1snl/1r4g2/p1pppp1pp/6p2/1p5P1/2P6/PP+bPPPP1P/1S5R1/LN1GKGSNL b b 11",
+                true,
+            ),
+            (
+                "promoted knight",
+                "ln2k1BSl/4g4/1S1pppg1p/p1r3p2/5P3/3P2P2/PPN+nP3P/1pGK2S2/L4G2L b NPrbs3p 59",
+                true,
+            ),
+            (
+                "white king checked by promoted knight",
+                "ln2k3l/4+N1+S+B1/1S2ppg1p/p5ps1/3p1P3/3P2P2/PP+rNP3P/1p4S2/LbPK1G2L w RGPgn2p 80",
+                true,
+            ),
+            (
+                "rook rank",
+                "ln6l/2R1k1+S+B1/1S2ppg1p/p5ps1/3p1P3/3P2P2/PP+rNP3P/1p4S2/LbPK1G2L w GPg2n2p 82",
+                true,
+            ),
+        ];
+        for (name, sfen, expected) in cases {
+            assert_eq!(
+                shogi_features::threat::is_in_check(&parse_sfen(sfen).unwrap()),
+                expected,
+                "{name}: {sfen}"
+            );
+        }
+    }
+
+    #[test]
+    fn check_detection_on_discovered_rook_check() {
+        // A silver interposed on 6b blocks the rook on 7b until it moves to 7a.
+        let sfen = "ln6l/2RSk1+S+B1/4ppg1p/p5ps1/3p1P3/3P2P2/PP+rNP3P/1p4S2/LbPK1G2L w GPg2n2p 82";
+        let mut board = parse_sfen(sfen).unwrap();
+        assert!(!shogi_features::threat::is_in_check(&board));
+        board.side_to_move = Color::Black;
+        apply_move(&mut board, "6b7a").unwrap();
+        assert!(shogi_features::threat::is_in_check(&board));
+        assert_eq!(
+            board.board[Square::new(6, 0).index()].piece_type,
+            PieceType::Silver
+        );
+        board.board[Square::new(6, 1).index()] = Piece::NONE;
+        assert!(!shogi_features::threat::is_in_check(&board));
+    }
+
+    #[test]
     fn exported_wide_spec_nets_evaluate_the_highest_bucket() {
         let feature_set = FeatureSet::HalfKaHmMerged.spec();
         for (routing, count) in [

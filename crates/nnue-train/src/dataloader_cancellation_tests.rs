@@ -223,3 +223,65 @@ fn psv_remaining_bytes(reader: &PsvEpochReader) -> u64 {
         TeacherFileRange::Hcpe(_) => panic!("expected a PSV loader"),
     }
 }
+
+#[test]
+fn drop_during_parallel_read_ahead_joins_workers_without_extra_reads() {
+    for windowed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("filtered.psv");
+        std::fs::write(&path, sample_record(30000).as_bytes().repeat(4096)).unwrap();
+        let mut source =
+            PsvEpochReader::new_range(&[&path], 0, 4096 * PSV_RECORD_BYTES, Some(1000), None, None)
+                .unwrap();
+        let source_stop = Arc::clone(&source.stop);
+        let scanned = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed_scans = Arc::clone(&scanned);
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        source.sampling.skip_in_check = true;
+        source.check_pool = Some(Arc::new(Mutex::new(
+            CheckPool::new(4, Arc::clone(&source.stop)).unwrap(),
+        )));
+        source.loader.after_physical_record = Some(Box::new(move || {
+            if observed_scans.fetch_add(1, Ordering::Relaxed) == 1024 {
+                ready_tx.send(()).unwrap();
+                release_rx
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("test releases the scan after Drop sets stop");
+                assert!(source_stop.load(Ordering::Relaxed));
+            }
+        }));
+        let reader = if windowed {
+            TrainingPsvReader::Windowed(WindowedPsvReader::spawn(source, 2, false, 0))
+        } else {
+            TrainingPsvReader::Direct(Box::new(source))
+        };
+        let mut loader = spawn_controlled_reader(reader);
+        let stop = Arc::clone(&loader.stop);
+        let result_rx = loader.result_rx.take().unwrap();
+        let (stopped_tx, stopped_rx) = mpsc::channel();
+        loader.after_stop = Some(Box::new(move || stopped_tx.send(()).unwrap()));
+        ready_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("reader must enter the filtered scan before Drop");
+        let (completed_tx, completed_rx) = mpsc::channel();
+        let task = thread::spawn(move || {
+            drop(loader);
+            completed_tx.send(()).unwrap();
+        });
+        stopped_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("Drop must set the shared stop flag without the reader lock");
+        assert!(stop.load(Ordering::Relaxed));
+        release_tx.send(()).unwrap();
+        completed_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("Drop must join the reader and workers after releasing the scan");
+        task.join().unwrap();
+        assert_eq!(scanned.load(Ordering::Relaxed), 1025);
+        assert!(
+            result_rx.try_iter().all(|result| result.is_ok()),
+            "worker must not record a cancelled filtered scan as an input failure"
+        );
+    }
+}

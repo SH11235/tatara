@@ -1519,6 +1519,17 @@ where
                 .iter()
                 .any(|source| source.keep_rate.is_some())
         {
+            if cfg.sampling.skip_in_check {
+                let counts = loader.skipped_in_check_counts();
+                for (teacher, count) in counts.iter().enumerate() {
+                    eprintln!(
+                        "[sampling] sb={sb} teacher={teacher} skipped_in_check={count} (includes prefetch)"
+                    );
+                }
+                if let Some(log) = experiment.as_mut() {
+                    log.record_skipped_in_check(counts);
+                }
+            }
             for (teacher, (read, kept)) in loader.sampling_teacher_counts().into_iter().enumerate()
             {
                 eprintln!(
@@ -2888,6 +2899,118 @@ pub(crate) mod tests {
             Some(nnue_format::layerstack_weights::FV_SCALE),
         );
         ExperimentLogger::new(path, doc)
+    }
+
+    #[test]
+    fn skip_in_check_records_counts_preserves_validation_and_rejects_changed_resume() {
+        for enabled in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let json_path = dir.path().join("experiment.json");
+            let mut logger = experiment_logger(json_path.clone(), "check-filter");
+            let cfg = TrainingConfig {
+                batch_size: 16,
+                output_dir: dir.path().into(),
+                batches_per_superbatch: 1,
+                end_superbatch: 1,
+                save_rate: 1,
+                threads: 1,
+                test_data: Some(sample_psv_path()),
+                test_positions: 96,
+                sampling: crate::sampling::Sampling {
+                    skip_in_check: enabled,
+                    ..Default::default()
+                },
+                ..base_cfg()
+            };
+            let lr = StepLR {
+                start: 1e-3,
+                gamma: 0.9,
+                step: 1,
+            };
+            let wdl = ConstantWDL { value: 0.0 };
+            let mut backend = MockBackend::new().with_file_writes();
+            run(
+                &mut backend,
+                &[sample_psv_path()],
+                &ShogiProgressKPAbs,
+                &lr,
+                &wdl,
+                &cfg,
+                Some(&mut logger),
+            )
+            .unwrap();
+            let value: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(json_path).unwrap()).unwrap();
+            assert!(value["history"][0]["test_loss"].is_number());
+            if enabled {
+                assert!(value["results"]["skipped_in_check"][0].as_u64().unwrap() > 0);
+            } else {
+                assert!(value["results"].get("skipped_in_check").is_none());
+            }
+            let checkpoint = dir.path().join("test-1.ckpt");
+            let state = crate::loader_state::LoaderState::load(&checkpoint)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                state.settings["sampling"].get("skip_in_check"),
+                enabled.then_some(&serde_json::Value::Bool(true))
+            );
+            let mut changed = TrainingConfig {
+                start_superbatch: 2,
+                end_superbatch: 2,
+                resume_checkpoint: Some(checkpoint),
+                ..cfg
+            };
+            changed.sampling.skip_in_check = !enabled;
+            let error = run(
+                &mut backend,
+                &[sample_psv_path()],
+                &ShogiProgressKPAbs,
+                &lr,
+                &wdl,
+                &changed,
+                None,
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("sampling"), "{error}");
+            changed.sampling.skip_in_check = enabled;
+            run(
+                &mut backend,
+                &[sample_psv_path()],
+                &ShogiProgressKPAbs,
+                &lr,
+                &wdl,
+                &changed,
+                None,
+            )
+            .unwrap();
+            changed.sampling.skip_in_check = !enabled;
+            for mode in ["restart", "explicit_superbatch", "missing_sidecar"] {
+                let output = tempfile::tempdir().unwrap();
+                changed.output_dir = output.path().into();
+                changed.resume_input = if mode == "restart" {
+                    crate::loader_state::ResumeInput::Restart
+                } else {
+                    crate::loader_state::ResumeInput::Restore
+                };
+                changed.resume_superbatch_override = mode == "explicit_superbatch";
+                if mode == "missing_sidecar" {
+                    let legacy = output.path().join("legacy.ckpt");
+                    std::fs::copy(changed.resume_checkpoint.as_ref().unwrap(), &legacy).unwrap();
+                    changed.resume_checkpoint = Some(legacy);
+                }
+                run(
+                    &mut backend,
+                    &[sample_psv_path()],
+                    &ShogiProgressKPAbs,
+                    &lr,
+                    &wdl,
+                    &changed,
+                    None,
+                )
+                .unwrap_or_else(|error| panic!("{mode}: {error}"));
+            }
+        }
     }
 
     #[test]
