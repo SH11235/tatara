@@ -1480,6 +1480,32 @@ mod tests {
     }
 
     #[test]
+    fn experiment_json_records_decided_settings_and_fingerprints_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("experiment.json");
+        let mut doc = sample_doc();
+        let base = recipe_fingerprint(&doc.params, "teacher.psv");
+        let mut sampling = crate::sampling::Sampling {
+            decided_score: Some(1000),
+            decided_accept: Some(0.25),
+            ..Default::default()
+        };
+        doc.params.sampling = SamplingParams::new(false, sampling.clone());
+        let filtered = recipe_fingerprint(&doc.params, "teacher.psv");
+        assert_ne!(base, filtered);
+        sampling.decided_accept = Some(0.5);
+        let mut changed = doc.params.clone();
+        changed.sampling = SamplingParams::new(false, sampling);
+        assert_ne!(filtered, recipe_fingerprint(&changed, "teacher.psv"));
+
+        ExperimentLogger::new(path.clone(), doc).write().unwrap();
+        let json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(json["params"]["sampling"]["decided_score"], 1000);
+        assert_eq!(json["params"]["sampling"]["decided_accept"], 0.25);
+    }
+
+    #[test]
     fn optional_fields_are_omitted_when_none() {
         // commit / lineage / wrm_* なし、loss_kind sigmoid の doc。
         let mut params = sample_params();

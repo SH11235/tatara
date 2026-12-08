@@ -677,6 +677,96 @@ fn mark_tree_samples(path: &Path, stride: usize) {
 }
 
 #[test]
+fn decided_filter_uses_selected_score_before_clamping_and_exempts_trees_and_mixes() {
+    let dir = tempfile::tempdir().unwrap();
+    let main = teacher(
+        dir.path(),
+        "main.psv",
+        &[100, 1000, -999, 1400, 1500, 1300, -1500],
+    );
+    let mix = teacher(dir.path(), "mix.psv", &[1000]);
+    let mut bytes = std::fs::read(&main).unwrap();
+    for (record, (score, flags)) in bytes.chunks_exact_mut(40).zip([
+        (1000_i16, 0),
+        (100, 0),
+        (-2000, 1),
+        (2000, 3),
+        (100, 3),
+        (0, 1),
+        (0, 1),
+    ]) {
+        record[34..36].copy_from_slice(&score.to_le_bytes());
+        record[39] = flags;
+    }
+    std::fs::write(&main, bytes).unwrap();
+    let mut primary = main_reader(&main, Some(1500), Some(500));
+    primary.tree_sample_eval_only = true;
+    primary.dual_label_psv = Some(DualLabelMode::Gated);
+    primary.configure_sampling(
+        crate::sampling::Sampling {
+            decided_score: Some(1000),
+            decided_accept: Some(0.0),
+            ..Default::default()
+        },
+        None,
+    );
+    let mut mixed = MixedTeacherReader::new(primary, &[MixSource::new(mix, 0.2)], 0).unwrap();
+    let primary = &mut mixed.sources[0];
+    let mut actual = Vec::new();
+    while let Some(record) = primary.next_in_epoch().unwrap() {
+        actual.push((record.record_index, record.score(), record.tree_sample));
+    }
+    assert_eq!(actual, [(1, 100, false), (2, -500, false), (3, 500, true)]);
+    assert_eq!(
+        primary.sampling_counts.decided_kept.load(Ordering::Relaxed),
+        0
+    );
+    assert_eq!(
+        primary
+            .sampling_counts
+            .decided_skipped
+            .load(Ordering::Relaxed),
+        2
+    );
+    assert_eq!(mixed.sources[1].next().unwrap().score(), 500);
+}
+
+#[test]
+fn resumed_decided_filter_does_not_count_partial_epoch_as_barren() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = teacher(dir.path(), "decided.psv", &[1000]);
+    for bucket_keep_rates in [None, Some(vec![1.0])] {
+        let open = || {
+            let mut reader = main_reader(&path, None, None);
+            reader.configure_sampling(
+                crate::sampling::Sampling {
+                    decided_score: Some(1000),
+                    decided_accept: Some(0.2),
+                    skip_seed: 4,
+                    bucket_keep_rates: bucket_keep_rates.clone(),
+                    ..Default::default()
+                },
+                None,
+            );
+            reader
+        };
+        let next_epoch = |reader: &mut PsvEpochReader| {
+            let record = reader.next().unwrap();
+            if let Some(bucket) = &reader.bucket_sampling {
+                assert!(bucket.finish(&record, 0).unwrap());
+            }
+            record.epoch
+        };
+        let mut uninterrupted = open();
+        assert_eq!(next_epoch(&mut uninterrupted), 0);
+        let mut resumed = open();
+        resumed.restore(&uninterrupted.position()).unwrap();
+        assert_eq!(next_epoch(&mut uninterrupted), 5);
+        assert_eq!(next_epoch(&mut resumed), 5);
+    }
+}
+
+#[test]
 fn marked_sampling_uses_its_own_probability_before_buckets() {
     let dir = tempfile::tempdir().unwrap();
     let path = teacher(dir.path(), "tree.psv", &(1..=4000).collect::<Vec<_>>());

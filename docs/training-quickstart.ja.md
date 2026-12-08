@@ -184,11 +184,16 @@ spec routing は対応する reader が必要。
 | `--ply-keep-curve POINTS` | なし | `手数:確率` をカンマで区切る。手数は非負・昇順、確率は `[0,1]`。HCPE では指定不可 |
 | `--bucket-keep-rates r0,r1,...` | なし | 間引き用 bucket 順に `[0,1]` の確率を指定。既定は LayerStack のルーティング bucket |
 | `--skip-seed N` | 0 | 状態を持たない採否判定の固定 seed |
+| `--decided-score N` と `--decided-accept F` | 無効 | 主教師のみ。学習に使う評価値の絶対値が `N` 以上の局面を確率 `F`（`[0, 1]`）で残します。両方を指定します (`N` は `[1, 32768]`)。無効にするときは両方を省きます。 |
 
 例: `--keep-rate 0.25 --min-ply 18 --ply-keep-curve
 "0:0.025,22:0.05,25.5:0.2,29.5:0.8,32:1"`。
 折れ線の点の間は直線補間し、端の外側は端の確率を使います。
-各確率を掛け合わせ、score のフィルタも通った局面だけを使います。
+ランダム間引き、手数の折れ線、bucket の採用確率は掛け合わせます。
+decided フィルタは `--score-drop-abs`、手数の下限、ランダム間引きの後、手数の折れ線と bucket の判定の前に、独立した乱数で判定します。
+dual-label PSV や sidecar で選んだ評価値を `--score-clamp-abs` の適用前に使います。
+混合教師と、`--tree-sample-eval-only` で扱うマーク付きの探索木局面は対象外です。
+`decided_kept` と `decided_skipped` はこのフィルタまで到達した局面を集計します。
 採否は seed・教師 ID・0 始まりの epoch・物理 record 番号のハッシュで決めます。
 複数の `--data` は指定順につないだ教師 ID 0 の一本の stream として扱い、
 `--mix-data` の教師 ID は指定順に 1, 2, ... とします。

@@ -237,6 +237,7 @@ fn sampling_barren_guard_waits_for_out_of_order_completions() {
                 pending: u64::from(epoch == 0),
                 kept: 0,
                 closed: true,
+                full_pass: true,
             },
         );
     }
@@ -253,6 +254,7 @@ fn sampling_barren_guard_waits_for_out_of_order_completions() {
             pending: 0,
             kept: 0,
             closed: true,
+            full_pass: true,
         },
     );
     assert!(progress.check().is_err());

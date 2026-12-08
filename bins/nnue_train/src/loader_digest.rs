@@ -47,6 +47,9 @@ pub(crate) fn run(cli: &Cli, args: &LoaderDigestArgs) -> Result<(), Box<dyn std:
         )
     );
     let sampling = cli.sampling();
+    if let (Some(score), Some(accept)) = (sampling.decided_score, sampling.decided_accept) {
+        println!("[digest] decided_score={score} decided_accept={accept}");
+    }
     if let Some(definition) = &sampling.keep_bucket {
         println!(
             "[digest] keep_bucket={}",

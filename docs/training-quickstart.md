@@ -203,11 +203,16 @@ Sampling is opt-in and applies only to training records; `--test-data` and
 | `--ply-keep-curve POINTS` | none | Comma-separated `ply:probability` points, strictly increasing nonnegative plies and probabilities in `[0,1]`; invalid for HCPE |
 | `--bucket-keep-rates r0,r1,...` | none | Probabilities in `[0,1]`, one per sampling bucket. Defaults to LayerStack routing buckets |
 | `--skip-seed N` | 0 | Fixed seed for stateless position sampling |
+| `--decided-score N` and `--decided-accept F` | off | Primary teacher only. Keep positions whose absolute target score is at least `N` with probability `F` in `[0, 1]`. Supply both options; `N` is in `[1, 32768]`. Omit both to disable. |
 
 For example, `--keep-rate 0.25 --min-ply 18 --ply-keep-curve
 "0:0.025,22:0.05,25.5:0.2,29.5:0.8,32:1"` combines random and early-ply skipping.
 Curve values are linearly interpolated, with constant values outside the endpoints.
-All applicable probabilities are multiplied; score filtering also applies.
+The random, ply-curve and bucket probabilities are multiplied.
+The decided filter uses a separate deterministic draw after `--score-drop-abs`, the hard ply cutoff and random skipping, and before the soft ply curve and bucket sampling.
+It uses the selected label (including dual-label PSV or a score sidecar) before `--score-clamp-abs`.
+Mixed teachers and tree samples marked for `--tree-sample-eval-only` are exempt.
+The `decided_kept` and `decided_skipped` counts track positions that reach this filter.
 Sampling hashes the seed, teacher ID (0 for concatenated `--data`, 1 onward for
 `--mix-data` in argument order), zero-based epoch and physical record index. Multiple `--data` files form one stream
 in argument order. Decisions are independent of shuffle windows and decode worker
