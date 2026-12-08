@@ -375,6 +375,7 @@ pub struct Params {
     /// `--score-override-mask` の入力ファイル basename。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub score_override_mask: Option<String>,
+    /// `--skip-mask` の basename・サイズ・ファイル全体の SHA-256。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skip_mask: Option<serde_json::Value>,
     /// PSV record 内の DL score 選択方式 (`all` / `gated`)。
@@ -930,6 +931,21 @@ mod tests {
         std::fs::write(&path, [2, 0]).unwrap();
         params.skip_mask = Some(crate::loader_state::skip_mask_identity(&path).unwrap());
         assert_ne!(recipe_fingerprint(&params, "teacher.psv"), enabled);
+    }
+
+    #[test]
+    fn skip_mask_identity_covers_every_byte() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("skip.bin");
+        let mut bytes = vec![0_u8; 64 * 1024];
+        std::fs::write(&path, &bytes).unwrap();
+        let before = crate::loader_state::skip_mask_identity(&path).unwrap();
+        bytes[10_000] = 1;
+        std::fs::write(&path, &bytes).unwrap();
+        assert_ne!(
+            crate::loader_state::skip_mask_identity(&path).unwrap(),
+            before
+        );
     }
 
     #[test]

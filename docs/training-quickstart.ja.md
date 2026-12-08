@@ -211,9 +211,9 @@ score のフィルタや keep-rate / ply の間引きで除外した行は含み
 ファイルサイズは全行数を 8 で割って切り上げた byte 数で、末尾 byte の未使用 bit は 0 にします。
 検証用に取り置いた末尾も bitmap の行番号に含めます。適用対象は主教師の学習行だけで、mix プールと検証用データには影響しません。
 `--score-override` または `--dual-label-psv` と併用できます。
-score や keep-rate / ply などの間引きを通った行は、王手もかかっている場合を含め、マスクで除外した時点で `skipped_by_mask` に数えます。
+score や keep-rate / ply などの間引きを通った行は、王手もかかっている場合を含め、マスクで除外した時点で `skipped_by_mask` に数えます。bucket ごとの keep rate より前で数えるので、bucket の間引きでも落ちる行を含むことがあります。
 `[sampling]` log と `experiment.json` の `results.skipped_by_mask` に、`skipped_in_check` と同じ教師順で件数を記録します。
-通常の入力 restore はマスクの有無、ファイル名、サイズ、ファイルの一部から計算したダイジェストを照合します。
+通常の入力 restore はマスクの有無、ファイル名、サイズ、ファイル全体の SHA-256 を照合します。SHA-256 は起動時に全体を読んで計算します (1 GiB あたり数秒)。
 再開時にマスクを変更するには `--resume-input restart` または明示の `--start-superbatch` を使います。
 
 間引きは明示指定時だけ学習データに適用します。`--test-data` と

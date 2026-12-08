@@ -699,7 +699,7 @@ pub(crate) struct Cli {
     #[arg(long, global = true)]
     pub(crate) skip_in_check: bool,
 
-    /// Exclude rows marked by a bitmap from the primary --data training stream, including tree samples. Bit k (least significant first) of byte j marks physical row 8*j+k across --data files in order. Supply one bit per row, with zero padding in the last byte. Mixed teachers and validation data are unaffected. After score and keep-rate/ply filters, rows marked by the bitmap count toward skipped_by_mask before --skip-in-check. Per-teacher counts appear in [sampling] logs and experiment.json results.
+    /// Exclude rows marked by a bitmap from the primary --data training stream, including tree samples. Bit k (least significant first) of byte j marks physical row 8*j+k across --data files in order. Supply one bit per row, with zero padding in the last byte. Mixed teachers and validation data are unaffected. After score and keep-rate/ply filters, rows marked by the bitmap count toward skipped_by_mask before --skip-in-check and before per-bucket keep rates, so the count can include rows that bucket thinning would also drop. Normal input restore compares the SHA-256 of the whole bitmap, read at startup. Per-teacher counts appear in [sampling] logs and experiment.json results.
     #[arg(long, global = true, value_name = "PATH")]
     pub(crate) skip_mask: Option<PathBuf>,
 

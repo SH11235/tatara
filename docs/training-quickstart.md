@@ -233,9 +233,9 @@ Concatenate the physical rows of the `--data` files in command-line order. Bit `
 The file must contain exactly one byte per eight rows, rounded up, with unused bits in the last byte set to zero.
 The bitmap covers all `--data` rows, including any held-out tail. The filter only applies to training rows from those files.
 Mixed teachers and validation are unaffected. The mask can be used with either score override or dual-label PSV.
-After score and reader sampling filters, a marked row counts toward `skipped_by_mask` even if it is also in check.
+After score and reader sampling filters, a marked row counts toward `skipped_by_mask` even if it is also in check. The count is taken before per-bucket keep rates, so it can include rows that bucket thinning would also drop.
 The `[sampling]` log and `results.skipped_by_mask` in `experiment.json` report per-teacher counts in the same order as `skipped_in_check`.
-Normal input restore checks the mask's presence, filename, size, and a digest of sampled bytes.
+Normal input restore checks the mask's presence, filename, size, and the SHA-256 of the whole file, which is read at startup (a few seconds per GiB).
 Use `--resume-input restart` or an explicit `--start-superbatch` to change the mask when resuming.
 
 Sampling is opt-in and applies only to training records; `--test-data` and

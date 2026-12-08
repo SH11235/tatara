@@ -1,9 +1,10 @@
 //! Versioned loader metadata stored alongside raw optimizer checkpoints.
 use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::artifact::artifact_bytes_identity;
 use crate::dataloader::TeacherPosition;
@@ -19,33 +20,35 @@ pub fn artifact_identity(path: &Path) -> io::Result<serde_json::Value> {
     Ok(artifact_bytes_identity(&std::fs::read(path)?))
 }
 
-/// Bounded identity for a bitmap that can be too large to hash in full at startup.
+/// Identity of a skip mask: name, size and the SHA-256 of the whole file.
+/// The file is streamed through a fixed-size buffer because it can be several GiB.
 pub fn skip_mask_identity(path: &Path) -> io::Result<serde_json::Value> {
-    const SAMPLE_BYTES: usize = 4096;
-    let mut file = File::open(path).map_err(|err| {
+    let open_error = |err: io::Error| {
         io::Error::new(
             err.kind(),
-            format!("failed opening skip mask {}: {err}", path.display()),
+            format!("failed reading skip mask {}: {err}", path.display()),
         )
-    })?;
-    let bytes = file.metadata()?.len();
-    let mut sample = vec![0; bytes.min(3 * SAMPLE_BYTES as u64) as usize];
-    if bytes <= sample.len() as u64 {
-        file.read_exact(&mut sample)?;
-    } else {
-        let last = bytes - SAMPLE_BYTES as u64;
-        for (chunk, offset) in sample
-            .chunks_exact_mut(SAMPLE_BYTES)
-            .zip([0, last / 2, last])
-        {
-            file.seek(SeekFrom::Start(offset))?;
-            file.read_exact(chunk)?;
+    };
+    let mut file = File::open(path).map_err(open_error)?;
+    let bytes = file.metadata().map_err(open_error)?.len();
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0; 8 * 1024 * 1024];
+    loop {
+        let read = file.read(&mut buffer).map_err(open_error)?;
+        if read == 0 {
+            break;
         }
+        hasher.update(&buffer[..read]);
     }
+    let sha256: String = hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
     Ok(serde_json::json!({
         "name": path.file_name().map(|name| name.to_string_lossy()),
         "bytes": bytes,
-        "sample_sha256": artifact_bytes_identity(&sample)["sha256"],
+        "sha256": sha256,
     }))
 }
 

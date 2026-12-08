@@ -411,7 +411,13 @@ struct BitmapReader {
 }
 
 impl BitmapReader {
-    fn new(path: &Path, kind: &'static str, records: u64, start_record: u64) -> io::Result<Self> {
+    fn new(
+        path: &Path,
+        kind: &'static str,
+        data: &Path,
+        records: u64,
+        start_record: u64,
+    ) -> io::Result<Self> {
         let mut file = File::open(path).map_err(|err| {
             io::Error::new(
                 err.kind(),
@@ -422,8 +428,9 @@ impl BitmapReader {
         let actual = file.metadata()?.len();
         if actual != expected {
             return Err(io::Error::other(format!(
-                "{kind} {} has size {actual} bytes, expected {expected} bytes for {records} records",
-                path.display()
+                "{kind} {} has size {actual} bytes, expected {expected} bytes for {records} records of {}",
+                path.display(),
+                data.display()
             )));
         }
         if !records.is_multiple_of(8) {
@@ -529,6 +536,7 @@ impl ScoreOverrideReader {
                     BitmapReader::new(
                         path,
                         "score override mask",
+                        data_path,
                         records,
                         start_offset / record_bytes,
                     )
@@ -1916,6 +1924,7 @@ impl PsvEpochReader {
         self.skip_mask = Some(BitmapReader::new(
             path,
             "skip mask",
+            &teacher_data_label(&self.paths),
             teacher_data_bytes(&self.paths)? / self.record_bytes,
             self.record_index,
         )?);
