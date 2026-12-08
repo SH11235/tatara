@@ -401,17 +401,88 @@ impl DualLabelMode {
     }
 }
 
-/// Streaming reader for a score sidecar aligned to the records of one PSV or HCPE file.
-/// The optional bitmap uses LSB-first bits; a set bit preserves the PSV score.
+#[derive(Debug)]
+struct BitmapReader {
+    path: PathBuf,
+    kind: &'static str,
+    bytes: BufReader<File>,
+    byte_index: u64,
+    byte: u8,
+}
+
+impl BitmapReader {
+    fn new(path: &Path, kind: &'static str, records: u64, start_record: u64) -> io::Result<Self> {
+        let mut file = File::open(path).map_err(|err| {
+            io::Error::new(
+                err.kind(),
+                format!("failed opening {kind} {}: {err}", path.display()),
+            )
+        })?;
+        let expected = records.div_ceil(8);
+        let actual = file.metadata()?.len();
+        if actual != expected {
+            return Err(io::Error::other(format!(
+                "{kind} {} has size {actual} bytes, expected {expected} bytes for {records} records",
+                path.display()
+            )));
+        }
+        if !records.is_multiple_of(8) {
+            file.seek(SeekFrom::Start(expected - 1))?;
+            let mut final_byte = [0];
+            file.read_exact(&mut final_byte)?;
+            if final_byte[0] >> (records % 8) != 0 {
+                return Err(io::Error::other(format!(
+                    "{kind} {} has non-zero unused bits in its final byte",
+                    path.display()
+                )));
+            }
+        }
+        file.seek(SeekFrom::Start(start_record / 8))?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            kind,
+            bytes: BufReader::with_capacity(MIB_BYTES, file),
+            byte_index: u64::MAX,
+            byte: 0,
+        })
+    }
+
+    fn seek_to(&mut self, record_index: u64) -> io::Result<()> {
+        self.bytes.seek(SeekFrom::Start(record_index / 8))?;
+        self.byte_index = u64::MAX;
+        Ok(())
+    }
+
+    // Call for each consecutive physical record after opening or seeking.
+    fn bit(&mut self, record_index: u64) -> io::Result<bool> {
+        let byte_index = record_index / 8;
+        if self.byte_index != byte_index {
+            self.bytes
+                .read_exact(std::slice::from_mut(&mut self.byte))
+                .map_err(|err| {
+                    io::Error::new(
+                        err.kind(),
+                        format!(
+                            "failed reading {} {}: {err}",
+                            self.kind,
+                            self.path.display()
+                        ),
+                    )
+                })?;
+            self.byte_index = byte_index;
+        }
+        Ok(self.byte & (1 << (record_index % 8)) != 0)
+    }
+}
+
+/// Streaming reader for a score sidecar aligned to PSV or HCPE records.
+/// A set bit in the optional LSB-first bitmap preserves the teacher score.
 #[derive(Debug)]
 pub(crate) struct ScoreOverrideReader {
     score_path: PathBuf,
-    mask_path: Option<PathBuf>,
     scores: BufReader<File>,
-    mask: Option<BufReader<File>>,
+    mask: Option<BitmapReader>,
     record_index: u64,
-    mask_byte_index: u64,
-    mask_byte: u8,
 }
 
 impl ScoreOverrideReader {
@@ -450,53 +521,33 @@ impl ScoreOverrideReader {
                 data_path.display()
             )));
         }
-        if let Some(path) = mask_path {
-            let expected_mask_size = records.div_ceil(8);
-            let actual_mask_size = std::fs::metadata(path)?.len();
-            if actual_mask_size != expected_mask_size {
-                return Err(io::Error::other(format!(
-                    "score override mask {} size {actual_mask_size} does not match data file {}: expected {expected_mask_size} bytes for {records} records",
-                    path.display(),
-                    data_path.display()
-                )));
-            }
-            if !records.is_multiple_of(8) {
-                let mut file = File::open(path)?;
-                file.seek(SeekFrom::Start(expected_mask_size - 1))?;
-                let mut final_byte = [0_u8; 1];
-                file.read_exact(&mut final_byte)?;
-                let used_mask = (1_u16 << (records % 8)) as u8 - 1;
-                if final_byte[0] & !used_mask != 0 {
-                    return Err(io::Error::other(format!(
-                        "score override mask {} has non-zero unused bits in its final byte",
-                        path.display()
-                    )));
-                }
-            }
-        }
         let mut reader = Self {
             score_path: score_path.to_path_buf(),
-            mask_path: mask_path.map(Path::to_path_buf),
-            scores: BufReader::with_capacity(1024 * 1024, File::open(score_path)?),
-            mask: match mask_path {
-                Some(path) => Some(BufReader::with_capacity(1024 * 1024, File::open(path)?)),
-                None => None,
-            },
-            record_index: 0,
-            mask_byte_index: u64::MAX,
-            mask_byte: 0,
+            scores: BufReader::with_capacity(MIB_BYTES, File::open(score_path)?),
+            mask: mask_path
+                .map(|path| {
+                    BitmapReader::new(
+                        path,
+                        "score override mask",
+                        records,
+                        start_offset / record_bytes,
+                    )
+                })
+                .transpose()?,
+            record_index: start_offset / record_bytes,
         };
-        reader.seek_to(start_offset / record_bytes)?;
+        reader
+            .scores
+            .seek(SeekFrom::Start(reader.record_index * 2))?;
         Ok(reader)
     }
 
     pub(crate) fn seek_to(&mut self, record_index: u64) -> io::Result<()> {
         self.scores.seek(SeekFrom::Start(record_index * 2))?;
         if let Some(mask) = &mut self.mask {
-            mask.seek(SeekFrom::Start(record_index / 8))?;
+            mask.seek_to(record_index)?;
         }
         self.record_index = record_index;
-        self.mask_byte_index = u64::MAX;
         Ok(())
     }
 
@@ -520,27 +571,9 @@ impl ScoreOverrideReader {
                 ),
             )
         })?;
-        let preserve = if let Some(mask) = &mut self.mask {
-            let byte_index = self.record_index / 8;
-            if self.mask_byte_index != byte_index {
-                mask.read_exact(std::slice::from_mut(&mut self.mask_byte))
-                    .map_err(|err| {
-                        io::Error::new(
-                            err.kind(),
-                            format!(
-                                "failed reading score override mask {}: {err}",
-                                self.mask_path
-                                    .as_deref()
-                                    .expect("mask path is present")
-                                    .display()
-                            ),
-                        )
-                    })?;
-                self.mask_byte_index = byte_index;
-            }
-            self.mask_byte & (1 << (self.record_index % 8)) != 0
-        } else {
-            false
+        let preserve = match &mut self.mask {
+            Some(mask) => mask.bit(self.record_index)?,
+            None => false,
         };
         self.record_index += 1;
         Ok((!preserve).then(|| i16::from_le_bytes(score)))
@@ -1331,6 +1364,7 @@ struct SamplingCounts {
     wld_kept: AtomicU64,
     wld_skipped: AtomicU64,
     skipped_in_check: AtomicU64,
+    skipped_by_mask: AtomicU64,
 }
 
 #[derive(Clone, Copy)]
@@ -1789,6 +1823,7 @@ struct PsvEpochReader {
     end_offset: u64,
     loader: TeacherFileLoader,
     score_override: Option<ScoreOverrideReader>,
+    skip_mask: Option<BitmapReader>,
     dual_label_psv: Option<DualLabelMode>,
     tree_sample_eval_only: bool,
     record_index: u64,
@@ -1855,6 +1890,7 @@ impl PsvEpochReader {
             end_offset,
             loader,
             score_override,
+            skip_mask: None,
             dual_label_psv,
             tree_sample_eval_only: options.tree_sample_eval_only,
             record_index: start_offset / record_bytes,
@@ -1876,6 +1912,26 @@ impl PsvEpochReader {
         })
     }
 
+    fn set_skip_mask(&mut self, path: &Path) -> io::Result<()> {
+        self.skip_mask = Some(BitmapReader::new(
+            path,
+            "skip mask",
+            teacher_data_bytes(&self.paths)? / self.record_bytes,
+            self.record_index,
+        )?);
+        Ok(())
+    }
+
+    fn seek_sidecars(&mut self) -> io::Result<()> {
+        if let Some(scores) = &mut self.score_override {
+            scores.seek_to(self.record_index)?;
+        }
+        if let Some(mask) = &mut self.skip_mask {
+            mask.seek_to(self.record_index)?;
+        }
+        Ok(())
+    }
+
     fn restore(&mut self, position: &TeacherPosition) -> io::Result<()> {
         let offset = position
             .next_record
@@ -1888,12 +1944,11 @@ impl PsvEpochReader {
         self.record_index = position.next_record;
         self.epoch = position.epoch;
         // A resumed suffix can be empty even when the full pass contained survivors.
-        self.partial_epoch = (self.sampling.wld_skip.is_some() || self.sampling.decided_enabled())
+        self.partial_epoch = (self.sampling.wld_skip.is_some()
+            || self.sampling.decided_enabled()
+            || self.skip_mask.is_some())
             && offset > self.start_offset;
-        if let Some(scores) = &mut self.score_override {
-            scores.seek_to(position.next_record)?;
-        }
-        Ok(())
+        self.seek_sidecars()
     }
 
     fn configure_sampling(
@@ -1959,6 +2014,10 @@ impl PsvEpochReader {
                 Some(mut record) => {
                     let record_index = self.record_index;
                     self.record_index += 1;
+                    let skip_by_mask = match &mut self.skip_mask {
+                        Some(mask) => mask.bit(record_index)?,
+                        None => false,
+                    };
                     self.sampling_counts.read.fetch_add(1, Ordering::Relaxed);
                     #[cfg(test)]
                     if let Some(after_record) = &mut self.after_record {
@@ -2078,6 +2137,12 @@ impl PsvEpochReader {
                             .wld_kept
                             .fetch_add(1, Ordering::Relaxed);
                     }
+                    if skip_by_mask {
+                        self.sampling_counts
+                            .skipped_by_mask
+                            .fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
                     if self.sampling.skip_in_check
                         && match in_check {
                             Some(result) => result,
@@ -2138,9 +2203,7 @@ impl PsvEpochReader {
                     )?;
                     self.epoch = self.epoch.wrapping_add(1);
                     self.record_index = self.start_offset / self.record_bytes;
-                    if let Some(score_override) = &mut self.score_override {
-                        score_override.seek_to(self.record_index)?;
-                    }
+                    self.seek_sidecars()?;
                     return Ok(None);
                 }
             }
@@ -2870,6 +2933,7 @@ pub struct BucketedLoaderOptions<'a> {
     pub train_end_offset: u64,
     pub monitor_active: bool,
     pub labels: LabelOptions<'a>,
+    pub skip_mask: Option<&'a Path>,
     pub teacher_shuffle_buffer_mib: usize,
     pub teacher_shuffle: bool,
     pub teacher_shuffle_seed: u64,
@@ -2968,6 +3032,7 @@ impl BucketedPrefetchedLoader {
                 train_end_offset,
                 monitor_active,
                 labels: options.into(),
+                skip_mask: None,
                 teacher_shuffle_buffer_mib,
                 teacher_shuffle,
                 teacher_shuffle_seed,
@@ -3024,6 +3089,7 @@ impl BucketedPrefetchedLoader {
             train_end_offset,
             monitor_active,
             labels,
+            skip_mask,
             teacher_shuffle_buffer_mib,
             teacher_shuffle,
             teacher_shuffle_seed,
@@ -3046,6 +3112,9 @@ impl BucketedPrefetchedLoader {
             score_clamp_abs,
             labels,
         )?;
+        if let Some(path) = skip_mask {
+            source.set_skip_mask(path)?;
+        }
         if sampling.skip_in_check {
             source.check_pool = Some(Arc::new(Mutex::new(CheckPool::new(
                 num_workers,
@@ -3467,6 +3536,14 @@ impl BucketedPrefetchedLoader {
         self.sampling_counts
             .iter()
             .map(|counts| counts.skipped_in_check.load(Ordering::Relaxed))
+            .collect()
+    }
+
+    /// Mask exclusions after reader sampling per teacher, including prefetch and epoch rereads.
+    pub fn skipped_by_mask_counts(&self) -> Vec<u64> {
+        self.sampling_counts
+            .iter()
+            .map(|counts| counts.skipped_by_mask.load(Ordering::Relaxed))
             .collect()
     }
 

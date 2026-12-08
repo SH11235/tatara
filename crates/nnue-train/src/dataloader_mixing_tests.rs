@@ -460,6 +460,7 @@ fn batches_count_only_delivered_records_and_unmixed_order_is_unchanged() {
                 num_buckets: 1,
                 train_end_offset: 3 * PSV_RECORD_BYTES,
                 monitor_active: false,
+                skip_mask: None,
                 labels: LabelOptions::default(),
                 teacher_shuffle_buffer_mib: usize::from(shuffle),
                 teacher_shuffle: shuffle,
@@ -493,6 +494,7 @@ fn batches_count_only_delivered_records_and_unmixed_order_is_unchanged() {
             num_buckets: 1,
             train_end_offset: 3 * PSV_RECORD_BYTES,
             monitor_active: false,
+            skip_mask: None,
             labels: LabelOptions::default(),
             teacher_shuffle_buffer_mib: 0,
             teacher_shuffle: false,
@@ -1136,6 +1138,7 @@ fn assert_sampled_mixed_resume(skip_in_check: bool) {
                 num_buckets: 9,
                 train_end_offset: 2000 * PSV_RECORD_BYTES,
                 monitor_active: false,
+                skip_mask: None,
                 labels: LabelOptions {
                     tree_sample_eval_only: true,
                     ..Default::default()
@@ -1231,6 +1234,7 @@ fn mixed_tree_samples_use_eval_only_labels_when_marked() {
                     num_buckets: 1,
                     train_end_offset: PSV_RECORD_BYTES,
                     monitor_active: false,
+                    skip_mask: None,
                     labels: LabelOptions {
                         score_source: None,
                         tree_sample_eval_only: enabled,

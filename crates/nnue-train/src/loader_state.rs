@@ -1,5 +1,6 @@
 //! Versioned loader metadata stored alongside raw optimizer checkpoints.
-use std::io;
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -16,6 +17,36 @@ fn mix_teacher_id(index: usize) -> String {
 
 pub fn artifact_identity(path: &Path) -> io::Result<serde_json::Value> {
     Ok(artifact_bytes_identity(&std::fs::read(path)?))
+}
+
+/// Bounded identity for a bitmap that can be too large to hash in full at startup.
+pub fn skip_mask_identity(path: &Path) -> io::Result<serde_json::Value> {
+    const SAMPLE_BYTES: usize = 4096;
+    let mut file = File::open(path).map_err(|err| {
+        io::Error::new(
+            err.kind(),
+            format!("failed opening skip mask {}: {err}", path.display()),
+        )
+    })?;
+    let bytes = file.metadata()?.len();
+    let mut sample = vec![0; bytes.min(3 * SAMPLE_BYTES as u64) as usize];
+    if bytes <= sample.len() as u64 {
+        file.read_exact(&mut sample)?;
+    } else {
+        let last = bytes - SAMPLE_BYTES as u64;
+        for (chunk, offset) in sample
+            .chunks_exact_mut(SAMPLE_BYTES)
+            .zip([0, last / 2, last])
+        {
+            file.seek(SeekFrom::Start(offset))?;
+            file.read_exact(chunk)?;
+        }
+    }
+    Ok(serde_json::json!({
+        "name": path.file_name().map(|name| name.to_string_lossy()),
+        "bytes": bytes,
+        "sample_sha256": artifact_bytes_identity(&sample)["sha256"],
+    }))
 }
 
 /// How `--resume` treats the teacher input positions saved next to the checkpoint.

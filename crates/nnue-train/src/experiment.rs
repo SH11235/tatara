@@ -375,6 +375,8 @@ pub struct Params {
     /// `--score-override-mask` の入力ファイル basename。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub score_override_mask: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skip_mask: Option<serde_json::Value>,
     /// PSV record 内の DL score 選択方式 (`all` / `gated`)。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dual_label_psv: Option<String>,
@@ -441,6 +443,9 @@ pub struct Results {
     /// In-check exclusions after reader sampling per teacher, including prefetch and rereads.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skipped_in_check: Option<Vec<u64>>,
+    /// Cumulative bitmap exclusions per teacher, including prefetch and epoch rereads.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skipped_by_mask: Option<Vec<u64>>,
     pub training_time_seconds: u64,
     pub fv_scale: Option<i32>,
     /// `control.json` で適用された実効終了 superbatch。control 未適用なら省略。
@@ -581,6 +586,7 @@ impl ExperimentDoc {
             data,
             results: Results {
                 skipped_in_check: None,
+                skipped_by_mask: None,
                 training_time_seconds: 0,
                 fv_scale,
                 target_superbatches: None,
@@ -614,6 +620,10 @@ pub struct ExperimentLogger {
 }
 
 impl ExperimentLogger {
+    pub fn record_skipped_by_mask(&mut self, counts: Vec<u64>) {
+        self.doc.results.skipped_by_mask = Some(counts);
+    }
+
     pub fn record_skipped_in_check(&mut self, counts: Vec<u64>) {
         self.doc.results.skipped_in_check = Some(counts);
     }
@@ -905,6 +915,21 @@ mod tests {
             params.sampling = SamplingParams::new(false, sampling);
             assert_ne!(recipe_fingerprint(&params, "teacher.psv"), original);
         }
+    }
+
+    #[test]
+    fn skip_mask_content_changes_recipe_fingerprint() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("skip.bin");
+        let mut params = sample_params();
+        let off = recipe_fingerprint(&params, "teacher.psv");
+        std::fs::write(&path, [1, 0]).unwrap();
+        params.skip_mask = Some(crate::loader_state::skip_mask_identity(&path).unwrap());
+        let enabled = recipe_fingerprint(&params, "teacher.psv");
+        assert_ne!(off, enabled);
+        std::fs::write(&path, [2, 0]).unwrap();
+        params.skip_mask = Some(crate::loader_state::skip_mask_identity(&path).unwrap());
+        assert_ne!(recipe_fingerprint(&params, "teacher.psv"), enabled);
     }
 
     #[test]
@@ -1284,6 +1309,7 @@ mod tests {
             mix_seed: None,
             score_override: None,
             score_override_mask: None,
+            skip_mask: None,
             dual_label_psv: None,
             init_from: None,
             init_seed: None,

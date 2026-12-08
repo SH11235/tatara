@@ -23,6 +23,27 @@ fn skip_in_check_is_opt_in_and_global() {
 }
 
 #[test]
+fn skip_mask_is_opt_in_and_global() {
+    let cli = Cli::try_parse_from(["nnue-train", "layerstack"]).unwrap();
+    assert!(cli.skip_mask.is_none());
+    for args in [
+        ["nnue-train", "--skip-mask", "skip.bin", "layerstack"],
+        ["nnue-train", "simple", "--skip-mask", "skip.bin"],
+    ] {
+        assert_eq!(
+            Cli::try_parse_from(args).unwrap().skip_mask,
+            Some(PathBuf::from("skip.bin"))
+        );
+    }
+    assert!(Cli::try_parse_from(["nnue-train", "simple", "--skip-mask"]).is_err());
+    let help = Cli::try_parse_from(["nnue-train", "simple", "--help"])
+        .unwrap_err()
+        .to_string();
+    assert!(help.contains("--skip-mask <PATH>"));
+    assert!(help.contains("skipped_by_mask before --skip-in-check"));
+}
+
+#[test]
 fn new_layerstack_training_requires_an_explicit_head() {
     use nnue_format::LayerStackHead::{DenseConcat, SplitSkip};
 

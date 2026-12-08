@@ -699,6 +699,10 @@ pub(crate) struct Cli {
     #[arg(long, global = true)]
     pub(crate) skip_in_check: bool,
 
+    /// Exclude rows marked by a bitmap from the primary --data training stream, including tree samples. Bit k (least significant first) of byte j marks physical row 8*j+k across --data files in order. Supply one bit per row, with zero padding in the last byte. Mixed teachers and validation data are unaffected. After score and keep-rate/ply filters, rows marked by the bitmap count toward skipped_by_mask before --skip-in-check. Per-teacher counts appear in [sampling] logs and experiment.json results.
+    #[arg(long, global = true, value_name = "PATH")]
+    pub(crate) skip_mask: Option<PathBuf>,
+
     /// Saturate the teacher score of surviving positions to `[-N, N]` (applied
     /// after the `--score-drop-abs` filter when set, so e.g. mate stamps are
     /// dropped, not clamped; without that filter they are clamped into range).

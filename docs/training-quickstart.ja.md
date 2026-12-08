@@ -175,6 +175,7 @@ spec routing は対応する reader が必要。
 | `--transfer-radam-momentum` | off | `--optimizer sgd --resume <RAdam の .ckpt> --lr <SGD の初期学習率>` と併用する。量子化前の重みと勾配の一次モーメントを引き継ぎ、SGD の更新回数・学習率スケジュール・教師の読み位置を最初から始める。元の run が `--optimizer radam` だったことを確認し、新しい出力先または net ID を指定する。 |
 | `--score-drop-abs` | なし | `|score| >=` この値の局面を loss から除外する (詰み近傍の極端な評価値を弾く) |
 | `--skip-in-check` | off | 手番側の玉に王手がかかっている局面を、主教師・mix プール・tree-sample を含む全学習教師 (PSV・HCPE) から除く。検証用データには適用しない。 |
+| `--skip-mask <PATH>` | off | LSB-first の bitmap で指定した行を主教師の学習対象から除く。 |
 | `--score-clamp-abs` | なし | drop を生き残った局面の score を `[-N, N]` に飽和させる (教師の clip 上限違いを単一上限へ正規化する) |
 | `--mix-data PATH` / `--mix-rate R` | なし | 対応する順序で繰り返し、別の教師を指定比率で混ぜる。各 R は有限の正数で、合計は 1 未満。残りは `--data` を指定順につないだ主の教師から取る。全教師の形式は同一であること |
 | `--mix-seed` | 0 | 教師の選択に使う状態を持たない乱数の seed。shuffle の seed とは独立 |
@@ -204,6 +205,16 @@ score のフィルタや keep-rate / ply の間引きで除外した行は含み
 教師ごとに最大 `1024 * threads` 件の生 record と判定結果を先読みし、decode した盤面は保持しません。
 結果は入力順に消費してから mix・shuffle するため、batch の順序と resume の位置を維持します。
 判定用の worker は特徴抽出用の worker とは別に起動します。
+
+`--skip-mask <PATH>` は、bit が立った行を主教師 `--data` (PSV・HCPE) の学習対象から除きます。tree-sample も対象です。
+`--data` のファイルを指定順に連結した物理行を 0 から数え、byte `j` の下位から `k` 番目の bit を行 `8*j+k` に対応させます。
+ファイルサイズは全行数を 8 で割って切り上げた byte 数で、末尾 byte の未使用 bit は 0 にします。
+検証用に取り置いた末尾も bitmap の行番号に含めます。適用対象は主教師の学習行だけで、mix プールと検証用データには影響しません。
+`--score-override` または `--dual-label-psv` と併用できます。
+score や keep-rate / ply などの間引きを通った行は、王手もかかっている場合を含め、マスクで除外した時点で `skipped_by_mask` に数えます。
+`[sampling]` log と `experiment.json` の `results.skipped_by_mask` に、`skipped_in_check` と同じ教師順で件数を記録します。
+通常の入力 restore はマスクの有無、ファイル名、サイズ、ファイルの一部から計算したダイジェストを照合します。
+再開時にマスクを変更するには `--resume-input restart` または明示の `--start-superbatch` を使います。
 
 間引きは明示指定時だけ学習データに適用します。`--test-data` と
 `--test-tail-positions` の検証局面には適用しません。既定では元の局面列を維持します。
