@@ -748,6 +748,11 @@ pub(crate) struct Cli {
     #[arg(long, global = true)]
     pub(crate) init_from: Option<PathBuf>,
 
+    /// Seed randomized weight initialization. With --resume, repeat the original
+    /// seed for recipe matching. Weight values come from the checkpoint.
+    #[arg(long, global = true, value_name = "u64")]
+    pub(crate) init_seed: Option<u64>,
+
     /// Read only FT (including Threat and PSQT) from --init-from; initialize output
     /// layers with --init-l1/--init-l2/--init-l3. PSQT requires matching bucket
     /// routing recorded in the source net. LayerStack only.

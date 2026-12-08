@@ -90,7 +90,7 @@ pub struct Lineage {
 }
 
 /// レシピの指紋から除く params の key。resume で変わるのが当然の値 (総 superbatch 数・開始位置・
-/// 初期化指定) と、学習に使う局面・重み更新を変えない設定 (build・backend・スレッド数・
+/// 重みの読み込み元・層の初期化 override) と、学習に使う局面・重み更新を変えない設定 (build・backend・スレッド数・
 /// 外部の検証データとその WDL)。shuffle の窓サイズは既定 (`auto`) ではホストのメモリ量から
 /// 決まり、同じ再開でも機械によって値が変わる一方、変わるのは窓の中の局面の順序だけなので除く。
 /// LR schedule の表記は resume で checkpoint の horizon が復元されるので、同じレシピの続きなら
@@ -377,6 +377,8 @@ pub struct Params {
     /// `--init-from` の入力ファイル basename (pretrained start)。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub init_from: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub init_seed: Option<u64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub freeze_ft: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1156,6 +1158,26 @@ mod tests {
     }
 
     #[test]
+    fn init_seed_is_optional_and_changes_the_recipe_fingerprint() {
+        let mut params = sample_params();
+        assert!(
+            serde_json::to_value(&params)
+                .unwrap()
+                .get("init_seed")
+                .is_none()
+        );
+        params.init_seed = Some(0);
+        let zero = recipe_fingerprint(&params, "teacher.psv");
+        assert_ne!(zero, RECIPE_FINGERPRINT_PIN);
+        params.init_seed = Some(u64::MAX);
+        assert_ne!(recipe_fingerprint(&params, "teacher.psv"), zero);
+        assert_eq!(
+            serde_json::to_value(&params).unwrap()["init_seed"].as_u64(),
+            Some(u64::MAX)
+        );
+    }
+
+    #[test]
     fn lineage_kind_serializes_lowercase_and_is_omitted_when_unknown() {
         let lineage = |kind| Lineage {
             parent_id: None,
@@ -1246,6 +1268,7 @@ mod tests {
             score_override_mask: None,
             dual_label_psv: None,
             init_from: None,
+            init_seed: None,
             freeze_ft: false,
             init_ft_only: false,
             init_preset: None,

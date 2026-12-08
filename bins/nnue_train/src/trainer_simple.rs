@@ -457,8 +457,12 @@ impl SimpleGpuTrainer {
         // block は zero を append する (train 形状で一括 sample すると仮想行に noise が
         // 入り step-0 forward が OFF 構成とずれ、fan_in と RNG 消費数も変わって実 row の
         // 乱数列が OFF と不一致になる)。
-        let mut ft_w_init = init::sample(WeightShape::flat(ft_in * ft_out, ft_in), &init_spec.ft_w);
-        ft_w_init.resize(train_ft_in * ft_out, 0.0);
+        let ft_w_init = init::sample_ft(
+            id.feature_set,
+            ft_out,
+            &init_spec.ft_w,
+            init_spec.threat_seed,
+        );
         let ft_b_h = init::sample(WeightShape::flat(ft_out, ft_in), &init_spec.ft_b);
         let l1_in = id.combined_dim();
         let l1_w_h = init::sample(WeightShape::flat(l1_in * l1_out, l1_in), &init_spec.l1_w);

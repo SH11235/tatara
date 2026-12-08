@@ -119,6 +119,8 @@ fn dispatch(
                     || cli.threat_norm_dump
                 {
                     run_training(cli, layerstack_head)
+                } else if cli.init_seed.is_some() {
+                    Err("--init-seed requires training data (--data)".into())
                 } else if cli.l1_shared_weight_decay.is_some() || cli.adam_bias_correction {
                     Err("optimizer overrides require training data (--data)".into())
                 } else if cli.l1_lr_mult.is_some() {
@@ -152,6 +154,7 @@ fn main() -> std::process::ExitCode {
         .collect();
     let result = cli
         .validate_latest_checkpoint_rate()
+        .and_then(|()| training::validate_init_seed(&cli))
         .and_then(|()| cli.resolve_layerstack_head())
         .and_then(|head| {
             cli.resolve_bucket_metadata()?;

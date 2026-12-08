@@ -2751,11 +2751,8 @@ impl GpuTrainer {
         // noise が入り step-0 の forward が OFF 構成と一致しない、(b) fan_in が変わり
         // 実 row の半値幅がずれる、(c) RNG 消費数が変わり実 row の乱数列が OFF と
         // 不一致になる。bias に仮想部は無いが fan_in は同じ理由で base を使う。
-        let mut ft_w_init = init::sample(
-            WeightShape::flat(feature_set.ft_weight_len(ft_out), base_ft_in),
-            &init_spec.ft_w,
-        );
-        ft_w_init.resize(ft_w_n, 0.0);
+        let ft_w_init =
+            init::sample_ft(feature_set, ft_out, &init_spec.ft_w, init_spec.threat_seed);
         let ft_b_init = init::sample(WeightShape::flat(ft_b_n, base_ft_in), &init_spec.ft_b);
         let l1_w_init = init::sample(
             WeightShape::bucketed(l1_w_n, num_buckets, ft_out),

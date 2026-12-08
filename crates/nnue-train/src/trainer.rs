@@ -2832,6 +2832,7 @@ pub(crate) mod tests {
             score_override_mask: None,
             dual_label_psv: None,
             init_from: None,
+            init_seed: None,
             freeze_ft: false,
             init_ft_only: false,
             init_preset: None,
