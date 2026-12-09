@@ -51,9 +51,9 @@ Raw checkpoints preserve the masters, optimizer update count, and warmup setting
 On training resume, an omitted warmup option inherits the saved value; an explicit
 different value is rejected. A checkpoint with QAT warmup cannot resume training with `--qat off`.
 Checkpoints without the field mean no warmup and
-cannot acquire one through ordinary resume. Warmup checkpoints use raw format 18;
-older readers reject them. Without this option, the writer retains the existing
-format selection. Eval-only and rescore resume skip warmup-setting comparison;
+cannot acquire one through ordinary resume. At FT scale 127 warmup checkpoints
+use raw format 18. FT scale 255 uses raw format 19 with or without warmup.
+Readers need to support the saved format. Eval-only and rescore resume skip warmup-setting comparison;
 eval-only uses the saved count and warmup with the effective QAT mode. Rescore
 still requires `--qat off`. Forward-only resume with `--qat off` omits the warmup
 setting from startup logs, params, and the recipe fingerprint.
@@ -68,16 +68,18 @@ This is **partial dense QAT** on the native CUDA backend (Linux or Windows).
 Cuda-oxide, oxide-parity, rescore, PSQT, and optional L2/L3 shared-delta are rejected when
 QAT is enabled. Ordinary L1 shared weights are supported.
 
-- FT accumulation and pairwise calculation use floating-point arithmetic.
-  `--ft-weight-qat` uses the FT integers stored in the `.bin` export divided by
-  `QA = 127` for the forward pass. It multiplies the merged FT weights and bias
-  by 127, rounds ties to even, and saturates piece FT weights and FT bias to
-  i16 `[-32768, 32767]` and Threat FT weights to symmetric i8 `[-127, 127]`.
-  FP16 mirrors store these dequantized values in FP16. `--ft-weight-qat-start-sb N`
-  turns this on at superbatch `N`, because LayerStack fan-in initialized FT
-  weights and bias round to zero once the FT has more than 64,516 input rows.
-  Dense QAT floors the combined FT output onto the 1/127 grid before the dense
-  layers.
+- FT accumulates in floating point. Dense QAT at the default FT scale 127
+  floors the pairwise output onto the 1/127 grid. With `--ft-qa 255`, it rounds
+  each factor at scale 255, clamps it to [0, 255], multiplies the two integers,
+  and shifts right by nine bits. It divides the result by 127 for the dense
+  input. The 255-scale export records `qa=255`.
+- `--ft-weight-qat` rounds merged FT weights and bias at the selected FT scale
+  using ties-to-even rounding. It clips piece FT weights and bias to i16
+  `[-32768, 32767]` and Threat weights to i8 `[-127, 127]` before dividing by
+  the FT scale. FP16 mirrors store the resulting values in FP16. At scale 255,
+  fan-in initialization for `halfka-hm-merged` retains nonzero FT weights,
+  allowing FT weight QAT from the first superbatch. At scale 127,
+  `--ft-weight-qat-start-sb N` can delay rounding until superbatch `N`.
 - L1 bucket and shared parameters are summed in f32 before one quantization, as
   in export. Dense weights use f64 scaling, half-away rounding and i8 clipping
   to [-128,127] at scale 64. Biases use scale 8128 and i32 clipping.

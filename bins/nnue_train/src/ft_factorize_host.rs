@@ -29,6 +29,7 @@ pub(crate) fn kernel_mode(feature_set: &FeatureSetSpec) -> u32 {
 }
 
 pub(crate) const FT_FOLD_QAT: u32 = 1 << 31;
+pub(crate) const FT_FOLD_QA_255: u32 = 1 << 30;
 
 /// effect bucket 数 `nb` と mode を kernel の 1 引数へ pack する (下位 16bit=nb、上位=mode)。
 pub(crate) fn kernel_pack(nb: usize, mode: u32) -> u32 {
@@ -104,7 +105,13 @@ pub(crate) fn launch_ft_fold(
     debug_assert!(feature_set.ft_factorize());
     let (stream, module) = (stream.clone(), module.clone());
     let (base_ft_in, ft_in, pi, nb, mode) = params(feature_set);
-    let fold_mode = kernel_pack(nb, mode) | (qat * FT_FOLD_QAT);
+    let qat_flags = match qat {
+        0 => 0,
+        1 => FT_FOLD_QAT,
+        2 => FT_FOLD_QAT | FT_FOLD_QA_255,
+        _ => unreachable!("invalid FT weight quantization mode"),
+    };
+    let fold_mode = kernel_pack(nb, mode) | qat_flags;
     let bounds = ft_bounds(base_ft_in, ft_in);
     let n = ft_in * ft_out;
     match comb {

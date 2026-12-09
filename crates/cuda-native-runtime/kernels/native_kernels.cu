@@ -305,6 +305,12 @@ extern "C" __global__ void qat_dense_wide_sorted(
     out[i] = static_cast<float>(static_cast<double>(raw[i]) / 8128.0);
 }
 
+__device__ __forceinline__ float ft_pairwise_qa255(float a, float b) {
+    const int qa = static_cast<int>(roundf(fminf(1.0F, fmaxf(0.0F, a)) * 255.0F));
+    const int qb = static_cast<int>(roundf(fminf(1.0F, fmaxf(0.0F, b)) * 255.0F));
+    return static_cast<float>((qa * qb) >> 9) / 127.0F;
+}
+
 // `floor(clamp(x * 127, 0, 127)) / 127` evaluated in single precision without rounding the
 // product first. While `x * 127` is finite, `product` is its nearest float and `error`, from
 // `fmaf`, the exact remainder. Inside the unsaturated range, a `product` that is not an integer
@@ -665,22 +671,26 @@ __device__ __forceinline__ unsigned long long ft_fold_partner_index(
         (ft_in + base_virtual_rows) * ft_out, threat_pair_starts, threat_pair_starts_len);
 }
 
-__device__ __forceinline__ float ft_qat_value(float value, bool threat) {
+__device__ __forceinline__ float ft_qat_value(float value, bool threat, bool qa_255) {
+    const float qa = qa_255 ? 255.0F : 127.0F;
     const float lower = threat ? -127.0F : -32768.0F;
     const float upper = threat ? 127.0F : 32767.0F;
-    const float q = rintf(value * 127.0F);
+    const float q = rintf(value * qa);
     if (q == 0.0F || isnan(q)) return 0.0F;
     const float bounded = q < lower ? lower : (q > upper ? upper : q);
     // Correct the reciprocal product to match division for every i16 value.
-    constexpr float inverse = 1.0F / 127.0F;
+    const float inverse = qa_255 ? 1.0F / 255.0F : 1.0F / 127.0F;
     const float estimate = bounded * inverse;
-    const float residual = __fmaf_rn(-127.0F, estimate, bounded);
+    const float residual = __fmaf_rn(-qa, estimate, bounded);
     return __fmaf_rn(residual, inverse, estimate);
 }
 
-// Mirror kernels use zero for disabled QAT and otherwise the first Threat element.
+// The low bit selects scale 255 in LayerStack. Simple uses UINT32_MAX for piece-only QAT.
 __device__ __forceinline__ float ft_qat_mirror(float value, unsigned int qat, unsigned int index) {
-    return qat ? ft_qat_value(value, index >= qat) : value;
+    if (!qat) return value;
+    const bool qa_255 = (qat & 1U) && qat != ~0U;
+    const unsigned int boundary = qa_255 ? qat & ~1U : qat;
+    return ft_qat_value(value, index >= boundary, qa_255);
 }
 
 extern "C" __global__ void ft_qat_copy(
@@ -689,11 +699,13 @@ extern "C" __global__ void ft_qat_copy(
 ) {
     const auto i = static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < n) {
-        destination[i] = ft_qat_value(source[i], i >= threat_start);
+        const bool qa_255 = threat_start >> 63;
+        destination[i] = ft_qat_value(source[i], i >= (threat_start & ~(1ULL << 63)), qa_255);
     }
 }
 
 constexpr unsigned int FT_FOLD_QAT = 1U << 31;
+constexpr unsigned int FT_FOLD_QA_255 = 1U << 30;
 
 extern "C" __global__ void ft_fold_virtual(
     const float* weights,
@@ -721,13 +733,13 @@ extern "C" __global__ void ft_fold_virtual(
     float value = weights[i];
     const unsigned long long partner = ft_fold_partner_index(
         feature, column, threat_pair_starts, threat_pair_starts_len, base_ft_in, ft_in, ft_out,
-        piece_inputs, effect_bucket_factorize & ~FT_FOLD_QAT
+        piece_inputs, effect_bucket_factorize & ~(FT_FOLD_QAT | FT_FOLD_QA_255)
     );
     if (partner != ~0ULL) {
         value += weights[partner];
     }
     if (effect_bucket_factorize & FT_FOLD_QAT) {
-        value = ft_qat_value(value, feature >= base_ft_in);
+        value = ft_qat_value(value, feature >= base_ft_in, (effect_bucket_factorize & FT_FOLD_QA_255) != 0);
     }
     combined[i] = value;
 }
@@ -758,13 +770,13 @@ extern "C" __global__ void ft_fold_virtual_f16(
     float value = weights[i];
     const unsigned long long partner = ft_fold_partner_index(
         feature, column, threat_pair_starts, threat_pair_starts_len, base_ft_in, ft_in, ft_out,
-        piece_inputs, effect_bucket_factorize & ~FT_FOLD_QAT
+        piece_inputs, effect_bucket_factorize & ~(FT_FOLD_QAT | FT_FOLD_QA_255)
     );
     if (partner != ~0ULL) {
         value += weights[partner];
     }
     if (effect_bucket_factorize & FT_FOLD_QAT) {
-        value = ft_qat_value(value, feature >= base_ft_in);
+        value = ft_qat_value(value, feature >= base_ft_in, (effect_bucket_factorize & FT_FOLD_QA_255) != 0);
     }
     combined[i] = __float2half_rn(value);
 }
@@ -1727,7 +1739,7 @@ extern "C" __global__ void ft_post_perspective_fwd_fp16(
     combined[index] = first * second * scale;
 }
 
-template <bool Quantize>
+template <bool Quantize, bool Qa255 = false>
 __device__ __forceinline__ void ft_post_perspective_fwd_fp16_sorted_impl(
     const __half* stm_output,
     const __half* nstm_output,
@@ -1753,7 +1765,8 @@ __device__ __forceinline__ void ft_post_perspective_fwd_fp16_sorted_impl(
     const float second = native_clamp_unit(
         __half2float(source[base + half + pair]) + bias[half + pair]
     );
-    combined[static_cast<unsigned long long>(inverse_permutation[batch_index]) * ft_dimension + row] = Quantize ? quantize_activation(first * second * scale) : first * second * scale;
+    combined[static_cast<unsigned long long>(inverse_permutation[batch_index]) * ft_dimension + row] = Qa255 ? ft_pairwise_qa255(first, second)
+        : Quantize ? quantize_activation(first * second * scale) : first * second * scale;
 }
 
 extern "C" __global__ void ft_post_perspective_fwd_fp16_sorted(
@@ -1790,6 +1803,24 @@ extern "C" __global__ void ft_post_perspective_fwd_fp16_qat_sorted(
     float scale
 ) {
     ft_post_perspective_fwd_fp16_sorted_impl<true>(stm_output, nstm_output, bias, inverse_permutation, combined, batch, ft_dimension, scale);
+}
+
+extern "C" __global__ void ft_post_perspective_fwd_fp16_qat_qa255_sorted(
+    const __half* stm_output,
+    unsigned long long,
+    const __half* nstm_output,
+    unsigned long long,
+    const float* bias,
+    unsigned long long,
+    const int* inverse_permutation,
+    unsigned long long,
+    float* combined,
+    unsigned long long,
+    unsigned int batch,
+    unsigned int ft_dimension,
+    float scale
+) {
+    ft_post_perspective_fwd_fp16_sorted_impl<true, true>(stm_output, nstm_output, bias, inverse_permutation, combined, batch, ft_dimension, scale);
 }
 
 template <bool Squared>
@@ -2575,7 +2606,7 @@ extern "C" __global__ __launch_bounds__(FT_FUSED_BLOCK_THREADS, 16) void ft_fuse
         if ((flags & 256U) != 0) {
             #pragma unroll
             for (unsigned int lane = 0; lane < 4; ++lane) {
-                w4[lane] = ft_qat_value(w4[lane], (flags & 512U) != 0);
+                w4[lane] = ft_qat_value(w4[lane], (flags & 512U) != 0, (flags & 1024U) != 0);
             }
         }
         if (output_mode == 1U || output_mode == 2U) {
@@ -2831,7 +2862,7 @@ extern "C" __global__ void ft_post_perspective_fwd(
     combined[i] = ya * yb * scale;
 }
 
-template <bool Quantize>
+template <bool Quantize, bool Qa255 = false>
 __device__ __forceinline__ void ft_post_perspective_fwd_sorted_impl(
     const float* stm_ft_output,
     const float* nstm_ft_output,
@@ -2856,7 +2887,8 @@ __device__ __forceinline__ void ft_post_perspective_fwd_sorted_impl(
     const float xb = ft_output[base + half + pair] + bias[half + pair];
     const float ya = xa < 0.0F ? 0.0F : (xa > 1.0F ? 1.0F : xa);
     const float yb = xb < 0.0F ? 0.0F : (xb > 1.0F ? 1.0F : xb);
-    combined[static_cast<unsigned long long>(inverse_permutation[row]) * ft_columns + column] = Quantize ? quantize_activation(ya * yb * scale) : ya * yb * scale;
+    combined[static_cast<unsigned long long>(inverse_permutation[row]) * ft_columns + column] = Qa255 ? ft_pairwise_qa255(ya, yb)
+        : Quantize ? quantize_activation(ya * yb * scale) : ya * yb * scale;
 }
 
 extern "C" __global__ void ft_post_perspective_fwd_sorted(
@@ -2893,6 +2925,24 @@ extern "C" __global__ void ft_post_perspective_fwd_qat_sorted(
     float scale
 ) {
     ft_post_perspective_fwd_sorted_impl<true>(stm_ft_output, nstm_ft_output, bias, inverse_permutation, combined, batch, ft_columns, scale);
+}
+
+extern "C" __global__ void ft_post_perspective_fwd_qat_qa255_sorted(
+    const float* stm_ft_output,
+    unsigned long long,
+    const float* nstm_ft_output,
+    unsigned long long,
+    const float* bias,
+    unsigned long long,
+    const int* inverse_permutation,
+    unsigned long long,
+    float* combined,
+    unsigned long long,
+    unsigned int batch,
+    unsigned int ft_columns,
+    float scale
+) {
+    ft_post_perspective_fwd_sorted_impl<true, true>(stm_ft_output, nstm_ft_output, bias, inverse_permutation, combined, batch, ft_columns, scale);
 }
 
 extern "C" __global__ void ft_post_perspective_grad(
@@ -4645,7 +4695,7 @@ extern "C" __global__ void partial_ft_fold(
             real_n + partial_ft_row_offset(shape[5], rows), pairs, pair_len);
         value += weight[partner];
     }
-    if (qat) value = ft_qat_value(value, k >= base_n);
+    if (qat) value = ft_qat_value(value, k >= base_n, qat == 2);
     if (shape[7]) value = __half2float(__float2half_rn(value));
     comb[k] = value;
 }
@@ -4679,7 +4729,7 @@ extern "C" __global__ void partial_ft_fold_to_fp16(
     for (unsigned col = threadIdx.x; col < row_width; col += blockDim.x) {
         float value = weight[start + col];
         if (factorized) value = __fadd_rn(value, weight[virtual_start + col]);
-        comb[start + col] = __float2half_rn(qat ? ft_qat_value(value, threat) : value);
+        comb[start + col] = __float2half_rn(qat ? ft_qat_value(value, threat, qat == 2) : value);
     }
 }
 

@@ -640,7 +640,14 @@ impl SimpleGpuTrainer {
 
     fn sync_ft_qat_bias(&self) -> Result<(), Box<dyn std::error::Error>> {
         if let Some(bias) = &self.ft_b_qat {
-            copy_ft_qat(&self.stream, &self.module, &self.ft_b, bias, bias.len())?;
+            copy_ft_qat(
+                &self.stream,
+                &self.module,
+                &self.ft_b,
+                bias,
+                bias.len(),
+                Default::default(),
+            )?;
         }
         Ok(())
     }
@@ -677,7 +684,14 @@ impl SimpleGpuTrainer {
                 }
             }?;
         } else if let Some(comb) = &self.ft_w_fold32 {
-            copy_ft_qat(&self.stream, &self.module, &self.ft_w, comb, comb.len())?;
+            copy_ft_qat(
+                &self.stream,
+                &self.module,
+                &self.ft_w,
+                comb,
+                comb.len(),
+                Default::default(),
+            )?;
         }
         Ok(())
     }
@@ -2823,7 +2837,7 @@ impl SimpleGpuTrainer {
     fn weights_for_export(&self) -> Result<SimpleWeights, Box<dyn std::error::Error>> {
         let mut weights = self.to_simple_weights()?;
         if self.ft_b_qat.is_some() {
-            round_ft_for_export(&mut weights.ft_w, &mut weights.ft_b);
+            round_ft_for_export(&mut weights.ft_w, &mut weights.ft_b, Default::default());
         }
         Ok(weights)
     }
@@ -2971,6 +2985,7 @@ impl SimpleGpuTrainer {
             path,
             &self.stream,
             &RawCkptArch {
+                ft_qa: Default::default(),
                 feature_set: self.id.feature_set,
                 arch_kind: ArchKind::Simple,
                 bucket_mode: None,
@@ -3022,6 +3037,7 @@ impl SimpleGpuTrainer {
         let (mut header, mut loaded) = load_raw_checkpoint_file(
             path,
             &RawCkptArch {
+                ft_qa: Default::default(),
                 feature_set: self.id.feature_set,
                 arch_kind: ArchKind::Simple,
                 bucket_mode: None,

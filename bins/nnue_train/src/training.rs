@@ -763,6 +763,11 @@ pub(crate) fn run_training(
     };
     let effect_bucket_config = parse_effect_bucket_config(&layerstack.effect_bucket_config)?;
     if cli.output_format == OutputFormatArg::Yaneuraou
+        && layerstack.ft_qa() == nnue_format::layerstack_weights::FtQa::Qa255
+    {
+        return Err("--output-format yaneuraou requires --ft-qa 127".into());
+    }
+    if cli.output_format == OutputFormatArg::Yaneuraou
         && (layerstack.psqt || threat_profile.is_some() || effect_bucket_config.is_some())
     {
         return Err(
@@ -1169,6 +1174,7 @@ pub(crate) fn run_training(
         )?;
     }
     trainer.set_freeze_ft(cli.freeze_ft);
+    trainer.ft_qa = layerstack.ft_qa();
     trainer.ft_weight_clamp_i8 = cli.ft_weight_clamp_i8;
     trainer.threat_weight_clamp_i8 = cli.threat_weight_clamp_i8;
     trainer.ft_weight_clamp_i8_interval = cli.ft_weight_clamp_interval();
@@ -1233,6 +1239,19 @@ pub(crate) fn run_training(
                 layerstack.psqt,
             )?
         };
+        if is_forward_only(cli) {
+            if let Some(requested) = layerstack.explicit_ft_qa()
+                && requested != weights.ft_qa
+            {
+                return Err(format!(
+                    "input network FT scale is {}, but --ft-qa is {}",
+                    weights.ft_qa.scale(),
+                    requested.scale(),
+                )
+                .into());
+            }
+            trainer.ft_qa = weights.ft_qa;
+        }
         if let Some(spec) = cli.threat_ablate.as_deref() {
             let stats = crate::threat_ablate::apply(&mut weights, layerstack.ft_out, spec)
                 .map_err(std::io::Error::other)?;
@@ -2428,6 +2447,13 @@ fn build_experiment_params(
         ft_weight_decay: trainer.optim_groups.map(|groups| groups.ft.weight_decay),
         ft_weight_clamp_i8: cli.ft_weight_clamp_i8.then_some(true),
         ft_weight_qat: cli.ft_weight_qat.then_some(true),
+        ft_qa: match &cli.arch {
+            crate::cli::ArchCommand::LayerStack(args) => {
+                let ft_qa = args.ft_qa();
+                (ft_qa != nnue_format::layerstack_weights::FtQa::Qa127).then_some(ft_qa as u16)
+            }
+            _ => None,
+        },
         ft_weight_qat_start_sb: cli.ft_weight_qat_start_sb,
         threat_weight_clamp_i8: cli.threat_weight_clamp_i8.then_some(true),
         ft_weight_clamp_i8_interval: cli.ft_weight_clamp_interval(),
@@ -4104,6 +4130,16 @@ mod tests {
         assert!(json["params"].get("ft_weight_clamp_i8").is_none());
         assert!(json["params"].get("threat_weight_clamp_i8").is_none());
         assert!(json["params"].get("ft_weight_clamp_i8_interval").is_none());
+
+        assert!(json["params"].get("ft_qa").is_none());
+        let explicit_default = build(&["--ft-qa", "127"]);
+        let fine = build(&["--ft-qa", "255"]);
+        assert_eq!(read(&fine)["params"]["ft_qa"], 255);
+        assert_eq!(
+            disabled.recipe_fingerprint(),
+            explicit_default.recipe_fingerprint()
+        );
+        assert_ne!(disabled.recipe_fingerprint(), fine.recipe_fingerprint());
 
         assert!(!parse(&[]).ft_weight_qat);
         assert!(json["params"].get("ft_weight_qat").is_none());

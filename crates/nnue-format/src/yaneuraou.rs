@@ -84,6 +84,12 @@ pub fn save_yaneuraou_with_routing<W: Write>(
     weights: &LayerStackWeights,
     routing: YaneuraOuRouting,
 ) -> io::Result<()> {
+    if weights.ft_qa != crate::layerstack_weights::FtQa::Qa127 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "YaneuraOu output requires a LayerStack FT scale of 127",
+        ));
+    }
     let arch = architecture(weights, routing)?;
     validate_weights(&arch, weights)?;
 

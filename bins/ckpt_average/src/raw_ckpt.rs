@@ -26,6 +26,7 @@ const READ_CHUNK_F32: usize = 1 << 20;
 /// 平均を取る checkpoint 同士で一致していなければならない header 項目。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CkptIdentity {
+    ft_qa: nnue_format::layerstack_weights::FtQa,
     pub(crate) feature_set_name: String,
     pub(crate) train_ft_in: u64,
     pub(crate) ft_out: u64,
@@ -44,6 +45,7 @@ pub(crate) struct CkptIdentity {
 /// checkpoints that use different versions or optimizer states.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CompatKey {
+    ft_qa: nnue_format::layerstack_weights::FtQa,
     train_spec: FeatureSetSpec,
     bucket_mode: String,
     topology: Vec<u64>,
@@ -54,6 +56,7 @@ pub(crate) struct CompatKey {
 impl CkptIdentity {
     pub(crate) fn compat_key(&self, layout: &LayerStackLayout) -> CompatKey {
         CompatKey {
+            ft_qa: self.ft_qa,
             train_spec: layout.train_spec,
             bucket_mode: layout.bucket_mode.identity(),
             topology: self.topology.clone(),
@@ -83,6 +86,7 @@ pub(crate) fn read_ckpt_info(path: &Path) -> io::Result<CkptInfo> {
     let file_len = file.metadata()?.len();
     let mut reader = RawCkptReader::new(BufReader::new(file), RawCkptReadMode::Average)?;
     let version = reader.version();
+    let ft_qa = reader.ft_qa();
     let features = reader
         .features()?
         .expect("averaging requires a feature header");
@@ -130,6 +134,7 @@ pub(crate) fn read_ckpt_info(path: &Path) -> io::Result<CkptInfo> {
     Ok(CkptInfo {
         version,
         identity: CkptIdentity {
+            ft_qa,
             feature_set_name: features.name,
             train_ft_in: features.train_ft_in,
             ft_out: features.ft_out,
@@ -152,6 +157,7 @@ pub(crate) fn read_ckpt_info(path: &Path) -> io::Result<CkptInfo> {
 /// LayerStack checkpoint の層次元と、学習時 (factorizer 込み) の feature set spec。
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct LayerStackLayout {
+    ft_qa: nnue_format::layerstack_weights::FtQa,
     pub(crate) head: LayerStackHead,
     pub(crate) train_spec: FeatureSetSpec,
     pub(crate) ft_out: usize,
@@ -338,6 +344,7 @@ pub(crate) fn layerstack_layout(id: &CkptIdentity) -> io::Result<LayerStackLayou
     };
     head.validate_dimensions(dimension(l1_out)?, dimension(l2_out)?)?;
     let layout = LayerStackLayout {
+        ft_qa: id.ft_qa,
         head,
         train_spec,
         ft_out,
@@ -457,6 +464,7 @@ pub(crate) fn to_layerstack_weights(
         .next()
         .map(|psqt| coalesce_ft_factorized(&layout.train_spec, layout.num_buckets, &psqt));
     LayerStackWeights {
+        ft_qa: layout.ft_qa,
         head: layout.head,
         feature_set: layout.export_spec(),
         num_buckets: layout.num_buckets,
@@ -501,6 +509,7 @@ pub(crate) mod tests {
 
     pub(crate) fn layout() -> LayerStackLayout {
         LayerStackLayout {
+            ft_qa: Default::default(),
             head: LayerStackHead::SplitSkip,
             train_spec: train_spec(),
             ft_out: FT_OUT,
@@ -555,6 +564,7 @@ pub(crate) mod tests {
         weight: impl Fn(usize, usize) -> f32,
     ) {
         let lay = LayerStackLayout {
+            ft_qa: Default::default(),
             head: LayerStackHead::SplitSkip,
             train_spec: spec,
             ft_out: topology[0] as usize,
@@ -815,6 +825,7 @@ pub(crate) mod tests {
         scale: f32,
         shared_delta: bool,
         psqt: bool,
+        ft_qa: nnue_format::layerstack_weights::FtQa,
     ) {
         use nnue_format::layerstack_weights::{QA, QB};
 
@@ -845,6 +856,7 @@ pub(crate) mod tests {
             lengths.push(spec.train_ft_in() * NB);
         }
         let arch = RawCkptArch {
+            ft_qa,
             feature_set: spec,
             arch_kind: ArchKind::LayerStack,
             bucket_mode: Some("spec:ownking:2"),
@@ -877,12 +889,12 @@ pub(crate) mod tests {
             } else {
                 match group {
                     0 => {
-                        weights[spec.ft_weight_len(FT_OUT) - 1] = scale / QA as f32;
+                        weights[spec.ft_weight_len(FT_OUT) - 1] = scale / ft_qa.scale() as f32;
                         if spec.ft_factorize() {
-                            weights[spec.ft_weight_len(FT_OUT)] = scale / QA as f32;
+                            weights[spec.ft_weight_len(FT_OUT)] = scale / ft_qa.scale() as f32;
                         }
                     }
-                    1 => weights[0] = scale / QA as f32,
+                    1 => weights[0] = scale / ft_qa.scale() as f32,
                     6 | 8 | 10 | 12 => weights[0] = (scale + group as f32) / QB as f32,
                     7 | 9 | 11 | 13 => weights[0] = (scale + group as f32) / (QA * QB) as f32,
                     _ => {}
@@ -921,6 +933,7 @@ pub(crate) mod tests {
                 (split_skip.as_slice(), 2 * (l1 - 1), l2)
             };
             let arch = RawCkptArch {
+                ft_qa: Default::default(),
                 feature_set: spec,
                 arch_kind: ArchKind::LayerStack,
                 bucket_mode: Some("progresskpabs"),
@@ -998,6 +1011,60 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn averaging_keeps_the_checkpoint_ft_scale() {
+        use nnue_format::layerstack_weights::FtQa;
+
+        let spec = FeatureSet::HalfKaHmMerged.spec();
+        let checkpoint = |name: &str, scale: f32, ft_qa| {
+            let path = temp_path(name);
+            write_training_checkpoint(
+                &path,
+                spec,
+                OptimizerKind::Ranger,
+                scale,
+                false,
+                false,
+                ft_qa,
+            );
+            path
+        };
+        let first = checkpoint("ft-qa-first.ckpt", 1.0, FtQa::Qa255);
+        let second = checkpoint("ft-qa-second.ckpt", 3.0, FtQa::Qa255);
+        let legacy = checkpoint("ft-qa-legacy.ckpt", 3.0, FtQa::Qa127);
+        let output = temp_path("ft-qa-average.bin");
+        let mut args = crate::Args {
+            checkpoints: vec![first, second.clone()],
+            output: output.clone(),
+            mode: crate::Mode::Uniform,
+            ema_decay: None,
+            fv_scale: None,
+            reference: None,
+        };
+        crate::run(&args).unwrap();
+        args.checkpoints[1] = legacy;
+        args.output = temp_path("mixed-ft-qa-average.bin");
+        let err = crate::run(&args).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("does not match the first checkpoint's architecture")
+        );
+        let loaded = LayerStackWeights::load_quantised(
+            &mut BufReader::new(File::open(&output).unwrap()),
+            spec,
+            FT_OUT,
+            L1,
+            L2,
+            NB,
+        )
+        .unwrap();
+        assert_eq!(loaded.ft_qa, FtQa::Qa255);
+        assert_eq!(loaded.ft_b[0], 2.0 / 255.0);
+        for path in args.checkpoints.into_iter().chain([second, output]) {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
     fn trainer_checkpoints_average_and_reload() {
         use OptimizerKind::{RAdam, Ranger, Sgd};
         use nnue_format::layerstack_weights::{QA, QB};
@@ -1051,7 +1118,15 @@ pub(crate) mod tests {
         ] {
             let paths = [1, 3].map(|scale| {
                 let path = temp_path(&format!("{name}-{scale}.ckpt"));
-                write_training_checkpoint(&path, spec, optimizer, scale as f32, shared_delta, psqt);
+                write_training_checkpoint(
+                    &path,
+                    spec,
+                    optimizer,
+                    scale as f32,
+                    shared_delta,
+                    psqt,
+                    Default::default(),
+                );
                 let info = read_ckpt_info(&path).unwrap();
                 assert_eq!(info.version, version, "{name}");
                 assert_eq!(
@@ -1132,7 +1207,15 @@ pub(crate) mod tests {
             .with_threat_profile(ThreatProfile::CrossSide)
             .with_threat_width(2);
         let path = temp_path("layout-validation.ckpt");
-        write_training_checkpoint(&path, compact, OptimizerKind::RAdam, 1.0, true, false);
+        write_training_checkpoint(
+            &path,
+            compact,
+            OptimizerKind::RAdam,
+            1.0,
+            true,
+            false,
+            Default::default(),
+        );
         let id = read_ckpt_info(&path).unwrap().identity;
         let mut other = id.clone();
         other.bucket_mode = "spec:oppking:2".into();
@@ -1167,7 +1250,15 @@ pub(crate) mod tests {
                 .to_string()
                 .contains("expected 10 or 14")
         );
-        write_training_checkpoint(&path, compact, OptimizerKind::RAdam, 1.0, false, true);
+        write_training_checkpoint(
+            &path,
+            compact,
+            OptimizerKind::RAdam,
+            1.0,
+            false,
+            true,
+            Default::default(),
+        );
         let invalid = read_ckpt_info(&path).unwrap().identity;
         assert!(
             layerstack_layout(&invalid)

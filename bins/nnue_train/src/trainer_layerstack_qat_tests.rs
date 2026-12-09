@@ -301,7 +301,7 @@ fn qat_ft_post_sorted_matches_separate_quantization() -> TestResult {
             None,
             &LayerStackInit::default_uniform(),
         )?;
-        let values: Vec<f32> = (0..batch * width)
+        let mut values: Vec<f32> = (0..batch * width)
             .map(|i| {
                 let v = ((i * 37) % 192) as f32 / 127.0 - 0.25;
                 match i % 5 {
@@ -311,6 +311,7 @@ fn qat_ft_post_sorted_matches_separate_quantization() -> TestResult {
                 }
             })
             .collect();
+        values[0] = f32::NAN;
         let other: Vec<f32> = values.iter().rev().copied().collect();
         let bias: Vec<f32> = (0..width).map(|i| (i % 17) as f32 / 256.0).collect();
         let inverse: Vec<i32> = (0..batch).map(|i| ((i * 7) % batch + 3) as i32).collect();
@@ -361,6 +362,34 @@ fn qat_ft_post_sorted_matches_separate_quantization() -> TestResult {
         let actual = t.ws.combined_sorted.to_host_vec(&t.stream)?;
         for (i, (&a, &b)) in actual.iter().zip(&expected).enumerate() {
             assert_eq!(a.to_bits(), b.to_bits(), "half={half}, index={i}");
+        }
+
+        t.ft_qa = FtQa::Qa255;
+        t.launch_ft_post_qat_sorted(batch)?;
+        let actual = t.ws.combined_sorted.to_host_vec(&t.stream)?;
+        let factor = |value: f32, bias: f32| {
+            let value = if half { (value as f16) as f32 } else { value };
+            let sum = value + bias;
+            let clamped = if sum.is_nan() {
+                0.0
+            } else {
+                sum.clamp(0.0, 1.0)
+            };
+            (clamped * 255.0).round() as i32
+        };
+        for (row, &sorted_row) in inverse.iter().enumerate() {
+            for (perspective, values) in [&values, &other].into_iter().enumerate() {
+                for pair in 0..width / 2 {
+                    let a = factor(values[row * width + pair], bias[pair]);
+                    let b = factor(
+                        values[row * width + width / 2 + pair],
+                        bias[width / 2 + pair],
+                    );
+                    let index = sorted_row as usize * width + perspective * (width / 2) + pair;
+                    let expected = ((a * b) >> 9) as f32 / 127.0;
+                    assert_eq!(actual[index].to_bits(), expected.to_bits());
+                }
+            }
         }
     }
     Ok(())

@@ -149,6 +149,10 @@ fn detect_arch<R: Read>(reader: &mut R, routing: YaneuraOuRouting) -> io::Result
 /// `Features=<name>(Friend)[<in>-><ft>x2],...,Network=AffineTransform[1<-<l2_out>](...
 /// SqrClippedReLU[<l2_in>](AffineTransform[<l1_out>-<ft*2>]...`。
 fn parse_arch_str(arch_str: &str) -> io::Result<DetectedArch> {
+    use nnue_format::layerstack_weights::FtQa;
+    if FtQa::from_arch(arch_str)? != FtQa::Qa127 {
+        return invalid_input("YaneuraOu output requires a LayerStack FT scale of 127");
+    }
     if nnue_format::LayerStackHead::from_arch(arch_str)? == nnue_format::LayerStackHead::DenseConcat
     {
         return Err(io::Error::new(
@@ -267,6 +271,15 @@ mod tests {
             l2_out,
             num_buckets: YANEURAOU_LAYER_STACKS,
         }
+    }
+
+    #[test]
+    fn parse_arch_str_rejects_ft_scale_255() {
+        let err = parse_arch_str("qa=255").unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("requires a LayerStack FT scale of 127")
+        );
     }
 
     #[test]

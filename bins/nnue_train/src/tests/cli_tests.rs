@@ -5,6 +5,33 @@ use std::path::PathBuf;
 use clap::Parser;
 
 #[test]
+fn ft_qa_accepts_only_layerstack_scales() {
+    use nnue_format::layerstack_weights::FtQa;
+
+    let parse = |args: &[&str]| {
+        Cli::try_parse_from(std::iter::once("nnue-train").chain(args.iter().copied()))
+    };
+    for (args, expected) in [
+        (&["layerstack"][..], FtQa::Qa127),
+        (&["layerstack", "--ft-qa", "127"], FtQa::Qa127),
+        (&["layerstack", "--ft-qa", "255"], FtQa::Qa255),
+    ] {
+        let ArchCommand::LayerStack(args) = parse(args).unwrap().arch else {
+            panic!("expected LayerStack");
+        };
+        assert_eq!(args.ft_qa(), expected);
+    }
+    for arch in ["simple", "loader-digest"] {
+        for scale in ["127", "255"] {
+            assert!(parse(&[arch, "--ft-qa", scale]).is_err());
+        }
+    }
+    for value in ["0", "126", "128", "254", "256", "0255"] {
+        assert!(parse(&["layerstack", "--ft-qa", value]).is_err());
+    }
+}
+
+#[test]
 fn ft_weight_qat_parses_after_layerstack() {
     let cli = Cli::try_parse_from(["nnue-train", "layerstack", "--ft-weight-qat"]).unwrap();
     assert!(cli.ft_weight_qat);

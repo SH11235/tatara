@@ -986,17 +986,17 @@ pub(crate) struct Cli {
     /// single --weight-decay path.
     #[arg(long, global = true)]
     pub(crate) ft_weight_decay: Option<f32>,
-    /// Clamp merged LayerStack piece FT weights to [-1, 1] during training and in exported nets.
+    /// Clamp merged LayerStack piece FT weights to ±127 divided by the FT scale.
     #[arg(long, global = true)]
     pub(crate) ft_weight_clamp_i8: bool,
     /// Use export-quantized FT weights and bias in the training forward pass.
     #[arg(long, global = true)]
     pub(crate) ft_weight_qat: bool,
     /// First superbatch (1-indexed) trained with --ft-weight-qat; earlier superbatches use unquantized FT weights.
-    /// Small initial FT weights all round to zero, so quantizing from the first step can leave the FT output stuck at zero.
+    /// Delaying FT quantization can help when small initial weights round to zero at scale 127.
     #[arg(long, global = true, value_parser = clap::value_parser!(u64).range(1..))]
     pub(crate) ft_weight_qat_start_sb: Option<u64>,
-    /// Clamp merged LayerStack Threat weights to [-1, 1] during training and in exported nets.
+    /// Clamp merged LayerStack Threat weights to ±127 divided by the FT scale.
     #[arg(long, global = true)]
     pub(crate) threat_weight_clamp_i8: bool,
     /// Optimizer steps between enabled piece FT and Threat clamps. Zero clamps at every superbatch boundary.
@@ -1859,6 +1859,11 @@ fn layerstack_head_name(head: LayerStackHead) -> &'static str {
 /// LayerStack アーキ固有の引数。
 #[derive(Args, Debug)]
 pub(crate) struct LayerstackArgs {
+    /// FT quantization scale for training and export (default: 127).
+    /// Evaluation of a .bin uses the scale recorded in the file.
+    #[arg(long, value_parser = ["127", "255"], value_name = "127|255")]
+    ft_qa: Option<String>,
+
     /// Dense head architecture. Required for new training.
     /// With --resume or --eval-only, the saved head is used and any explicit choice must match it.
     #[arg(long, value_enum)]
@@ -2063,6 +2068,21 @@ pub(crate) struct LayerstackArgs {
 }
 
 impl LayerstackArgs {
+    #[cfg(any(test, feature = "gpu"))]
+    pub(crate) fn ft_qa(&self) -> nnue_format::layerstack_weights::FtQa {
+        use nnue_format::layerstack_weights::FtQa;
+        if self.ft_qa.as_deref() == Some("255") {
+            FtQa::Qa255
+        } else {
+            FtQa::Qa127
+        }
+    }
+
+    #[cfg(feature = "gpu")]
+    pub(crate) fn explicit_ft_qa(&self) -> Option<nnue_format::layerstack_weights::FtQa> {
+        self.ft_qa.as_ref().map(|_| self.ft_qa())
+    }
+
     /// `--num-buckets` if given, otherwise the bucket mode's default: kingrank9
     /// has a fixed bucket layout, the progress modes use [`DEFAULT_NUM_BUCKETS`].
     /// An unknown `--bucket-mode` falls back to the progress default; it is
