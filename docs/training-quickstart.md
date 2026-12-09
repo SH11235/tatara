@@ -153,6 +153,15 @@ stored in FP16. Gradients update the FP32 masters, which raw checkpoints
 preserve. The optional weight clamp schedules apply separately. The flag
 supports LayerStack and Simple with CReLU or Pairwise.
 
+With the LayerStack fan-in initialization (`uniform:fanin`), the half-width
+`sqrt(1 / fan_in)` is below half a step (0.5/127) once the FT has more than
+254² = 64,516 input rows (for example `halfka-hm-merged`), so every FT weight
+and bias rounds to zero from the first step; the FT output is then zero and the
+pairwise product passes no gradient. To train from scratch, start the rounding
+later with `--ft-weight-qat-start-sb N`: superbatches before `N` use the unrounded
+weights, and the rounding turns on before the first step of superbatch `N`
+(also when resuming at or after `N`). `--eval-only` rejects this option.
+
 On the native CUDA backend, `--ft-weight-clamp-i8` bounds the merged piece FT
 weights to `[-1, 1]` at every superbatch boundary. Set
 `--ft-weight-clamp-i8-interval <steps>` to clamp every N optimizer steps

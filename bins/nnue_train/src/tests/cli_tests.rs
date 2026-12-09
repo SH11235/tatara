@@ -11,6 +11,29 @@ fn ft_weight_qat_parses_after_layerstack() {
 }
 
 #[test]
+fn ft_weight_qat_start_sb_parses_a_positive_superbatch() {
+    let cli = Cli::try_parse_from([
+        "nnue-train",
+        "layerstack",
+        "--ft-weight-qat",
+        "--ft-weight-qat-start-sb",
+        "10",
+    ])
+    .unwrap();
+    assert_eq!(cli.ft_weight_qat_start_sb, Some(10));
+    assert!(
+        Cli::try_parse_from([
+            "nnue-train",
+            "layerstack",
+            "--ft-weight-qat",
+            "--ft-weight-qat-start-sb",
+            "0",
+        ])
+        .is_err()
+    );
+}
+
+#[test]
 fn skip_in_check_is_opt_in_and_global() {
     let cli = Cli::try_parse_from(["nnue-train", "layerstack"]).unwrap();
     assert!(!cli.sampling().skip_in_check);

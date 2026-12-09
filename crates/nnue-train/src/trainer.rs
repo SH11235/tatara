@@ -333,6 +333,11 @@ pub trait TrainerBackend {
         Ok(0.0)
     }
 
+    /// Prepare training state that changes at the start of superbatch `sb` (1-indexed).
+    fn begin_superbatch(&mut self, _sb: usize) -> io::Result<()> {
+        Ok(())
+    }
+
     /// Apply any optimizer maintenance scheduled at the superbatch boundary.
     fn finish_superbatch(&mut self) -> io::Result<()> {
         Ok(())
@@ -1277,6 +1282,7 @@ where
             write_experiment_log(log);
         }
         let mut effective_target = control.effective_target;
+        backend.begin_superbatch(sb)?;
         let sb_start = Instant::now();
         let mut sb_loss: f64 = 0.0;
         let mut sb_positions: u64 = 0;
@@ -2841,6 +2847,7 @@ pub(crate) mod tests {
             ft_weight_decay: None,
             ft_weight_clamp_i8: None,
             ft_weight_qat: None,
+            ft_weight_qat_start_sb: None,
             threat_weight_clamp_i8: None,
             ft_weight_clamp_i8_interval: None,
             dense_weight_decay: None,

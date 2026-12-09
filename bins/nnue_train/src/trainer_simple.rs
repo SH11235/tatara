@@ -254,6 +254,7 @@ pub(crate) struct SimpleGpuTrainer {
     /// `ft_w` (train 形状 master) の代わりにこれを読む。毎 step 末の fold が再生成する。
     ft_w_fold32: Option<DeviceBuffer<f32>>,
     ft_b_qat: Option<DeviceBuffer<f32>>,
+    pub(crate) ft_weight_qat_start_sb: Option<u64>,
     /// fold/reduce kernel に渡す threat within-pair prefix table (Simple の base feature
     /// set は threat 行を持たないので実質 sentinel `[0]`、factorizer の virtual 対応を
     /// piece-input 行に限定する)。factorizer 無効でも 1 要素確保する。
@@ -582,6 +583,7 @@ impl SimpleGpuTrainer {
                 None
             },
             ft_b_qat: None,
+            ft_weight_qat_start_sb: None,
             ft_w_fold32: if ft_factorize && !precision.ft_fp16 {
                 Some(DeviceBuffer::<f32>::zeroed(&stream, ft_in * ft_out)?)
             } else {
@@ -604,6 +606,21 @@ impl SimpleGpuTrainer {
             ft_fp16_out: precision.ft_fp16_out,
             fp16_opt_state: precision.fp16_opt_state,
         })
+    }
+
+    /// Turns on FT weight QAT at the configured superbatch; resuming at or past it turns it on before the first step.
+    fn begin_ft_qat_superbatch(&mut self, sb: usize) -> std::io::Result<()> {
+        let Some(start) = self.ft_weight_qat_start_sb else {
+            return Ok(());
+        };
+        if self.ft_b_qat.is_some() || (sb as u64) < start {
+            return Ok(());
+        }
+        self.enable_ft_weight_qat()
+            .and_then(|()| self.sync_ft_forward_weights())
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        println!("[train] FT weight QAT on from superbatch {sb}");
+        Ok(())
     }
 
     pub(crate) fn enable_ft_weight_qat(&mut self) -> Result<(), Box<dyn std::error::Error>> {
@@ -3147,6 +3164,7 @@ trainer_backend_impl! {
     feature_set: id.feature_set,
     batch: bucketless,
     weights: weights_for_export,
+    begin_superbatch: begin_ft_qat_superbatch,
     step_error: "SimpleGpuTrainer::step failed: {}",
     validate_error: "SimpleGpuTrainer::validate failed: {}",
     flush_error: "SimpleGpuTrainer::loss_ring.flush_pending_loss failed: {}",

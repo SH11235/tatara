@@ -162,6 +162,7 @@ fn main() -> std::process::ExitCode {
             cli.validate_wdl_jitter()?;
             cli.validate_data_args(&argv)?;
             training::validate_ft_weight_clamp(&cli)?;
+            training::validate_ft_weight_qat_start(&cli)?;
             Ok(head)
         })
         .map_err(Into::into)

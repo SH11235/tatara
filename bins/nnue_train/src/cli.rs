@@ -992,6 +992,10 @@ pub(crate) struct Cli {
     /// Use export-quantized FT weights and bias in the training forward pass.
     #[arg(long, global = true)]
     pub(crate) ft_weight_qat: bool,
+    /// First superbatch (1-indexed) trained with --ft-weight-qat; earlier superbatches use unquantized FT weights.
+    /// Small initial FT weights all round to zero, so quantizing from the first step can leave the FT output stuck at zero.
+    #[arg(long, global = true, value_parser = clap::value_parser!(u64).range(1..))]
+    pub(crate) ft_weight_qat_start_sb: Option<u64>,
     /// Clamp merged LayerStack Threat weights to [-1, 1] during training and in exported nets.
     #[arg(long, global = true)]
     pub(crate) threat_weight_clamp_i8: bool,
