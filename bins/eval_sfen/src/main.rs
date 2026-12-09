@@ -260,15 +260,15 @@ fn forward_one_raw(
         spec.ft_in(),
     );
     for (raw, bias) in stm_ft.iter_mut().zip(&weights.ft_b) {
-        *raw += quant_i32(*bias, QA);
+        *raw += quant_i32(*bias, weights.ft_qa.scale());
     }
     for (raw, bias) in nstm_ft.iter_mut().zip(&weights.ft_b) {
-        *raw += quant_i32(*bias, QA);
+        *raw += quant_i32(*bias, weights.ft_qa.scale());
     }
 
     let mut transformed = vec![0u8; ft_out];
-    pairwise_crelu_to_u8(&stm_ft, &mut transformed[..ft_out / 2]);
-    pairwise_crelu_to_u8(&nstm_ft, &mut transformed[ft_out / 2..]);
+    pairwise_crelu_to_u8(&stm_ft, &mut transformed[..ft_out / 2], weights.ft_qa);
+    pairwise_crelu_to_u8(&nstm_ft, &mut transformed[ft_out / 2..], weights.ft_qa);
 
     if weights.head == LayerStackHead::DenseConcat {
         let raw =
@@ -355,18 +355,24 @@ fn sparse_ft_forward_raw(
             } else {
                 ft_out / 2 + col - width / 2
             };
-            out[row] += quant_i32(weights.ft_w[base + col], QA);
+            out[row] += quant_i32(weights.ft_w[base + col], weights.ft_qa.scale());
         }
     }
 }
 
-fn pairwise_crelu_to_u8(input: &[i32], output: &mut [u8]) {
+fn pairwise_crelu_to_u8(
+    input: &[i32],
+    output: &mut [u8],
+    ft_qa: nnue_format::layerstack_weights::FtQa,
+) {
     let half = input.len() / 2;
     debug_assert_eq!(output.len(), half);
+    let scale = ft_qa.scale();
+    let shift = ft_qa.product_shift();
     for i in 0..half {
-        let a = input[i].clamp(0, QA);
-        let b = input[half + i].clamp(0, QA);
-        output[i] = ((a * b) >> 7).clamp(0, 126) as u8;
+        let a = input[i].clamp(0, scale);
+        let b = input[half + i].clamp(0, scale);
+        output[i] = ((a * b) >> shift) as u8;
     }
 }
 
@@ -806,6 +812,53 @@ mod tests {
         let err = validate_mode_args(BucketMode::KingRank9, Some(coeff), 9).unwrap_err();
         assert!(err.contains("not used"), "{err}");
     }
+    #[test]
+    fn ft_qa_255_integer_evaluation_matches_float_forward() {
+        use nnue_format::layerstack_weights::FtQa;
+
+        let spec = FeatureSet::HalfKaHmMerged.spec();
+        let mut net =
+            LayerStackWeights::zeroed_with_head(spec, 4, 16, 32, 1, LayerStackHead::DenseConcat);
+        net.ft_qa = FtQa::Qa255;
+        net.ft_b
+            .copy_from_slice(&[280, 160, 280, 200].map(|q| q as f32 / 255.0));
+        net.l1_w[(16 - 2) * 4..(16 - 1) * 4].copy_from_slice(&[1.0, 0.5, 0.0, 0.0]);
+        let board =
+            parse_sfen("lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1").unwrap();
+        let mut stm = vec![-1; spec.max_active()];
+        let mut nstm = vec![-1; spec.max_active()];
+        spec.extract_active_features(&board, &mut stm, &mut nstm);
+        let (first, _) = spec.ft_row_layout(stm[0] as usize, 4);
+        net.ft_w[first + 1] = 12.0 / 255.0;
+
+        let mut bytes = Vec::new();
+        net.save_quantised(&mut bytes, None).unwrap();
+        let (loaded, spec, biases) = load_layerstack(&bytes).unwrap();
+        let raw = forward_one_raw(&loaded, spec, &biases, &board, 0).unwrap();
+        let mut float_input = Vec::new();
+        for indices in [&stm, &nstm] {
+            let mut accum = net.ft_b.clone();
+            for &index in indices.iter().filter(|&&i| i >= 0) {
+                let offset = index as usize * 4;
+                for (sum, weight) in accum.iter_mut().zip(&net.ft_w[offset..offset + 4]) {
+                    *sum += weight;
+                }
+            }
+            for i in 0..2 {
+                let pair = accum[i].clamp(0.0, 1.0) * accum[2 + i].clamp(0.0, 1.0);
+                float_input.push(pair * (255.0 * 255.0) / (512.0 * 127.0));
+            }
+        }
+        assert_eq!(raw, 127 * 64 + ((172 * 200) >> 9) * 32);
+        let integer = raw as f32 / (QA * QB) as f32;
+        let float = nnue_format::dense_concat::forward(&net, 0, &float_input);
+        assert!((integer - float).abs() <= 1.5 / 127.0);
+
+        let mut max_pair = [0];
+        pairwise_crelu_to_u8(&[300, 300], &mut max_pair, FtQa::Qa255);
+        assert_eq!(max_pair, [127]);
+    }
+
     #[test]
     fn compact_threat_accumulates_into_pairwise_bands() {
         let spec = FeatureSet::HalfKp

@@ -125,14 +125,22 @@ KingRank9 を使う場合は末尾を次のように置き換える:
 `handmajor4` は双方にある場合を 3 に分ける。bucket 数は軸の帯数の積 (最大 64) で、
 `--num-buckets` を指定する場合は一致が必要。`--progress-coeff` は併用できない。
 
+LayerStack の `--ft-qa 255` は、駒の FT 重み、FT bias、Threat の重みを細かい刻みで
+量子化する。既定の倍率は 127。255 で書き出した `.bin` には `qa=255` が入り、対応する
+エンジンが必要になる。PSQT と出力層の量子化倍率は共通。raw checkpoint の再開時は
+保存時と同じ FT 倍率を指定する。`--eval-only --init-from <net.bin>` はファイルから倍率を読む。
+`--init-from` から学習する場合、新しい学習の倍率は `--ft-qa` で指定する。
+
 `--ft-weight-qat` を指定すると、forward には `.bin` に書き出す FT の整数値を
-`QA = 127` で割った値を使う。factorizer の畳み込み後に 127 倍し、中間値は偶数側に
+FT の倍率で割った値を使う。factorizer の畳み込み後にその倍率を掛け、中間値は偶数側に
 丸める。駒の FT 重みと FT bias は i16 の範囲 `[-32768, 32767]`、Threat の FT 重みは
 対称な i8 の範囲 `[-127, 127]` に収める。`--ft-fp16` の場合は、この値を FP16 で保持する。
 勾配で更新する FP32 master は raw checkpoint に保存する。オプションの重みクランプは
 指定された間隔で別途適用する。LayerStack と、活性化が CReLU または Pairwise の Simple に対応する。
 
-LayerStack を fan-in で初期化する (`uniform:fanin`) と、FT の入力行が 254² = 64,516 を
+LayerStack で `halfka-hm-merged` を fan-in で初期化する場合 (`uniform:fanin`)、
+倍率 255 では丸めた後も非ゼロの値が残り、最初の superbatch から `--ft-weight-qat` を使える。
+倍率 127 で FT の入力行が 254² = 64,516 を
 超える特徴量 (例: `halfka-hm-merged`) では半値幅 `sqrt(1 / fan_in)` が半刻み (0.5/127)
 より小さく、1 step 目から丸めると FT の重みと bias がすべて 0 になる。FT の出力が 0 になり、pairwise の積から勾配が流れない。0 から学習するときは
 `--ft-weight-qat-start-sb N` で丸めの開始を遅らせる。`N` より前の superbatch は丸めない
@@ -140,15 +148,14 @@ LayerStack を fan-in で初期化する (`uniform:fanin`) と、FT の入力行
 有効にする。`--eval-only` とは併用できない。
 
 native CUDA backend の `--ft-weight-clamp-i8` を指定すると、畳み込み後の駒 FT 重みを
-各 superbatch の終了時に `[-1, 1]` に収める。
+各 superbatch の終了時に ±127 を FT の倍率で割った範囲に収める。
 `--ft-weight-clamp-i8-interval <steps>` で optimizer の N 更新ごとに変更できる
 (0 は superbatch ごと)。raw checkpoint には学習中の重みをそのまま保存する。
-`.bin` に書き出すときは、畳み込み後の駒 FT 重みのコピーをクランプし、`QA = 127` の
-i16 値として保存する。
+`.bin` に書き出すときは、畳み込み後の駒 FT 重みのコピーをクランプし、指定した FT の倍率で i16 値として保存する。
 FT factorizer や `--ft-fp16` と併用できる。
 
 native CUDA backend の `--threat-weight-clamp-i8` は、全幅と圧縮幅の Threat FT
-重みを畳み込み後に `[-127/QA, 127/QA]` に収める。`--threat-profile` が必要で、
+重みを畳み込み後に同じ範囲に収める。`--threat-profile` が必要で、
 単独でも `--ft-weight-clamp-i8` と併用しても使える。間隔の指定には Threat のみを
 有効にした場合も `--ft-weight-clamp-i8-interval` を使う。学習中は実の行の重みを
 調整し、因子分解の仮想行は保持する。`.bin` の書き出しでは畳み込み後のコピーを

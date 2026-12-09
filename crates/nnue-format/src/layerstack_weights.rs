@@ -45,13 +45,13 @@
 //!
 //! | layer | bias scale | weight scale |
 //! |---|---|---|
-//! | FT | QA = 127 (i16) | QA = 127 (i16, LEB128 圧縮) |
+//! | FT | FT 倍率 (i16) | FT 倍率 (i16, LEB128 圧縮) |
 //! | L1 (merged) | QA * QB = 8128 (i32) | QB = 64 (i8) |
 //! | L2 | 127 * QB = 8128 (i32) | QB = 64 (i8) |
 //! | L3 (output) | 127 * QB = 8128 (i32) | QB = 64 (i8) |
 //!
 //! L2 / L3 bias scale は形式上 `127 * QB` (input が CReLU 後の 127-scale 量子化
-//! 値として扱われるため)。`QA == 127` 前提では結果値は `QA * QB` と同じ。
+//! 値として扱われるため)。`QA` は L1 入力の倍率 127 を表す。`qa=255` は FT にだけ適用する。
 //!
 //! ## pad32
 //!
@@ -288,6 +288,44 @@ pub fn stored_num_buckets(bytes: &[u8]) -> io::Result<usize> {
 pub const DEFAULT_NUM_BUCKETS: usize = 8;
 
 pub const QA: i32 = 127;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u16)]
+pub enum FtQa {
+    #[default]
+    Qa127 = 127,
+    Qa255 = 255,
+}
+
+impl FtQa {
+    pub const fn scale(self) -> i32 {
+        self as i32
+    }
+
+    pub const fn product_shift(self) -> u32 {
+        match self {
+            Self::Qa127 => 7,
+            Self::Qa255 => 9,
+        }
+    }
+
+    pub fn i8_bound(self) -> f32 {
+        127.0 / self.scale() as f32
+    }
+
+    pub fn from_arch(arch: &str) -> io::Result<Self> {
+        match parse_single_arch_token(arch, "qa=")
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "duplicate qa token"))?
+        {
+            None | Some("127") => Ok(Self::Qa127),
+            Some("255") => Ok(Self::Qa255),
+            Some(value) => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unsupported LayerStack FT scale {value}; expected 127 or 255"),
+            )),
+        }
+    }
+}
 pub const QB: i32 = 64;
 pub const FV_SCALE: i32 = 28;
 
@@ -733,6 +771,7 @@ pub fn coalesce_ft_factorized(
 /// - `l3_b`: `(num_buckets)`
 #[derive(Debug, Clone)]
 pub struct LayerStackWeights {
+    pub ft_qa: FtQa,
     pub head: LayerStackHead,
     /// この weight が属する feature set。FT 入力次元 (`ft_in`) と
     /// artifact identity (arch 文字列 / hash) の単一の真実源。
@@ -769,7 +808,7 @@ impl LayerStackWeights {
                 "incomplete piece FT weight block",
             )
         })?;
-        clamp_ft_i8(piece_weights, "piece FT")
+        clamp_ft_i8(piece_weights, "piece FT", self.ft_qa)
     }
 
     /// Check the merged piece FT using the i16 export quantization scale.
@@ -781,7 +820,7 @@ impl LayerStackWeights {
                 "incomplete piece FT weight block",
             )
         })?;
-        verify_ft_i8_range(piece_weights, "piece FT")
+        verify_ft_i8_range(piece_weights, "piece FT", self.ft_qa)
     }
 
     /// Clamp the merged Threat FT to the range representable by the raw i8 export.
@@ -793,7 +832,7 @@ impl LayerStackWeights {
                 "incomplete Threat FT weight block",
             )
         })?;
-        clamp_ft_i8(threat_weights, "Threat FT")
+        clamp_ft_i8(threat_weights, "Threat FT", self.ft_qa)
     }
 
     /// Check all merged Threat weights before raw i8 export.
@@ -807,7 +846,7 @@ impl LayerStackWeights {
                     "incomplete Threat FT weight block",
                 )
             })?;
-        verify_ft_i8_range(threat_weights, "Threat FT")
+        verify_ft_i8_range(threat_weights, "Threat FT", self.ft_qa)
     }
 
     fn threat_ft_weight_range(&self) -> std::ops::Range<usize> {
@@ -911,6 +950,9 @@ impl LayerStackWeights {
             }
             arch_str.push_str(&format!(",ls_bucket={spec}"));
         }
+        if self.ft_qa == FtQa::Qa255 {
+            arch_str.push_str(",qa=255");
+        }
         let arch_bytes = arch_str.as_bytes();
         writer.write_all(&(arch_bytes.len() as u32).to_le_bytes())?;
         writer.write_all(arch_bytes)?;
@@ -958,6 +1000,7 @@ impl LayerStackWeights {
         let l2_in = head.l2_inputs(l1_out);
         let l3_in = head.output_inputs(l1_out, l2_out);
         Self {
+            ft_qa: FtQa::default(),
             head,
             feature_set,
             num_buckets,
@@ -1006,12 +1049,12 @@ impl LayerStackWeights {
         let l2_out = self.l2_b.len() / num_buckets;
         let l2_in = self.head.l2_inputs(l1_out);
         let l3_in = self.head.output_inputs(l1_out, l2_out);
-        // ---- FT biases LEB128 (i16, scale=QA) ----
-        // FT weight/bias は training 中 clamp されない (i16 飽和域 ±i16::MAX/QA まで
+        // ---- FT biases LEB128 (i16, scale = FT 倍率 `ft_qa`) ----
+        // FT weight/bias は training 中 clamp されない (i16 飽和域 ±i16::MAX/ft_qa まで
         // 開放) ため、recipe によっては量子化で silent clip されうる。export 側で
         // 飽和件数を数え、発生していれば警告する (clamp 自体は数値破綻を防ぐが、
         // 無言の情報損失に気付けるようにする)。
-        let qa_f = QA as f64;
+        let qa_f = f64::from(self.ft_qa.scale());
         warn_if_i16_saturates("ft_b", &self.ft_b, qa_f);
         let ft_b_i16: Vec<i16> = self
             .ft_b
@@ -1024,7 +1067,7 @@ impl LayerStackWeights {
             .collect();
         write_leb128_tensor_i16(writer, &ft_b_i16)?;
 
-        // ---- FT weights LEB128 (i16, scale=QA) ----
+        // ---- FT weights LEB128 (i16, scale = FT 倍率 `ft_qa`) ----
         if self.ft_w.len() != self.feature_set.ft_weight_len(ft_out) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -1103,7 +1146,7 @@ impl LayerStackWeights {
         // ---- LayerStacks (num_buckets × {fc_hash, L1, L2, L3}) ----
         let qb_f = QB as f64;
         let l1_bias_scale = (QA * QB) as f64; // = 8128
-        let l2_bias_scale = 127.0 * qb_f; // = 8128 (QA == 127 前提)
+        let l2_bias_scale = 127.0 * qb_f; // = 8128
         let l3_bias_scale = 127.0 * qb_f; // = 8128
         warn_if_i8_clamp_saturates("l2_w", &self.l2_w, qb_f);
         warn_if_i8_clamp_saturates("l3_w", &self.l3_w, qb_f);
@@ -1356,6 +1399,7 @@ impl LayerStackWeights {
             ));
         }
         let bucket_spec = bucket_spec_from_arch(&arch_str)?;
+        let ft_qa = FtQa::from_arch(&arch_str)?;
 
         // num_buckets field (current NNUE_VERSION のみ。legacy は暗黙 9 として扱う)。
         // legacy `.bin` を非 9 で load しようとした場合は明示 reject。
@@ -1580,7 +1624,7 @@ impl LayerStackWeights {
 
         // FT biases (LEB128 i16, ft_out 個)
         let ft_b_i16 = read_leb128_tensor_i16(reader, Some(ft_out))?;
-        let qa_f = QA as f32;
+        let qa_f = ft_qa.scale() as f32;
         let ft_b: Vec<f32> = ft_b_i16.iter().map(|&v| v as f32 / qa_f).collect();
 
         // FT weights (LEB128 i16)。threat row は PSQT block の後ろの Threat block
@@ -1746,6 +1790,7 @@ impl LayerStackWeights {
         }
 
         Ok(Self {
+            ft_qa,
             head,
             feature_set: expected,
             num_buckets,
@@ -1765,8 +1810,8 @@ impl LayerStackWeights {
     }
 }
 
-fn clamp_ft_i8(weights: &mut [f32], name: &str) -> io::Result<usize> {
-    let bound = 127.0 / QA as f32;
+fn clamp_ft_i8(weights: &mut [f32], name: &str, ft_qa: FtQa) -> io::Result<usize> {
+    let bound = ft_qa.i8_bound();
     let mut moved = 0;
     for (i, value) in weights.iter_mut().enumerate() {
         if !value.is_finite() {
@@ -1782,9 +1827,9 @@ fn clamp_ft_i8(weights: &mut [f32], name: &str) -> io::Result<usize> {
     Ok(moved)
 }
 
-fn verify_ft_i8_range(weights: &[f32], name: &str) -> io::Result<()> {
+fn verify_ft_i8_range(weights: &[f32], name: &str, ft_qa: FtQa) -> io::Result<()> {
     for (i, &value) in weights.iter().enumerate() {
-        let quantised = (f64::from(QA) * f64::from(value)).round();
+        let quantised = (f64::from(ft_qa.scale()) * f64::from(value)).round();
         if !(-127.0..=127.0).contains(&quantised) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -1805,7 +1850,7 @@ fn clamp_i8(v: f64) -> i8 {
     }
 }
 
-/// threat block 用の symmetric clamp (`[-127, 127]`)。base FT と同じ QA=127 スケールで
+/// threat block 用の symmetric clamp (`[-127, 127]`)。base FT と同じスケールで
 /// 量子化するため i8 の非対称下限 (-128) は使わず ±127 に揃える。飽和モニタ
 /// (`i8_saturation_stats` の ±127 判定) と契約コメント (「±127 に clamp」) を一致させる。
 fn clamp_i8_symmetric(v: f64) -> i8 {
@@ -3754,6 +3799,45 @@ mod bucket_spec_tests {
             let mut saved = Vec::new();
             loaded.save_quantised(&mut saved, None).unwrap();
             assert_eq!(saved, bytes);
+        }
+    }
+
+    #[test]
+    fn ft_qa_255_roundtrips_piece_bias_and_compact_threat() {
+        let spec = FeatureSet::HalfKaHmMerged
+            .spec()
+            .with_threat_profile(ThreatProfile::CrossSide)
+            .with_threat_width(2);
+        let grid = |q: i16| f32::from(q) / 255.0;
+        let mut net = LayerStackWeights::zeroed(spec, 4, 4, 4, 1);
+        let threat = spec.base_ft_in() * 4;
+        net.ft_qa = FtQa::Qa255;
+        net.ft_b.copy_from_slice(&[-32768, -1, 1, 32767].map(grid));
+        net.ft_w[..4].copy_from_slice(&[-32768, -255, 255, 32767].map(grid));
+        net.ft_w[threat..threat + 4].copy_from_slice(&[-127, -1, 1, 127].map(grid));
+        let mut bytes = Vec::new();
+        net.save_quantised(&mut bytes, None).unwrap();
+        let arch = read_layerstack_arch(&mut bytes.as_slice()).unwrap();
+        assert!(arch.ends_with(",qa=255"));
+        let loaded =
+            LayerStackWeights::load_quantised(&mut bytes.as_slice(), spec, 4, 4, 4, 1).unwrap();
+        assert_eq!(loaded.ft_qa, FtQa::Qa255);
+        assert_eq!(loaded.ft_b, net.ft_b);
+        assert_eq!(loaded.ft_w, net.ft_w);
+
+        assert!(net.verify_piece_ft_i8_range().is_err());
+        assert_eq!(net.clamp_piece_ft_i8().unwrap(), 4);
+        assert_eq!(net.ft_w[..4], [-127, -127, 127, 127].map(grid));
+        net.ft_w[threat..threat + 2].copy_from_slice(&[-1.0, 1.0]);
+        assert!(net.verify_threat_ft_i8_range().is_err());
+        assert_eq!(net.clamp_threat_ft_i8().unwrap(), 2);
+        assert_eq!(net.ft_w[threat..threat + 2], [-127, 127].map(grid));
+        net.verify_piece_ft_i8_range().unwrap();
+        net.verify_threat_ft_i8_range().unwrap();
+
+        assert_eq!(FtQa::from_arch("Network=x").unwrap(), FtQa::Qa127);
+        for arch in ["qa=254", "qa=", "qa=127,qa=255"] {
+            assert!(FtQa::from_arch(arch).is_err());
         }
     }
 

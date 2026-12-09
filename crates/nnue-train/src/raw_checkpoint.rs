@@ -2,7 +2,7 @@
 
 use std::io::{self, Read, Write};
 
-use nnue_format::{ArchKind, LayerStackHead};
+use nnue_format::{ArchKind, LayerStackHead, layerstack_weights::FtQa};
 use shogi_features::FeatureSetSpec;
 
 use crate::optimizer::OptimizerKind;
@@ -87,15 +87,20 @@ pub const RAW_CKPT_MAGIC: [u8; 4] = *b"RNRC";
 /// - `18`: the version 17 envelope followed by u64 QAT warmup steps.
 ///   Earlier formats imply no QAT warmup.
 ///
-/// The trainer resume format accepts versions 1..=18. Version 1 is interpreted as
+/// - `19`: the version 17 envelope followed by the u16 FT scale and a u8
+///   warmup presence flag. If set, the u64 warmup steps follow. Earlier formats
+///   imply an FT scale of 127.
+///
+/// The trainer resume format accepts versions 1..=19. Version 1 is interpreted as
 /// `halfka-hm-merged`; versions 1..=3 predate the arch-kind header and are
-/// interpreted as `layerstack`. Versions above 18 are rejected. The producer
+/// interpreted as `layerstack`. Versions above 19 are rejected. The producer
 /// run id is absent (`None`) for versions 1 and 2; the LR horizon is absent
 /// (`None`) for versions 1..=4; the factorizer flag is absent (false) for
 /// versions 1..=5; the feature hash is absent for versions 1..=6; `fv_scale`
 /// is absent (`None`) for versions 1..=8; the producer net id and recipe
 /// fingerprint are absent (`None`) for versions 1..=10.
-pub const RAW_CKPT_VERSION: u32 = 18;
+pub const RAW_CKPT_VERSION: u32 = 19;
+const FT_QA_CKPT_VERSION: u32 = 19;
 const QAT_WARMUP_CKPT_VERSION: u32 = 18;
 const ADAM_BIAS_CKPT_VERSION: u32 = 17;
 const STEP_SCHEDULE_CKPT_VERSION: u32 = 16;
@@ -162,6 +167,7 @@ pub const MAX_RUN_ID_BYTES: usize = 256;
 /// raw checkpoint header の arch identity 部 (write / read 双方の引数)。feature
 /// set・arch 種別・FT 出力次元・topology 次元列をまとめて持つ。
 pub struct RawCkptArch<'a> {
+    pub ft_qa: FtQa,
     /// 入力 feature set (canonical 名 / `ft_in` / `max_active` の源)。
     pub feature_set: FeatureSetSpec,
     /// network アーキ種別。
@@ -229,6 +235,7 @@ pub struct RawCkptReader<R> {
     r: R,
     mode: RawCkptReadMode,
     version: u32,
+    ft_qa: FtQa,
     qat_warmup_steps: Option<u64>,
     lr_total_steps: Option<u64>,
     adam_bias_correction: bool,
@@ -240,6 +247,7 @@ impl<R: Read> RawCkptReader<R> {
             r,
             mode,
             version: 0,
+            ft_qa: FtQa::default(),
             qat_warmup_steps: None,
             lr_total_steps: None,
             adam_bias_correction: false,
@@ -284,7 +292,18 @@ impl<R: Read> RawCkptReader<R> {
                     _ => return Err(invalid("invalid Adam bias correction flag".into())),
                 };
             }
-            if version >= QAT_WARMUP_CKPT_VERSION {
+            if version == FT_QA_CKPT_VERSION {
+                reader.ft_qa = match u16::from_le_bytes(reader.array("FT scale")?) {
+                    127 => FtQa::Qa127,
+                    255 => FtQa::Qa255,
+                    _ => return Err(invalid("invalid checkpoint FT scale".into())),
+                };
+                reader.qat_warmup_steps = match reader.array::<1>("QAT warmup presence flag")?[0] {
+                    0 => None,
+                    1 => Some(reader.u64("QAT warmup steps")?),
+                    _ => return Err(invalid("invalid QAT warmup presence flag".into())),
+                };
+            } else if version == QAT_WARMUP_CKPT_VERSION {
                 reader.qat_warmup_steps = Some(reader.u64("QAT warmup steps")?);
             }
             layout
@@ -292,6 +311,10 @@ impl<R: Read> RawCkptReader<R> {
             version
         };
         Ok(reader)
+    }
+
+    pub fn ft_qa(&self) -> FtQa {
+        self.ft_qa
     }
 
     pub fn adam_bias_correction(&self) -> bool {
@@ -512,7 +535,20 @@ pub fn write_raw_ckpt_header<W: Write>(
     if meta.lr_total_steps == Some(0) {
         return Err(invalid("LR total steps must be positive".into()));
     }
-    if let Some(warmup) = meta.qat_warmup_steps {
+    if arch.ft_qa != FtQa::Qa127 {
+        if arch.arch_kind != ArchKind::LayerStack {
+            return Err(invalid("FT scale 255 requires LayerStack".into()));
+        }
+        w.write_all(&FT_QA_CKPT_VERSION.to_le_bytes())?;
+        w.write_all(&version.to_le_bytes())?;
+        w.write_all(&meta.lr_total_steps.unwrap_or(0).to_le_bytes())?;
+        w.write_all(&[u8::from(meta.adam_bias_correction)])?;
+        w.write_all(&(arch.ft_qa as u16).to_le_bytes())?;
+        w.write_all(&[u8::from(meta.qat_warmup_steps.is_some())])?;
+        if let Some(warmup) = meta.qat_warmup_steps {
+            w.write_all(&warmup.to_le_bytes())?;
+        }
+    } else if let Some(warmup) = meta.qat_warmup_steps {
         w.write_all(&QAT_WARMUP_CKPT_VERSION.to_le_bytes())?;
         w.write_all(&version.to_le_bytes())?;
         w.write_all(&meta.lr_total_steps.unwrap_or(0).to_le_bytes())?;

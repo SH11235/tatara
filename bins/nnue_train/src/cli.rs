@@ -986,17 +986,21 @@ pub(crate) struct Cli {
     /// single --weight-decay path.
     #[arg(long, global = true)]
     pub(crate) ft_weight_decay: Option<f32>,
-    /// Clamp merged LayerStack piece FT weights to [-1, 1] during training and in exported nets.
+    /// LayerStack FT quantization scale for training and export (default: 127).
+    /// Evaluation of a .bin uses the scale recorded in the file.
+    #[arg(long, global = true, value_parser = ["127", "255"], value_name = "127|255")]
+    ft_qa: Option<String>,
+    /// Clamp merged LayerStack piece FT weights to ±127 divided by the FT scale.
     #[arg(long, global = true)]
     pub(crate) ft_weight_clamp_i8: bool,
     /// Use export-quantized FT weights and bias in the training forward pass.
     #[arg(long, global = true)]
     pub(crate) ft_weight_qat: bool,
     /// First superbatch (1-indexed) trained with --ft-weight-qat; earlier superbatches use unquantized FT weights.
-    /// Small initial FT weights all round to zero, so quantizing from the first step can leave the FT output stuck at zero.
+    /// Delaying FT quantization can help when small initial weights round to zero at scale 127.
     #[arg(long, global = true, value_parser = clap::value_parser!(u64).range(1..))]
     pub(crate) ft_weight_qat_start_sb: Option<u64>,
-    /// Clamp merged LayerStack Threat weights to [-1, 1] during training and in exported nets.
+    /// Clamp merged LayerStack Threat weights to ±127 divided by the FT scale.
     #[arg(long, global = true)]
     pub(crate) threat_weight_clamp_i8: bool,
     /// Optimizer steps between enabled piece FT and Threat clamps. Zero clamps at every superbatch boundary.
@@ -1280,6 +1284,27 @@ pub(crate) struct Cli {
 }
 
 impl Cli {
+    pub(crate) fn validate_ft_qa(&self) -> Result<(), String> {
+        if self.ft_qa.is_some() && !matches!(self.arch, ArchCommand::LayerStack(_)) {
+            return Err("--ft-qa requires the layerstack subcommand".into());
+        }
+        Ok(())
+    }
+
+    #[cfg(any(test, feature = "gpu"))]
+    pub(crate) fn ft_qa(&self) -> nnue_format::layerstack_weights::FtQa {
+        self.explicit_ft_qa().unwrap_or_default()
+    }
+
+    #[cfg(any(test, feature = "gpu"))]
+    pub(crate) fn explicit_ft_qa(&self) -> Option<nnue_format::layerstack_weights::FtQa> {
+        use nnue_format::layerstack_weights::FtQa;
+        self.ft_qa.as_deref().map(|scale| match scale {
+            "255" => FtQa::Qa255,
+            _ => FtQa::Qa127,
+        })
+    }
+
     #[cfg(any(feature = "gpu", test))]
     pub(crate) fn ft_weight_clamp_interval(&self) -> Option<u64> {
         (self.ft_weight_clamp_i8 || self.threat_weight_clamp_i8)

@@ -209,10 +209,8 @@ fn read_exact_or_invalid_maps_eof_to_invalid_data() {
 
 #[test]
 fn raw_ckpt_constants_are_stable() {
-    // magic は format identity。version は後方互換読み (version 1..=9 file の受理)
-    // を維持しつつ前進するので、現行値を pin して意図しない変更を検出する。
     assert_eq!(&RAW_CKPT_MAGIC, b"RNRC");
-    assert_eq!(RAW_CKPT_VERSION, 18);
+    assert_eq!(RAW_CKPT_VERSION, 19);
 }
 
 #[test]
@@ -408,12 +406,31 @@ const DEFAULT_LAYERSTACK_TOPOLOGY: [u64; 4] = layerstack_topology(
     shogi_features::KINGRANK9_NUM_BUCKETS,
 );
 
+#[test]
+fn checkpoint_rejects_a_different_ft_scale() {
+    use nnue_format::layerstack_weights::FtQa;
+
+    let default = layerstack_arch();
+    let fine = RawCkptArch {
+        ft_qa: FtQa::Qa255,
+        ..layerstack_arch()
+    };
+    for (saved, other) in [(&default, &fine), (&fine, &default)] {
+        let mut bytes = Vec::new();
+        write_raw_ckpt_header(&mut bytes, saved, "run", 1, 5, None, 10).unwrap();
+        read_raw_ckpt_header(&mut Cursor::new(&bytes), saved).unwrap();
+        let err = read_raw_ckpt_header(&mut Cursor::new(&bytes), other).unwrap_err();
+        assert!(err.to_string().contains("checkpoint FT scale"));
+    }
+}
+
 fn layerstack_arch() -> RawCkptArch<'static> {
     layerstack_arch_with_mode("progresskpabs")
 }
 
 fn layerstack_arch_with_mode(bucket_mode: &'static str) -> RawCkptArch<'static> {
     RawCkptArch {
+        ft_qa: Default::default(),
         feature_set: FeatureSet::HalfKaHmMerged.spec(),
         arch_kind: ArchKind::LayerStack,
         bucket_mode: Some(bucket_mode),
@@ -424,6 +441,7 @@ fn layerstack_arch_with_mode(bucket_mode: &'static str) -> RawCkptArch<'static> 
 
 fn simple_arch() -> RawCkptArch<'static> {
     RawCkptArch {
+        ft_qa: Default::default(),
         feature_set: FeatureSet::HalfKaHmMerged.spec(),
         arch_kind: ArchKind::Simple,
         bucket_mode: None,
@@ -496,6 +514,7 @@ fn write_raw_ckpt_header_with_fv_scale(
 /// `layerstack_arch` の FT factorizer 有効版。
 fn layerstack_arch_factorized() -> RawCkptArch<'static> {
     RawCkptArch {
+        ft_qa: Default::default(),
         feature_set: FeatureSet::HalfKaHmMerged.spec().with_ft_factorize(),
         arch_kind: ArchKind::LayerStack,
         bucket_mode: Some("progresskpabs"),
@@ -506,6 +525,7 @@ fn layerstack_arch_factorized() -> RawCkptArch<'static> {
 
 fn layerstack_arch_effect_bucket(config: EffectBucketConfig) -> RawCkptArch<'static> {
     RawCkptArch {
+        ft_qa: Default::default(),
         feature_set: FeatureSet::HalfKaHmMerged
             .spec()
             .with_effect_bucket_config(config),
@@ -845,6 +865,7 @@ fn raw_ckpt_header_rejects_ft_factorize_mismatch() {
 /// `layerstack_arch` の threat (cross-side) + factorizer 同居版。
 fn layerstack_arch_threat_factorized() -> RawCkptArch<'static> {
     RawCkptArch {
+        ft_qa: Default::default(),
         feature_set: FeatureSet::HalfKaHmMerged
             .spec()
             .with_threat_profile(shogi_features::ThreatProfile::CrossSide)
@@ -980,6 +1001,7 @@ fn raw_ckpt_header_rejects_wrong_arch_kind() {
     // fs header は一致するが arch_kind だけ異なる v4 header を read → reject。
     let fs = FeatureSet::HalfKaHmMerged.spec();
     let written = RawCkptArch {
+        ft_qa: Default::default(),
         feature_set: fs,
         arch_kind: ArchKind::Simple,
         bucket_mode: None,
@@ -998,6 +1020,7 @@ fn raw_ckpt_header_rejects_wrong_topology() {
     let fs = FeatureSet::HalfKaHmMerged.spec();
     let wrong_topo = [1u64, 2, 3, 4];
     let written = RawCkptArch {
+        ft_qa: Default::default(),
         feature_set: fs,
         arch_kind: ArchKind::LayerStack,
         bucket_mode: Some("progresskpabs"),
@@ -1019,6 +1042,7 @@ fn raw_ckpt_header_rejects_legacy_non_layerstack_request() {
     let v3 = legacy_raw_ckpt_header(3, fs, None, 1, 0, 8);
     let simple_topo = [256u64, 32, 32];
     let simple_arch = RawCkptArch {
+        ft_qa: Default::default(),
         feature_set: fs,
         arch_kind: ArchKind::Simple,
         bucket_mode: None,

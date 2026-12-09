@@ -302,6 +302,8 @@ pub struct Params {
     pub ft_weight_qat: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ft_weight_qat_start_sb: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ft_qa: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub threat_weight_clamp_i8: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1217,6 +1219,23 @@ mod tests {
     }
 
     #[test]
+    fn ft_qa_255_is_recorded_in_the_recipe() {
+        let mut params = sample_params();
+        assert!(
+            serde_json::to_value(&params)
+                .unwrap()
+                .get("ft_qa")
+                .is_none()
+        );
+        params.ft_qa = Some(255);
+        assert_eq!(serde_json::to_value(&params).unwrap()["ft_qa"], 255);
+        assert_ne!(
+            recipe_fingerprint(&params, "teacher.psv"),
+            RECIPE_FINGERPRINT_PIN
+        );
+    }
+
+    #[test]
     fn init_seed_is_optional_and_changes_the_recipe_fingerprint() {
         let mut params = sample_params();
         assert!(
@@ -1296,6 +1315,7 @@ mod tests {
             ft_weight_clamp_i8: None,
             ft_weight_qat: None,
             ft_weight_qat_start_sb: None,
+            ft_qa: None,
             threat_weight_clamp_i8: None,
             ft_weight_clamp_i8_interval: None,
             dense_weight_decay: None,

@@ -153,7 +153,8 @@ fn main() -> std::process::ExitCode {
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
     let result = cli
-        .validate_latest_checkpoint_rate()
+        .validate_ft_qa()
+        .and_then(|()| cli.validate_latest_checkpoint_rate())
         .and_then(|()| training::validate_init_seed(&cli))
         .and_then(|()| cli.resolve_layerstack_head())
         .and_then(|head| {

@@ -1,14 +1,14 @@
 //! 量子化 `.bin` (LayerStack) の weight 張り付き率を計測する診断ツール。
 //!
 //! i8 dense weight (scale QB) は学習時 clamp ±127/64 に張り付くと量子化端点
-//! ±127 で飽和する。その割合を層別に数え、i16 FT weight (scale QA=127) の
+//! ±127 で飽和する。その割合を層別に数え、i16 FT weight (net の FT 量子化倍率) の
 //! 飽和域 ±32767/127 への接近も併せて報告する。
 //!
 //! 使い方:
 //!   cargo run --release -p nnue-format --example clamp_stats -- \
 //!     <net.bin> <feature-set> <ft_out> <l1> <l2> <num_buckets>
 
-use nnue_format::layerstack_weights::{LayerStackWeights, QA, QB};
+use nnue_format::layerstack_weights::{LayerStackWeights, QB};
 use shogi_features::FeatureSet;
 
 fn stats(name: &str, w: &[f32], boundary: f32) {
@@ -53,7 +53,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let w = LayerStackWeights::load_quantised(&mut reader, fs.spec(), ft_out, l1, l2, num_buckets)?;
 
     let dense_bnd = i8::MAX as f32 / QB as f32; // 127/64: 学習時 clamp = i8 量子化端点
-    let ft_bnd = i16::MAX as f32 / QA as f32; // 32767/127: i16 飽和域 (clamp 無し)
+    let ft_bnd = i16::MAX as f32 / w.ft_qa.scale() as f32;
 
     println!("net: {path}");
     println!("--- i8 dense weights (train-time clamp ±127/64) ---");

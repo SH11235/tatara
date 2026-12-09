@@ -4588,21 +4588,31 @@ fn inverse_index_pipeline_fp16_matches_cpu() -> Result<(), Box<dyn std::error::E
     Ok(())
 }
 
-fn ft_qat_half_reference(weights: &[f32], qat: u32) -> Vec<f32> {
+const MIRROR_THREAT_START: u32 = 128;
+// LayerStack's even boundary leaves the low bit free for the scale flag.
+const MIRROR_QAT_CASES: [(u32, u32, u16); 4] = [
+    (0, u32::MAX, 0),
+    (FT_QAT_PIECE_ONLY, u32::MAX, 127),
+    (MIRROR_THREAT_START, MIRROR_THREAT_START, 127),
+    (MIRROR_THREAT_START | 1, MIRROR_THREAT_START, 255),
+];
+
+fn ft_qat_half_reference(weights: &[f32], threat_start: u32, scale: u16) -> Vec<f32> {
+    let scale = f32::from(scale);
     weights
         .iter()
         .enumerate()
         .map(|(i, &w)| {
-            let forward = if qat == 0 {
+            let forward = if scale == 0.0 {
                 w
             } else {
-                let (min, max) = if i >= qat as usize {
+                let (min, max) = if i >= threat_start as usize {
                     (-127, 127)
                 } else {
                     (i16::MIN, i16::MAX)
                 };
-                let q = ((w * 127.0).round_ties_even() as i16).clamp(min, max);
-                f32::from(q) / 127.0
+                let q = ((w * scale).round_ties_even() as i16).clamp(min, max);
+                f32::from(q) / scale
             };
             (forward as f16) as f32
         })
@@ -4617,10 +4627,12 @@ fn ft_qat_half_reference(weights: &[f32], qat: u32) -> Vec<f32> {
 fn cast_f32_to_f16_matches_host_cast() -> Result<(), Box<dyn std::error::Error>> {
     let (_ctx, module, stream) = open_module()?;
     let mut src = deterministic_floats(257, 9.0);
+    let boundary = MIRROR_THREAT_START as usize;
+    src[boundary - 1..=boundary].fill(1.75);
     src.extend_from_slice(&[70000.0, -70000.0, 65504.0, 1e-8, -1e-8, f32::NAN]);
     let n = src.len();
-    for qat in [0, u32::MAX, (n / 2) as u32] {
-        let expected = ft_qat_half_reference(&src, qat);
+    for (qat, threat_start, scale) in MIRROR_QAT_CASES {
+        let expected = ft_qat_half_reference(&src, threat_start, scale);
 
         let src_dev = DeviceBuffer::from_host(&stream, &src)?;
         let mut dst_dev = DeviceBuffer::<f16>::zeroed(&stream, n)?;
@@ -4644,7 +4656,7 @@ fn cast_f32_to_f16_matches_host_cast() -> Result<(), Box<dyn std::error::Error>>
             if c.is_nan() {
                 assert!(g.is_nan(), "cast_f32_to_f16[{i}]: cpu=NaN but gpu={g}");
             } else {
-                assert_eq!(g, c, "cast_f32_to_f16[{i}]");
+                assert_eq!(g, c, "cast_f32_to_f16[{i}], QAT scale {scale}");
             }
         }
     }
@@ -5270,7 +5282,7 @@ fn radam_step_fp16_mirror_matches_cpu() -> Result<(), Box<dyn std::error::Error>
         n,
     );
 
-    for qat in [0, u32::MAX, (n / 2) as u32] {
+    for (qat, threat_start, scale) in MIRROR_QAT_CASES {
         let mut w_dev = DeviceBuffer::from_host(&stream, &weights)?;
         let mut m_dev = DeviceBuffer::from_host(&stream, &m)?;
         let mut v_dev = DeviceBuffer::from_host(&stream, &v)?;
@@ -5309,7 +5321,7 @@ fn radam_step_fp16_mirror_matches_cpu() -> Result<(), Box<dyn std::error::Error>
             .iter()
             .map(|&x| x as f32)
             .collect();
-        let w_gpu_q = ft_qat_half_reference(&w_gpu, qat);
+        let w_gpu_q = ft_qat_half_reference(&w_gpu, threat_start, scale);
         assert_close("radam_step_fp16_mirror mirror", &mirror, &w_gpu_q, 0.0);
     }
     Ok(())
@@ -5506,7 +5518,7 @@ fn radam_step_f16state_mirror_matches_mimic() -> Result<(), Box<dyn std::error::
         n,
     );
 
-    for qat in [0, u32::MAX, (n / 2) as u32] {
+    for (qat, threat_start, scale) in MIRROR_QAT_CASES {
         let mut w_dev = DeviceBuffer::from_host(&stream, &weights)?;
         let mut m_dev = DeviceBuffer::from_host(&stream, &m_h)?;
         let mut v_dev = DeviceBuffer::from_host(&stream, &v_h)?;
@@ -5546,7 +5558,7 @@ fn radam_step_f16state_mirror_matches_mimic() -> Result<(), Box<dyn std::error::
             .iter()
             .map(|&x| x as f32)
             .collect();
-        let w_gpu_q = ft_qat_half_reference(&w_gpu, qat);
+        let w_gpu_q = ft_qat_half_reference(&w_gpu, threat_start, scale);
         assert_close("radam_step_f16state_mirror mirror", &mirror, &w_gpu_q, 0.0);
     }
     Ok(())
@@ -5594,7 +5606,7 @@ fn ranger_lookahead_lerp_fp16_mirror_matches_cpu() -> Result<(), Box<dyn std::er
     let mut s_cpu = slow.clone();
     ranger_lookahead_lerp_cpu(&mut w_cpu, &mut s_cpu, RANGER_ALPHA, n);
 
-    for qat in [0, u32::MAX, (n / 2) as u32] {
+    for (qat, threat_start, scale) in MIRROR_QAT_CASES {
         let mut w_dev = DeviceBuffer::from_host(&stream, &weights)?;
         let mut s_dev = DeviceBuffer::from_host(&stream, &slow)?;
         let mut mirror_dev = DeviceBuffer::<f16>::zeroed(&stream, n)?;
@@ -5627,7 +5639,7 @@ fn ranger_lookahead_lerp_fp16_mirror_matches_cpu() -> Result<(), Box<dyn std::er
             .iter()
             .map(|&x| x as f32)
             .collect();
-        let w_gpu_q = ft_qat_half_reference(&w_gpu, qat);
+        let w_gpu_q = ft_qat_half_reference(&w_gpu, threat_start, scale);
         assert_close(
             "ranger_lookahead_lerp_fp16_mirror mirror",
             &mirror,

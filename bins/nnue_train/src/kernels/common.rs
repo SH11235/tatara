@@ -1,37 +1,40 @@
 //! 共通 / 損失 / optimizer kernel。
 
-use crate::ft_factorize_host::FT_FOLD_QAT;
+use crate::ft_factorize_host::{FT_FOLD_QA_255, FT_FOLD_QAT};
 use cuda_device::atomic::{AtomicOrdering, DeviceAtomicF32, DeviceAtomicF64, DeviceAtomicU32};
 use cuda_device::{DisjointSlice, SharedArray, kernel, thread};
 use gpu_kernels::pointwise::wdl_jitter::jittered_lambda;
 
 #[inline(always)]
-pub(super) fn ft_qat_value(value: f32, threat: bool) -> f32 {
+pub(super) fn ft_qat_value(value: f32, threat: bool, qa_255: bool) -> f32 {
+    let qa = if qa_255 { 255.0_f32 } else { 127.0 };
     let (min, max) = if threat {
         (-127.0, 127.0)
     } else {
         (-32768.0, 32767.0)
     };
-    let q = (value * 127.0).round_ties_even();
+    let q = (value * qa).round_ties_even();
     if q == 0.0 || q.is_nan() {
         return 0.0;
     }
     let q = if q < min { min } else { q };
     let q = if q > max { max } else { q };
     // Correct the reciprocal product to match division for every i16 value.
-    let inverse = 1.0 / 127.0;
+    let inverse = if qa_255 { 1.0 / 255.0 } else { 1.0 / 127.0 };
     let estimate = q * inverse;
-    let residual = (-127.0_f32).mul_add(estimate, q);
+    let residual = (-qa).mul_add(estimate, q);
     residual.mul_add(inverse, estimate)
 }
 
-// Mirror kernels use zero for disabled QAT and otherwise the first Threat element.
+// The low bit selects scale 255 in LayerStack. Simple uses u32::MAX for piece-only QAT.
 #[inline(always)]
 fn ft_qat_mirror(value: f32, qat: u32, index: usize) -> f32 {
     if qat == 0 {
         value
     } else {
-        ft_qat_value(value, index >= qat as usize)
+        let qa_255 = qat & 1 != 0 && qat != u32::MAX;
+        let boundary = if qa_255 { qat & !1 } else { qat };
+        ft_qat_value(value, index >= boundary as usize, qa_255)
     }
 }
 
@@ -40,7 +43,12 @@ pub fn ft_qat_copy(src: &[f32], mut dst: DisjointSlice<f32>, threat_start: u64) 
     let i = thread::index_1d();
     let index = i.get();
     if let Some(cell) = dst.get_mut(i) {
-        *cell = ft_qat_value(src[index], index as u64 >= threat_start);
+        let qa_255 = threat_start >> 63 != 0;
+        *cell = ft_qat_value(
+            src[index],
+            index as u64 >= (threat_start & !(1 << 63)),
+            qa_255,
+        );
     }
 }
 
@@ -1045,8 +1053,9 @@ pub fn ft_fold_virtual(
     let ft_out_u = ft_out as usize;
     let pi_u = piece_inputs as usize;
     let nb = effect_bucket_factorize & 0xffff;
-    let qat = effect_bucket_factorize >> 31;
-    let mode = (effect_bucket_factorize & !FT_FOLD_QAT) >> 16;
+    let qat = effect_bucket_factorize & FT_FOLD_QAT;
+    let qa_255 = effect_bucket_factorize & FT_FOLD_QA_255 != 0;
+    let mode = (effect_bucket_factorize & !(FT_FOLD_QAT | FT_FOLD_QA_255)) >> 16;
     let nb_u = nb as usize;
     let feature = i.get() / ft_out_u;
     let ri = i.get() - feature * ft_out_u;
@@ -1082,7 +1091,7 @@ pub fn ft_fold_virtual(
         w[i.get()]
     };
     let v = if qat != 0 {
-        ft_qat_value(v, feature >= base_ft_in as usize)
+        ft_qat_value(v, feature >= base_ft_in as usize, qa_255)
     } else {
         v
     };
@@ -1120,8 +1129,9 @@ pub fn ft_fold_virtual_f16(
     let ft_out_u = ft_out as usize;
     let pi_u = piece_inputs as usize;
     let nb = effect_bucket_factorize & 0xffff;
-    let qat = effect_bucket_factorize >> 31;
-    let mode = (effect_bucket_factorize & !FT_FOLD_QAT) >> 16;
+    let qat = effect_bucket_factorize & FT_FOLD_QAT;
+    let qa_255 = effect_bucket_factorize & FT_FOLD_QA_255 != 0;
+    let mode = (effect_bucket_factorize & !(FT_FOLD_QAT | FT_FOLD_QA_255)) >> 16;
     let nb_u = nb as usize;
     let feature = i.get() / ft_out_u;
     let ri = i.get() - feature * ft_out_u;
@@ -1157,7 +1167,7 @@ pub fn ft_fold_virtual_f16(
         w[i.get()]
     };
     let v = if qat != 0 {
-        ft_qat_value(v, feature >= base_ft_in as usize)
+        ft_qat_value(v, feature >= base_ft_in as usize, qa_255)
     } else {
         v
     };

@@ -3,6 +3,7 @@ use std::sync::Arc;
 use gpu_runtime::{
     CudaContext, CudaEvent, CudaModule, CudaStream, DeviceBuffer, LaunchConfig, cuda_launch,
 };
+use nnue_format::layerstack_weights::FtQa;
 use nnue_train::dataloader::Batch;
 use shogi_features::FeatureSetSpec;
 
@@ -18,22 +19,24 @@ pub(crate) fn copy_ft_qat(
     source: &DeviceBuffer<f32>,
     destination: &DeviceBuffer<f32>,
     threat_start: usize,
+    ft_qa: FtQa,
 ) -> Result<(), Box<dyn std::error::Error>> {
     debug_assert_eq!(source.len(), destination.len());
     let mut config = cfg_1d(1);
     config.grid_dim.0 = u32::try_from(source.len().max(1).div_ceil(config.block_dim.0 as usize))?;
+    let qat_boundary = threat_start as u64 | (u64::from(ft_qa == FtQa::Qa255) << 63);
     // SAFETY: source and destination are separate live allocations of the same size.
     unsafe {
         cuda_launch! {
             kernel: ft_qat_copy, stream: stream, module: module, config: config,
-            args: [slice(source), slice(destination), threat_start as u64]
+            args: [slice(source), slice(destination), qat_boundary]
         }
     }?;
     Ok(())
 }
 
-pub(crate) fn round_ft_for_export(weights: &mut [f32], bias: &mut [f32]) {
-    let qa = nnue_format::layerstack_weights::QA as f32;
+pub(crate) fn round_ft_for_export(weights: &mut [f32], bias: &mut [f32], ft_qa: FtQa) {
+    let qa = ft_qa.scale() as f32;
     // Snap the export snapshot before the format-specific writer applies its integer bounds.
     for value in weights.iter_mut().chain(bias) {
         *value = (*value * qa).round_ties_even() / qa;
@@ -54,7 +57,7 @@ fn ft_qat_export_preserves_ties_and_format_bounds() -> std::io::Result<()> {
     net.ft_b.copy_from_slice(&[1.5, -1.5, 300.0, -300.0]);
     net.ft_w[..4].copy_from_slice(&[1.5, -1.5, 300.0, -300.0]);
     net.ft_w[threat_start..threat_start + 4].copy_from_slice(&[1.75, -1.75, 0.5, -0.5]);
-    round_ft_for_export(&mut net.ft_w, &mut net.ft_b);
+    round_ft_for_export(&mut net.ft_w, &mut net.ft_b, net.ft_qa);
     let mut bytes = Vec::new();
     net.save_quantised(&mut bytes, None)?;
     let decoded = LayerStackWeights::load_quantised(&mut bytes.as_slice(), spec, 4, 4, 4, 2)?;

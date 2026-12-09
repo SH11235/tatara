@@ -40,7 +40,7 @@ pub fn partial_ft_fold(
         value += weight[partner];
     }
     if qat != 0 {
-        value = ft_qat_value(value, k >= base_n);
+        value = ft_qat_value(value, k >= base_n, qat == 2);
     }
     if shape[7] != 0 {
         value = (value as f16) as f32;

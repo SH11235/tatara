@@ -144,16 +144,25 @@ does. `handmajor4` separates both sides holding a major piece into value 3.
 The bucket count is the product of axis sizes (at most 64). An explicit
 `--num-buckets` must match; `--progress-coeff` is rejected.
 
+LayerStack accepts `--ft-qa 255` for finer quantization of piece FT weights,
+FT bias, and Threat weights. The default is 127. A 255-scale export records
+`qa=255` and requires a compatible engine. PSQT and dense quantization keep
+their existing scales. Use the same FT scale when resuming a raw checkpoint.
+`--eval-only --init-from <net.bin>` uses the scale in the file. For training
+with `--init-from`, `--ft-qa` selects the scale of the new run.
+
 `--ft-weight-qat` uses the FT integers stored in the `.bin` export divided by
-`QA = 127` for the forward pass. After merging any factorizer rows, it multiplies
-each weight and bias by 127, rounds ties to even, and saturates piece FT weights
+the FT scale for the forward pass. After merging any factorizer rows, it multiplies
+each weight and bias by that scale, rounds ties to even, and saturates piece FT weights
 and FT bias to the i16 range `[-32768, 32767]` and Threat FT weights to the
 symmetric i8 range `[-127, 127]`. With `--ft-fp16`, the resulting values are
 stored in FP16. Gradients update the FP32 masters, which raw checkpoints
 preserve. The optional weight clamp schedules apply separately. The flag
 supports LayerStack and Simple with CReLU or Pairwise.
 
-With the LayerStack fan-in initialization (`uniform:fanin`), the half-width
+At scale 255, the standard LayerStack fan-in initialization for
+`halfka-hm-merged` retains nonzero FT values, so you can use
+`--ft-weight-qat` from the first superbatch. At scale 127, the half-width
 `sqrt(1 / fan_in)` is below half a step (0.5/127) once the FT has more than
 254² = 64,516 input rows (for example `halfka-hm-merged`), so every FT weight
 and bias rounds to zero from the first step; the FT output is then zero and the
@@ -163,15 +172,15 @@ weights, and the rounding turns on before the first step of superbatch `N`
 (also when resuming at or after `N`). `--eval-only` rejects this option.
 
 On the native CUDA backend, `--ft-weight-clamp-i8` bounds the merged piece FT
-weights to `[-1, 1]` at every superbatch boundary. Set
+weights to ±127 divided by the FT scale at every superbatch boundary. Set
 `--ft-weight-clamp-i8-interval <steps>` to clamp every N optimizer steps
 (0 selects superbatch boundaries). Raw checkpoints store the training weights
 as-is. Each `.bin` export clamps a copy of the merged piece FT weights and
-writes i16 values with `QA = 127`. The option works with FT factorization and
+writes i16 values at the selected FT scale. The option works with FT factorization and
 `--ft-fp16`.
 
 On the native CUDA backend, `--threat-weight-clamp-i8` bounds merged Threat
-weights to `[-127/QA, 127/QA]` for both full-width and packed Threat rows.
+weights to the same bounds for both full-width and packed Threat rows.
 It requires `--threat-profile` and can be used independently or together with
 `--ft-weight-clamp-i8`. The `--ft-weight-clamp-i8-interval` setting controls
 both clamps, including Threat-only runs. During training, the clamp moves the

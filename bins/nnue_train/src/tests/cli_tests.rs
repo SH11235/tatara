@@ -5,6 +5,45 @@ use std::path::PathBuf;
 use clap::Parser;
 
 #[test]
+fn ft_qa_accepts_only_layerstack_scales() {
+    use nnue_format::layerstack_weights::FtQa;
+
+    let parse = |args: &[&str]| {
+        Cli::try_parse_from(std::iter::once("nnue-train").chain(args.iter().copied()))
+    };
+    for (args, expected) in [
+        (&["layerstack"][..], FtQa::Qa127),
+        (&["layerstack", "--ft-qa", "127"], FtQa::Qa127),
+        (&["layerstack", "--ft-qa", "255"], FtQa::Qa255),
+        (&["--ft-qa", "127", "layerstack"], FtQa::Qa127),
+        (&["--ft-qa", "255", "layerstack"], FtQa::Qa255),
+    ] {
+        let cli = parse(args).unwrap();
+        assert_eq!(cli.validate_ft_qa(), Ok(()));
+        assert_eq!(cli.ft_qa(), expected);
+    }
+    for arch in ["simple", "loader-digest"] {
+        for scale in ["127", "255"] {
+            for args in [[arch, "--ft-qa", scale], ["--ft-qa", scale, arch]] {
+                let mut args = args.to_vec();
+                if arch == "loader-digest" {
+                    args.extend(["--batches", "1"]);
+                }
+                let cli = parse(&args).unwrap();
+                assert_eq!(
+                    cli.validate_ft_qa().unwrap_err(),
+                    "--ft-qa requires the layerstack subcommand"
+                );
+            }
+        }
+    }
+    for value in ["0", "126", "128", "254", "256", "0255"] {
+        assert!(parse(&["layerstack", "--ft-qa", value]).is_err());
+        assert!(parse(&["--ft-qa", value, "layerstack"]).is_err());
+    }
+}
+
+#[test]
 fn ft_weight_qat_parses_after_layerstack() {
     let cli = Cli::try_parse_from(["nnue-train", "layerstack", "--ft-weight-qat"]).unwrap();
     assert!(cli.ft_weight_qat);
