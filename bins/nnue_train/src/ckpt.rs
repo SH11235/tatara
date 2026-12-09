@@ -75,7 +75,7 @@ use crate::trainer_common::MomentBuf;
 //
 // header 部の write / read は write_raw_ckpt_header / read_raw_ckpt_header、
 // group 本体込みの file 全体は save_raw_checkpoint_file / load_raw_checkpoint_file。
-// version 互換規則 は RAW_CKPT_VERSION の doc を参照。
+// version 互換規則は RAW_CKPT_VERSION の doc を参照。
 // ===========================================================================
 
 /// resume 元 checkpoint を書き出した run の識別情報 (header に記録が無い項目は `None`)。

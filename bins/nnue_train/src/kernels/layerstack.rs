@@ -33,7 +33,7 @@ pub fn ft_post_perspective_fwd(
     mut combined: DisjointSlice<f32>,
     batch: u32,
     ft_dim: u32, // per-perspective の FT 出力次元 (runtime、--ft-out)
-    scale: f32,  // = 127.0/128.0
+    scale: f32,  // FT 出力の対の積を L1 入力の 1/127 刻みに合わせる倍率 (FT 倍率 127 なら 127/128)
 ) {
     let tid = thread::index_1d();
     let total = (batch as usize) * (ft_dim as usize);
@@ -166,7 +166,7 @@ pub fn ft_post_perspective_fwd_fp16(
     mut combined: DisjointSlice<f32>,
     batch: u32,
     ft_dim: u32, // per-perspective の FT 出力次元 (runtime、--ft-out)
-    scale: f32,  // = 127.0/128.0
+    scale: f32,  // FT 出力の対の積を L1 入力の 1/127 刻みに合わせる倍率 (FT 倍率 127 なら 127/128)
 ) {
     let tid = thread::index_1d();
     let total = (batch as usize) * (ft_dim as usize);

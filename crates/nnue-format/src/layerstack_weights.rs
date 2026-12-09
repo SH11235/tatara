@@ -1049,8 +1049,8 @@ impl LayerStackWeights {
         let l2_out = self.l2_b.len() / num_buckets;
         let l2_in = self.head.l2_inputs(l1_out);
         let l3_in = self.head.output_inputs(l1_out, l2_out);
-        // ---- FT biases LEB128 (i16, scale=QA) ----
-        // FT weight/bias は training 中 clamp されない (i16 飽和域 ±i16::MAX/QA まで
+        // ---- FT biases LEB128 (i16, scale = FT 倍率 `ft_qa`) ----
+        // FT weight/bias は training 中 clamp されない (i16 飽和域 ±i16::MAX/ft_qa まで
         // 開放) ため、recipe によっては量子化で silent clip されうる。export 側で
         // 飽和件数を数え、発生していれば警告する (clamp 自体は数値破綻を防ぐが、
         // 無言の情報損失に気付けるようにする)。
@@ -1067,7 +1067,7 @@ impl LayerStackWeights {
             .collect();
         write_leb128_tensor_i16(writer, &ft_b_i16)?;
 
-        // ---- FT weights LEB128 (i16, scale=QA) ----
+        // ---- FT weights LEB128 (i16, scale = FT 倍率 `ft_qa`) ----
         if self.ft_w.len() != self.feature_set.ft_weight_len(ft_out) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
