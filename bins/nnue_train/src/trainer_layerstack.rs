@@ -4720,36 +4720,67 @@ impl GpuTrainer {
     fn launch_ft_post_qat_sorted(&self, b: usize) -> Result<(), Box<dyn std::error::Error>> {
         let ft_bias = self.ft_b_qat.as_ref().unwrap_or(&self.ft_b);
         let (b_u32, ft_out) = (b as u32, self.ws.ft_out);
-        macro_rules! launch_post {
-            ($kernel:ident, $stm:expr, $nstm:expr) => {{
-                // SAFETY: both FT buffers cover the batch and the inverse permutation
-                // maps each row to a unique destination in the sorted workspace.
-                unsafe {
-                    cuda_launch! {
-                        kernel: $kernel, stream: self.stream, module: self.module,
-                        config: cfg_1d(b * ft_out),
-                        args: [slice($stm), slice($nstm), slice(ft_bias),
-                            slice(self.ws.bucket_inverse_perm_dev), slice_mut(self.ws.combined_sorted),
-                            b_u32, ft_out as u32, FT_POST_SCALE]
-                    }
-                }?;
-            }};
-        }
         if self.ft_fp16_out {
             let stm = self.ws.ft_stm_out_h.as_ref().expect("FP16 FT output");
             let nstm = self.ws.ft_nstm_out_h.as_ref().expect("FP16 FT output");
             match self.ft_qa {
-                FtQa::Qa127 => launch_post!(ft_post_perspective_fwd_fp16_qat_sorted, stm, nstm),
+                FtQa::Qa127 => {
+                    // SAFETY: both FT buffers cover the batch and the inverse permutation
+                    // maps each row to a unique destination in the sorted workspace.
+                    unsafe {
+                        cuda_launch! {
+                            kernel: ft_post_perspective_fwd_fp16_qat_sorted, stream: self.stream, module: self.module,
+                            config: cfg_1d(b * ft_out),
+                            args: [slice(stm), slice(nstm), slice(ft_bias),
+                                slice(self.ws.bucket_inverse_perm_dev), slice_mut(self.ws.combined_sorted),
+                                b_u32, ft_out as u32, FT_POST_SCALE]
+                        }
+                    }?;
+                }
                 FtQa::Qa255 => {
-                    launch_post!(ft_post_perspective_fwd_fp16_qat_qa255_sorted, stm, nstm)
+                    // SAFETY: both FT buffers cover the batch and the inverse permutation
+                    // maps each row to a unique destination in the sorted workspace.
+                    unsafe {
+                        cuda_launch! {
+                            kernel: ft_post_perspective_fwd_fp16_qat_qa255_sorted, stream: self.stream, module: self.module,
+                            config: cfg_1d(b * ft_out),
+                            args: [slice(stm), slice(nstm), slice(ft_bias),
+                                slice(self.ws.bucket_inverse_perm_dev), slice_mut(self.ws.combined_sorted),
+                                b_u32, ft_out as u32, FT_POST_SCALE]
+                        }
+                    }?;
                 }
             }
         } else {
             let stm = &self.ws.ft_stm_out;
             let nstm = &self.ws.ft_nstm_out;
             match self.ft_qa {
-                FtQa::Qa127 => launch_post!(ft_post_perspective_fwd_qat_sorted, stm, nstm),
-                FtQa::Qa255 => launch_post!(ft_post_perspective_fwd_qat_qa255_sorted, stm, nstm),
+                FtQa::Qa127 => {
+                    // SAFETY: both FT buffers cover the batch and the inverse permutation
+                    // maps each row to a unique destination in the sorted workspace.
+                    unsafe {
+                        cuda_launch! {
+                            kernel: ft_post_perspective_fwd_qat_sorted, stream: self.stream, module: self.module,
+                            config: cfg_1d(b * ft_out),
+                            args: [slice(stm), slice(nstm), slice(ft_bias),
+                                slice(self.ws.bucket_inverse_perm_dev), slice_mut(self.ws.combined_sorted),
+                                b_u32, ft_out as u32, FT_POST_SCALE]
+                        }
+                    }?;
+                }
+                FtQa::Qa255 => {
+                    // SAFETY: both FT buffers cover the batch and the inverse permutation
+                    // maps each row to a unique destination in the sorted workspace.
+                    unsafe {
+                        cuda_launch! {
+                            kernel: ft_post_perspective_fwd_qat_qa255_sorted, stream: self.stream, module: self.module,
+                            config: cfg_1d(b * ft_out),
+                            args: [slice(stm), slice(nstm), slice(ft_bias),
+                                slice(self.ws.bucket_inverse_perm_dev), slice_mut(self.ws.combined_sorted),
+                                b_u32, ft_out as u32, FT_POST_SCALE]
+                        }
+                    }?;
+                }
             }
         }
 
