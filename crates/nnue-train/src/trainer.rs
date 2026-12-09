@@ -814,8 +814,9 @@ fn append_control_history(path: &Path, entry: &impl Serialize) -> io::Result<()>
 /// - `lr_scheduler` / `wdl_scheduler`: superbatch / batch index から lr / wdl lambda を返す
 /// - `cfg`: hyper-parameter (superbatch 範囲、batch 構成、save 間隔、loss scale、score-drop-abs、`threads`)
 /// - `experiment`: `Some` のとき、run 開始時・superbatch ごと・正常終了時に
-///   experiment.json を atomic に書き出す。書き込み失敗は warning のみで
-///   training は止めない。`None` なら構造化ログを残さない
+///   experiment.json を atomic に書き出す。run 開始時の書き込みに失敗したら学習を
+///   始めずにエラーを返し、それ以降の失敗は warning のみで training は止めない。
+///   `None` なら構造化ログを残さない
 ///
 /// 各 superbatch の開始時に `cfg.output_dir/control.json` を読み、
 /// `target_superbatches` があれば実効終了点を更新する。LR / WDL に horizon があれば
@@ -1215,8 +1216,8 @@ where
     };
 
     // experiment.json を run 開始時点 (`status: "running"`) で一度書く。以降は
-    // superbatch ごとに incremental に上書きする。開始時に書けない置き場では
-    // 以降も書けず run の記録が残らないので、学習を始めずに止める。
+    // superbatch ごとに incremental に上書きする。開始時の書き込みの成功を学習開始の
+    // 条件にして、記録の残らない置き場で長い run を回さない。
     if let Some(log) = experiment.as_mut() {
         log.write().map_err(|e| {
             io::Error::new(

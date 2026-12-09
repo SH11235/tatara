@@ -371,9 +371,10 @@ mod tests {
 
     #[test]
     fn temporary_paths_past_the_path_limit_use_the_generic_prefix() {
-        let parent = Path::new("/runs/experiments");
+        let parent = std::path::absolute("runs/experiments").expect("absolute parent");
+        let parent = parent.as_path();
         let name = "net.json";
-        let attributed_units = parent.as_os_str().len()
+        let attributed_units = parent.as_os_str().to_string_lossy().encode_utf16().count()
             + 1
             + format!(".{name}.").len()
             + TEMPORARY_RANDOM_CHARS
