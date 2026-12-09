@@ -4527,7 +4527,11 @@ impl GpuTrainer {
             let boundary = u32::try_from(self.ft_threat_start())
                 .expect("FT QAT mirror requires the Threat boundary to fit in u32");
             // LayerStack FT has an even width, leaving the low bit available for the scale.
-            debug_assert_eq!(boundary & 1, 0);
+            assert_eq!(
+                boundary & 1,
+                0,
+                "FT QAT mirror requires an even Threat boundary"
+            );
             boundary | u32::from(self.ft_qa == FtQa::Qa255)
         } else {
             0
