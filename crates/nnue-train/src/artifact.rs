@@ -15,6 +15,16 @@ const FALLBACK_TEMPORARY_PREFIX: &str = ".tatara-";
 // `.` + 出力名 + `.` + 乱数部 + suffix が一般的な上限 255 byte に収まる長さ。
 const MAX_ATTRIBUTED_NAME_BYTES: usize = 200;
 
+const TEMPORARY_RANDOM_CHARS: usize = 6;
+
+// tempfile は Windows で一時ファイルを確定するとき path を `\\?\` なしで
+// `SetFileAttributesW` に渡すので、long path を有効にしていない Windows では
+// 一時ファイルの絶対 path が MAX_PATH (終端の NUL を含めて 260) 未満でないと確定できない。
+#[cfg(windows)]
+const TEMPORARY_PATH_LIMIT_UNITS: Option<usize> = Some(259);
+#[cfg(not(windows))]
+const TEMPORARY_PATH_LIMIT_UNITS: Option<usize> = None;
+
 pub(crate) fn artifact_bytes_identity(bytes: &[u8]) -> serde_json::Value {
     let digest = Sha256::digest(bytes);
     let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
@@ -85,9 +95,23 @@ fn ensure_destination_writable(path: &Path) -> io::Result<()> {
     }
 }
 
-fn temporary_prefix(path: &Path) -> OsString {
+/// 出力名入りの一時ファイルの絶対 path が `path_limit_units` (UTF-16 単位) を超えるなら、
+/// 出力名を含まない短い prefix にする。
+fn temporary_prefix(path: &Path, parent: &Path, path_limit_units: Option<usize>) -> OsString {
+    let fits_limit = |name: &std::ffi::OsStr| {
+        let Some(limit) = path_limit_units else {
+            return true;
+        };
+        let parent = std::path::absolute(parent).unwrap_or_else(|_| parent.to_path_buf());
+        let units = |s: &std::ffi::OsStr| s.to_string_lossy().encode_utf16().count();
+        let temporary_name_units =
+            1 + units(name) + 1 + TEMPORARY_RANDOM_CHARS + TEMPORARY_SUFFIX.len();
+        units(parent.as_os_str()) + 1 + temporary_name_units <= limit
+    };
     match path.file_name() {
-        Some(name) if name.as_encoded_bytes().len() <= MAX_ATTRIBUTED_NAME_BYTES => {
+        Some(name)
+            if name.as_encoded_bytes().len() <= MAX_ATTRIBUTED_NAME_BYTES && fits_limit(name) =>
+        {
             let mut prefix = OsString::from(".");
             prefix.push(name);
             prefix.push(".");
@@ -111,9 +135,12 @@ where
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)?;
-    let prefix = temporary_prefix(path);
+    let prefix = temporary_prefix(path, parent, TEMPORARY_PATH_LIMIT_UNITS);
     let mut builder = tempfile::Builder::new();
-    builder.prefix(&prefix).suffix(TEMPORARY_SUFFIX);
+    builder
+        .prefix(&prefix)
+        .suffix(TEMPORARY_SUFFIX)
+        .rand_bytes(TEMPORARY_RANDOM_CHARS);
     #[cfg(unix)]
     let existing_permissions = {
         use std::os::unix::fs::PermissionsExt;
@@ -343,15 +370,35 @@ mod tests {
     }
 
     #[test]
+    fn temporary_paths_past_the_path_limit_use_the_generic_prefix() {
+        let parent = Path::new("/runs/experiments");
+        let name = "net.json";
+        let attributed_units = parent.as_os_str().len()
+            + 1
+            + format!(".{name}.").len()
+            + TEMPORARY_RANDOM_CHARS
+            + TEMPORARY_SUFFIX.len();
+        let path = parent.join(name);
+        assert_eq!(
+            temporary_prefix(&path, parent, Some(attributed_units)),
+            OsString::from(format!(".{name}."))
+        );
+        assert_eq!(
+            temporary_prefix(&path, parent, Some(attributed_units - 1)),
+            OsString::from(FALLBACK_TEMPORARY_PREFIX)
+        );
+    }
+
+    #[test]
     fn overlong_destination_names_fall_back_to_a_generic_temporary_prefix() -> io::Result<()> {
         let attributed = "a".repeat(MAX_ATTRIBUTED_NAME_BYTES);
         let generic = "a".repeat(240);
         assert_eq!(
-            temporary_prefix(Path::new(&attributed)),
+            temporary_prefix(Path::new(&attributed), Path::new("."), None),
             OsString::from(format!(".{attributed}."))
         );
         assert_eq!(
-            temporary_prefix(Path::new(&generic)),
+            temporary_prefix(Path::new(&generic), Path::new("."), None),
             OsString::from(FALLBACK_TEMPORARY_PREFIX)
         );
         // Windows では出力 path 自体が既定の path 長上限を超えるため、実ファイルでの確認は Unix に限る。

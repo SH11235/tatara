@@ -1215,9 +1215,18 @@ where
     };
 
     // experiment.json を run 開始時点 (`status: "running"`) で一度書く。以降は
-    // superbatch ごとに incremental に上書きする。
+    // superbatch ごとに incremental に上書きする。開始時に書けない置き場では
+    // 以降も書けず run の記録が残らないので、学習を始めずに止める。
     if let Some(log) = experiment.as_mut() {
-        write_experiment_log(log);
+        log.write().map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!(
+                    "failed to write experiment log {}: {e}",
+                    log.path().display()
+                ),
+            )
+        })?;
     }
 
     let positions_per_sb =
@@ -3302,6 +3311,36 @@ pub(crate) mod tests {
         assert_eq!(backend.resume_run_ids, vec!["exp-test", "exp-test"]);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_stops_before_training_when_experiment_json_cannot_be_written() {
+        let output_dir = temp_output_dir("exp-unwritable");
+        let blocker = output_dir.join("experiments");
+        std::fs::write(&blocker, b"not a directory").expect("write blocker file");
+        let mut logger = experiment_logger(blocker.join("exp-test.json"), "exp-test");
+        let lr = StepLR {
+            start: 1.0e-3,
+            gamma: 0.9,
+            step: 1,
+        };
+        let mut backend = MockBackend::new();
+
+        let error = run(
+            &mut backend,
+            &[sample_psv_path()],
+            &ShogiProgressKPAbs,
+            &lr,
+            &ConstantWDL { value: 0.0 },
+            &base_cfg(),
+            Some(&mut logger),
+        )
+        .unwrap_err();
+
+        assert!(error.to_string().contains("failed to write experiment log"));
+        assert_eq!(backend.steps, 0);
+        assert!(backend.saves.is_empty());
+        let _ = std::fs::remove_dir_all(&output_dir);
     }
 
     #[test]
