@@ -1252,13 +1252,19 @@ pub(crate) fn run_training(
             }
             trainer.ft_qa = weights.ft_qa;
         } else if weights.ft_qa != trainer.ft_qa {
-            return Err(format!(
-                "input network FT scale is {}, but training uses --ft-qa {}; pass --ft-qa {} to keep the input scale",
+            if cli.explicit_ft_qa().is_none() {
+                return Err(format!(
+                    "input network FT scale is {}, but training uses --ft-qa {}; pass --ft-qa explicitly to choose the training scale",
+                    weights.ft_qa.scale(),
+                    trainer.ft_qa.scale(),
+                )
+                .into());
+            }
+            println!(
+                "[train] --init-from FT scale {} is re-quantized to --ft-qa {} on export",
                 weights.ft_qa.scale(),
                 trainer.ft_qa.scale(),
-                weights.ft_qa.scale(),
-            )
-            .into());
+            );
         }
         if let Some(spec) = cli.threat_ablate.as_deref() {
             let stats = crate::threat_ablate::apply(&mut weights, layerstack.ft_out, spec)
