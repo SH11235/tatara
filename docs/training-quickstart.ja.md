@@ -132,8 +132,9 @@ KingRank9 を使う場合は末尾を次のように置き換える:
 勾配で更新する FP32 master は raw checkpoint に保存する。オプションの重みクランプは
 指定された間隔で別途適用する。LayerStack と、活性化が CReLU または Pairwise の Simple に対応する。
 
-fan-in で初期化した FT の重みはほとんどが半刻み (0.5/127) より小さいので、1 step 目から
-丸めると FT の出力が 0 になり、pairwise の積から勾配が流れない。0 から学習するときは
+LayerStack を fan-in で初期化する (`uniform:fanin`) と、FT の入力行が 254² = 64,516 を
+超える特徴量 (例: `halfka-hm-merged`) では半値幅 `sqrt(1 / fan_in)` が半刻み (0.5/127)
+より小さく、1 step 目から丸めると FT の重みと bias がすべて 0 になる。FT の出力が 0 になり、pairwise の積から勾配が流れない。0 から学習するときは
 `--ft-weight-qat-start-sb N` で丸めの開始を遅らせる。`N` より前の superbatch は丸めない
 重みで学習し、superbatch `N` の最初の step の前 (`N` 以降から再開したときも同じ) に丸めを
 有効にする。`--eval-only` とは併用できない。
