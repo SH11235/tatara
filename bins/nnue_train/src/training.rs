@@ -1361,7 +1361,10 @@ pub(crate) fn run_training(
     // 開始時の `ft_w` (init / --init-from / --resume いずれか) と一度同期する。
     // 以降は optimizer (mirror) または step 末の fold (comb) が維持する。
     if cli.ft_weight_qat {
-        trainer.enable_ft_weight_qat()?;
+        match cli.ft_weight_qat_start_sb {
+            Some(start) => trainer.ft_weight_qat_start_sb = Some(start),
+            None => trainer.enable_ft_weight_qat()?,
+        }
     }
     trainer.sync_ft_forward_weights()?;
 
@@ -2400,6 +2403,7 @@ fn build_experiment_params(
         ft_weight_decay: trainer.optim_groups.map(|groups| groups.ft.weight_decay),
         ft_weight_clamp_i8: cli.ft_weight_clamp_i8.then_some(true),
         ft_weight_qat: cli.ft_weight_qat.then_some(true),
+        ft_weight_qat_start_sb: cli.ft_weight_qat_start_sb,
         threat_weight_clamp_i8: cli.threat_weight_clamp_i8.then_some(true),
         ft_weight_clamp_i8_interval: cli.ft_weight_clamp_interval(),
         dense_weight_decay: trainer.optim_groups.map(|groups| groups.dense.weight_decay),
@@ -3021,7 +3025,10 @@ pub(crate) fn run_simple_training(
     // の comb は step 末の fold、`--ft-fp16` mirror は optimizer が維持する。factorizer 無効
     // かつ `--ft-fp16` 未指定なら no-op。
     if cli.ft_weight_qat {
-        trainer.enable_ft_weight_qat()?;
+        match cli.ft_weight_qat_start_sb {
+            Some(start) => trainer.ft_weight_qat_start_sb = Some(start),
+            None => trainer.enable_ft_weight_qat()?,
+        }
     }
     trainer.sync_ft_forward_weights()?;
 
@@ -4054,6 +4061,10 @@ mod tests {
         let qat = build(&["--ft-weight-qat"]);
         assert_eq!(read(&qat)["params"]["ft_weight_qat"], true);
         assert_ne!(disabled.recipe_fingerprint(), qat.recipe_fingerprint());
+        let delayed = build(&["--ft-weight-qat", "--ft-weight-qat-start-sb", "10"]);
+        assert_eq!(read(&delayed)["params"]["ft_weight_qat_start_sb"], 10);
+        assert!(read(&qat)["params"].get("ft_weight_qat_start_sb").is_none());
+        assert_ne!(qat.recipe_fingerprint(), delayed.recipe_fingerprint());
 
         let default_interval = build(&["--ft-weight-clamp-i8"]);
         let json = read(&default_interval);

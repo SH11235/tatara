@@ -1819,6 +1819,7 @@ pub(crate) struct GpuTrainer {
     pub(crate) ft_weight_clamp_i8: bool,
     pub(crate) threat_weight_clamp_i8: bool,
     pub(crate) ft_weight_clamp_i8_interval: Option<u64>,
+    pub(crate) ft_weight_qat_start_sb: Option<u64>,
     #[cfg(feature = "native")]
     ft_weight_clamp_counts: DeviceBuffer<u64>,
     /// 1st/2nd moment。既定 `f32`、`--fp16-opt-state` で `f16` ([`MomentBuf`])。
@@ -3102,6 +3103,7 @@ impl GpuTrainer {
             ft_weight_clamp_i8: false,
             threat_weight_clamp_i8: false,
             ft_weight_clamp_i8_interval: None,
+            ft_weight_qat_start_sb: None,
             #[cfg(feature = "native")]
             ft_weight_clamp_counts: DeviceBuffer::<u64>::zeroed(&stream, 2)?,
             forward_only,
@@ -4436,6 +4438,21 @@ impl GpuTrainer {
             elements,
             100.0 * fraction,
         );
+        Ok(())
+    }
+
+    /// Turns on FT weight QAT at the configured superbatch; resuming at or past it turns it on before the first step.
+    fn begin_ft_qat_superbatch(&mut self, sb: usize) -> std::io::Result<()> {
+        let Some(start) = self.ft_weight_qat_start_sb else {
+            return Ok(());
+        };
+        if self.ft_b_qat.is_some() || (sb as u64) < start {
+            return Ok(());
+        }
+        self.enable_ft_weight_qat()
+            .and_then(|()| self.sync_ft_forward_weights())
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        println!("[train] FT weight QAT on from superbatch {sb}");
         Ok(())
     }
 
@@ -7742,6 +7759,7 @@ trainer_backend_impl! {
     feature_set: feature_set,
     batch: bucketed,
     weights: weights_for_export,
+    begin_superbatch: begin_ft_qat_superbatch,
     finish_superbatch: finish_clamp_superbatch,
     step_error: "GpuTrainer::step failed: {}",
     validate_error: "GpuTrainer::validate failed: {}",
@@ -7824,8 +7842,17 @@ mod tests {
             trainer.ft_w.copy_from_host(&trainer.stream, &master)?;
             trainer.ft_w_slow.copy_from_host(&trainer.stream, &master)?;
             trainer.ft_b.copy_from_host(&trainer.stream, &bias)?;
-            trainer.enable_ft_weight_qat()?;
-            trainer.sync_ft_forward_weights()?;
+            if half {
+                // The superbatch hook must give the same forward copies as enabling before the first step.
+                trainer.ft_weight_qat_start_sb = Some(2);
+                trainer.begin_ft_qat_superbatch(1)?;
+                assert!(trainer.ft_b_qat.is_none());
+                trainer.begin_ft_qat_superbatch(2)?;
+                assert!(trainer.ft_b_qat.is_some());
+            } else {
+                trainer.enable_ft_weight_qat()?;
+                trainer.sync_ft_forward_weights()?;
+            }
 
             let forward_value = |v: f32| if half { (v as f16) as f32 } else { v };
             let check_copy = |trainer: &GpuTrainer| -> Result<(), Box<dyn std::error::Error>> {

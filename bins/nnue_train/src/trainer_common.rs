@@ -414,6 +414,7 @@ macro_rules! trainer_backend_impl {
         feature_set: $($feature_set:ident).+,
         batch: $batch_kind:ident,
         weights: $weights:ident,
+        $(begin_superbatch: $begin_superbatch:ident,)?
         $(finish_superbatch: $finish_superbatch:ident,)?
         step_error: $step_error:literal,
         validate_error: $validate_error:literal,
@@ -503,6 +504,12 @@ macro_rules! trainer_backend_impl {
                     .flush_pending_loss()
                     .map_err(|e| std::io::Error::other(format!($flush_error, e)))
             }
+
+            $(
+                fn begin_superbatch(&mut self, sb: usize) -> std::io::Result<()> {
+                    self.$begin_superbatch(sb)
+                }
+            )?
 
             $(
                 fn finish_superbatch(&mut self) -> std::io::Result<()> {
