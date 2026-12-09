@@ -73,7 +73,9 @@ QAT is enabled. Ordinary L1 shared weights are supported.
   `QA = 127` for the forward pass. It multiplies the merged FT weights and bias
   by 127, rounds ties to even, and saturates piece FT weights and FT bias to
   i16 `[-32768, 32767]` and Threat FT weights to symmetric i8 `[-127, 127]`.
-  FP16 mirrors store these dequantized values in FP16. Dense QAT floors the
+  FP16 mirrors store these dequantized values in FP16. `--ft-weight-qat-start-sb N`
+  turns this on at superbatch `N`, because fan-in initialized FT weights round
+  to zero. Dense QAT floors the
   combined FT output onto the 1/127 grid before the dense layers.
 - L1 bucket and shared parameters are summed in f32 before one quantization, as
   in export. Dense weights use f64 scaling, half-away rounding and i8 clipping

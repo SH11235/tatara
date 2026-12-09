@@ -11,7 +11,7 @@ fn ft_weight_qat_parses_after_layerstack() {
 }
 
 #[test]
-fn ft_weight_qat_start_sb_requires_qat_and_a_positive_superbatch() {
+fn ft_weight_qat_start_sb_parses_a_positive_superbatch() {
     let cli = Cli::try_parse_from([
         "nnue-train",
         "layerstack",
@@ -21,10 +21,6 @@ fn ft_weight_qat_start_sb_requires_qat_and_a_positive_superbatch() {
     ])
     .unwrap();
     assert_eq!(cli.ft_weight_qat_start_sb, Some(10));
-    assert!(
-        Cli::try_parse_from(["nnue-train", "layerstack", "--ft-weight-qat-start-sb", "10"])
-            .is_err()
-    );
     assert!(
         Cli::try_parse_from([
             "nnue-train",
