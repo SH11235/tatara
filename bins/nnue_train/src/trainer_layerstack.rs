@@ -7880,7 +7880,9 @@ mod tests {
                 None,
                 &LayerStackInit::default_uniform(),
             )?;
-            trainer.ft_qa = ft_qa;
+            if ft_qa == FtQa::Qa255 {
+                trainer.ft_qa = ft_qa;
+            }
             let real = spec.ft_weight_len(width);
             let threat_start = spec.base_ft_in() * width;
             let mut master = vec![0.0; spec.train_ft_weight_len(width)];
@@ -7919,6 +7921,8 @@ mod tests {
                 trainer.enable_ft_weight_qat()?;
                 trainer.sync_ft_forward_weights()?;
             }
+            let scale_flag = u32::from(ft_qa == FtQa::Qa255);
+            assert_eq!(trainer.ft_mirror_qat(), threat_start as u32 | scale_flag);
 
             let forward_value = |v: f32| if half { (v as f16) as f32 } else { v };
             let check_copy = |trainer: &GpuTrainer| -> Result<(), Box<dyn std::error::Error>> {

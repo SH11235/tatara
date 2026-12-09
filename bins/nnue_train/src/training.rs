@@ -763,7 +763,7 @@ pub(crate) fn run_training(
     };
     let effect_bucket_config = parse_effect_bucket_config(&layerstack.effect_bucket_config)?;
     if cli.output_format == OutputFormatArg::Yaneuraou
-        && layerstack.ft_qa() == nnue_format::layerstack_weights::FtQa::Qa255
+        && cli.ft_qa() == nnue_format::layerstack_weights::FtQa::Qa255
     {
         return Err("--output-format yaneuraou requires --ft-qa 127".into());
     }
@@ -1174,7 +1174,7 @@ pub(crate) fn run_training(
         )?;
     }
     trainer.set_freeze_ft(cli.freeze_ft);
-    trainer.ft_qa = layerstack.ft_qa();
+    trainer.ft_qa = cli.ft_qa();
     trainer.ft_weight_clamp_i8 = cli.ft_weight_clamp_i8;
     trainer.threat_weight_clamp_i8 = cli.threat_weight_clamp_i8;
     trainer.ft_weight_clamp_i8_interval = cli.ft_weight_clamp_interval();
@@ -1240,7 +1240,7 @@ pub(crate) fn run_training(
             )?
         };
         if is_forward_only(cli) {
-            if let Some(requested) = layerstack.explicit_ft_qa()
+            if let Some(requested) = cli.explicit_ft_qa()
                 && requested != weights.ft_qa
             {
                 return Err(format!(
@@ -2455,13 +2455,10 @@ fn build_experiment_params(
         ft_weight_decay: trainer.optim_groups.map(|groups| groups.ft.weight_decay),
         ft_weight_clamp_i8: cli.ft_weight_clamp_i8.then_some(true),
         ft_weight_qat: cli.ft_weight_qat.then_some(true),
-        ft_qa: match &cli.arch {
-            crate::cli::ArchCommand::LayerStack(args) => {
-                let ft_qa = args.ft_qa();
-                (ft_qa != nnue_format::layerstack_weights::FtQa::Qa127).then_some(ft_qa as u16)
-            }
-            _ => None,
-        },
+        ft_qa: cli
+            .explicit_ft_qa()
+            .filter(|&ft_qa| ft_qa != nnue_format::layerstack_weights::FtQa::Qa127)
+            .map(|ft_qa| ft_qa as u16),
         ft_weight_qat_start_sb: cli.ft_weight_qat_start_sb,
         threat_weight_clamp_i8: cli.threat_weight_clamp_i8.then_some(true),
         ft_weight_clamp_i8_interval: cli.ft_weight_clamp_interval(),

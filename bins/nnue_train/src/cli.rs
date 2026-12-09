@@ -986,6 +986,10 @@ pub(crate) struct Cli {
     /// single --weight-decay path.
     #[arg(long, global = true)]
     pub(crate) ft_weight_decay: Option<f32>,
+    /// LayerStack FT quantization scale for training and export (default: 127).
+    /// Evaluation of a .bin uses the scale recorded in the file.
+    #[arg(long, global = true, value_parser = ["127", "255"], value_name = "127|255")]
+    ft_qa: Option<String>,
     /// Clamp merged LayerStack piece FT weights to ±127 divided by the FT scale.
     #[arg(long, global = true)]
     pub(crate) ft_weight_clamp_i8: bool,
@@ -1280,6 +1284,27 @@ pub(crate) struct Cli {
 }
 
 impl Cli {
+    pub(crate) fn validate_ft_qa(&self) -> Result<(), String> {
+        if self.ft_qa.is_some() && !matches!(self.arch, ArchCommand::LayerStack(_)) {
+            return Err("--ft-qa requires the layerstack subcommand".into());
+        }
+        Ok(())
+    }
+
+    #[cfg(any(test, feature = "gpu"))]
+    pub(crate) fn ft_qa(&self) -> nnue_format::layerstack_weights::FtQa {
+        self.explicit_ft_qa().unwrap_or_default()
+    }
+
+    #[cfg(any(test, feature = "gpu"))]
+    pub(crate) fn explicit_ft_qa(&self) -> Option<nnue_format::layerstack_weights::FtQa> {
+        use nnue_format::layerstack_weights::FtQa;
+        self.ft_qa.as_deref().map(|scale| match scale {
+            "255" => FtQa::Qa255,
+            _ => FtQa::Qa127,
+        })
+    }
+
     #[cfg(any(feature = "gpu", test))]
     pub(crate) fn ft_weight_clamp_interval(&self) -> Option<u64> {
         (self.ft_weight_clamp_i8 || self.threat_weight_clamp_i8)
@@ -1859,11 +1884,6 @@ fn layerstack_head_name(head: LayerStackHead) -> &'static str {
 /// LayerStack アーキ固有の引数。
 #[derive(Args, Debug)]
 pub(crate) struct LayerstackArgs {
-    /// FT quantization scale for training and export (default: 127).
-    /// Evaluation of a .bin uses the scale recorded in the file.
-    #[arg(long, value_parser = ["127", "255"], value_name = "127|255")]
-    ft_qa: Option<String>,
-
     /// Dense head architecture. Required for new training.
     /// With --resume or --eval-only, the saved head is used and any explicit choice must match it.
     #[arg(long, value_enum)]
@@ -2068,21 +2088,6 @@ pub(crate) struct LayerstackArgs {
 }
 
 impl LayerstackArgs {
-    #[cfg(any(test, feature = "gpu"))]
-    pub(crate) fn ft_qa(&self) -> nnue_format::layerstack_weights::FtQa {
-        use nnue_format::layerstack_weights::FtQa;
-        if self.ft_qa.as_deref() == Some("255") {
-            FtQa::Qa255
-        } else {
-            FtQa::Qa127
-        }
-    }
-
-    #[cfg(feature = "gpu")]
-    pub(crate) fn explicit_ft_qa(&self) -> Option<nnue_format::layerstack_weights::FtQa> {
-        self.ft_qa.as_ref().map(|_| self.ft_qa())
-    }
-
     /// `--num-buckets` if given, otherwise the bucket mode's default: kingrank9
     /// has a fixed bucket layout, the progress modes use [`DEFAULT_NUM_BUCKETS`].
     /// An unknown `--bucket-mode` falls back to the progress default; it is
