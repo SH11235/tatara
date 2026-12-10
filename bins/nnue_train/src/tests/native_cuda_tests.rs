@@ -1447,6 +1447,7 @@ fn rescore_driver_end_to_end() -> Result<(), Box<dyn std::error::Error>> {
             psqt: false,
             stack_shared_delta: false,
             progress_coeff: None,
+            qat_forward: None,
         }
     }
 
@@ -1582,6 +1583,42 @@ fn rescore_driver_end_to_end() -> Result<(), Box<dyn std::error::Error>> {
         bytes_rescaled, bytes_a,
         "a different score scale must change the labels"
     );
+
+    #[cfg(feature = "native")]
+    {
+        use crate::qat::QatMode;
+        use nnue_format::layerstack_weights::FtQa;
+
+        trainer.configure_qat(Some(QatMode::Dense))?;
+        trainer.qat_warmup_steps = Some(2);
+        trainer.ft_weight_qat_start_sb = Some(2);
+        trainer.ft_qa = FtQa::Qa255;
+        let mut loader = OrderedPsvLoader::spawn(
+            &input,
+            SMOKE_BATCH,
+            16,
+            2,
+            options.bucket_mode,
+            options.num_buckets,
+            options.feature_set,
+            0,
+        )?;
+        let chunk = loader.next_chunk()?.expect("PSV fixture has a batch");
+        for (superbatch, active) in [(1, false), (2, true)] {
+            trainer.set_step_count_for_test(superbatch as u64);
+            trainer.begin_superbatch(superbatch)?;
+            let qat_state = trainer.rescore_qat_state();
+            assert_eq!(qat_state.dense_active, active);
+            assert_eq!(qat_state.ft_weight_qat_active, active);
+            let validation =
+                trainer.validate_step(&chunk.batch, &chunk.buckets, 0.0, SMOKE_LOSS_WRM)?;
+            let diagnostic = trainer.forward_step(&chunk.batch, &chunk.buckets)?;
+            assert_eq!(diagnostic.len(), validation.net_output.len());
+            for (actual, expected) in diagnostic.iter().zip(&validation.net_output) {
+                assert_eq!(actual.to_bits(), expected.to_bits());
+            }
+        }
+    }
 
     let _ = std::fs::remove_dir_all(&base);
     Ok(())

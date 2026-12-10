@@ -1138,6 +1138,99 @@ fn validate_rescore_cli_covers_the_reject_matrix() {
     );
 }
 
+#[test]
+fn rescore_qat_forward_cli_validation() {
+    use crate::qat::QatMode;
+    use crate::training::{
+        validate_ft_weight_qat_start, validate_rescore_cli, validate_rescore_qat_forward,
+        validate_rescore_qat_mode,
+    };
+
+    let parse = |extra: &[&str]| {
+        Cli::try_parse_from(
+            [
+                "nnue-train",
+                "--rescore-input",
+                "input.psv",
+                "--rescore-output",
+                "scores",
+                "--rescore-score-scale",
+                "1200",
+                "layerstack",
+            ]
+            .into_iter()
+            .chain(extra.iter().copied()),
+        )
+        .unwrap()
+    };
+    let validate = |cli: &Cli| {
+        validate_rescore_qat_forward(cli)?;
+        let ArchCommand::LayerStack(args) = &cli.arch else {
+            unreachable!();
+        };
+        validate_ft_weight_qat_start(cli)?;
+        validate_rescore_cli(cli, args).map_err(|e| e.to_string())?;
+        validate_rescore_qat_mode(cli, args.qat.unwrap_or_default()).map_err(|e| e.to_string())
+    };
+
+    for qa in ["127", "255"] {
+        let cli = parse(&[
+            "--resume",
+            "net.ckpt",
+            "--rescore-qat-forward",
+            "--qat",
+            "dense",
+            "--ft-weight-qat",
+            "--ft-weight-qat-start-sb",
+            "20",
+            "--superbatches",
+            "10",
+            "--ft-qa",
+            qa,
+        ]);
+        validate(&cli).unwrap();
+    }
+    let missing_input =
+        Cli::try_parse_from(["nnue-train", "layerstack", "--rescore-qat-forward"]).unwrap();
+    assert_eq!(
+        validate(&missing_input).unwrap_err(),
+        "--rescore-qat-forward is only used with --rescore-input"
+    );
+    assert_eq!(
+        validate(&parse(&["--rescore-qat-forward", "--init-from", "net.bin"])).unwrap_err(),
+        "--rescore-qat-forward requires --resume with a raw checkpoint (.ckpt)"
+    );
+    for flag in [
+        "--tf32",
+        "--ft-fp16",
+        "--ft-fp16-out",
+        "--fp16-opt-state",
+        "--all-optim",
+    ] {
+        let cli = parse(&["--resume", "net.ckpt", "--rescore-qat-forward", flag]);
+        assert!(
+            validate(&cli)
+                .unwrap_err()
+                .starts_with("--rescore-qat-forward cannot be combined")
+        );
+    }
+    let strict = parse(&["--resume", "net.ckpt", "--qat", "dense"]);
+    assert_eq!(
+        validate(&strict).unwrap_err(),
+        "--rescore-input does not support dense QAT; use --qat off"
+    );
+    assert!(validate_rescore_qat_mode(&strict, QatMode::Off).is_ok());
+    let strict = parse(&["--resume", "net.ckpt", "--ft-weight-qat"]);
+    assert_eq!(
+        validate(&strict).unwrap_err(),
+        concat!(
+            "--rescore-input cannot be combined with --tf32 / --ft-fp16 / --ft-fp16-out / ",
+            "--fp16-opt-state / --all-optim / --ft-weight-qat; rescore labels are produced with the strict ",
+            "FP32 forward path"
+        )
+    );
+}
+
 /// `--rescore-input` の flag 整合検証は GPU context を作る前に走る。誤指定が
 /// clean な `Err` で返り、必須 flag の欠落・併用不可の組合せが素通りしないことを
 /// 実経路 (`run_training`) で固定する。

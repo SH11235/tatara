@@ -43,7 +43,7 @@ mod optim_groups;
 #[cfg(feature = "native")]
 mod precision_diagnostics;
 mod qat;
-#[cfg(feature = "gpu")]
+#[cfg(any(feature = "gpu", test))]
 mod rescore_driver;
 #[cfg(feature = "gpu")]
 mod smoke;
@@ -154,6 +154,7 @@ fn main() -> std::process::ExitCode {
         .collect();
     let result = cli
         .validate_ft_qa()
+        .and_then(|()| training::validate_rescore_qat_forward(&cli))
         .and_then(|()| cli.validate_latest_checkpoint_rate())
         .and_then(|()| training::validate_init_seed(&cli))
         .and_then(|()| cli.resolve_layerstack_head())

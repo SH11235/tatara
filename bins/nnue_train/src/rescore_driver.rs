@@ -30,18 +30,26 @@
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
+#[cfg(feature = "gpu")]
 use std::time::Instant;
 
 use sha2::{Digest, Sha256};
 
-use nnue_train::dataloader::{BucketMode, PSV_RECORD_BYTES};
+use nnue_format::layerstack_weights::FtQa;
+use nnue_train::dataloader::BucketMode;
+#[cfg(feature = "gpu")]
+use nnue_train::dataloader::PSV_RECORD_BYTES;
+#[cfg(feature = "gpu")]
 use nnue_train::rescore::{
     OrderedPsvLoader, ScoreSidecarWriter, SidecarOpen, default_decode_workers,
 };
 use shogi_features::FeatureSetSpec;
 
+use crate::qat::QatMode;
+#[cfg(feature = "gpu")]
 use crate::trainer_layerstack::GpuTrainer;
 
+#[cfg(feature = "gpu")]
 /// GPU tiled dense kernel の `b % 16 == 0` 制約に合わせる chunk padding 単位。
 const PAD_MULTIPLE: usize = 16;
 
@@ -158,7 +166,16 @@ impl LoadedArtifact {
     }
 }
 
-/// [`run_rescore`] に渡す設定 (CLI から解決済みの値 + ロード時に固定した identity)。
+pub(crate) struct QatForwardState {
+    pub(crate) mode: QatMode,
+    pub(crate) dense_active: bool,
+    pub(crate) completed_updates: u64,
+    pub(crate) warmup_steps: Option<u64>,
+    pub(crate) ft_weight_qat_active: bool,
+    pub(crate) ft_qa: FtQa,
+}
+
+/// CLI から解決済みの設定とロード時に固定した identity。
 pub(crate) struct RescoreConfig<'a> {
     /// 入力 PSV (全 record を原順序で relabel する)。
     pub(crate) input: &'a Path,
@@ -195,6 +212,7 @@ pub(crate) struct RescoreConfig<'a> {
     /// progress 系 mode の係数 identity (kingrank9 では `None`)。ロードに使った
     /// byte 列から固定済み。
     pub(crate) progress_coeff: Option<LoadedArtifact>,
+    pub(crate) qat_forward: Option<QatForwardState>,
 }
 
 /// fingerprint の key=value 対。text marker と `.meta.json` の両方をこの単一の
@@ -225,9 +243,14 @@ impl Fingerprint {
         // する。
         let git_commit = BUILD_COMMIT.to_string();
 
+        let mode = if cfg.qat_forward.is_some() {
+            "gpu-nnue-qat-forward"
+        } else {
+            "gpu-nnue-fp32"
+        };
         let mut pairs: Vec<(&'static str, String)> = vec![
             ("version", "1".to_string()),
-            ("mode", "gpu-nnue-fp32".to_string()),
+            ("mode", mode.to_string()),
             ("tool_version", env!("CARGO_PKG_VERSION").to_string()),
             ("git_commit", git_commit),
             ("input_path", input_canonical.display().to_string()),
@@ -259,6 +282,24 @@ impl Fingerprint {
         pairs.push(("score_scale", format!("{}", cfg.score_scale)));
         pairs.push(("score_clip", cfg.score_clip.to_string()));
         pairs.push(("batch_size", cfg.batch_size.to_string()));
+        if let Some(state) = &cfg.qat_forward {
+            pairs.extend([
+                ("qat_mode", state.mode.name().to_string()),
+                ("dense_qat_active", state.dense_active.to_string()),
+                ("completed_updates", state.completed_updates.to_string()),
+                (
+                    "qat_warmup_steps",
+                    state
+                        .warmup_steps
+                        .map_or_else(|| "none".to_string(), |steps| steps.to_string()),
+                ),
+                (
+                    "ft_weight_qat_active",
+                    state.ft_weight_qat_active.to_string(),
+                ),
+                ("ft_qa", state.ft_qa.scale().to_string()),
+            ]);
+        }
         if !build_is_reproducible() {
             // unknown / dirty build は「同じ識別で別内容の binary」があり得るため
             // 既存 marker と決して一致しない nonce を混ぜる (module doc 参照)。
@@ -322,8 +363,9 @@ impl Fingerprint {
         );
         object.insert(
             "label_kind".to_string(),
-            serde_json::Value::from(match cfg.weights_source {
-                "resume-ckpt" => "fp32_master",
+            serde_json::Value::from(match (cfg.qat_forward.is_some(), cfg.weights_source) {
+                (true, _) => "qat_forward_diagnostic",
+                (false, "resume-ckpt") => "fp32_master",
                 _ => "fp32_dequantised",
             }),
         );
@@ -350,6 +392,7 @@ fn meta_json_path(sidecar: &Path) -> PathBuf {
 /// ロード済み forward-only trainer で `cfg.input` の全 record を relabel し、
 /// `<出力 dir>/<入力名>.scores.i16` に書く。完了済み (`.done` + fingerprint 一致)
 /// なら何もせず skip する。中断分は in-progress marker から件数ベースで resume する。
+#[cfg(feature = "gpu")]
 pub(crate) fn run_rescore(
     trainer: &mut GpuTrainer,
     cfg: &RescoreConfig<'_>,
@@ -516,6 +559,7 @@ mod tests {
             psqt: false,
             stack_shared_delta: false,
             progress_coeff: coeff,
+            qat_forward: None,
         }
     }
 
@@ -623,6 +667,84 @@ mod tests {
         assert_eq!(meta["ft_factorize"], serde_json::json!("off"));
         assert_eq!(meta["psqt"], serde_json::json!("false"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn qat_diagnostic_fingerprint_and_metadata_differ_from_strict_fp32() {
+        use nnue_train::rescore::{ScoreSidecarWriter, SidecarOpen};
+
+        let dir = temp_dir("qat-forward");
+        let input = dir.join("in.psv");
+        std::fs::write(&input, [0_u8; 80]).unwrap();
+        let net_path = dir.join("net.ckpt");
+        std::fs::write(&net_path, b"checkpoint").unwrap();
+        let net = LoadedArtifact::hash_file(&net_path).unwrap();
+        let mut cfg = test_config(&input, &dir, net, None);
+        cfg.weights_source = "resume-ckpt";
+        let strict = Fingerprint::build(&cfg, 2).unwrap();
+        let strict_meta = strict.meta_json(&cfg);
+        assert_eq!(strict_meta["mode"], "gpu-nnue-fp32");
+        assert_eq!(strict_meta["label_kind"], "fp32_master");
+
+        cfg.qat_forward = Some(QatForwardState {
+            mode: QatMode::Dense,
+            dense_active: false,
+            completed_updates: 9,
+            warmup_steps: Some(10),
+            ft_weight_qat_active: true,
+            ft_qa: FtQa::Qa255,
+        });
+        let diagnostic = Fingerprint::build(&cfg, 2).unwrap();
+        let diagnostic_meta = diagnostic.meta_json(&cfg);
+        assert_eq!(diagnostic_meta["label_kind"], "qat_forward_diagnostic");
+        for (key, value) in [
+            ("mode", "gpu-nnue-qat-forward"),
+            ("qat_mode", "dense"),
+            ("dense_qat_active", "false"),
+            ("completed_updates", "9"),
+            ("qat_warmup_steps", "10"),
+            ("ft_weight_qat_active", "true"),
+            ("ft_qa", "255"),
+        ] {
+            assert!(
+                diagnostic
+                    .text()
+                    .lines()
+                    .any(|line| line == format!("{key}={value}"))
+            );
+            assert_eq!(diagnostic_meta[key], value);
+            if key != "mode" {
+                assert!(strict_meta.get(key).is_none());
+            }
+        }
+        let sidecar = cfg.output_dir.join("in.psv.scores.i16");
+        write_meta_json(&sidecar, &diagnostic, &cfg).unwrap();
+        let actual_meta: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(meta_json_path(&sidecar)).unwrap()).unwrap();
+        assert_eq!(actual_meta, diagnostic_meta);
+
+        let strict_text = strict.text();
+        let diagnostic_text = diagnostic.text();
+        for (existing, requested) in [
+            (&strict_text, &diagnostic_text),
+            (&diagnostic_text, &strict_text),
+        ] {
+            let SidecarOpen::Writer { mut writer, .. } =
+                ScoreSidecarWriter::open(&sidecar, 2, existing).unwrap()
+            else {
+                panic!("expected an incomplete sidecar");
+            };
+            writer.write_scores(&[1]).unwrap();
+            drop(writer);
+            assert!(matches!(
+                ScoreSidecarWriter::open(&sidecar, 2, requested).unwrap(),
+                SidecarOpen::Writer {
+                    resume_records: 0,
+                    ..
+                }
+            ));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// 既知の制約の固定 (module doc の残余リスク): stat (size + mtime) 検証は、
