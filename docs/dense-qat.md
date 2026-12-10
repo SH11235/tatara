@@ -53,10 +53,25 @@ different value is rejected. A checkpoint with QAT warmup cannot resume training
 Checkpoints without the field mean no warmup and
 cannot acquire one through ordinary resume. At FT scale 127 warmup checkpoints
 use raw format 18. FT scale 255 uses raw format 19 with or without warmup.
-Readers need to support the saved format. Eval-only and rescore resume skip warmup-setting comparison;
-eval-only uses the saved count and warmup with the effective QAT mode. Rescore
-still requires `--qat off`. Forward-only resume with `--qat off` omits the warmup
-setting from startup logs, params, and the recipe fingerprint.
+Readers need to support the saved format. Eval-only and rescore resume skip
+warmup-setting comparison. Eval-only and `--rescore-qat-forward` use the saved
+count and warmup with the effective QAT mode. Forward-only resume with
+`--qat off` omits the warmup setting from startup logs, params, and the recipe
+fingerprint.
+
+Rescore defaults to strict FP32 and requires an effective `--qat off` in that
+mode. Use `--rescore-input` with `--rescore-qat-forward` and `--resume` from a raw
+checkpoint to compare per-record validation scores with an engine's integer
+evaluation. Validation parity applies only to training runs with an FP32 FT
+forward. Diagnostic rescore rejects `--ft-fp16`, `--ft-fp16-out` and `--tf32`.
+The raw checkpoint records the dense QAT mode but does not record the FT weight
+QAT schedule. Match the training run's `--ft-weight-qat` and, when used,
+`--ft-weight-qat-start-sb`.
+
+The diagnostic scores use `<input name>.scores.i16.qat-forward`. The startup
+log, marker and `.meta.json` report the effective dense and FT weight QAT state.
+See the [training quickstart](training-quickstart.md#rescoring-a-teacher-pool-score-sidecar)
+for the rescore options.
 
 When present, the effective setting is printed at startup and recorded as
 `params.qat_warmup_steps`, which participates in the recipe fingerprint. Without
@@ -65,7 +80,7 @@ a requested or inherited setting, the field and warmup log are omitted.
 ## Scope and arithmetic
 
 This is **partial dense QAT** on the native CUDA backend (Linux or Windows).
-Cuda-oxide, oxide-parity, rescore, PSQT, and optional L2/L3 shared-delta are rejected when
+Cuda-oxide, oxide-parity, PSQT, and optional L2/L3 shared-delta are rejected when
 QAT is enabled. Ordinary L1 shared weights are supported.
 
 - FT accumulates in floating point. Dense QAT at the default FT scale 127

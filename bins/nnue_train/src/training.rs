@@ -343,18 +343,36 @@ pub(crate) fn validate_rescore_cli(
         .into());
     }
     if cli.ft_fp16
-        || cli.ft_weight_qat
+        || (cli.ft_weight_qat && !cli.rescore_qat_forward)
         || layerstack.ft_fp16_out
         || cli.fp16_opt_state
         || cli.all_optim
         || layerstack.tf32
     {
+        if cli.rescore_qat_forward {
+            return Err(
+                "--rescore-qat-forward cannot be combined with --tf32 / --ft-fp16 / \
+                 --ft-fp16-out / --fp16-opt-state / --all-optim"
+                    .into(),
+            );
+        }
         return Err(
             "--rescore-input cannot be combined with --tf32 / --ft-fp16 / --ft-fp16-out / \
              --fp16-opt-state / --all-optim / --ft-weight-qat; rescore labels are produced with the strict \
              FP32 forward path"
                 .into(),
         );
+    }
+    Ok(())
+}
+
+#[cfg(any(feature = "gpu", test))]
+pub(crate) fn validate_rescore_qat_mode(
+    cli: &Cli,
+    mode: crate::qat::QatMode,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if mode != crate::qat::QatMode::Off && cli.rescore_input.is_some() && !cli.rescore_qat_forward {
+        return Err("--rescore-input does not support dense QAT; use --qat off".into());
     }
     Ok(())
 }
@@ -641,13 +659,37 @@ pub(crate) fn validate_ft_weight_qat_start(cli: &crate::cli::Cli) -> Result<(), 
             "--ft-weight-qat-start-sb applies to training only; evaluate with or without --ft-weight-qat".into(),
         );
     }
-    if let Some(start) = cli.ft_weight_qat_start_sb
+    if !cli.rescore_qat_forward
+        && let Some(start) = cli.ft_weight_qat_start_sb
         && start > cli.superbatches as u64
     {
         return Err(format!(
             "--ft-weight-qat-start-sb {start} is after the last superbatch {}",
             cli.superbatches
         ));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_rescore_qat_forward(cli: &crate::cli::Cli) -> Result<(), String> {
+    if !cli.rescore_qat_forward {
+        return Ok(());
+    }
+    if cli.transfer_radam_momentum {
+        return Err(
+            "--rescore-qat-forward cannot be combined with --transfer-radam-momentum".into(),
+        );
+    }
+    if cli.rescore_input.is_none() {
+        return Err("--rescore-qat-forward is only used with --rescore-input".into());
+    }
+    if !matches!(cli.arch, crate::cli::ArchCommand::LayerStack(_)) {
+        return Err(
+            "--rescore-qat-forward is only supported with the layerstack subcommand".into(),
+        );
+    }
+    if cli.resume.is_none() {
+        return Err("--rescore-qat-forward requires --resume with a raw checkpoint (.ckpt)".into());
     }
     Ok(())
 }
@@ -1341,9 +1383,7 @@ pub(crate) fn run_training(
             trainer.qat_active()
         );
     }
-    if trainer.qat_mode != crate::qat::QatMode::Off && cli.rescore_input.is_some() {
-        return Err("--rescore-input does not support dense QAT; use --qat off".into());
-    }
+    validate_rescore_qat_mode(cli, trainer.qat_mode)?;
     println!(
         "[train] dense QAT={} (dense weights/biases and activations)",
         trainer.qat_mode.name()
@@ -1427,6 +1467,33 @@ pub(crate) fn run_training(
     trainer.sync_ft_forward_weights()?;
 
     if let Some(rescore_input) = &cli.rescore_input {
+        if cli.rescore_qat_forward && cli.ft_weight_qat_start_sb.is_some() {
+            // Held-out validation runs at the end of the saved superbatch.
+            nnue_train::trainer::TrainerBackend::begin_superbatch(
+                &mut trainer,
+                resumed_superbatch.ok_or("--rescore-qat-forward requires --resume")?,
+            )?;
+        }
+        let qat_forward = cli.rescore_qat_forward.then(|| trainer.rescore_qat_state());
+        if let Some(state) = &qat_forward {
+            let warmup = state
+                .warmup_steps
+                .map_or_else(|| "none".to_string(), |steps| steps.to_string());
+            let ft_schedule = match (cli.ft_weight_qat, cli.ft_weight_qat_start_sb) {
+                (false, _) => "--ft-weight-qat absent".to_string(),
+                (true, None) => "--ft-weight-qat from the first superbatch".to_string(),
+                (true, Some(start)) => format!("--ft-weight-qat --ft-weight-qat-start-sb {start}"),
+            };
+            println!(
+                "[rescore] QAT forward: dense_mode={} dense_active={} completed_updates={} \
+                 warmup_steps={warmup} ft_weight_qat_active={} ({ft_schedule}) ft_qa={}",
+                state.mode.name(),
+                state.dense_active,
+                state.completed_updates,
+                state.ft_weight_qat_active,
+                state.ft_qa.scale(),
+            );
+        }
         // flag 整合は validate_rescore_cli で検証済み。ここでは解決済みの値と
         // ロード時に固定した identity を driver へ渡すだけ。入力 PSV も一度だけ
         // canonical に解決し、fingerprint / loader / 最終検証の全消費を同じ実体に
@@ -1475,6 +1542,7 @@ pub(crate) fn run_training(
             psqt: layerstack.psqt,
             stack_shared_delta: layerstack.stack_shared_delta,
             progress_coeff: rescore_coeff_identity,
+            qat_forward,
         };
         return crate::rescore_driver::run_rescore(&mut trainer, &rescore_cfg);
     }

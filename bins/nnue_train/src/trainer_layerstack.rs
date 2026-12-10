@@ -4501,6 +4501,17 @@ impl GpuTrainer {
         Ok(())
     }
 
+    pub(crate) fn rescore_qat_state(&self) -> crate::rescore_driver::QatForwardState {
+        crate::rescore_driver::QatForwardState {
+            mode: self.qat_mode,
+            dense_active: self.qat_active(),
+            completed_updates: self.step_count,
+            warmup_steps: self.qat_warmup_steps,
+            ft_weight_qat_active: self.ft_b_qat.is_some(),
+            ft_qa: self.ft_qa,
+        }
+    }
+
     fn ft_threat_start(&self) -> usize {
         (self.feature_set.ft_in() - self.feature_set.threat_dims()) * self.ws.ft_out
     }

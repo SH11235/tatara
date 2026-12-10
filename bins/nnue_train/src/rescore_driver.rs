@@ -30,18 +30,26 @@
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
+#[cfg(feature = "gpu")]
 use std::time::Instant;
 
 use sha2::{Digest, Sha256};
 
-use nnue_train::dataloader::{BucketMode, PSV_RECORD_BYTES};
+use nnue_format::layerstack_weights::FtQa;
+use nnue_train::dataloader::BucketMode;
+#[cfg(feature = "gpu")]
+use nnue_train::dataloader::PSV_RECORD_BYTES;
+#[cfg(feature = "gpu")]
 use nnue_train::rescore::{
     OrderedPsvLoader, ScoreSidecarWriter, SidecarOpen, default_decode_workers,
 };
 use shogi_features::FeatureSetSpec;
 
+use crate::qat::QatMode;
+#[cfg(feature = "gpu")]
 use crate::trainer_layerstack::GpuTrainer;
 
+#[cfg(feature = "gpu")]
 /// GPU tiled dense kernel の `b % 16 == 0` 制約に合わせる chunk padding 単位。
 const PAD_MULTIPLE: usize = 16;
 
@@ -158,11 +166,20 @@ impl LoadedArtifact {
     }
 }
 
-/// [`run_rescore`] に渡す設定 (CLI から解決済みの値 + ロード時に固定した identity)。
+pub(crate) struct QatForwardState {
+    pub(crate) mode: QatMode,
+    pub(crate) dense_active: bool,
+    pub(crate) completed_updates: u64,
+    pub(crate) warmup_steps: Option<u64>,
+    pub(crate) ft_weight_qat_active: bool,
+    pub(crate) ft_qa: FtQa,
+}
+
+/// CLI から解決済みの設定とロード時に固定した identity。
 pub(crate) struct RescoreConfig<'a> {
     /// 入力 PSV (全 record を原順序で relabel する)。
     pub(crate) input: &'a Path,
-    /// sidecar の出力 directory (`<入力名>.scores.i16` + marker + `.meta.json`)。
+    /// sidecar、marker、`.meta.json` の出力 directory。
     pub(crate) output_dir: &'a Path,
     /// `cp = net_output * score_scale` の変換係数 (この net 世代の nnue2score)。
     pub(crate) score_scale: f32,
@@ -195,6 +212,22 @@ pub(crate) struct RescoreConfig<'a> {
     /// progress 系 mode の係数 identity (kingrank9 では `None`)。ロードに使った
     /// byte 列から固定済み。
     pub(crate) progress_coeff: Option<LoadedArtifact>,
+    pub(crate) qat_forward: Option<QatForwardState>,
+}
+
+#[cfg(any(feature = "gpu", test))]
+fn sidecar_path(cfg: &RescoreConfig<'_>) -> Result<PathBuf, String> {
+    let file_name = cfg
+        .input
+        .file_name()
+        .ok_or_else(|| format!("--rescore-input {} has no file name", cfg.input.display()))?;
+    let mut sidecar_name = file_name.to_os_string();
+    sidecar_name.push(if cfg.qat_forward.is_some() {
+        nnue_train::rescore::QAT_FORWARD_SCORE_SUFFIX
+    } else {
+        ".scores.i16"
+    });
+    Ok(cfg.output_dir.join(sidecar_name))
 }
 
 /// fingerprint の key=value 対。text marker と `.meta.json` の両方をこの単一の
@@ -225,9 +258,14 @@ impl Fingerprint {
         // する。
         let git_commit = BUILD_COMMIT.to_string();
 
+        let mode = if cfg.qat_forward.is_some() {
+            "gpu-nnue-qat-forward"
+        } else {
+            "gpu-nnue-fp32"
+        };
         let mut pairs: Vec<(&'static str, String)> = vec![
             ("version", "1".to_string()),
-            ("mode", "gpu-nnue-fp32".to_string()),
+            ("mode", mode.to_string()),
             ("tool_version", env!("CARGO_PKG_VERSION").to_string()),
             ("git_commit", git_commit),
             ("input_path", input_canonical.display().to_string()),
@@ -259,6 +297,24 @@ impl Fingerprint {
         pairs.push(("score_scale", format!("{}", cfg.score_scale)));
         pairs.push(("score_clip", cfg.score_clip.to_string()));
         pairs.push(("batch_size", cfg.batch_size.to_string()));
+        if let Some(state) = &cfg.qat_forward {
+            pairs.extend([
+                ("qat_mode", state.mode.name().to_string()),
+                ("dense_qat_active", state.dense_active.to_string()),
+                ("completed_updates", state.completed_updates.to_string()),
+                (
+                    "qat_warmup_steps",
+                    state
+                        .warmup_steps
+                        .map_or_else(|| "none".to_string(), |steps| steps.to_string()),
+                ),
+                (
+                    "ft_weight_qat_active",
+                    state.ft_weight_qat_active.to_string(),
+                ),
+                ("ft_qa", state.ft_qa.scale().to_string()),
+            ]);
+        }
         if !build_is_reproducible() {
             // unknown / dirty build は「同じ識別で別内容の binary」があり得るため
             // 既存 marker と決して一致しない nonce を混ぜる (module doc 参照)。
@@ -322,8 +378,9 @@ impl Fingerprint {
         );
         object.insert(
             "label_kind".to_string(),
-            serde_json::Value::from(match cfg.weights_source {
-                "resume-ckpt" => "fp32_master",
+            serde_json::Value::from(match (cfg.qat_forward.is_some(), cfg.weights_source) {
+                (true, _) => "qat_forward_diagnostic",
+                (false, "resume-ckpt") => "fp32_master",
                 _ => "fp32_dequantised",
             }),
         );
@@ -348,20 +405,15 @@ fn meta_json_path(sidecar: &Path) -> PathBuf {
 }
 
 /// ロード済み forward-only trainer で `cfg.input` の全 record を relabel し、
-/// `<出力 dir>/<入力名>.scores.i16` に書く。完了済み (`.done` + fingerprint 一致)
+/// モードに対応する sidecar に書く。完了済み (`.done` + fingerprint 一致)
 /// なら何もせず skip する。中断分は in-progress marker から件数ベースで resume する。
+#[cfg(feature = "gpu")]
 pub(crate) fn run_rescore(
     trainer: &mut GpuTrainer,
     cfg: &RescoreConfig<'_>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(cfg.output_dir)?;
-    let file_name = cfg
-        .input
-        .file_name()
-        .ok_or_else(|| format!("--rescore-input {} has no file name", cfg.input.display()))?;
-    let mut sidecar_name = file_name.to_os_string();
-    sidecar_name.push(".scores.i16");
-    let sidecar = cfg.output_dir.join(sidecar_name);
+    let sidecar = sidecar_path(cfg)?;
 
     let input_size = std::fs::metadata(cfg.input)?.len();
     if !input_size.is_multiple_of(PSV_RECORD_BYTES) {
@@ -516,6 +568,7 @@ mod tests {
             psqt: false,
             stack_shared_delta: false,
             progress_coeff: coeff,
+            qat_forward: None,
         }
     }
 
@@ -623,6 +676,112 @@ mod tests {
         assert_eq!(meta["ft_factorize"], serde_json::json!("off"));
         assert_eq!(meta["psqt"], serde_json::json!("false"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn qat_diagnostic_sidecar_coexists_with_strict_fp32() {
+        use nnue_train::rescore::{
+            ScoreSidecarWriter, SidecarOpen, done_marker_path, in_progress_marker_path,
+        };
+
+        let dir = temp_dir("qat-forward");
+        let input = dir.join("in.psv");
+        std::fs::write(&input, [0_u8; 80]).unwrap();
+        let net_path = dir.join("net.ckpt");
+        std::fs::write(&net_path, b"checkpoint").unwrap();
+        let net = LoadedArtifact::hash_file(&net_path).unwrap();
+        let mut cfg = test_config(&input, &dir, net, None);
+        cfg.weights_source = "resume-ckpt";
+        let strict = Fingerprint::build(&cfg, 2).unwrap();
+        let strict_meta = strict.meta_json(&cfg);
+        assert_eq!(strict_meta["mode"], "gpu-nnue-fp32");
+        assert_eq!(strict_meta["label_kind"], "fp32_master");
+        let strict_path = sidecar_path(&cfg).unwrap();
+        assert_eq!(strict_path, dir.join("in.psv.scores.i16"));
+        let strict_text = strict.text();
+        let SidecarOpen::Writer { mut writer, .. } =
+            ScoreSidecarWriter::open(&strict_path, 2, &strict_text).unwrap()
+        else {
+            panic!("expected a new teacher sidecar");
+        };
+        writer.write_scores(&[1, 2]).unwrap();
+        writer.finish().unwrap();
+        write_meta_json(&strict_path, &strict, &cfg).unwrap();
+
+        cfg.qat_forward = Some(QatForwardState {
+            mode: QatMode::Dense,
+            dense_active: false,
+            completed_updates: 9,
+            warmup_steps: Some(10),
+            ft_weight_qat_active: true,
+            ft_qa: FtQa::Qa255,
+        });
+        let diagnostic = Fingerprint::build(&cfg, 2).unwrap();
+        let diagnostic_meta = diagnostic.meta_json(&cfg);
+        assert_eq!(diagnostic_meta["label_kind"], "qat_forward_diagnostic");
+        for (key, value) in [
+            ("mode", "gpu-nnue-qat-forward"),
+            ("qat_mode", "dense"),
+            ("dense_qat_active", "false"),
+            ("completed_updates", "9"),
+            ("qat_warmup_steps", "10"),
+            ("ft_weight_qat_active", "true"),
+            ("ft_qa", "255"),
+        ] {
+            assert!(
+                diagnostic
+                    .text()
+                    .lines()
+                    .any(|line| line == format!("{key}={value}"))
+            );
+            assert_eq!(diagnostic_meta[key], value);
+            if key != "mode" {
+                assert!(strict_meta.get(key).is_none());
+            }
+        }
+        let sidecar = sidecar_path(&cfg).unwrap();
+        assert_eq!(sidecar, dir.join("in.psv.scores.i16.qat-forward"));
+        let diagnostic_text = diagnostic.text();
+        let SidecarOpen::Writer { mut writer, .. } =
+            ScoreSidecarWriter::open(&sidecar, 2, &diagnostic_text).unwrap()
+        else {
+            panic!("expected a new diagnostic sidecar");
+        };
+        writer.write_scores(&[3]).unwrap();
+        drop(writer);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("in.psv.scores.i16.qat-forward.in-progress")).unwrap(),
+            diagnostic_text
+        );
+        let SidecarOpen::Writer {
+            mut writer,
+            resume_records: 1,
+        } = ScoreSidecarWriter::open(&sidecar, 2, &diagnostic_text).unwrap()
+        else {
+            panic!("expected to resume the diagnostic sidecar");
+        };
+        writer.write_scores(&[4]).unwrap();
+        writer.finish().unwrap();
+        write_meta_json(&sidecar, &diagnostic, &cfg).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("in.psv.scores.i16.qat-forward.done")).unwrap(),
+            diagnostic_text
+        );
+        assert!(!in_progress_marker_path(&sidecar).exists());
+        let read_meta = |path: &Path| -> serde_json::Value {
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+        };
+        assert_eq!(
+            read_meta(&dir.join("in.psv.scores.i16.qat-forward.meta.json")),
+            diagnostic_meta
+        );
+        assert_eq!(std::fs::read(&strict_path).unwrap(), [1, 0, 2, 0]);
+        assert_eq!(
+            std::fs::read_to_string(done_marker_path(&strict_path)).unwrap(),
+            strict_text
+        );
+        assert_eq!(read_meta(&meta_json_path(&strict_path)), strict_meta);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// 既知の制約の固定 (module doc の残余リスク): stat (size + mtime) 検証は、

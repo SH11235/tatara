@@ -528,9 +528,25 @@ nnue-train   --rescore-input /path/to/pool.psv   --rescore-output /path/to/score
   A binary built from a dirty or unknown git tree disables completion skip
   and resume entirely (the fingerprint gets a per-run nonce) — build from a
   clean checkout for campaign runs.
-- Training-side filters (`--score-drop-abs` etc.) and reduced-precision flags
-  (`--tf32`, `--ft-fp16`, ...) are rejected: the sidecar covers every record
-  and labels always use the strict FP32 forward path.
+- Rescore uses the strict FP32 forward by default. Both modes reject training-side
+  filters such as `--score-drop-abs` and precision flags such as `--tf32` and
+  `--ft-fp16`.
+
+Add `--rescore-qat-forward` with `--resume /path/to/net.ckpt` to compare the
+training validation forward with an engine's integer evaluation. This reproduces
+validation only for training runs with an FP32 FT forward. Diagnostic rescore
+rejects `--ft-fp16`, `--ft-fp16-out` and `--tf32`. The output
+`<input name>.scores.i16.qat-forward` contains one diagnostic score per record
+in input order and has its own markers and `.meta.json`.
+
+The raw checkpoint supplies the master weights, completed update count and dense
+QAT warmup. Omit `--qat` to inherit the saved mode. Match the checkpoint's FT scale
+with `--ft-qa 127` or `--ft-qa 255`. The checkpoint does not record the FT weight
+QAT schedule, so match the training run's `--ft-weight-qat` and
+`--ft-weight-qat-start-sb` settings, including when either flag was omitted.
+With `--ft-weight-qat-start-sb N`, rounding is active when the saved superbatch
+is at least `N`. The startup log, marker fingerprint and `.meta.json` report the
+effective QAT state.
 
 ## Held-out validation
 

@@ -13,7 +13,7 @@ impl QatMode {
         self == Self::Dense && completed_steps >= warmup.unwrap_or(0)
     }
 
-    #[cfg(feature = "gpu")]
+    #[cfg(any(feature = "gpu", test))]
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Off => "off",

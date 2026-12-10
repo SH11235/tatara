@@ -803,6 +803,12 @@ pub(crate) struct Cli {
     #[arg(long, global = true)]
     pub(crate) rescore_input: Option<PathBuf>,
 
+    /// Write diagnostic scores from a raw checkpoint to
+    /// `<input name>.scores.i16.qat-forward` using the FP32 FT validation path.
+    /// Requires --rescore-input and --resume.
+    #[arg(long, global = true)]
+    pub(crate) rescore_qat_forward: bool,
+
     /// Output directory for the rescore sidecar, its completion markers, and
     /// the `.meta.json` companion. Used only with --rescore-input.
     #[arg(long, global = true)]
@@ -998,6 +1004,7 @@ pub(crate) struct Cli {
     pub(crate) ft_weight_qat: bool,
     /// First superbatch (1-indexed) trained with --ft-weight-qat; earlier superbatches use unquantized FT weights.
     /// Delaying FT quantization can help when small initial weights round to zero at scale 127.
+    /// With --rescore-qat-forward, the threshold is compared with the saved superbatch.
     #[arg(long, global = true, value_parser = clap::value_parser!(u64).range(1..))]
     pub(crate) ft_weight_qat_start_sb: Option<u64>,
     /// Clamp merged LayerStack Threat weights to ±127 divided by the FT scale.

@@ -479,9 +479,23 @@ nnue-train   --rescore-input /path/to/pool.psv   --rescore-output /path/to/score
   mtime を書き戻した置換は検出できない。また dirty / repo 外 build の binary
   では完了 skip と resume が無効化される (fingerprint に起動ごとの nonce が
   入る) ため、campaign 実行は clean checkout でビルドすること。
-- 学習側 filter (`--score-drop-abs` 等) と低精度 flag (`--tf32` / `--ft-fp16`
-  等) は reject される: sidecar は全 record をカバーし、ラベルは常に strict
-  FP32 forward で作る。
+- リスコアの既定値は厳密な FP32 forward。どちらのモードでも学習用のフィルター
+  (`--score-drop-abs` など) と低精度オプション (`--tf32`、`--ft-fp16` など) は使えない。
+
+`--rescore-qat-forward` と `--resume /path/to/net.ckpt` を指定すると、検証時の
+スコアをエンジンの整数評価と局面ごとに比較できる。学習時の検証 forward を再現
+できるのは、学習時の FT forward が FP32 の場合に限る。診断モードでは `--ft-fp16`、
+`--ft-fp16-out`、`--tf32` は使えない。診断スコアは入力順に
+`<入力名>.scores.i16.qat-forward` へ出力し、専用のマーカーと `.meta.json` を付ける。
+
+raw checkpoint から重み、完了済みの更新回数、dense QAT の warmup を復元する。
+`--qat` を省略すると保存済みのモードを引き継ぐ。`--ft-qa 127` または
+`--ft-qa 255` は checkpoint の FT スケールに合わせる。checkpoint には FT 重みの
+QAT スケジュールが保存されないため、`--ft-weight-qat` と
+`--ft-weight-qat-start-sb` は省略の有無も含めて学習時と揃える。
+`--ft-weight-qat-start-sb N` を指定した場合、保存済みの superbatch が `N` 以上なら
+丸めが有効になる。起動ログ、マーカーの fingerprint、`.meta.json` に実際に
+適用された QAT の状態を記録する。
 
 ## held-out validation
 
