@@ -797,13 +797,14 @@ pub(crate) struct Cli {
 
     /// Rescore mode: read every record of this PSV in input order, run the
     /// forward pass of the loaded network (via --init-from / --resume), and
-    /// write a little-endian i16 score sidecar `<input name>.scores.i16` into
-    /// --rescore-output. No training happens; unrelated to --data. Requires
+    /// write a little-endian i16 score sidecar into --rescore-output.
+    /// Strict FP32 scores use `<input name>.scores.i16`. Requires
     /// --rescore-output and --rescore-score-scale.
     #[arg(long, global = true)]
     pub(crate) rescore_input: Option<PathBuf>,
 
-    /// Write diagnostic scores from the validation forward at a raw checkpoint.
+    /// Write diagnostic scores from a raw checkpoint to
+    /// `<input name>.scores.i16.qat-forward` using the FP32 FT validation path.
     /// Requires --rescore-input and --resume.
     #[arg(long, global = true)]
     pub(crate) rescore_qat_forward: bool,

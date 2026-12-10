@@ -179,7 +179,7 @@ pub(crate) struct QatForwardState {
 pub(crate) struct RescoreConfig<'a> {
     /// 入力 PSV (全 record を原順序で relabel する)。
     pub(crate) input: &'a Path,
-    /// sidecar の出力 directory (`<入力名>.scores.i16` + marker + `.meta.json`)。
+    /// sidecar、marker、`.meta.json` の出力 directory。
     pub(crate) output_dir: &'a Path,
     /// `cp = net_output * score_scale` の変換係数 (この net 世代の nnue2score)。
     pub(crate) score_scale: f32,
@@ -213,6 +213,21 @@ pub(crate) struct RescoreConfig<'a> {
     /// byte 列から固定済み。
     pub(crate) progress_coeff: Option<LoadedArtifact>,
     pub(crate) qat_forward: Option<QatForwardState>,
+}
+
+#[cfg(any(feature = "gpu", test))]
+fn sidecar_path(cfg: &RescoreConfig<'_>) -> Result<PathBuf, String> {
+    let file_name = cfg
+        .input
+        .file_name()
+        .ok_or_else(|| format!("--rescore-input {} has no file name", cfg.input.display()))?;
+    let mut sidecar_name = file_name.to_os_string();
+    sidecar_name.push(if cfg.qat_forward.is_some() {
+        nnue_train::rescore::QAT_FORWARD_SCORE_SUFFIX
+    } else {
+        ".scores.i16"
+    });
+    Ok(cfg.output_dir.join(sidecar_name))
 }
 
 /// fingerprint の key=value 対。text marker と `.meta.json` の両方をこの単一の
@@ -390,7 +405,7 @@ fn meta_json_path(sidecar: &Path) -> PathBuf {
 }
 
 /// ロード済み forward-only trainer で `cfg.input` の全 record を relabel し、
-/// `<出力 dir>/<入力名>.scores.i16` に書く。完了済み (`.done` + fingerprint 一致)
+/// モードに対応する sidecar に書く。完了済み (`.done` + fingerprint 一致)
 /// なら何もせず skip する。中断分は in-progress marker から件数ベースで resume する。
 #[cfg(feature = "gpu")]
 pub(crate) fn run_rescore(
@@ -398,13 +413,7 @@ pub(crate) fn run_rescore(
     cfg: &RescoreConfig<'_>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(cfg.output_dir)?;
-    let file_name = cfg
-        .input
-        .file_name()
-        .ok_or_else(|| format!("--rescore-input {} has no file name", cfg.input.display()))?;
-    let mut sidecar_name = file_name.to_os_string();
-    sidecar_name.push(".scores.i16");
-    let sidecar = cfg.output_dir.join(sidecar_name);
+    let sidecar = sidecar_path(cfg)?;
 
     let input_size = std::fs::metadata(cfg.input)?.len();
     if !input_size.is_multiple_of(PSV_RECORD_BYTES) {
@@ -670,8 +679,10 @@ mod tests {
     }
 
     #[test]
-    fn qat_diagnostic_fingerprint_and_metadata_differ_from_strict_fp32() {
-        use nnue_train::rescore::{ScoreSidecarWriter, SidecarOpen};
+    fn qat_diagnostic_sidecar_coexists_with_strict_fp32() {
+        use nnue_train::rescore::{
+            ScoreSidecarWriter, SidecarOpen, done_marker_path, in_progress_marker_path,
+        };
 
         let dir = temp_dir("qat-forward");
         let input = dir.join("in.psv");
@@ -685,6 +696,17 @@ mod tests {
         let strict_meta = strict.meta_json(&cfg);
         assert_eq!(strict_meta["mode"], "gpu-nnue-fp32");
         assert_eq!(strict_meta["label_kind"], "fp32_master");
+        let strict_path = sidecar_path(&cfg).unwrap();
+        assert_eq!(strict_path, dir.join("in.psv.scores.i16"));
+        let strict_text = strict.text();
+        let SidecarOpen::Writer { mut writer, .. } =
+            ScoreSidecarWriter::open(&strict_path, 2, &strict_text).unwrap()
+        else {
+            panic!("expected a new teacher sidecar");
+        };
+        writer.write_scores(&[1, 2]).unwrap();
+        writer.finish().unwrap();
+        write_meta_json(&strict_path, &strict, &cfg).unwrap();
 
         cfg.qat_forward = Some(QatForwardState {
             mode: QatMode::Dense,
@@ -717,33 +739,48 @@ mod tests {
                 assert!(strict_meta.get(key).is_none());
             }
         }
-        let sidecar = cfg.output_dir.join("in.psv.scores.i16");
-        write_meta_json(&sidecar, &diagnostic, &cfg).unwrap();
-        let actual_meta: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(meta_json_path(&sidecar)).unwrap()).unwrap();
-        assert_eq!(actual_meta, diagnostic_meta);
-
-        let strict_text = strict.text();
+        let sidecar = sidecar_path(&cfg).unwrap();
+        assert_eq!(sidecar, dir.join("in.psv.scores.i16.qat-forward"));
         let diagnostic_text = diagnostic.text();
-        for (existing, requested) in [
-            (&strict_text, &diagnostic_text),
-            (&diagnostic_text, &strict_text),
-        ] {
-            let SidecarOpen::Writer { mut writer, .. } =
-                ScoreSidecarWriter::open(&sidecar, 2, existing).unwrap()
-            else {
-                panic!("expected an incomplete sidecar");
-            };
-            writer.write_scores(&[1]).unwrap();
-            drop(writer);
-            assert!(matches!(
-                ScoreSidecarWriter::open(&sidecar, 2, requested).unwrap(),
-                SidecarOpen::Writer {
-                    resume_records: 0,
-                    ..
-                }
-            ));
-        }
+        let SidecarOpen::Writer { mut writer, .. } =
+            ScoreSidecarWriter::open(&sidecar, 2, &diagnostic_text).unwrap()
+        else {
+            panic!("expected a new diagnostic sidecar");
+        };
+        writer.write_scores(&[3]).unwrap();
+        drop(writer);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("in.psv.scores.i16.qat-forward.in-progress")).unwrap(),
+            diagnostic_text
+        );
+        let SidecarOpen::Writer {
+            mut writer,
+            resume_records: 1,
+        } = ScoreSidecarWriter::open(&sidecar, 2, &diagnostic_text).unwrap()
+        else {
+            panic!("expected to resume the diagnostic sidecar");
+        };
+        writer.write_scores(&[4]).unwrap();
+        writer.finish().unwrap();
+        write_meta_json(&sidecar, &diagnostic, &cfg).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("in.psv.scores.i16.qat-forward.done")).unwrap(),
+            diagnostic_text
+        );
+        assert!(!in_progress_marker_path(&sidecar).exists());
+        let read_meta = |path: &Path| -> serde_json::Value {
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+        };
+        assert_eq!(
+            read_meta(&dir.join("in.psv.scores.i16.qat-forward.meta.json")),
+            diagnostic_meta
+        );
+        assert_eq!(std::fs::read(&strict_path).unwrap(), [1, 0, 2, 0]);
+        assert_eq!(
+            std::fs::read_to_string(done_marker_path(&strict_path)).unwrap(),
+            strict_text
+        );
+        assert_eq!(read_meta(&meta_json_path(&strict_path)), strict_meta);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

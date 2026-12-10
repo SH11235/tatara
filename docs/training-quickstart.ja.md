@@ -482,16 +482,20 @@ nnue-train   --rescore-input /path/to/pool.psv   --rescore-output /path/to/score
 - リスコアの既定値は厳密な FP32 forward。どちらのモードでも学習用のフィルター
   (`--score-drop-abs` など) と低精度オプション (`--tf32`、`--ft-fp16` など) は使えない。
 
-`--rescore-qat-forward` と `--resume /path/to/net.ckpt` を指定すると、学習時の
-検証と同じ forward のスコアを入力順に出力する。エンジンの整数評価と局面ごとに
-比較する診断用の出力で、学習用の教師ラベルとしては使わない。raw checkpoint から
-重み、完了済みの更新回数、dense QAT の warmup を復元する。`--qat` を省略すると
-保存済みの設定を引き継ぎ、`--qat dense` で明示的に指定できる。`--ft-qa 127` または
-`--ft-qa 255` は checkpoint の FT スケールに合わせる。FT 重みの疑似量子化を
-再現するときは学習時の `--ft-weight-qat` を指定し、開始を遅らせていた場合は
-`--ft-weight-qat-start-sb N` も指定する。保存された superbatch が `N` 以上なら
-丸めが有効になる。マーカーの fingerprint と `.meta.json` には診断モードと
-実際に適用された QAT の状態を記録する。
+`--rescore-qat-forward` と `--resume /path/to/net.ckpt` を指定すると、検証時の
+スコアをエンジンの整数評価と局面ごとに比較できる。学習時の検証 forward を再現
+できるのは、学習時の FT forward が FP32 の場合に限る。診断モードでは `--ft-fp16`、
+`--ft-fp16-out`、`--tf32` は使えない。診断スコアは入力順に
+`<入力名>.scores.i16.qat-forward` へ出力し、専用のマーカーと `.meta.json` を付ける。
+
+raw checkpoint から重み、完了済みの更新回数、dense QAT の warmup を復元する。
+`--qat` を省略すると保存済みのモードを引き継ぐ。`--ft-qa 127` または
+`--ft-qa 255` は checkpoint の FT スケールに合わせる。checkpoint には FT 重みの
+QAT スケジュールが保存されないため、`--ft-weight-qat` と
+`--ft-weight-qat-start-sb` は省略の有無も含めて学習時と揃える。
+`--ft-weight-qat-start-sb N` を指定した場合、保存済みの superbatch が `N` 以上なら
+丸めが有効になる。起動ログ、マーカーの fingerprint、`.meta.json` に実際に
+適用された QAT の状態を記録する。
 
 ## held-out validation
 

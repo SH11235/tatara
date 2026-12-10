@@ -48,6 +48,9 @@ use shogi_format::types::{Color, HAND_PIECE_TYPES, PieceType, Square};
 
 use crate::dataloader::{Batch, BucketMode, PSV_RECORD_BYTES, PsvFileLoader};
 
+/// Diagnostic score files use a suffix outside the teacher sidecar namespace.
+pub const QAT_FORWARD_SCORE_SUFFIX: &str = ".scores.i16.qat-forward";
+
 /// 入力順 1 chunk 分の decode 結果。
 ///
 /// `batch.n_positions` は `n_real` を `pad_multiple` の倍数へ切り上げた数で、

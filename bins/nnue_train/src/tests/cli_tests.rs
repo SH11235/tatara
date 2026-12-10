@@ -1231,6 +1231,33 @@ fn rescore_qat_forward_cli_validation() {
     );
 }
 
+#[test]
+fn rescore_qat_forward_conflicts_with_radam_momentum_transfer() {
+    let cli = Cli::try_parse_from([
+        "nnue-train",
+        "--resume",
+        "net.ckpt",
+        "--lr",
+        "0.001",
+        "--data",
+        "input.psv",
+        "--transfer-radam-momentum",
+        "layerstack",
+        "--rescore-input",
+        "input.psv",
+        "--rescore-output",
+        "scores",
+        "--rescore-score-scale",
+        "1200",
+        "--rescore-qat-forward",
+    ])
+    .unwrap();
+    assert_eq!(
+        crate::training::validate_rescore_qat_forward(&cli).unwrap_err(),
+        "--rescore-qat-forward cannot be combined with --transfer-radam-momentum"
+    );
+}
+
 /// `--rescore-input` の flag 整合検証は GPU context を作る前に走る。誤指定が
 /// clean な `Err` で返り、必須 flag の欠落・併用不可の組合せが素通りしないことを
 /// 実経路 (`run_training`) で固定する。

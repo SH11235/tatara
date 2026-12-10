@@ -533,15 +533,20 @@ nnue-train   --rescore-input /path/to/pool.psv   --rescore-output /path/to/score
   `--ft-fp16`.
 
 Add `--rescore-qat-forward` with `--resume /path/to/net.ckpt` to compare the
-training validation forward with an engine's integer evaluation, one score per
-record in input order. Use these scores for diagnostics only. The raw checkpoint
-supplies the master weights, completed update count and dense QAT warmup. Omit
-`--qat` to inherit the saved mode, or pass `--qat dense` to select it explicitly.
-Match the checkpoint's FT scale with `--ft-qa 127` or `--ft-qa 255`. To reproduce
-FT weight fake quantization, pass the training run's `--ft-weight-qat` and, if
-used, `--ft-weight-qat-start-sb N`. Rounding is active if the checkpoint's
-saved superbatch is at least `N`. The marker fingerprint and `.meta.json` identify
-the diagnostic mode and record the effective QAT state.
+training validation forward with an engine's integer evaluation. This reproduces
+validation only for training runs with an FP32 FT forward. Diagnostic rescore
+rejects `--ft-fp16`, `--ft-fp16-out` and `--tf32`. The output
+`<input name>.scores.i16.qat-forward` contains one diagnostic score per record
+in input order and has its own markers and `.meta.json`.
+
+The raw checkpoint supplies the master weights, completed update count and dense
+QAT warmup. Omit `--qat` to inherit the saved mode. Match the checkpoint's FT scale
+with `--ft-qa 127` or `--ft-qa 255`. The checkpoint does not record the FT weight
+QAT schedule, so match the training run's `--ft-weight-qat` and
+`--ft-weight-qat-start-sb` settings, including when either flag was omitted.
+With `--ft-weight-qat-start-sb N`, rounding is active when the saved superbatch
+is at least `N`. The startup log, marker fingerprint and `.meta.json` report the
+effective QAT state.
 
 ## Held-out validation
 

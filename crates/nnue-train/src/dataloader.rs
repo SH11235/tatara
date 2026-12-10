@@ -499,6 +499,18 @@ impl ScoreOverrideReader {
         mask_path: Option<&Path>,
         start_offset: u64,
     ) -> io::Result<Self> {
+        if score_path.file_name().is_some_and(|name| {
+            name.as_encoded_bytes()
+                .ends_with(crate::rescore::QAT_FORWARD_SCORE_SUFFIX.as_bytes())
+        }) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "QAT-forward diagnostic scores cannot be used as teacher labels: {}",
+                    score_path.display()
+                ),
+            ));
+        }
         let data_path = &teacher_data_label(data_paths);
         let format = teacher_format(data_paths)?;
         let record_bytes = format.record_bytes();
@@ -4473,6 +4485,19 @@ mod tests {
         }
         remove_override_files(&data, &scores, mask.as_deref());
         assert!(mask.is_some());
+    }
+
+    #[test]
+    fn score_override_rejects_qat_forward_diagnostic_scores() {
+        let (data, scores, _) = synthetic_override_files("qat-forward", &[1], &[2], None);
+        let diagnostic = scores.with_extension("scores.i16.qat-forward");
+        std::fs::copy(&scores, &diagnostic).unwrap();
+        assert!(ScoreOverrideReader::new(&[&data], &scores, None, 0).is_ok());
+        let err = ScoreOverrideReader::new(&[&data], &diagnostic, None, 0).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("QAT-forward diagnostic scores"));
+        std::fs::remove_file(diagnostic).unwrap();
+        remove_override_files(&data, &scores, None);
     }
 
     #[test]

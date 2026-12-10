@@ -675,6 +675,11 @@ pub(crate) fn validate_rescore_qat_forward(cli: &crate::cli::Cli) -> Result<(), 
     if !cli.rescore_qat_forward {
         return Ok(());
     }
+    if cli.transfer_radam_momentum {
+        return Err(
+            "--rescore-qat-forward cannot be combined with --transfer-radam-momentum".into(),
+        );
+    }
     if cli.rescore_input.is_none() {
         return Err("--rescore-qat-forward is only used with --rescore-input".into());
     }
@@ -1469,6 +1474,26 @@ pub(crate) fn run_training(
                 resumed_superbatch.ok_or("--rescore-qat-forward requires --resume")?,
             )?;
         }
+        let qat_forward = cli.rescore_qat_forward.then(|| trainer.rescore_qat_state());
+        if let Some(state) = &qat_forward {
+            let warmup = state
+                .warmup_steps
+                .map_or_else(|| "none".to_string(), |steps| steps.to_string());
+            let ft_schedule = match (cli.ft_weight_qat, cli.ft_weight_qat_start_sb) {
+                (false, _) => "--ft-weight-qat absent".to_string(),
+                (true, None) => "--ft-weight-qat from the first superbatch".to_string(),
+                (true, Some(start)) => format!("--ft-weight-qat --ft-weight-qat-start-sb {start}"),
+            };
+            println!(
+                "[rescore] QAT forward: dense_mode={} dense_active={} completed_updates={} \
+                 warmup_steps={warmup} ft_weight_qat_active={} ({ft_schedule}) ft_qa={}",
+                state.mode.name(),
+                state.dense_active,
+                state.completed_updates,
+                state.ft_weight_qat_active,
+                state.ft_qa.scale(),
+            );
+        }
         // flag 整合は validate_rescore_cli で検証済み。ここでは解決済みの値と
         // ロード時に固定した identity を driver へ渡すだけ。入力 PSV も一度だけ
         // canonical に解決し、fingerprint / loader / 最終検証の全消費を同じ実体に
@@ -1517,7 +1542,7 @@ pub(crate) fn run_training(
             psqt: layerstack.psqt,
             stack_shared_delta: layerstack.stack_shared_delta,
             progress_coeff: rescore_coeff_identity,
-            qat_forward: cli.rescore_qat_forward.then(|| trainer.rescore_qat_state()),
+            qat_forward,
         };
         return crate::rescore_driver::run_rescore(&mut trainer, &rescore_cfg);
     }

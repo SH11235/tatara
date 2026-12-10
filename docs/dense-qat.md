@@ -60,13 +60,18 @@ count and warmup with the effective QAT mode. Forward-only resume with
 fingerprint.
 
 Rescore defaults to strict FP32 and requires an effective `--qat off` in that
-mode. To write per-record diagnostic scores from the validation forward, use
-`--rescore-input` with `--rescore-qat-forward` and `--resume` from a raw
-checkpoint. Use the output to compare against an engine's integer evaluation.
-It is intended for diagnostics only. The marker and `.meta.json` record the
-effective dense and FT weight QAT state. The
-[training quickstart](training-quickstart.md#rescoring-a-teacher-pool-score-sidecar) describes
-the FT options for reproducing validation.
+mode. Use `--rescore-input` with `--rescore-qat-forward` and `--resume` from a raw
+checkpoint to compare per-record validation scores with an engine's integer
+evaluation. Validation parity applies only to training runs with an FP32 FT
+forward. Diagnostic rescore rejects `--ft-fp16`, `--ft-fp16-out` and `--tf32`.
+The raw checkpoint records the dense QAT mode but does not record the FT weight
+QAT schedule. Match the training run's `--ft-weight-qat` and, when used,
+`--ft-weight-qat-start-sb`.
+
+The diagnostic scores use `<input name>.scores.i16.qat-forward`. The startup
+log, marker and `.meta.json` report the effective dense and FT weight QAT state.
+See the [training quickstart](training-quickstart.md#rescoring-a-teacher-pool-score-sidecar)
+for the rescore options.
 
 When present, the effective setting is printed at startup and recorded as
 `params.qat_warmup_steps`, which participates in the recipe fingerprint. Without

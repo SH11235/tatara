@@ -1590,7 +1590,7 @@ fn rescore_driver_end_to_end() -> Result<(), Box<dyn std::error::Error>> {
         use nnue_format::layerstack_weights::FtQa;
 
         trainer.configure_qat(Some(QatMode::Dense))?;
-        trainer.qat_warmup_steps = Some(2);
+        trainer.qat_warmup_steps = Some(3);
         trainer.ft_weight_qat_start_sb = Some(2);
         trainer.ft_qa = FtQa::Qa255;
         let mut loader = OrderedPsvLoader::spawn(
@@ -1604,20 +1604,75 @@ fn rescore_driver_end_to_end() -> Result<(), Box<dyn std::error::Error>> {
             0,
         )?;
         let chunk = loader.next_chunk()?.expect("PSV fixture has a batch");
-        for (superbatch, active) in [(1, false), (2, true)] {
-            trainer.set_step_count_for_test(superbatch as u64);
+        let assert_forward_bits = |diagnostic: &[f32], validation: &[f32]| {
+            assert_eq!(diagnostic.len(), validation.len());
+            for (actual, expected) in diagnostic.iter().zip(validation) {
+                assert_eq!(actual.to_bits(), expected.to_bits());
+            }
+        };
+        for (superbatch, updates, dense_active, ft_active) in [
+            (1, 1, false, false),
+            (2, 2, false, true),
+            (2, 3, true, true),
+        ] {
+            trainer.set_step_count_for_test(updates);
             trainer.begin_superbatch(superbatch)?;
             let qat_state = trainer.rescore_qat_state();
-            assert_eq!(qat_state.dense_active, active);
-            assert_eq!(qat_state.ft_weight_qat_active, active);
+            assert_eq!(qat_state.dense_active, dense_active);
+            assert_eq!(qat_state.ft_weight_qat_active, ft_active);
             let validation =
                 trainer.validate_step(&chunk.batch, &chunk.buckets, 0.0, SMOKE_LOSS_WRM)?;
             let diagnostic = trainer.forward_step(&chunk.batch, &chunk.buckets)?;
-            assert_eq!(diagnostic.len(), validation.net_output.len());
-            for (actual, expected) in diagnostic.iter().zip(&validation.net_output) {
-                assert_eq!(actual.to_bits(), expected.to_bits());
-            }
+            assert_forward_bits(&diagnostic, &validation.net_output);
         }
+
+        let mut control = create_layerstack_trainer_with_options(&context, true, options)?;
+        control.configure_qat(Some(QatMode::Dense))?;
+        control.qat_warmup_steps = Some(3);
+        control.ft_weight_qat_start_sb = Some(3);
+        control.ft_qa = FtQa::Qa255;
+        control.set_step_count_for_test(3);
+        control.begin_superbatch(2)?;
+        let validation =
+            control.validate_step(&chunk.batch, &chunk.buckets, 0.0, SMOKE_LOSS_WRM)?;
+        let checkpoint = base.join("qat-forward.ckpt");
+        control.save_raw_checkpoint(
+            &checkpoint,
+            2,
+            &nnue_train::trainer::CheckpointProducer::run_id_only("rescore-qat-forward"),
+            None,
+        )?;
+        drop(control);
+
+        let mut resumed = create_layerstack_trainer_forward_only(&context, true, options)?;
+        resumed.ft_qa = FtQa::Qa255;
+        let (saved_sb, _, _) = resumed.load_raw_checkpoint(&checkpoint, false)?;
+        assert_eq!(saved_sb, 2);
+        resumed.configure_qat(None)?;
+        resumed.ft_weight_qat_start_sb = Some(3);
+        resumed.sync_ft_forward_weights()?;
+        resumed.begin_superbatch(saved_sb)?;
+        let state = resumed.rescore_qat_state();
+        assert_eq!(state.mode, QatMode::Dense);
+        assert_eq!(state.completed_updates, 3);
+        assert_eq!(state.warmup_steps, Some(3));
+        assert!(state.dense_active);
+        assert!(!state.ft_weight_qat_active);
+        let diagnostic = resumed.forward_step(&chunk.batch, &chunk.buckets)?;
+        assert_forward_bits(&diagnostic, &validation.net_output);
+
+        resumed.ft_weight_qat_start_sb = None;
+        resumed.enable_ft_weight_qat()?;
+        resumed.sync_ft_forward_weights()?;
+        resumed.set_step_count_for_test(0);
+        resumed.begin_superbatch(1)?;
+        let state = resumed.rescore_qat_state();
+        assert!(!state.dense_active);
+        assert!(state.ft_weight_qat_active);
+        let validation =
+            resumed.validate_step(&chunk.batch, &chunk.buckets, 0.0, SMOKE_LOSS_WRM)?;
+        let diagnostic = resumed.forward_step(&chunk.batch, &chunk.buckets)?;
+        assert_forward_bits(&diagnostic, &validation.net_output);
     }
 
     let _ = std::fs::remove_dir_all(&base);
