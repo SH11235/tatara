@@ -162,7 +162,12 @@ supports LayerStack and Simple with CReLU or Pairwise.
 
 At scale 255, the standard LayerStack fan-in initialization for
 `halfka-hm-merged` retains nonzero FT values, so you can use
-`--ft-weight-qat` from the first superbatch. At scale 127, the half-width
+`--ft-weight-qat` from the first superbatch. With threat features, the fan_in of
+`uniform:fanin` is the combined piece and threat row count. Once that count exceeds
+(2 × 255)² = 260,100, the half-width falls below half a step at scale 255
+(0.5/255). `--init-ft uniform:fanin-per-feature` initializes the piece rows
+with `sqrt(1 / piece rows)` and the threat rows with `sqrt(1 / threat rows)`.
+Without threat features it equals `uniform:fanin`. At scale 127, the half-width
 `sqrt(1 / fan_in)` is below half a step (0.5/127) once the FT has more than
 254² = 64,516 input rows (for example `halfka-hm-merged`), so every FT weight
 and bias rounds to zero from the first step; the FT output is then zero and the
