@@ -34,6 +34,9 @@ pub enum Scale {
     /// `sqrt(gain / fan_in)`。`effective` を指定した場合は実 fan_in の代わりに
     /// その値を使う (入力次元が疎で実効 fan_in が小さい層を模す用途)。
     FanIn { gain: f32, effective: Option<usize> },
+    /// FT 専用: 駒の行と Threat の行で別々に `sqrt(gain / その行数)` を使う。
+    /// Threat の無い特徴量や FT 以外の層では、全入力次元の `FanIn` と同じ値になる。
+    FanInPerFeature { gain: f32 },
 }
 
 /// 1 つの weight group (weight か bias) の初期化指定。
@@ -150,6 +153,7 @@ fn resolve_scale(scale: Scale, fan_in: usize) -> f32 {
             let f = effective.unwrap_or(fan_in).max(1) as f32;
             (gain / f).sqrt()
         }
+        Scale::FanInPerFeature { gain } => (gain / fan_in.max(1) as f32).sqrt(),
     }
 }
 
@@ -228,20 +232,38 @@ pub fn sample_ft(
     }
 
     let mut weights = Vec::with_capacity(train_len);
-    let mag = resolve_scale(init.scale, features.ft_in());
+    let threat_dims = features.threat_dims();
+    let base_dims = features.ft_in() - threat_dims;
+    let (base_mag, threat_mag) = match init.scale {
+        Scale::FanInPerFeature { .. } if threat_dims > 0 => (
+            resolve_scale(init.scale, base_dims),
+            resolve_scale(init.scale, threat_dims),
+        ),
+        scale => {
+            let mag = resolve_scale(scale, features.ft_in());
+            (mag, mag)
+        }
+    };
+    let base_len = base_dims * ft_out;
     if let Some(seed) = threat_seed
-        && features.threat_dims() > 0
+        && threat_dims > 0
     {
-        let base_len = (features.ft_in() - features.threat_dims()) * ft_out;
-        append_samples(&mut weights, base_len, init, mag);
+        append_samples(&mut weights, base_len, init, base_mag);
         append_samples(
             &mut weights,
             real_len - base_len,
             &LayerInit { seed, ..*init },
-            mag,
+            threat_mag,
         );
+    } else if base_mag == threat_mag {
+        append_samples(&mut weights, real_len, init, base_mag);
     } else {
-        append_samples(&mut weights, real_len, init, mag);
+        // Without a separate threat seed the threat rows continue the base stream, so draw
+        // the whole stream at unit scale and rescale each block (`x * 1.0 * m == x * m`).
+        append_samples(&mut weights, real_len, init, 1.0);
+        let (base, threat) = weights.split_at_mut(base_len);
+        base.iter_mut().for_each(|w| *w *= base_mag);
+        threat.iter_mut().for_each(|w| *w *= threat_mag);
     }
     weights.resize(train_len, 0.0);
     weights
@@ -426,6 +448,7 @@ impl LayerInitOverride {
 /// - `zero`
 /// - `uniform:abs:<value>` / `normal:abs:<value>`
 /// - `uniform:fanin` / `uniform:fanin:<gain>` / `uniform:fanin:<gain>:<effective>`
+/// - `uniform:fanin-per-feature` / `uniform:fanin-per-feature:<gain>` (FT 専用)
 /// - `normal:` も同じ scale 部を取る
 ///
 /// 例: `uniform:fanin` (半値幅 `sqrt(1/fan_in)`)、`normal:fanin:2:32`
@@ -435,7 +458,8 @@ pub fn parse_layer_init_spec(spec: &str) -> Result<LayerInitOverride, String> {
     let bad = |msg: &str| {
         format!(
             "invalid init spec '{spec}': {msg} (expected 'zero', '<uniform|normal>:abs:<value>', \
-             or '<uniform|normal>:fanin[:<gain>[:<effective>]]')"
+             '<uniform|normal>:fanin[:<gain>[:<effective>]]', or \
+             '<uniform|normal>:fanin-per-feature[:<gain>]')"
         )
     };
     let dist = match parts[0] {
@@ -495,6 +519,24 @@ pub fn parse_layer_init_spec(spec: &str) -> Result<LayerInitOverride, String> {
                 return Err(bad("too many ':' separated fields"));
             }
             Scale::FanIn { gain, effective }
+        }
+        Some("fanin-per-feature") => {
+            let gain = match parts.get(2).copied() {
+                None => 1.0,
+                Some(g) => {
+                    let g: f32 = g
+                        .parse()
+                        .map_err(|_| bad(&format!("'{g}' is not a number")))?;
+                    if !g.is_finite() || g <= 0.0 {
+                        return Err(bad("fanin gain must be finite and > 0"));
+                    }
+                    g
+                }
+            };
+            if parts.len() > 3 {
+                return Err(bad("'fanin-per-feature' takes at most a gain"));
+            }
+            Scale::FanInPerFeature { gain }
         }
         Some(other) => return Err(bad(&format!("unknown scale kind '{other}'"))),
         None => return Err(bad("missing scale (e.g. ':fanin' or ':abs:0.01')")),
@@ -815,5 +857,99 @@ mod tests {
         assert!(parse_layer_init_spec("normal:fanin:0").is_err());
         assert!(parse_layer_init_spec("zero:1").is_err());
         assert!(parse_layer_init_spec("uniform:fanin:1:2:3").is_err());
+        assert!(parse_layer_init_spec("uniform:fanin-per-feature:0").is_err());
+        assert!(parse_layer_init_spec("uniform:fanin-per-feature:1:2").is_err());
+    }
+
+    #[test]
+    fn parse_spec_fanin_per_feature() {
+        assert_eq!(
+            parse_layer_init_spec("uniform:fanin-per-feature").unwrap(),
+            LayerInitOverride {
+                dist: Dist::Uniform,
+                scale: Scale::FanInPerFeature { gain: 1.0 }
+            }
+        );
+        assert_eq!(
+            parse_layer_init_spec("normal:fanin-per-feature:2").unwrap(),
+            LayerInitOverride {
+                dist: Dist::Normal,
+                scale: Scale::FanInPerFeature { gain: 2.0 }
+            }
+        );
+    }
+
+    #[test]
+    fn fanin_per_feature_scales_base_and_threat_rows_by_their_own_row_counts() {
+        use shogi_features::{FeatureSet, ThreatProfile};
+
+        let plain = FeatureSet::HalfKaHmMerged.spec().with_ft_factorize();
+        let threat = plain
+            .with_threat_profile(ThreatProfile::CrossSide)
+            .with_threat_width(2);
+        let ft_out = 4;
+        for dist in [Dist::Uniform, Dist::Normal] {
+            let fan_in = LayerInit {
+                dist,
+                ..LayerStackInit::default_uniform().ft_w
+            };
+            let per_feature = LayerInit {
+                scale: Scale::FanInPerFeature { gain: 1.0 },
+                ..fan_in
+            };
+            let unit = LayerInit {
+                scale: Scale::Abs(1.0),
+                ..per_feature
+            };
+            check_fanin_per_feature(plain, threat, ft_out, fan_in, per_feature, unit);
+        }
+    }
+
+    fn check_fanin_per_feature(
+        plain: FeatureSetSpec,
+        threat: FeatureSetSpec,
+        ft_out: usize,
+        fan_in: LayerInit,
+        per_feature: LayerInit,
+        unit: LayerInit,
+    ) {
+        // Without threat rows the spec equals the fan-in initialisation bit for bit.
+        let bits = |v: Vec<f32>| v.into_iter().map(f32::to_bits).collect::<Vec<_>>();
+        assert_eq!(
+            bits(sample_ft(plain, ft_out, &per_feature, None)),
+            bits(sample_ft(plain, ft_out, &fan_in, None))
+        );
+
+        let base_dims = threat.ft_in() - threat.threat_dims();
+        let base_len = base_dims * ft_out;
+        let real_len = threat.ft_weight_len(ft_out);
+        let base_mag = (1.0 / base_dims as f32).sqrt();
+        let threat_mag = (1.0 / threat.threat_dims() as f32).sqrt();
+        assert_ne!(threat_mag, base_mag);
+
+        // One stream at unit scale, each block rescaled by its own fan-in.
+        let actual = sample_ft(threat, ft_out, &per_feature, None);
+        let units = sample_ft(threat, ft_out, &unit, None);
+        for (i, (a, u)) in actual[..real_len]
+            .iter()
+            .zip(&units[..real_len])
+            .enumerate()
+        {
+            let mag = if i < base_len { base_mag } else { threat_mag };
+            assert_eq!(a.to_bits(), (u * mag).to_bits(), "row element {i}");
+        }
+        assert!(actual[real_len..].iter().all(|&w| w == 0.0));
+
+        // With a threat seed each block keeps its own stream and its own scale.
+        let seeded = sample_ft(threat, ft_out, &per_feature, Some(91));
+        let seeded_units = sample_ft(threat, ft_out, &unit, Some(91));
+        for (i, (a, u)) in seeded[..real_len]
+            .iter()
+            .zip(&seeded_units[..real_len])
+            .enumerate()
+        {
+            let mag = if i < base_len { base_mag } else { threat_mag };
+            assert_eq!(a.to_bits(), (u * mag).to_bits(), "seeded element {i}");
+        }
     }
 }

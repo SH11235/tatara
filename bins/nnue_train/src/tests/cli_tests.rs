@@ -5,6 +5,24 @@ use std::path::PathBuf;
 use clap::Parser;
 
 #[test]
+fn fanin_per_feature_is_accepted_only_for_the_ft() {
+    let parse = |args: &[&str]| {
+        Cli::try_parse_from(std::iter::once("nnue-train").chain(args.iter().copied())).unwrap()
+    };
+    let cli = parse(&["layerstack", "--init-ft", "uniform:fanin-per-feature"]);
+    assert_eq!(cli.validate_init_specs(), Ok(()));
+    for flag in ["--init-l1", "--init-l1-shared", "--init-l2", "--init-l3"] {
+        let cli = parse(&["layerstack", flag, "uniform:fanin-per-feature"]);
+        assert_eq!(
+            cli.validate_init_specs().unwrap_err(),
+            format!("{flag}: 'fanin-per-feature' applies only to --init-ft")
+        );
+        let cli = parse(&["layerstack", flag, "uniform:fanin"]);
+        assert_eq!(cli.validate_init_specs(), Ok(()));
+    }
+}
+
+#[test]
 fn ft_qa_accepts_only_layerstack_scales() {
     use nnue_format::layerstack_weights::FtQa;
 

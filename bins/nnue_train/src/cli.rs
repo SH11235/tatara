@@ -1221,23 +1221,28 @@ pub(crate) struct Cli {
     /// normal). Examples: `uniform:fanin`, `normal:fanin:2:32`
     /// (`sqrt(2/32) = 0.25`), `uniform:abs:0.01`. Applies to the weight only;
     /// the bias keeps the default.
+    ///
+    /// `<uniform|normal>:fanin-per-feature[:<gain>]` (this option only) scales the
+    /// piece rows by `sqrt(gain / piece rows)` and the threat rows by
+    /// `sqrt(gain / threat rows)`, instead of one magnitude from their combined
+    /// count. Without threat features it equals `fanin`.
     #[arg(long, global = true, value_name = "SPEC", value_parser = nnue_train::init::parse_layer_init_spec)]
     pub(crate) init_ft: Option<nnue_train::init::LayerInitOverride>,
 
-    /// Override the L1 weight initialiser. Same grammar as `--init-ft`.
+    /// Override the L1 weight initialiser. Same grammar as `--init-ft`, except `fanin-per-feature`.
     #[arg(long, global = true, value_name = "SPEC", value_parser = nnue_train::init::parse_layer_init_spec)]
     pub(crate) init_l1: Option<nnue_train::init::LayerInitOverride>,
 
     /// Override the L1 shared weight initialiser (layerstack only).
-    /// Same grammar as `--init-ft`.
+    /// Same grammar as `--init-ft`, except `fanin-per-feature`.
     #[arg(long, global = true, value_name = "SPEC", value_parser = nnue_train::init::parse_layer_init_spec)]
     pub(crate) init_l1_shared: Option<nnue_train::init::LayerInitOverride>,
 
-    /// Override the L2 weight initialiser. Same grammar as `--init-ft`.
+    /// Override the L2 weight initialiser. Same grammar as `--init-ft`, except `fanin-per-feature`.
     #[arg(long, global = true, value_name = "SPEC", value_parser = nnue_train::init::parse_layer_init_spec)]
     pub(crate) init_l2: Option<nnue_train::init::LayerInitOverride>,
 
-    /// Override the L3 (output) weight initialiser. Same grammar as `--init-ft`.
+    /// Override the L3 (output) weight initialiser. Same grammar as `--init-ft`, except `fanin-per-feature`.
     #[arg(long, global = true, value_name = "SPEC", value_parser = nnue_train::init::parse_layer_init_spec)]
     pub(crate) init_l3: Option<nnue_train::init::LayerInitOverride>,
 
@@ -1291,6 +1296,24 @@ pub(crate) struct Cli {
 }
 
 impl Cli {
+    pub(crate) fn validate_init_specs(&self) -> Result<(), String> {
+        for (flag, spec) in [
+            ("--init-l1", self.init_l1),
+            ("--init-l1-shared", self.init_l1_shared),
+            ("--init-l2", self.init_l2),
+            ("--init-l3", self.init_l3),
+        ] {
+            if spec.is_some_and(|ov| {
+                matches!(ov.scale, nnue_train::init::Scale::FanInPerFeature { .. })
+            }) {
+                return Err(format!(
+                    "{flag}: 'fanin-per-feature' applies only to --init-ft"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn validate_ft_qa(&self) -> Result<(), String> {
         if self.ft_qa.is_some() && !matches!(self.arch, ArchCommand::LayerStack(_)) {
             return Err("--ft-qa requires the layerstack subcommand".into());

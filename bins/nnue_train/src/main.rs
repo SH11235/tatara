@@ -154,6 +154,7 @@ fn main() -> std::process::ExitCode {
         .collect();
     let result = cli
         .validate_ft_qa()
+        .and_then(|()| cli.validate_init_specs())
         .and_then(|()| training::validate_rescore_qat_forward(&cli))
         .and_then(|()| cli.validate_latest_checkpoint_rate())
         .and_then(|()| training::validate_init_seed(&cli))

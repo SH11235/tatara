@@ -140,6 +140,10 @@ FT の倍率で割った値を使う。factorizer の畳み込み後にその倍
 
 LayerStack で `halfka-hm-merged` を fan-in で初期化する場合 (`uniform:fanin`)、
 倍率 255 では丸めた後も非ゼロの値が残り、最初の superbatch から `--ft-weight-qat` を使える。
+Threat 特徴を足すと、`uniform:fanin` の fan_in は駒と Threat の行数の合計になる。
+合計が (2 × 255)² = 260,100 行を超えると、半値幅は倍率 255 の半刻み (0.5/255) より小さくなる。
+`--init-ft uniform:fanin-per-feature` は駒の行を `sqrt(1 / 駒の行数)`、Threat の行を
+`sqrt(1 / Threat の行数)` で初期化する。Threat が無い特徴量では `uniform:fanin` と同じになる。
 倍率 127 で FT の入力行が 254² = 64,516 を
 超える特徴量 (例: `halfka-hm-merged`) では半値幅 `sqrt(1 / fan_in)` が半刻み (0.5/127)
 より小さく、1 step 目から丸めると FT の重みと bias がすべて 0 になる。FT の出力が 0 になり、pairwise の積から勾配が流れない。0 から学習するときは
