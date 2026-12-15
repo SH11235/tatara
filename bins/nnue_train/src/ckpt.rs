@@ -404,8 +404,24 @@ pub(crate) fn read_raw_ckpt_header<R: std::io::Read>(
             ));
         }
         if ckpt_ft_in != want.train_ft_in() as u64 {
+            let other = if want.threat_square_factorize() {
+                Some(
+                    want.without_ft_factorize()
+                        .with_ft_factorize_mode(want.ft_factorize_mode()),
+                )
+            } else if want.ft_factorize() && want.threat_profile().is_some() {
+                Some(want.with_threat_square_factorize())
+            } else {
+                None
+            };
+            let hint = match other {
+                Some(other) if ckpt_ft_in == other.train_ft_in() as u64 => {
+                    " (the checkpoint and the command line differ in --threat-square-factorize)"
+                }
+                _ => "",
+            };
             return Err(invalid_data(format!(
-                "raw checkpoint ft_in mismatch: got {ckpt_ft_in}, want {}",
+                "raw checkpoint ft_in mismatch: got {ckpt_ft_in}, want {}{hint}",
                 want.train_ft_in()
             )));
         }

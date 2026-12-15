@@ -871,6 +871,54 @@ extern "C" __global__ void clamp_threat_ft_weights(
     count_ft_weight_clamps(counts, moved, invalid);
 }
 
+__device__ __forceinline__ float threat_square_shared(
+    const float* weights, unsigned long long pair_index, const unsigned* square_partners,
+    unsigned long long square_base, unsigned long long feature, unsigned width, unsigned column) {
+    float shared = weights[pair_index];
+#pragma unroll
+    for (unsigned j = 0; j < 3; ++j) {
+        const auto group = static_cast<unsigned long long>(square_partners[3ULL * feature + j]);
+        shared = __fadd_rn(shared, weights[square_base + group * width + column]);
+    }
+    return shared;
+}
+
+// `clamp_threat_ft_weights` with the Threat square factors folded into the shared value.
+extern "C" __global__ void clamp_threat_ft_weights_squares(
+    float* weights, unsigned long long,
+    float* slow, unsigned long long,
+    unsigned long long* counts, unsigned long long,
+    const unsigned int* pair_starts, unsigned long long pair_len,
+    const unsigned int* square_partners, unsigned long long,
+    unsigned long long real_base,
+    unsigned long long real_end,
+    unsigned long long virtual_base,
+    unsigned long long square_base,
+    unsigned int width,
+    unsigned int clamp_slow,
+    float bound
+) {
+    const auto i = static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const auto real = real_base + i;
+    bool moved = false;
+    bool invalid = false;
+    if (real < real_end) {
+        const auto feature = i / width;
+        const auto column = static_cast<unsigned>(i % width);
+        const auto partner = ft_threat_partner_index(
+            feature, column, width, virtual_base, pair_starts, pair_len);
+        const float shared = threat_square_shared(
+            weights, partner, square_partners, square_base, feature, width, column);
+        moved = clamp_ft_weight(weights[real], shared, bound, invalid);
+        if (clamp_slow != 0) {
+            const float slow_shared = threat_square_shared(
+                slow, partner, square_partners, square_base, feature, width, column);
+            clamp_ft_weight(slow[real], slow_shared, bound, invalid);
+        }
+    }
+    count_ft_weight_clamps(counts, moved, invalid);
+}
+
 // Real-row FT gradient for the virtual-row reduction. Rows with `active_rows[row] == 0` were not
 // written by the masked backward gather and hold stale values, so they read as zero.
 __device__ __forceinline__ float ft_real_row_grad(
@@ -4733,6 +4781,69 @@ extern "C" __global__ void partial_ft_fold_to_fp16(
     }
 }
 
+// Threat square factors: each real Threat row also folds three shared rows (from square,
+// to square, relative offset) listed in `square_partners[3 * row]`, relative to
+// `square_base`. The shared rows are summed after the pair row, and the sum is added to the
+// real weight, in the same order as the host export and `clamp_threat_ft_weights_squares`.
+extern "C" __global__ void partial_ft_fold_squares(
+    const float* weight, unsigned long long, const unsigned* pairs, unsigned long long pair_len,
+    const unsigned* shape, unsigned long long, float* comb, unsigned long long n,
+    const unsigned* square_partners, unsigned long long, unsigned long long square_base,
+    unsigned int qat
+) {
+    unsigned long long k = static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (k >= n) return;
+    unsigned rows = shape[0], width = shape[3];
+    unsigned long long base_n = partial_ft_row_offset(shape[1], rows);
+    unsigned long long real_n = base_n + partial_ft_row_offset(shape[2], width);
+    float value = weight[k];
+    if (k < base_n) {
+        value = __fadd_rn(value, weight[real_n + ft_piece_virtual_row(k / rows, shape[5], 0) * rows + k % rows]);
+    } else {
+        const unsigned feature = static_cast<unsigned>((k - base_n) / width);
+        const unsigned column = static_cast<unsigned>((k - base_n) % width);
+        const auto pair_index = ft_threat_partner_index(feature, column, width,
+            real_n + partial_ft_row_offset(shape[5], rows), pairs, pair_len);
+        value = __fadd_rn(value, threat_square_shared(
+            weight, pair_index, square_partners, square_base, feature, width, column));
+    }
+    if (qat) value = ft_qat_value(value, k >= base_n, qat == 2);
+    if (shape[7]) value = __half2float(__float2half_rn(value));
+    comb[k] = value;
+}
+
+extern "C" __global__ void partial_ft_fold_squares_to_fp16(
+    const float* weight, unsigned long long, const unsigned* pairs, unsigned long long pair_len,
+    const unsigned* shape, unsigned long long, __half* comb, unsigned long long,
+    const unsigned* square_partners, unsigned long long, unsigned long long square_base,
+    unsigned int qat
+) {
+    const unsigned feature = blockIdx.x;
+    const unsigned rows = shape[0], base = shape[1], width = shape[3], piece = shape[5];
+    const bool threat = feature >= base;
+    const unsigned row_width = threat ? width : rows;
+    const auto base_n = partial_ft_row_offset(base, rows);
+    const auto real_n = base_n + partial_ft_row_offset(shape[2], width);
+    const auto start = threat ? base_n + partial_ft_row_offset(feature - base, width)
+                              : partial_ft_row_offset(feature, rows);
+    __shared__ unsigned long long virtual_start;
+    if (threadIdx.x == 0) {
+        virtual_start = threat
+            ? ft_threat_partner_index(feature - base, 0, width,
+                  real_n + partial_ft_row_offset(piece, rows), pairs, pair_len)
+            : real_n + ft_piece_virtual_row(feature, piece, 0) * rows;
+    }
+    __syncthreads();
+    for (unsigned col = threadIdx.x; col < row_width; col += blockDim.x) {
+        const float shared = threat
+            ? threat_square_shared(weight, virtual_start + col, square_partners, square_base,
+                  feature - base, width, col)
+            : weight[virtual_start + col];
+        const float value = __fadd_rn(weight[start + col], shared);
+        comb[start + col] = __float2half_rn(qat ? ft_qat_value(value, threat, qat == 2) : value);
+    }
+}
+
 __device__ __forceinline__ void ft_forward_accumulate8(const __half* source, float* sums) {
     const uint4 packed = *reinterpret_cast<const uint4*>(source);
     const unsigned int pairs[4] = {packed.x, packed.y, packed.z, packed.w};
@@ -5100,6 +5211,41 @@ extern "C" __global__ void partial_ft_reduce_active(
     const unsigned* shape, unsigned long long,
     const unsigned* active_rows, unsigned long long) {
     partial_ft_reduce_impl(grad, pairs, pair_len, shape, active_rows);
+}
+
+// Gradient of each Threat square factor row: the sum over its member Threat rows
+// (`members[offsets[g]..offsets[g + 1]]`, ascending) of the real-row gradient.
+__device__ __forceinline__ void partial_ft_reduce_squares_impl(
+    float* grad, const unsigned* shape, const unsigned* offsets, const unsigned* members,
+    unsigned long long square_base, unsigned long long n, const unsigned* active_rows) {
+    const unsigned long long k = static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (k >= n) return;
+    const unsigned rows = shape[0], base = shape[1], width = shape[3];
+    const unsigned long long base_n = partial_ft_row_offset(base, rows);
+    const unsigned group = static_cast<unsigned>(k / width), column = static_cast<unsigned>(k % width);
+    float sum = 0.0F;
+    for (unsigned i = offsets[group]; i < offsets[group + 1]; ++i) {
+        const unsigned f = members[i];
+        if (!active_rows || active_rows[base + f]) {
+            sum = __fadd_rn(sum, grad[base_n + partial_ft_row_offset(f, width) + column]);
+        }
+    }
+    grad[square_base + k] = sum;
+}
+
+extern "C" __global__ void partial_ft_reduce_squares(
+    float* grad, unsigned long long, const unsigned* shape, unsigned long long,
+    const unsigned* offsets, unsigned long long, const unsigned* members, unsigned long long,
+    unsigned long long square_base, unsigned long long n) {
+    partial_ft_reduce_squares_impl(grad, shape, offsets, members, square_base, n, nullptr);
+}
+
+extern "C" __global__ void partial_ft_reduce_squares_active(
+    float* grad, unsigned long long, const unsigned* shape, unsigned long long,
+    const unsigned* offsets, unsigned long long, const unsigned* members, unsigned long long,
+    unsigned long long square_base, unsigned long long n,
+    const unsigned* active_rows, unsigned long long) {
+    partial_ft_reduce_squares_impl(grad, shape, offsets, members, square_base, n, active_rows);
 }
 
 extern "C" __global__ void partial_ft_norm(

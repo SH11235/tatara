@@ -331,6 +331,15 @@ pub struct Params {
     /// Explicit multiplier on the FT learning rate for real Threat rows.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub threat_lr_mult: Option<f32>,
+    /// `true` when the shared Threat square rows are trained; omitted otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub threat_square_factorize: Option<bool>,
+    /// Effective learning-rate multiplier of the Threat square rows (with the factorization only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub threat_square_virtual_lr_mult: Option<f32>,
+    /// Explicit learning-rate multiplier of the threat-pair virtual rows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub threat_pair_virtual_lr_mult: Option<f32>,
     /// norm loss (per-weight-group L2-norm 正則化) の強度係数。`--norm-loss` 有効時
     /// のみ `Some(factor)`、無効な run では省略する (`--norm-loss-factor`)。
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1328,6 +1337,9 @@ mod tests {
             adam_bias_correction: None,
             ft_piece_lr_mult: None,
             threat_lr_mult: None,
+            threat_square_factorize: None,
+            threat_square_virtual_lr_mult: None,
+            threat_pair_virtual_lr_mult: None,
             norm_loss_factor: None,
             qa: 127,
             qb: 64,

@@ -991,6 +991,124 @@ impl ThreatIndexer {
     }
 }
 
+// =============================================================================
+// Threat square factors
+// =============================================================================
+
+/// Shared training-only rows for each Threat row: one per (pair, from square),
+/// one per (pair, to square) and one per (pair, relative offset).
+///
+/// Group ids index a single block laid out as `[from | to | relative]`, so
+/// `partners[row]` holds three ids into that block for Threat row `row`
+/// (relative to the start of the Threat block). Squares are the normalized
+/// index-space squares, so both perspectives and the half-mirror share groups.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThreatSquareFactors {
+    pub partners: Vec<[u32; 3]>,
+    pub from_rows: usize,
+    pub to_rows: usize,
+    pub relative_rows: usize,
+}
+
+fn intern<K: std::hash::Hash + Eq>(ids: &mut std::collections::HashMap<K, u32>, key: K) -> u32 {
+    let id = ids.len() as u32;
+    *ids.entry(key).or_insert(id)
+}
+
+impl ThreatSquareFactors {
+    pub fn new(profile: ThreatProfile) -> Self {
+        use std::collections::HashMap;
+        let mut partners = vec![[u32::MAX; 3]; threat_dimensions_of(profile)];
+        let mut from_ids: HashMap<(usize, u8), u32> = HashMap::new();
+        let mut to_ids: HashMap<(usize, u8), u32> = HashMap::new();
+        let mut relative_ids: HashMap<(usize, i8, i8), u32> = HashMap::new();
+        let mut pair = 0usize;
+        for_each_threat_pair_range(profile, |attacker_side, class, _, _, base, width| {
+            let oriented = if attacker_side == 0 {
+                Color::Black
+            } else {
+                Color::White
+            };
+            let mut offset = 0;
+            for from_raw in 0..81u8 {
+                let from = Square(from_raw);
+                let (targets, count) = attacks_empty_board(class, oriented, from);
+                for &to_raw in &targets[..count] {
+                    let to = Square(to_raw);
+                    let relative = (
+                        to.file() as i8 - from.file() as i8,
+                        to.rank() as i8 - from.rank() as i8,
+                    );
+                    partners[base + offset] = [
+                        intern(&mut from_ids, (pair, from_raw)),
+                        intern(&mut to_ids, (pair, to_raw)),
+                        intern(&mut relative_ids, (pair, relative.0, relative.1)),
+                    ];
+                    offset += 1;
+                }
+            }
+            assert_eq!(
+                offset, width,
+                "Threat pair width matches its empty-board attacks"
+            );
+            pair += 1;
+        });
+        let (from_rows, to_rows) = (from_ids.len(), to_ids.len());
+        for row in &mut partners {
+            assert!(row[0] != u32::MAX, "every Threat row belongs to a pair");
+            row[1] += from_rows as u32;
+            row[2] += (from_rows + to_rows) as u32;
+        }
+        Self {
+            partners,
+            from_rows,
+            to_rows,
+            relative_rows: relative_ids.len(),
+        }
+    }
+
+    /// Table for `profile`, built once per process.
+    pub fn shared(profile: ThreatProfile) -> &'static ThreatSquareFactors {
+        use std::sync::OnceLock;
+        static TABLES: [OnceLock<ThreatSquareFactors>; 6] = [const { OnceLock::new() }; 6];
+        let slot = match profile {
+            ThreatProfile::Full => 0,
+            ThreatProfile::SameClass => 1,
+            ThreatProfile::SameClassMajorPawn => 2,
+            ThreatProfile::StepAttacker => 3,
+            ThreatProfile::FullSymDedup => 4,
+            ThreatProfile::CrossSide => 5,
+        };
+        TABLES[slot].get_or_init(|| Self::new(profile))
+    }
+
+    pub fn rows(&self) -> usize {
+        self.from_rows + self.to_rows + self.relative_rows
+    }
+
+    /// Members of each shared row as CSR `(offsets, threat rows)`, rows ascending.
+    pub fn members(&self) -> (Vec<u32>, Vec<u32>) {
+        let mut counts = vec![0u32; self.rows() + 1];
+        for row in &self.partners {
+            for &group in row {
+                counts[group as usize + 1] += 1;
+            }
+        }
+        for i in 1..counts.len() {
+            counts[i] += counts[i - 1];
+        }
+        let mut cursor = counts.clone();
+        let mut members = vec![0u32; counts[self.rows()] as usize];
+        for (row, groups) in self.partners.iter().enumerate() {
+            for &group in groups {
+                members[cursor[group as usize] as usize] = row as u32;
+                cursor[group as usize] += 1;
+            }
+        }
+        (counts, members)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1488,5 +1606,126 @@ mod tests {
             white, expected,
             "White symdedup startpos mismatch (symmetric pos)"
         );
+    }
+}
+
+#[cfg(test)]
+mod square_factor_tests {
+    use super::*;
+    use crate::FeatureSet;
+    use std::collections::HashMap;
+
+    const PROFILES: [ThreatProfile; 6] = [
+        ThreatProfile::Full,
+        ThreatProfile::SameClass,
+        ThreatProfile::SameClassMajorPawn,
+        ThreatProfile::StepAttacker,
+        ThreatProfile::FullSymDedup,
+        ThreatProfile::CrossSide,
+    ];
+
+    #[test]
+    fn square_factor_rows_match_the_feature_set_constants() {
+        for profile in PROFILES {
+            let factors = ThreatSquareFactors::shared(profile);
+            let spec = FeatureSet::HalfKaHmMerged
+                .spec()
+                .with_threat_profile(profile)
+                .with_ft_factorize()
+                .with_threat_square_factorize();
+            assert_eq!(
+                spec.threat_square_factor_rows(),
+                factors.rows(),
+                "{profile:?}"
+            );
+            assert_eq!(factors.partners.len(), threat_dimensions_of(profile));
+            assert_eq!(factors.from_rows, factors.to_rows);
+        }
+    }
+
+    /// Each group id stands for exactly one (pair, square) or (pair, offset), recomputed
+    /// here from the index formula rather than from the enumeration order.
+    #[test]
+    fn square_factor_groups_follow_the_threat_index() {
+        let profile = ThreatProfile::Full;
+        let factors = ThreatSquareFactors::shared(profile);
+        let (pair_base, _) = build_pair_base(profile);
+        let mut owner: HashMap<u32, (usize, i32, i32)> = HashMap::new();
+        let mut seen = 0usize;
+        for attacker_side in 0..2 {
+            for &ac in &ALL_CLASSES {
+                for attacked_side in 0..2 {
+                    for &dc in &ALL_CLASSES {
+                        let pair =
+                            pair_index(attacker_side, ac as usize, attacked_side, dc as usize);
+                        let oriented = if attacker_side == 0 {
+                            Color::Black
+                        } else {
+                            Color::White
+                        };
+                        for from_raw in 0..81u8 {
+                            for to_raw in 0..81u8 {
+                                let (from, to) = (Square(from_raw), Square(to_raw));
+                                if !empty_board_attacks(ac, oriented, from, to) {
+                                    continue;
+                                }
+                                let index = threat_index(
+                                    &ThreatParams {
+                                        attacker_side,
+                                        attacker_class: ac,
+                                        oriented_color: oriented,
+                                        attacked_side,
+                                        attacked_class: dc,
+                                        from_sq_n: from,
+                                        to_sq_n: to,
+                                    },
+                                    &pair_base,
+                                )
+                                .unwrap();
+                                let [f, t, r] = factors.partners[index];
+                                let keys = [
+                                    (f, (pair, from_raw as i32, 1000)),
+                                    (t, (pair, 1000, to_raw as i32)),
+                                    (
+                                        r,
+                                        (
+                                            pair,
+                                            to.file() as i32 - from.file() as i32,
+                                            to.rank() as i32 - from.rank() as i32 + 100,
+                                        ),
+                                    ),
+                                ];
+                                for (group, key) in keys {
+                                    assert_eq!(*owner.entry(group).or_insert(key), key);
+                                }
+                                seen += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(seen, threat_dimensions_of(profile));
+        assert_eq!(owner.len(), factors.rows());
+        let from_end = factors.from_rows as u32;
+        let to_end = from_end + factors.to_rows as u32;
+        for row in &factors.partners {
+            assert!(row[0] < from_end && (from_end..to_end).contains(&row[1]) && row[2] >= to_end);
+        }
+    }
+
+    #[test]
+    fn square_factor_members_invert_the_partners() {
+        let factors = ThreatSquareFactors::shared(ThreatProfile::StepAttacker);
+        let (offsets, members) = factors.members();
+        assert_eq!(offsets.len(), factors.rows() + 1);
+        assert_eq!(members.len(), 3 * factors.partners.len());
+        for group in 0..factors.rows() {
+            let rows = &members[offsets[group] as usize..offsets[group + 1] as usize];
+            assert!(!rows.is_empty() && rows.windows(2).all(|w| w[0] < w[1]));
+            for &row in rows {
+                assert!(factors.partners[row as usize].contains(&(group as u32)));
+            }
+        }
     }
 }

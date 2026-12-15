@@ -176,6 +176,39 @@ Different rates within the FT weights require the native CUDA fused optimizer.
 For that combination, disable PSQT and precision diagnostics and use a multiple
 of 8 for any compact Threat width.
 
+### Threat square factors (`--threat-square-factorize`)
+
+With the FT factorizer and `--threat-profile`, each attacker/attacked piece pair
+already shares one virtual threat-pair row. `--threat-square-factorize` adds
+three more shared rows to every real Threat row: one per pair and from square,
+one per pair and to square, and one per pair and relative offset between the
+squares (the normalized squares of the Threat index). They start at zero, are
+trained only, and are folded into the real Threat rows on export, so the network
+file and the engines that read it are unchanged. For the `full` profile this adds
+24,948 + 24,948 + 5,688 rows of `--threat-width` columns.
+
+Learning rates of the virtual Threat rows:
+
+- `--threat-pair-virtual-lr-mult` (default 1.0) multiplies the FT rate for the
+  threat-pair rows.
+- `--threat-square-virtual-lr-mult` (default 0.15) multiplies the FT rate times
+  `--threat-lr-mult` for the square rows.
+
+The hierarchical factorizer of the nnue-pytorch trainer that these rows follow has
+no pair row and gives its from / to / relative rows the Threat rate times 0.15,
+so it corresponds to `--threat-pair-virtual-lr-mult 0` (the zero-initialized pair
+rows then stay at zero) with the default square multiplier. Its rule of lowering
+a shared global row to max(0.25, 1 − 2 × multiplier) applies there to the piece
+features, not to Threat rows.
+
+The option requires the native CUDA backend, the layerstack subcommand and a
+`--threat-width` smaller than `--ft-out` that is a multiple of 8. It cannot be
+combined with `--init-from`, `--no-ft-factorize`, effect buckets, `--psqt`,
+norm loss or `--precision-steps`. The fold runs as a separate step after the
+fused optimizer. The checkpoint has more FT rows, so resuming requires the same
+setting; a mismatch is reported when the checkpoint is read. `ckpt_average` does
+not read these checkpoints.
+
 ### Changing batch size on resume
 
 You can change `--batch-size` and `--batches-per-superbatch` together while
