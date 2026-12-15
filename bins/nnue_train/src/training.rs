@@ -2116,6 +2116,43 @@ pub(crate) fn ft_row_lr_flags(cli: &Cli) -> [(&'static str, Option<f32>); 4] {
     ]
 }
 
+/// The Threat square factors are wired only into the compact-width Threat kernels with a
+/// separate fold step; the other FT paths fold a single virtual row per real row.
+#[cfg(any(feature = "gpu", test))]
+pub(crate) fn validate_threat_square_trainer(
+    feature_set: FeatureSetSpec,
+    ft_out: usize,
+    norm_loss: bool,
+    psqt: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !cfg!(feature = "native") {
+        return Err("--threat-square-factorize requires the native CUDA backend".into());
+    }
+    if !feature_set.ft_factorize() || feature_set.threat_profile().is_none() {
+        return Err(
+            "--threat-square-factorize requires the FT factorizer and --threat-profile".into(),
+        );
+    }
+    if feature_set.effect_bucket_config().is_some() {
+        return Err("--threat-square-factorize cannot be combined with effect buckets".into());
+    }
+    let width = feature_set.threat_width(ft_out);
+    if width == ft_out || !width.is_multiple_of(8) || !ft_out.is_multiple_of(4) {
+        return Err(
+            "--threat-square-factorize requires a --threat-width smaller than --ft-out \
+                    and a multiple of 8, and an --ft-out divisible by 4"
+                .into(),
+        );
+    }
+    if norm_loss {
+        return Err("--threat-square-factorize cannot be combined with norm loss".into());
+    }
+    if psqt {
+        return Err("--threat-square-factorize cannot be combined with --psqt".into());
+    }
+    Ok(())
+}
+
 /// Adds the Threat square factors to the LayerStack feature set when requested.
 #[cfg(any(feature = "gpu", test))]
 fn apply_threat_square_factorize(
@@ -2140,7 +2177,7 @@ fn apply_threat_square_factorize(
         return Err("--threat-square-factorize cannot be combined with --precision-steps".into());
     }
     let feature_set = feature_set.with_threat_square_factorize();
-    crate::trainer_layerstack::validate_threat_square_trainer(
+    validate_threat_square_trainer(
         feature_set,
         layerstack.ft_out,
         cli.norm_loss,

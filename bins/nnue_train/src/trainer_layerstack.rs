@@ -232,42 +232,6 @@ impl PartialFold {
     }
 }
 
-/// The Threat square factors are wired only into the compact-width Threat kernels with a
-/// separate fold step; the other FT paths fold a single virtual row per real row.
-pub(crate) fn validate_threat_square_trainer(
-    feature_set: FeatureSetSpec,
-    ft_out: usize,
-    norm_loss: bool,
-    psqt: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
-    if !cfg!(feature = "native") {
-        return Err("--threat-square-factorize requires the native CUDA backend".into());
-    }
-    if !feature_set.ft_factorize() || feature_set.threat_profile().is_none() {
-        return Err(
-            "--threat-square-factorize requires the FT factorizer and --threat-profile".into(),
-        );
-    }
-    if feature_set.effect_bucket_config().is_some() {
-        return Err("--threat-square-factorize cannot be combined with effect buckets".into());
-    }
-    let width = feature_set.threat_width(ft_out);
-    if width == ft_out || !width.is_multiple_of(8) || !ft_out.is_multiple_of(4) {
-        return Err(
-            "--threat-square-factorize requires a --threat-width smaller than --ft-out \
-                    and a multiple of 8, and an --ft-out divisible by 4"
-                .into(),
-        );
-    }
-    if norm_loss {
-        return Err("--threat-square-factorize cannot be combined with norm loss".into());
-    }
-    if psqt {
-        return Err("--threat-square-factorize cannot be combined with --psqt".into());
-    }
-    Ok(())
-}
-
 #[cfg(feature = "native")]
 pub(super) fn partial_ft_virtual_rows(
     base_rows: usize,
@@ -2745,7 +2709,7 @@ impl GpuTrainer {
             return Err("Threat width must be positive, even and <= FT output width".into());
         }
         if feature_set.threat_square_factorize() {
-            validate_threat_square_trainer(
+            crate::training::validate_threat_square_trainer(
                 feature_set,
                 ft_out,
                 norm_loss_factor.is_some(),
