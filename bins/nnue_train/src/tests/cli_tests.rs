@@ -3332,6 +3332,20 @@ fn wsd_resume_keeps_or_retargets_the_saved_horizon() {
             "position {position}"
         );
     }
+    let transfer_cli = parse(&[
+        "--resume",
+        "trunk.ckpt",
+        "--transfer-radam-momentum",
+        "--lr",
+        "1e-3",
+        "--data",
+        "train.psv",
+        "--lr-total-steps",
+        "200",
+    ]);
+    assert!(validate_wsd_branch(&transfer_cli, &branch, None, Some(600), 1, 150).is_ok());
+    let fresh_cli = parse(&["--lr-total-steps", "200"]);
+    assert!(validate_wsd_branch(&fresh_cli, &branch, None, Some(600), 1, 150).is_ok());
     // A longer branch from a short trunk is rejected once the trunk has started decaying.
     let longer_cli = parse(&["--resume", "short.ckpt", "--lr-total-steps", "600"]);
     let longer = build_resumed_lr_scheduler(&longer_cli, None, Some(200)).unwrap();

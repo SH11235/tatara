@@ -37,8 +37,8 @@ See [Dense QAT](dense-qat.md#warmup) for scope and forward-only resume behavior.
   cosine-decay over the last `--lr-decay-pct` of the horizon (see below).
 
 With `--lr-schedule one-cycle --lr-total-steps N`, the cycle advances once per
-optimizer update, independently of `--superbatches`. N must be positive; other
-schedules reject this option. The initial LR is `--lr / --lr-div-factor`, and the
+optimizer update, independently of `--superbatches`. N must be positive; only
+one-cycle and wsd accept this option. The initial LR is `--lr / --lr-div-factor`, and the
 final LR is initial LR divided by `--lr-final-div-factor`. Warmup ends at
 a floating-point phase boundary at `--lr-warmup-pct * N - 1`, without rounding.
 The zero-based update index follows PyTorch's half-cosine phases: warmup ends
@@ -50,16 +50,17 @@ boundary, no update necessarily lands exactly on max LR. With warmup percentage
 update 0 uses max LR.
 
 The checkpoint saves N and the completed optimizer update count. On resume, an
-omitted N inherits the saved value; a different N or schedule is rejected. A
-checkpoint without an update-based horizon cannot switch to this mode on resume.
+omitted N inherits the saved value; a different N or a schedule other than
+one-cycle or wsd is rejected. The checkpoint does not record which of the two
+wrote it, so keep the same `--lr-schedule` on resume. A checkpoint without an update-based horizon cannot switch to this mode on resume.
 Changing batch size or batches per superbatch preserves the saved update count
 and LR curve. Keep the other one-cycle options unchanged on resume. Omitting
 `--lr-total-steps` on a fresh run retains superbatch scheduling.
 
 ### Warmup-stable-decay (`wsd`)
 
-`--lr-schedule wsd` follows the warmup-stable-decay schedule used in Stockfish
-NNUE training. Over a horizon of T units, with indices counted from zero:
+`--lr-schedule wsd` follows the warmup-stable-decay scheduler written for the
+nnue-pytorch trainer. Over a horizon of T units, with indices counted from zero:
 
 - warmup: the first `W = max(1, floor(T * --lr-warmup-pct))` units rise
   linearly from `--lr / --lr-div-factor` to `--lr`;
@@ -69,8 +70,9 @@ NNUE training. Over a horizon of T units, with indices counted from zero:
   `--lr / --lr-div-factor / --lr-final-div-factor` at index `T - 1`, which is
   then held.
 
-The percentages are read as the decimal values given on the command line, so
-`floor` sees exactly `T * 0.45` rather than a value just below it.
+The percentages are applied as the decimal values written on the command line
+(the warmup percentage within f32 precision), so `floor` sees `T * 0.45` rather
+than a value just below it.
 
 With `--lr-total-steps N` the unit is the optimizer update (T = N, the index is
 the number of completed updates), as with one-cycle. Without it the unit is the
@@ -195,9 +197,10 @@ jitter remain measured in batches, so their duration in positions can change.
 ### Horizon and resuming
 
 The schedules with a **horizon** — the superbatch at which the curve reaches its
-terminal LR — are the `linear` / `cosine` / `exponential` decays and `wsd`
-(their `--lr-final-superbatch`) and `one-cycle` / `wsd` without `--lr-total-steps`. When `--lr-final-superbatch`
-is omitted the horizon defaults to `--superbatches`, so a stateless rebuild would
+terminal LR — are the `linear` / `cosine` / `exponential` decays (their
+`--lr-final-superbatch`), and `one-cycle` and `wsd` without `--lr-total-steps`
+(wsd also takes `--lr-final-superbatch` as its horizon). When
+`--lr-final-superbatch` is omitted the horizon defaults to `--superbatches`, so a stateless rebuild would
 stretch or shrink the curve whenever you resume with a different `--superbatches`.
 
 To keep the curve reproducible, a checkpoint records the resolved horizon and

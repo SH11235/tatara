@@ -1840,7 +1840,13 @@ fn build_lr_scheduler_with_steps(
             }
             let (total, per_update) = match total_steps {
                 Some(total) => (total, true),
-                None => (decay_horizon().max(1) as u64, false),
+                None => {
+                    let horizon = decay_horizon();
+                    if horizon == 0 {
+                        return Err("--lr-final-superbatch must be >= 1".into());
+                    }
+                    (horizon as u64, false)
+                }
             };
             LrSchedulerEnum::Wsd(WsdLR::new(
                 lr,
@@ -1935,7 +1941,7 @@ pub(crate) fn build_resumed_lr_scheduler(
         let total = match cli.lr_schedule {
             LrScheduleArg::Wsd => cli.lr_total_steps.unwrap_or(saved),
             LrScheduleArg::OneCycle if cli.lr_total_steps.is_none_or(|n| n == saved) => saved,
-            _ => return Err("resumed optimizer-step one-cycle requires the same --lr-total-steps and --lr-schedule one-cycle (or --lr-schedule wsd)".into()),
+            _ => return Err("resumed optimizer-step one-cycle or wsd checkpoint requires --lr-schedule one-cycle with the same --lr-total-steps, or --lr-schedule wsd".into()),
         };
         build_lr_scheduler_with_steps(cli, None, Some(total))
     } else {

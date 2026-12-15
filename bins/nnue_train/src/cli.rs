@@ -542,8 +542,9 @@ pub(crate) struct Cli {
     pub(crate) lr_final: f32,
 
     /// Superbatch by which the linear / cosine / exponential decay reaches
-    /// --lr-final, or the superbatch horizon of wsd. When omitted, the horizon is taken from (in priority order):
-    /// the saved horizon in a v5+ --resume checkpoint, else --superbatches.
+    /// --lr-final, or the superbatch horizon of wsd without --lr-total-steps.
+    /// When omitted, the horizon is taken from (in priority order): the saved
+    /// horizon in a v5+ --resume checkpoint, else --superbatches.
     /// Passing this flag explicitly always wins, even over a resumed
     /// checkpoint's saved horizon. Without --lr-total-steps, one-cycle restores
     /// its saved superbatch horizon over --superbatches. A checkpoint written before v5 (or by a

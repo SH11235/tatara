@@ -376,8 +376,8 @@ impl Display for StepOneCycleLR {
 /// Phase boundaries of a warmup-stable-decay curve over `total` units
 /// (superbatches or optimizer updates), indexed from zero.
 ///
-/// The boundaries and curve follow the warmup-stable-decay scheduler of the
-/// nnue-pytorch trainer used for Stockfish nets: a linear warmup over
+/// The boundaries and curve follow the warmup-stable-decay scheduler written
+/// for the nnue-pytorch trainer (`WSDScheduler`): a linear warmup over
 /// `floor(total * warmup_pct)` units (at least 1), a plateau at the peak, and a
 /// half-cosine decay over the last `floor(total * decay_pct)` units (at least
 /// 1, never starting inside the warmup). Index `total - 1` and later hold the
@@ -602,7 +602,6 @@ pub enum LrSchedulerEnum {
 }
 
 impl LrSchedulerEnum {
-    /// `self` を `warmup_batches` の [`WarmupLR`] で包む。
     /// Total optimizer updates of an update-based schedule, saved in checkpoints.
     pub fn total_steps(&self) -> Option<u64> {
         match self {
@@ -612,6 +611,7 @@ impl LrSchedulerEnum {
         }
     }
 
+    /// `self` を `warmup_batches` の [`WarmupLR`] で包む。
     pub fn with_warmup(self, warmup_batches: usize) -> Self {
         Self::Warmup(Box::new(WarmupLR {
             inner: self,
@@ -1012,6 +1012,26 @@ mod tests {
             }
         );
         assert_eq!(WsdPhases::new(10, 0.5, 1.0).decay_start, 5);
+    }
+
+    #[test]
+    fn wsd_degenerate_horizons_are_finite_and_hold_the_last_value() {
+        for total in [1, 2, 3, 10] {
+            for warmup in [0.0, 0.05, 1.0] {
+                for decay in [0.0, 0.45, 1.0] {
+                    let s = WsdLR::new(1.0, 25.0, 1e3, WsdPhases::new(total, warmup, decay), true);
+                    for step in 0..total + 3 {
+                        let lr = s.at(step);
+                        assert!(lr.is_finite() && lr > 0.0 && lr <= 1.0);
+                    }
+                    assert_eq!(s.at(0), 1.0 / 25.0);
+                    assert_eq!(s.at(total + 2), s.at(total - 1));
+                }
+            }
+        }
+        // A one-unit horizon never leaves the warmup start, as in the reference.
+        let one = WsdLR::new(1.0, 25.0, 1e3, WsdPhases::new(1, 0.05, 0.45), true);
+        assert_eq!(one.at(5), 1.0 / 25.0);
     }
 
     #[test]

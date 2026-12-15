@@ -36,7 +36,7 @@ resume 時の省略は保存値を継承し、異なる値の明示指定は拒�
   `--lr-decay-pct` で cosine で下げる（下記）。
 
 `--lr-schedule one-cycle --lr-total-steps N` は通算の optimizer 更新回数で
-進み、`--superbatches` とは独立です。N は正の整数で、他の schedule では指定できません。
+進み、`--superbatches` とは独立です。N は正の整数で、指定できるのは one-cycle と wsd だけです。
 initial は `--lr / --lr-div-factor`、final は initial を `--lr-final-div-factor`
 で割った値です。warmup は浮動小数点の境界 `--lr-warmup-pct * N - 1` で終わり、
 丸めません。0 始まりの更新番号を使い、PyTorch と同じ half-cosine の区間で、warmup は
@@ -47,7 +47,8 @@ initial は `--lr / --lr-div-factor`、final は initial を `--lr-final-div-fac
 warmup 区間になる場合は max LR を使います。
 
 checkpoint に N と完了した更新回数を保存します。resume で N を省略すると保存値を
-使い、異なる N や schedule は拒否します。更新回数の horizon を持たない checkpoint
+使い、異なる N や、one-cycle と wsd 以外の schedule は拒否します。checkpoint は
+どちらで書いたかを記録しないので、resume でも同じ `--lr-schedule` を指定してください。更新回数の horizon を持たない checkpoint
 から、この方式への切り替えも拒否します。batch と 1 superbatch あたりの更新数を
 変えても、保存した更新回数と LR 曲線を引き継ぎます。その他の one-cycle option は
 resume 時にも同じ値を指定してください。新規学習で `--lr-total-steps` を省略すれば
@@ -55,8 +56,8 @@ resume 時にも同じ値を指定してください。新規学習で `--lr-tot
 
 ### Warmup-stable-decay（`wsd`）
 
-`--lr-schedule wsd` は Stockfish の NNUE の学習で使われている warmup-stable-decay
-の schedule に合わせている。horizon を T 単位とし、0 始まりの番号で:
+`--lr-schedule wsd` は nnue-pytorch の学習器向けに書かれた warmup-stable-decay
+の scheduler に合わせている。horizon を T 単位とし、0 始まりの番号で:
 
 - warmup: 最初の `W = max(1, floor(T * --lr-warmup-pct))` 単位で
   `--lr / --lr-div-factor` から `--lr` まで直線で上げる。
@@ -65,7 +66,7 @@ resume 時にも同じ値を指定してください。新規学習で `--lr-tot
 - 減衰: S の `--lr` から番号 `T - 1` の
   `--lr / --lr-div-factor / --lr-final-div-factor` まで half-cosine で下げ、以降は保持する。
 
-割合はコマンドラインに書いた 10 進の値のまま使うので、`floor` には `T * 0.45`
+割合はコマンドラインに書いた 10 進の値のまま使う（warmup の割合は f32 の精度の範囲で）ので、`floor` には `T * 0.45`
 ちょうどが渡る（それより僅かに小さい値にはならない）。
 
 `--lr-total-steps N` を指定すると、one-cycle と同じく単位は optimizer 更新
@@ -153,8 +154,9 @@ FT の重みに異なる学習率を使うには、native CUDA の融合 optimiz
 ### Horizon と resume
 
 **horizon**（curve が終端 LR に到達する superbatch）を持つのは
-`linear` / `cosine` / `exponential` 減衰と `wsd`（その `--lr-final-superbatch`）と、
-`--lr-total-steps` を指定しない `one-cycle` / `wsd`。`--lr-final-superbatch` 省略時、horizon は
+`linear` / `cosine` / `exponential` 減衰（その `--lr-final-superbatch`）と、
+`--lr-total-steps` を指定しない `one-cycle` と `wsd`（wsd は `--lr-final-superbatch` も
+horizon に使う）。`--lr-final-superbatch` 省略時、horizon は
 `--superbatches` に default するため、stateless な再構築だと `--superbatches` を
 変えて resume するたびに curve が伸縮してしまう。
 
