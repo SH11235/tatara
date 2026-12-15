@@ -3407,6 +3407,9 @@ impl GpuTrainer {
     /// - `grad`: 0
     /// - `step_count`: 0 (1-indexed、次 step は 1)
     ///
+    /// forward が読む FT weight の写し (`--ft-fp16` の FP16 mirror など) は更新しない。
+    /// forward の前に caller が `sync_ft_forward_weights` を呼ぶ。
+    ///
     /// 注: `step_count = 0` 状態で `step()` を呼ぶと `self.step_count += 1` → 1 に
     /// なってから `OptimizerKind::step_size_denom(1, ..)` を呼ぶ。rectified
     /// schedule (`radam_compute_step_size_denom`) は step >= 1 で安全動作
