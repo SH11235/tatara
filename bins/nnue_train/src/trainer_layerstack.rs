@@ -3363,6 +3363,8 @@ impl GpuTrainer {
         }
     }
 
+    /// Like `load_layerstack_weights`, this leaves the forward FT copies stale; call
+    /// `sync_ft_forward_weights` before the next forward pass.
     pub(crate) fn load_ft_weights(
         &mut self,
         source: &LayerStackWeights,
