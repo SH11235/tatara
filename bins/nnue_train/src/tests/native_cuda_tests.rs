@@ -501,7 +501,7 @@ fn every_layerstack_native_kernel_is_exported() {
     for source in launch_sources {
         required.extend(cuda_launch_symbols(source));
     }
-    assert_eq!(required.len(), 123, "LayerStack kernel inventory changed");
+    assert_eq!(required.len(), 128, "LayerStack kernel inventory changed");
     assert!(required.contains("clamp_piece_ft_weights"));
     assert!(required.contains("clamp_threat_ft_weights"));
     assert_native_exports(&required);
@@ -510,7 +510,7 @@ fn every_layerstack_native_kernel_is_exported() {
 #[test]
 fn every_production_cuda_launch_is_exported() {
     let required = production_cuda_launch_symbols();
-    assert_eq!(required.len(), 141, "production kernel inventory changed");
+    assert_eq!(required.len(), 146, "production kernel inventory changed");
     assert_native_exports(&required);
 }
 
@@ -5495,5 +5495,68 @@ fn ft_only_import_matches_fresh_dense_weights_at_first_lookahead()
     assert_eq!(fresh.l2_b, imported.l2_b);
     assert_eq!(fresh.l3_w, imported.l3_w);
     assert_eq!(fresh.l3_b, imported.l3_b);
+    Ok(())
+}
+
+/// Training with the Threat square factors updates their rows, and the exported network
+/// (virtual rows folded in) evaluates the batch exactly like the training forward pass.
+#[test]
+fn layerstack_threat_square_factors_train_and_export_equivalently()
+-> Result<(), Box<dyn std::error::Error>> {
+    let context = test_cuda_context_reserving_gib(4)?;
+    let plain = FeatureSet::HalfKp
+        .spec()
+        .with_threat_profile(ThreatProfile::StepAttacker)
+        .with_threat_width(64);
+    let factorized = plain.with_ft_factorize().with_threat_square_factorize();
+    for ft_fp16 in [false, true] {
+        let precision = PrecisionFlags {
+            ft_fp16,
+            ..PrecisionFlags::default()
+        };
+        let options = LayerStackTestOptions {
+            feature_set: factorized,
+            precision,
+            optim_groups: OptimGroupConfig::resolve(0.0, None, None, None, None, None, None)
+                .with_ft_row_lr_mults(Some(0.25), Some(0.5)),
+            ..LayerStackTestOptions::standard()
+        };
+        let mut trainer = create_layerstack_trainer_with_options(&context, true, options)?;
+        let mut batch = BatchData::smoke_dummy(SMOKE_BATCH, factorized);
+        for (row, bucket) in batch.bucket_idx.iter_mut().enumerate() {
+            *bucket = (row % options.num_buckets) as i32;
+        }
+        for _ in 0..3 {
+            let _ = trainer.step(&batch.as_ref(), 1.0e-3, 0.0, SMOKE_LOSS_WRM)?;
+        }
+        trainer.assert_all_weights_finite()?;
+        let (_, groups) = trainer.raw_checkpoint_state_to_host()?;
+        let ft_w = &groups
+            .iter()
+            .find(|(name, _)| *name == "ft_w")
+            .expect("FT weight group")
+            .1
+            .0;
+        let square_base = factorized.train_ft_weight_len(options.ft_out)
+            - factorized.threat_square_factor_rows() * factorized.threat_width(options.ft_out);
+        assert_eq!(ft_w.len(), factorized.train_ft_weight_len(options.ft_out));
+        assert!(ft_w[square_base..].iter().any(|&w| w != 0.0));
+
+        let trained = trainer.validate(&batch.as_ref(), 0.0, SMOKE_LOSS_WRM)?.loss;
+        let export = trainer.to_layerstack_weights()?;
+        let mut reference = create_layerstack_trainer_with_options(
+            &context,
+            true,
+            LayerStackTestOptions {
+                feature_set: plain,
+                ..options
+            },
+        )?;
+        reference.load_layerstack_weights(&export)?;
+        let exported = reference
+            .validate(&batch.as_ref(), 0.0, SMOKE_LOSS_WRM)?
+            .loss;
+        assert_eq!(trained.to_bits(), exported.to_bits(), "ft_fp16={ft_fp16}");
+    }
     Ok(())
 }

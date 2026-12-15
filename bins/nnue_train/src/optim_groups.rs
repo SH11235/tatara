@@ -16,11 +16,17 @@ pub(crate) struct OptimGroupParams {
     pub(crate) lr_mult: f32,
 }
 
+/// Learning-rate multiplier of the Threat square rows when `--threat-square-virtual-lr-mult`
+/// is omitted, taken from the reference hierarchical factorizer.
+pub(crate) const DEFAULT_THREAT_SQUARE_VIRTUAL_LR_MULT: f32 = 0.15;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct OptimGroupConfig {
     pub(crate) ft: OptimGroupParams,
     pub(crate) ft_piece_lr_mult: f32,
     pub(crate) threat_lr_mult: f32,
+    pub(crate) threat_pair_virtual_lr_mult: f32,
+    pub(crate) threat_square_virtual_lr_mult: f32,
     pub(crate) dense: OptimGroupParams,
     l1_lr_mult: Option<f32>,
     l1_shared_weight_decay: Option<f32>,
@@ -45,6 +51,8 @@ impl OptimGroupConfig {
             ft: group(ft_weight_decay, ft_lr_mult),
             ft_piece_lr_mult: 1.0,
             threat_lr_mult: 1.0,
+            threat_pair_virtual_lr_mult: 1.0,
+            threat_square_virtual_lr_mult: DEFAULT_THREAT_SQUARE_VIRTUAL_LR_MULT,
             dense: group(dense_weight_decay, dense_lr_mult),
             bias: group(bias_weight_decay, bias_lr_mult),
             l1_lr_mult: None,
@@ -73,10 +81,33 @@ impl OptimGroupConfig {
         (ft_lr * self.ft_piece_lr_mult, ft_lr * self.threat_lr_mult)
     }
 
+    pub(crate) fn with_threat_virtual_lr_mults(
+        mut self,
+        pair: Option<f32>,
+        square: Option<f32>,
+    ) -> Self {
+        self.threat_pair_virtual_lr_mult = pair.unwrap_or(1.0);
+        self.threat_square_virtual_lr_mult =
+            square.unwrap_or(DEFAULT_THREAT_SQUARE_VIRTUAL_LR_MULT);
+        self
+    }
+
+    /// `(pair rows, square rows)` learning rates of the virtual Threat rows.
+    #[cfg(any(feature = "native", test))]
+    pub(crate) fn threat_virtual_learning_rates(&self, ft_lr: f32) -> (f32, f32) {
+        (
+            ft_lr * self.threat_pair_virtual_lr_mult,
+            ft_lr * self.threat_lr_mult * self.threat_square_virtual_lr_mult,
+        )
+    }
+
     pub(crate) fn uniform_ft_lr_mult(&self, feature_set: FeatureSetSpec) -> Option<f32> {
         let mult = self.ft_piece_lr_mult;
         if (feature_set.threat_dims() == 0 || self.threat_lr_mult == mult)
             && (!feature_set.ft_factorize() || mult == 1.0)
+            && (feature_set.threat_factorize_pair_count() == 0
+                || self.threat_pair_virtual_lr_mult == 1.0)
+            && !feature_set.threat_square_factorize()
         {
             Some(mult)
         } else {
@@ -114,6 +145,21 @@ impl OptimGroupConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn threat_virtual_rates_default_to_the_ft_rate_for_pairs_and_scale_squares() {
+        let base = OptimGroupConfig::resolve(0.0, None, None, None, None, None, None)
+            .with_ft_row_lr_mults(Some(0.25), Some(0.5));
+        let defaults = base.with_threat_virtual_lr_mults(None, None);
+        let (pair, square) = defaults.threat_virtual_learning_rates(0.002);
+        assert_eq!(pair.to_bits(), 0.002f32.to_bits());
+        assert_eq!(square, 0.002 * 0.5 * DEFAULT_THREAT_SQUARE_VIRTUAL_LR_MULT);
+        let explicit = base.with_threat_virtual_lr_mults(Some(0.7), Some(0.1));
+        assert_eq!(
+            explicit.threat_virtual_learning_rates(0.002),
+            (0.002 * 0.7, 0.002 * 0.5 * 0.1)
+        );
+    }
 
     /// per-group flag を一つも指定しない (`None`) と、全 group で weight_decay = 大域値・
     /// lr_mult = 1.0 に resolve され、`effective` の lr は `scheduled_lr × 1.0` で

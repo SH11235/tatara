@@ -145,6 +145,33 @@ LayerStacks の学習では、`--ft-piece-lr-mult` が駒特徴の実の行（�
 FT の重みに異なる学習率を使うには、native CUDA の融合 optimizer が必要。
 この場合は PSQT と精度診断を無効にし、Threat の幅を縮める場合は 8 の倍数にする。
 
+### Threat の升の因子（`--threat-square-factorize`）
+
+FT factorizer と `--threat-profile` を使うと、攻め駒と受け駒の組ごとに 1 本の
+threat-pair 仮想行が共有される。`--threat-square-factorize` は、実の Threat 行に
+さらに 3 本の共有行を足す: 組と利く側の升ごと、組と利かれる側の升ごと、組と升の
+相対位置ごと（升は Threat の index の正規化済みの升）。0 から始めて学習中だけ使い、
+書き出しで実の Threat 行へ畳み込むので、ネットワークのファイルとそれを読むエンジンは
+変わらない。`full` profile では `--threat-width` 列の行が 24,948 + 24,948 + 5,688 本増える。
+
+仮想の Threat 行の学習率:
+
+- `--threat-pair-virtual-lr-mult`（既定 1.0）は threat-pair 行の FT の学習率に掛ける。
+- `--threat-square-virtual-lr-mult`（既定 0.15）は升の行の、FT の学習率 ×
+  `--threat-lr-mult` に掛ける。
+
+この行の元にした nnue-pytorch の学習器の階層の因子分解には組の行が無く、
+利く側・利かれる側・相対位置の行は Threat の学習率 × 0.15 で学習する。これに当たるのは
+`--threat-pair-virtual-lr-mult 0`（0 で初期化した組の行は 0 のまま）と升の倍率の既定値。
+共有の全体の行を max(0.25, 1 − 2 × 倍率) に下げる規則は、そこでは駒の特徴に掛かるもので、
+Threat の行には掛からない。
+
+native CUDA backend・layerstack・`--ft-out` より小さく 8 の倍数の `--threat-width` が
+必要。`--init-from`・`--no-ft-factorize`・effect bucket・`--psqt`・norm loss・
+`--precision-steps` とは併用できない。畳み込みは融合 optimizer の後の別の手順で行う。
+checkpoint の FT の行数が増えるので、resume には同じ指定が要る。食い違いは checkpoint を
+読むときに報告する。
+
 ### resume 時の batch サイズ変更
 
 `--batch-size` と `--batches-per-superbatch` の積を保ちながら変更できる。checkpoint と対応する `.loader.json` を一緒に保管すること。sampling の読みかけ chunk を含め、受理済み局面の位置から新しい batch サイズで再開する。教師の同一性と入力設定の照合は続ける。batch サイズ変更によって実際の shuffle 窓の局面数（`window_records`）が変わる場合は読み位置の復元を拒否する。窓の局面数を変えない batch サイズを選ぶか、`--resume-input restart` を明示して教師の先頭から読み直す。

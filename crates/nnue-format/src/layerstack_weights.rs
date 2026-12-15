@@ -734,19 +734,50 @@ pub fn coalesce_ft_factorized(
         }
     }
     let threat_pair_starts = feature_set.threat_factorize_pair_starts();
+    let width = feature_set.threat_width(ft_out);
+    let pair_virtual_base = virtual_base + base_virtual_rows * ft_out;
+    let squares = feature_set
+        .threat_profile()
+        .filter(|_| feature_set.threat_square_factorize())
+        .map(shogi_features::threat::ThreatSquareFactors::shared);
+    let square_base = pair_virtual_base + (threat_pair_starts.len().saturating_sub(1)) * width;
     for pair in 0..threat_pair_starts.len().saturating_sub(1) {
         let start = base_ft_in + threat_pair_starts[pair];
         let end = base_ft_in + threat_pair_starts[pair + 1];
-        let width = feature_set.threat_width(ft_out);
-        let src = virtual_base + base_virtual_rows * ft_out + pair * width;
+        let src = pair_virtual_base + pair * width;
         for feat in start..end {
             let (dst, _) = feature_set.ft_row_layout(feat, ft_out);
-            for o in 0..width {
-                out[dst + o] += ft_w_train[src + o];
+            match squares {
+                None => {
+                    for o in 0..width {
+                        out[dst + o] += ft_w_train[src + o];
+                    }
+                }
+                Some(squares) => {
+                    let partners = squares.partners[feat - base_ft_in];
+                    for o in 0..width {
+                        out[dst + o] += threat_shared_value(
+                            ft_w_train,
+                            src + o,
+                            partners.map(|group| square_base + group as usize * width + o),
+                        );
+                    }
+                }
             }
         }
     }
     out
+}
+
+/// Sum of the virtual rows folded into one Threat element: the pair row, then the
+/// from / to / relative square rows in that order. The trainer kernels add the same
+/// terms in the same order and then add the sum to the real weight.
+pub fn threat_shared_value(weights: &[f32], pair: usize, squares: [usize; 3]) -> f32 {
+    let mut shared = weights[pair];
+    for index in squares {
+        shared += weights[index];
+    }
+    shared
 }
 
 // =============================================================================
@@ -2172,6 +2203,52 @@ mod tests {
                 let want =
                     (feat as f32 + o as f32 * 0.5) + (20_000.0 + pair as f32 + o as f32 * 0.125);
                 assert_eq!(out[feat * ft_out + o], want, "threat feat={feat} o={o}");
+            }
+        }
+    }
+
+    #[test]
+    fn coalesce_adds_threat_square_rows_after_the_pair_row() {
+        use shogi_features::{FeatureSet, ThreatProfile, threat::ThreatSquareFactors};
+        let without = FeatureSet::HalfKaHmMerged
+            .spec()
+            .with_threat_profile(ThreatProfile::StepAttacker)
+            .with_threat_width(2)
+            .with_ft_factorize();
+        let spec = without.with_threat_square_factorize();
+        let (ft_out, width) = (4usize, 2usize);
+        let squares_len = spec.threat_square_factor_rows() * width;
+        assert_eq!(
+            spec.train_ft_weight_len(ft_out),
+            without.train_ft_weight_len(ft_out) + squares_len
+        );
+        let mut w: Vec<f32> = (0..spec.train_ft_weight_len(ft_out))
+            .map(|i| (i % 97) as f32 * 0.25 - 12.0)
+            .collect();
+        let square_base = without.train_ft_weight_len(ft_out);
+        // Zero square rows leave the export of the spec without them unchanged.
+        w[square_base..].fill(0.0);
+        assert_eq!(
+            coalesce_ft_factorized(&spec, ft_out, &w),
+            coalesce_ft_factorized(&without, ft_out, &w[..square_base])
+        );
+        for (i, value) in w[square_base..].iter_mut().enumerate() {
+            *value = 1000.0 + i as f32;
+        }
+        let out = coalesce_ft_factorized(&spec, ft_out, &w);
+        let factors = ThreatSquareFactors::shared(ThreatProfile::StepAttacker);
+        let pair_starts = spec.threat_factorize_pair_starts();
+        let pair_base = square_base - (pair_starts.len() - 1) * width;
+        let base_ft_in = spec.base_ft_in();
+        for row in [0usize, 1, spec.threat_dims() / 2, spec.threat_dims() - 1] {
+            let pair = pair_starts.partition_point(|&start| start <= row) - 1;
+            let (dst, _) = spec.ft_row_layout(base_ft_in + row, ft_out);
+            for o in 0..width {
+                let mut shared = w[pair_base + pair * width + o];
+                for group in factors.partners[row] {
+                    shared += w[square_base + group as usize * width + o];
+                }
+                assert_eq!(out[dst + o].to_bits(), (w[dst + o] + shared).to_bits());
             }
         }
     }

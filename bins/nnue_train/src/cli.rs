@@ -1053,6 +1053,21 @@ pub(crate) struct Cli {
     /// threat-pair rows keep the FT learning rate. Requires Threat features.
     #[arg(long, global = true)]
     pub(crate) threat_lr_mult: Option<f32>,
+    /// Add training-only shared Threat rows for each attacker/attacked piece pair and
+    /// from square, to square and relative offset. They are folded into the real
+    /// Threat rows on export, so the network file is unchanged. Requires the native
+    /// CUDA backend, the layerstack subcommand with the FT factorizer, --threat-profile
+    /// and a --threat-width smaller than --ft-out.
+    #[arg(long, global = true)]
+    pub(crate) threat_square_factorize: bool,
+    /// Multiply the FT learning rate for the shared Threat square rows of
+    /// --threat-square-factorize, on top of --threat-lr-mult. Defaults to 0.15.
+    #[arg(long, global = true)]
+    pub(crate) threat_square_virtual_lr_mult: Option<f32>,
+    /// Multiply the FT learning rate for the shared threat-pair rows of the FT
+    /// factorizer. Defaults to 1.0.
+    #[arg(long, global = true)]
+    pub(crate) threat_pair_virtual_lr_mult: Option<f32>,
     /// Learning-rate multiplier for LayerStacks L2 and L3 weights. Also
     /// applies to L1 weights when --l1-lr-mult is unset. Defaults to 1.0.
     #[arg(long, global = true)]

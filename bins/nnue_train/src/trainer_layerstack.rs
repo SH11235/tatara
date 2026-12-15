@@ -212,6 +212,15 @@ enum PartialFold {
     Separate,
 }
 
+/// Device tables of the Threat square factors (`shogi_features::threat::ThreatSquareFactors`):
+/// three shared-row ids per real Threat row and the member rows of each shared row (CSR).
+#[cfg(feature = "native")]
+struct ThreatSquareBuffers {
+    partners: DeviceBuffer<u32>,
+    offsets: DeviceBuffer<u32>,
+    members: DeviceBuffer<u32>,
+}
+
 #[cfg(feature = "native")]
 impl PartialFold {
     fn at_start() -> Result<Self, Box<dyn std::error::Error>> {
@@ -221,6 +230,39 @@ impl PartialFold {
             _ => Err("TATARA_PARTIAL_FOLD must be fused or separate".into()),
         }
     }
+}
+
+/// The Threat square factors are wired only into the compact-width Threat kernels with a
+/// separate fold step; the other FT paths fold a single virtual row per real row.
+pub(crate) fn validate_threat_square_trainer(
+    feature_set: FeatureSetSpec,
+    ft_out: usize,
+    norm_loss: bool,
+    psqt: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !cfg!(feature = "native") {
+        return Err("--threat-square-factorize requires the native CUDA backend".into());
+    }
+    if !feature_set.ft_factorize() || feature_set.threat_profile().is_none() {
+        return Err(
+            "--threat-square-factorize requires the FT factorizer and --threat-profile".into(),
+        );
+    }
+    if feature_set.effect_bucket_config().is_some() {
+        return Err("--threat-square-factorize cannot be combined with effect buckets".into());
+    }
+    if feature_set.threat_width(ft_out) == ft_out {
+        return Err(
+            "--threat-square-factorize requires --threat-width smaller than --ft-out".into(),
+        );
+    }
+    if norm_loss {
+        return Err("--threat-square-factorize cannot be combined with norm loss".into());
+    }
+    if psqt {
+        return Err("--threat-square-factorize cannot be combined with --psqt".into());
+    }
+    Ok(())
 }
 
 #[cfg(feature = "native")]
@@ -1352,11 +1394,14 @@ impl GpuTrainer {
         };
         let packed_output = self.partial_fused_output();
         let (piece_lr, threat_lr) = self.optim_groups.ft_row_learning_rates(step.lr);
+        let (pair_lr, square_lr) = self.optim_groups.threat_virtual_learning_rates(step.lr);
+        let pair_end = self.threat_square_base();
         // Each launch uses a uniform packed row width; virtual rows precede the real updates.
         let ranges = if self.partial_threat() {
             [
                 (real_n, virtual_piece_end, 0, ft_out, step.lr),
-                (virtual_piece_end, train_n, 0, width, step.lr),
+                (virtual_piece_end, pair_end, 0, width, pair_lr),
+                (pair_end, train_n, 0, width, square_lr),
                 (0, real_piece_end, packed_output, ft_out, piece_lr),
                 (real_piece_end, real_n, packed_output, width, threat_lr),
             ]
@@ -1369,8 +1414,15 @@ impl GpuTrainer {
             } else {
                 real_piece_end
             };
+            // A pair-row multiplier other than 1 splits the virtual block at the pair rows.
+            let piece_virtual_end = if pair_lr == step.lr {
+                train_n
+            } else {
+                train_n - self.feature_set.threat_factorize_pair_count() * ft_out
+            };
             [
-                (real_n, train_n, 0, ft_out, step.lr),
+                (real_n, piece_virtual_end, 0, ft_out, step.lr),
+                (piece_virtual_end, train_n, 0, ft_out, pair_lr),
                 (0, split, output_flags, ft_out, piece_lr),
                 (split, real_n, output_flags, ft_out, threat_lr),
                 (0, 0, 0, ft_out, step.lr),
@@ -1857,6 +1909,8 @@ pub(crate) struct GpuTrainer {
     partial_fold: PartialFold,
     #[cfg(feature = "native")]
     partial_ft_virtual_rows: Option<DeviceBuffer<u32>>,
+    #[cfg(feature = "native")]
+    threat_squares: Option<ThreatSquareBuffers>,
     partial_norm_sums: DeviceBuffer<f64>,
     empty_threat_pair_starts: DeviceBuffer<u32>,
     ft_b: DeviceBuffer<f32>,
@@ -2687,6 +2741,14 @@ impl GpuTrainer {
         if width == 0 || !width.is_multiple_of(2) || width > ft_out {
             return Err("Threat width must be positive, even and <= FT output width".into());
         }
+        if feature_set.threat_square_factorize() {
+            validate_threat_square_trainer(
+                feature_set,
+                ft_out,
+                norm_loss_factor.is_some(),
+                psqt_init.is_some(),
+            )?;
+        }
         #[cfg(feature = "native")]
         let partial_forward_wide = if precision.ft_fp16_out && width < ft_out {
             let wide = match std::env::var("TATARA_PARTIAL_FORWARD").as_deref() {
@@ -2716,7 +2778,11 @@ impl GpuTrainer {
         #[cfg(feature = "native")]
         let partial_fold = if !forward_only && width < ft_out && precision.ft_fp16 {
             let requested = PartialFold::at_start()?;
-            let mode = if width.is_multiple_of(8) && ft_out.is_multiple_of(4) {
+            // The fused optimizer folds at most one virtual row into each real row.
+            let mode = if width.is_multiple_of(8)
+                && ft_out.is_multiple_of(4)
+                && !feature_set.threat_square_factorize()
+            {
                 requested
             } else {
                 PartialFold::Separate
@@ -2888,6 +2954,20 @@ impl GpuTrainer {
             } else {
                 None
             };
+        #[cfg(feature = "native")]
+        let threat_squares = match feature_set.threat_profile() {
+            Some(profile) if feature_set.threat_square_factorize() => {
+                let factors = shogi_features::threat::ThreatSquareFactors::shared(profile);
+                let partners: Vec<u32> = factors.partners.iter().flatten().copied().collect();
+                let (offsets, members) = factors.members();
+                Some(ThreatSquareBuffers {
+                    partners: DeviceBuffer::from_host(&stream, &partners)?,
+                    offsets: DeviceBuffer::from_host(&stream, &offsets)?,
+                    members: DeviceBuffer::from_host(&stream, &members)?,
+                })
+            }
+            _ => None,
+        };
 
         // lookahead slow weight は **0 初期化**。ranger の初回 lerp (`step % k == 0`)
         // で `weights = alpha*weights + (1-alpha)*0 = alpha*weights` となる。
@@ -2961,6 +3041,8 @@ impl GpuTrainer {
             partial_fold,
             #[cfg(feature = "native")]
             partial_ft_virtual_rows,
+            #[cfg(feature = "native")]
+            threat_squares,
             partial_ft_shape: DeviceBuffer::from_host(
                 &stream,
                 &[
@@ -4201,7 +4283,20 @@ impl GpuTrainer {
         Ok(())
     }
 
+    /// Start of the Threat square factor rows in the train-shaped FT buffers.
+    fn threat_square_base(&self) -> usize {
+        let ft_out = self.ws.ft_out;
+        let pairs = self.feature_set.threat_factorize_pair_count();
+        self.feature_set.ft_weight_len(ft_out)
+            + (self.feature_set.ft_factorize_virtual_rows() - pairs) * ft_out
+            + pairs * self.feature_set.threat_width(ft_out)
+    }
+
     fn launch_partial_ft_fold(&self) -> Result<(), Box<dyn std::error::Error>> {
+        #[cfg(feature = "native")]
+        if let Some(squares) = &self.threat_squares {
+            return self.launch_partial_ft_fold_squares(squares);
+        }
         #[cfg(feature = "native")]
         if let Some(comb) = &self.partial_ft_w_h {
             // SAFETY: one block writes each real row; virtual partners are in the master.
@@ -4227,6 +4322,80 @@ impl GpuTrainer {
                     config: cfg_partial_ft_1d(comb.len()),
                     args: [slice(self.ft_w), slice(self.threat_pair_starts),
                            slice(self.partial_ft_shape), slice(comb), self.ft_weight_qat_mode()]
+                }
+            }?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "native")]
+    fn launch_partial_ft_fold_squares(
+        &self,
+        squares: &ThreatSquareBuffers,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let square_base = self.threat_square_base() as u64;
+        if let Some(comb) = &self.partial_ft_w_h {
+            // SAFETY: one block writes each real row; virtual partners are in the master and the
+            // partner table has three entries per Threat row.
+            return unsafe {
+                cuda_launch! {
+                    kernel: partial_ft_fold_squares_to_fp16, stream: self.stream, module: self.module,
+                    config: LaunchConfig {
+                        grid_dim: (self.ws.ft_in as u32, 1, 1),
+                        block_dim: (128, 1, 1),
+                        shared_mem_bytes: 0,
+                    },
+                    args: [slice(self.ft_w), slice(self.threat_pair_starts),
+                           slice(self.partial_ft_shape), slice(comb), slice(squares.partners),
+                           square_base, self.ft_weight_qat_mode()]
+                }
+            }
+            .map_err(Into::into);
+        }
+        if let Some(comb) = self.ft_w_fold32.as_ref() {
+            // SAFETY: the cache has the real packed length; virtual partners lie in the master.
+            unsafe {
+                cuda_launch! {
+                    kernel: partial_ft_fold_squares, stream: self.stream, module: self.module,
+                    config: cfg_partial_ft_1d(comb.len()),
+                    args: [slice(self.ft_w), slice(self.threat_pair_starts),
+                           slice(self.partial_ft_shape), slice(comb), slice(squares.partners),
+                           square_base, self.ft_weight_qat_mode()]
+                }
+            }?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "native")]
+    fn launch_partial_ft_reduce_squares(
+        &self,
+        squares: &ThreatSquareBuffers,
+        active_rows_only: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let square_base = self.threat_square_base() as u64;
+        let n = self.feature_set.threat_square_factor_rows()
+            * self.feature_set.threat_width(self.ws.ft_out);
+        if active_rows_only {
+            // SAFETY: threads write disjoint square-factor cells and read only real Threat cells;
+            // the mask covers all real features.
+            unsafe {
+                cuda_launch! {
+                    kernel: partial_ft_reduce_squares_active, stream: self.stream, module: self.module,
+                    config: cfg_partial_ft_1d(n),
+                    args: [slice_mut(self.ft_w_grad), slice(self.partial_ft_shape),
+                           slice(squares.offsets), slice(squares.members), square_base, n as u64,
+                           slice(self.ws.ft_active_rows)]
+                }
+            }?;
+        } else {
+            // SAFETY: as above, without the activity mask.
+            unsafe {
+                cuda_launch! {
+                    kernel: partial_ft_reduce_squares, stream: self.stream, module: self.module,
+                    config: cfg_partial_ft_1d(n),
+                    args: [slice_mut(self.ft_w_grad), slice(self.partial_ft_shape),
+                           slice(squares.offsets), slice(squares.members), square_base, n as u64]
                 }
             }?;
         }
@@ -4401,8 +4570,31 @@ impl GpuTrainer {
                 let width = self.feature_set.threat_width(ft_out);
                 let threat_elements = real_end - piece_elements;
                 let pair_rows = self.threat_pair_starts.len() - 1;
-                let virtual_base = self.feature_set.train_ft_weight_len(ft_out) - pair_rows * width;
+                let virtual_base = self.feature_set.train_ft_weight_len(ft_out)
+                    - (pair_rows + self.feature_set.threat_square_factor_rows()) * width;
                 memset_zero(&self.stream, &self.ft_weight_clamp_counts)?;
+                let square_base = self.threat_square_base() as u64;
+                if let Some(squares) = &self.threat_squares {
+                    // SAFETY: only the real Threat block is writable; the pair and square tables
+                    // index the virtual Threat rows after it. The slow buffer shares the layout.
+                    unsafe {
+                        cuda_launch! {
+                            kernel: clamp_threat_ft_weights_squares,
+                            stream: self.stream,
+                            module: self.module,
+                            config: cfg_partial_ft_1d(threat_elements),
+                            args: [slice_mut(self.ft_w), slice_mut(self.ft_w_slow),
+                                   slice_mut(self.ft_weight_clamp_counts),
+                                   slice(self.threat_pair_starts), slice(squares.partners),
+                                   piece_elements as u64, real_end as u64, virtual_base as u64,
+                                   square_base, width as u32, u32::from(clamp_slow), bound]
+                        }
+                    }?;
+                }
+                if self.threat_squares.is_some() {
+                    self.read_ft_clamp_counts("Threat FT", threat_elements)?;
+                    return self.sync_ft_forward_weight_copy();
+                }
                 // SAFETY: only the real Threat block is writable. The pair table indexes
                 // the trailing virtual Threat rows. The slow buffer has the same layout
                 // when Ranger training enables its access.
@@ -7148,6 +7340,10 @@ impl GpuTrainer {
                                    slice(self.partial_ft_shape)]
                         }
                     }?;
+                }
+                #[cfg(feature = "native")]
+                if let Some(squares) = &self.threat_squares {
+                    self.launch_partial_ft_reduce_squares(squares, active_rows_only)?;
                 }
             } else if active_rows_only {
                 #[cfg(feature = "native")]

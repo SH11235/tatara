@@ -898,6 +898,7 @@ pub(crate) fn run_training(
     } else {
         feature_set
     };
+    let feature_set = apply_threat_square_factorize(cli, layerstack, feature_set)?;
 
     validate_ft_row_lr_mults(cli, layerstack, feature_set)?;
     // The forward-copy refresh after a clamp (fold / FP16 mirror) launches with a 32-bit element count,
@@ -2100,11 +2101,49 @@ pub(crate) fn per_group_optim_overridden(cli: &Cli) -> bool {
 }
 
 #[cfg(any(feature = "gpu", test))]
-pub(crate) fn ft_row_lr_flags(cli: &Cli) -> [(&'static str, Option<f32>); 2] {
+pub(crate) fn ft_row_lr_flags(cli: &Cli) -> [(&'static str, Option<f32>); 4] {
     [
         ("--ft-piece-lr-mult", cli.ft_piece_lr_mult),
         ("--threat-lr-mult", cli.threat_lr_mult),
+        (
+            "--threat-pair-virtual-lr-mult",
+            cli.threat_pair_virtual_lr_mult,
+        ),
+        (
+            "--threat-square-virtual-lr-mult",
+            cli.threat_square_virtual_lr_mult,
+        ),
     ]
+}
+
+/// Adds the Threat square factors to the LayerStack feature set when requested.
+#[cfg(any(feature = "gpu", test))]
+fn apply_threat_square_factorize(
+    cli: &Cli,
+    layerstack: &LayerstackArgs,
+    feature_set: FeatureSetSpec,
+) -> Result<FeatureSetSpec, Box<dyn std::error::Error>> {
+    if !cli.threat_square_factorize {
+        return Ok(feature_set);
+    }
+    if cli.init_from.is_some() || !feature_set.ft_factorize() {
+        return Err(
+            "--threat-square-factorize requires the FT factorizer, which --init-from and \
+             --no-ft-factorize turn off"
+                .into(),
+        );
+    }
+    if feature_set.threat_profile().is_none() {
+        return Err("--threat-square-factorize requires --threat-profile".into());
+    }
+    let feature_set = feature_set.with_threat_square_factorize();
+    crate::trainer_layerstack::validate_threat_square_trainer(
+        feature_set,
+        layerstack.ft_out,
+        cli.norm_loss,
+        layerstack.psqt,
+    )?;
+    Ok(feature_set)
 }
 
 #[cfg(any(feature = "gpu", test))]
@@ -2130,6 +2169,14 @@ fn validate_ft_row_lr_mults(
     validate_nonnegative_optim_flags(ft_row_lr_flags(cli))?;
     if cli.threat_lr_mult.is_some() && feature_set.threat_dims() == 0 {
         return Err("--threat-lr-mult requires Threat features (--threat-profile)".into());
+    }
+    if cli.threat_pair_virtual_lr_mult.is_some() && feature_set.threat_factorize_pair_count() == 0 {
+        return Err(
+            "--threat-pair-virtual-lr-mult requires Threat features and the FT factorizer".into(),
+        );
+    }
+    if cli.threat_square_virtual_lr_mult.is_some() && !feature_set.threat_square_factorize() {
+        return Err("--threat-square-virtual-lr-mult requires --threat-square-factorize".into());
     }
     let groups = resolve_layerstack_optim_groups(cli);
     if groups.uniform_ft_lr_mult(feature_set).is_some() {
@@ -2167,6 +2214,10 @@ fn resolve_layerstack_optim_groups(cli: &Cli) -> OptimGroupConfig {
     .with_l1_lr_mult(cli.l1_lr_mult)
     .with_l1_shared_weight_decay(cli.l1_shared_weight_decay)
     .with_ft_row_lr_mults(cli.ft_piece_lr_mult, cli.threat_lr_mult)
+    .with_threat_virtual_lr_mults(
+        cli.threat_pair_virtual_lr_mult,
+        cli.threat_square_virtual_lr_mult,
+    )
 }
 
 /// simple サブコマンドが解釈しない global フラグを明示エラーで弾く (silent no-op 回避)。
@@ -2206,6 +2257,11 @@ pub(crate) fn reject_simple_unsupported_flags(cli: &Cli) -> Result<(), Box<dyn s
             "--rescore-input / --rescore-output / --rescore-score-scale are only supported \
              with the layerstack subcommand"
                 .into(),
+        );
+    }
+    if cli.threat_square_factorize {
+        return Err(
+            "--threat-square-factorize is only supported with the layerstack subcommand".into(),
         );
     }
     if let Some((name, _)) = per_group_optim_flags(cli)
@@ -2668,6 +2724,12 @@ fn build_experiment_params(
         adam_bias_correction: cli.adam_bias_correction.then_some(true),
         ft_piece_lr_mult: cli.ft_piece_lr_mult,
         threat_lr_mult: cli.threat_lr_mult,
+        threat_square_factorize: cli.threat_square_factorize.then_some(true),
+        threat_square_virtual_lr_mult: cli.threat_square_factorize.then(|| {
+            cli.threat_square_virtual_lr_mult
+                .unwrap_or(crate::optim_groups::DEFAULT_THREAT_SQUARE_VIRTUAL_LR_MULT)
+        }),
+        threat_pair_virtual_lr_mult: cli.threat_pair_virtual_lr_mult,
         norm_loss_factor: trainer.norm_loss_factor,
         qa: trainer.qa,
         qb: trainer.qb,
@@ -3820,6 +3882,64 @@ mod shared_cli_tests {
                 .to_string()
                 .contains("--threat-lr-mult requires Threat features")
         );
+    }
+
+    #[test]
+    fn threat_square_factorize_validates_its_configuration() {
+        use shogi_features::ThreatProfile;
+
+        let base = FeatureSet::HalfKaHmMerged.spec().with_ft_factorize();
+        let threat = base
+            .with_threat_profile(ThreatProfile::Full)
+            .with_threat_width(512);
+        let apply = |cli: &Cli, feature_set| {
+            let ArchCommand::LayerStack(args) = &cli.arch else {
+                unreachable!()
+            };
+            apply_threat_square_factorize(cli, args, feature_set)
+                .and_then(|spec| validate_ft_row_lr_mults(cli, args, spec).map(|()| spec))
+        };
+        let error = |cli: &Cli, feature_set| apply(cli, feature_set).unwrap_err().to_string();
+        let off = parse(&[]);
+        assert_eq!(apply(&off, threat).unwrap(), threat);
+        let on = parse(&["--threat-square-factorize"]);
+        if !cfg!(feature = "native") {
+            assert!(error(&on, threat).contains("native CUDA"));
+            return;
+        }
+        let spec = apply(&on, threat).unwrap();
+        assert!(spec.threat_square_factorize());
+        assert_eq!(spec.ft_in(), threat.ft_in());
+        assert_eq!(spec.feature_hash(), threat.feature_hash());
+        assert_eq!(
+            spec.train_ft_in(),
+            threat.train_ft_in() + spec.threat_square_factor_rows()
+        );
+        assert!(error(&on, base).contains("--threat-profile"));
+        assert!(error(&on, threat.without_ft_factorize()).contains("FT factorizer"));
+        let full_width = base.with_threat_profile(ThreatProfile::Full);
+        assert!(error(&on, full_width).contains("--threat-width"));
+        let mut norm = parse(&["--threat-square-factorize"]);
+        norm.norm_loss = true;
+        assert!(error(&norm, threat).contains("norm loss"));
+        let mut psqt = parse(&["--threat-square-factorize"]);
+        if let ArchCommand::LayerStack(args) = &mut psqt.arch {
+            args.psqt = true;
+        }
+        assert!(error(&psqt, threat).contains("--psqt"));
+        let mut diagnostic = parse(&["--threat-square-factorize"]);
+        diagnostic.precision_steps = vec![1];
+        assert!(error(&diagnostic, threat).contains("--precision-steps"));
+        let square_mult = parse(&["--threat-square-virtual-lr-mult", "0.2"]);
+        assert!(error(&square_mult, threat).contains("--threat-square-factorize"));
+        let pair_mult = parse(&["--threat-pair-virtual-lr-mult", "0"]);
+        assert!(apply(&pair_mult, threat).is_ok());
+        assert!(error(&pair_mult, base).contains("--threat-pair-virtual-lr-mult"));
+        let negative = parse(&[
+            "--threat-square-factorize",
+            "--threat-square-virtual-lr-mult=-1",
+        ]);
+        assert!(error(&negative, threat).contains("must be finite and >= 0"));
     }
 
     #[test]

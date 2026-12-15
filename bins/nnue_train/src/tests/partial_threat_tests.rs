@@ -1026,3 +1026,237 @@ where
     }
     Ok(())
 }
+
+/// Train-shaped FT master and the device tables of a spec with Threat square factors.
+#[cfg(feature = "native")]
+struct ThreatSquareFixture {
+    spec: shogi_features::FeatureSetSpec,
+    ft_out: usize,
+    width: usize,
+    master: Vec<f32>,
+    shape: Vec<u32>,
+    pairs: Vec<u32>,
+    partners: Vec<u32>,
+    offsets: Vec<u32>,
+    members: Vec<u32>,
+    square_base: usize,
+}
+
+#[cfg(feature = "native")]
+impl ThreatSquareFixture {
+    fn new(half: bool) -> Self {
+        use shogi_features::{FeatureSet, ThreatProfile, threat::ThreatSquareFactors};
+        let (ft_out, width) = (16, 8);
+        let spec = FeatureSet::HalfKaHmMerged
+            .spec()
+            .with_threat_profile(ThreatProfile::StepAttacker)
+            .with_threat_width(width)
+            .with_ft_factorize()
+            .with_threat_square_factorize();
+        let master: Vec<f32> = (0..spec.train_ft_weight_len(ft_out))
+            .map(|i| ((i * 7919 % 2003) as f32 - 1001.0) / 977.0)
+            .collect();
+        let pairs: Vec<u32> = spec
+            .threat_factorize_pair_starts()
+            .into_iter()
+            .map(|x| x as u32)
+            .collect();
+        let factors = ThreatSquareFactors::shared(ThreatProfile::StepAttacker);
+        let (offsets, members) = factors.members();
+        let piece_virtual = spec.ft_factorize_virtual_rows() - spec.threat_factorize_pair_count();
+        let square_base = spec.ft_weight_len(ft_out)
+            + piece_virtual * ft_out
+            + spec.threat_factorize_pair_count() * width;
+        assert_eq!(
+            square_base + spec.threat_square_factor_rows() * width,
+            master.len()
+        );
+        let shape = vec![
+            ft_out as u32,
+            spec.base_ft_in() as u32,
+            spec.threat_dims() as u32,
+            width as u32,
+            spec.max_active() as u32,
+            spec.piece_inputs() as u32,
+            1,
+            half as u32,
+            spec.threat_factorize_pair_count() as u32,
+        ];
+        Self {
+            spec,
+            ft_out,
+            width,
+            master,
+            shape,
+            pairs,
+            partners: factors.partners.iter().flatten().copied().collect(),
+            offsets,
+            members,
+            square_base,
+        }
+    }
+}
+
+/// The square-factor fold kernels write exactly the export coalesce, so the exported
+/// network evaluates like the training forward pass.
+#[cfg(feature = "native")]
+#[test]
+fn threat_square_fold_matches_export_coalesce_bitwise() -> Result<(), Box<dyn std::error::Error>> {
+    let ctx = test_cuda_context()?;
+    let stream = gpu_runtime::create_compute_stream(&ctx)?;
+    let module = load_kernel_module_with_fallback(&ctx, "nnue_train")?;
+    let f = ThreatSquareFixture::new(false);
+    let export =
+        nnue_format::layerstack_weights::coalesce_ft_factorized(&f.spec, f.ft_out, &f.master);
+    let real_n = f.spec.ft_weight_len(f.ft_out);
+    assert_eq!(export.len(), real_n);
+    let w = DeviceBuffer::from_host(&stream, &f.master)?;
+    let pairs = DeviceBuffer::from_host(&stream, &f.pairs)?;
+    let shape = DeviceBuffer::from_host(&stream, &f.shape)?;
+    let partners = DeviceBuffer::from_host(&stream, &f.partners)?;
+    let comb = DeviceBuffer::<f32>::zeroed(&stream, real_n)?;
+    // SAFETY: the comb covers the real packed rows and every partner lies in the master.
+    unsafe {
+        cuda_launch! {
+            kernel: partial_ft_fold_squares, stream: stream, module: module, config: cfg_1d(real_n),
+            args: [slice(w), slice(pairs), slice(shape), slice(comb), slice(partners),
+                   f.square_base as u64, 0_u32]
+        }
+    }?;
+    let got = comb.to_host_vec(&stream)?;
+    assert!(
+        got.iter()
+            .zip(&export)
+            .all(|(a, b)| a.to_bits() == b.to_bits())
+    );
+
+    let half = DeviceBuffer::<f16>::zeroed(&stream, real_n)?;
+    let config = gpu_runtime::LaunchConfig {
+        grid_dim: (f.spec.ft_in() as u32, 1, 1),
+        block_dim: (128, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    // SAFETY: one block per real row writes that row of the FP16 cache.
+    unsafe {
+        cuda_launch! {
+            kernel: partial_ft_fold_squares_to_fp16, stream: stream, module: module, config: config,
+            args: [slice(w), slice(pairs), slice(shape), slice(half), slice(partners),
+                   f.square_base as u64, 0_u32]
+        }
+    }?;
+    let got = half.to_host_vec(&stream)?;
+    assert!(
+        got.iter()
+            .zip(&export)
+            .all(|(a, b)| a.to_bits() == (*b as f16).to_bits())
+    );
+    // The virtual rows change the comb only where they are nonzero.
+    assert_ne!(export, f.master[..real_n]);
+    Ok(())
+}
+
+#[cfg(feature = "native")]
+#[test]
+fn threat_square_reduce_sums_member_gradients() -> Result<(), Box<dyn std::error::Error>> {
+    let ctx = test_cuda_context()?;
+    let stream = gpu_runtime::create_compute_stream(&ctx)?;
+    let module = load_kernel_module_with_fallback(&ctx, "nnue_train")?;
+    let f = ThreatSquareFixture::new(false);
+    let base = f.spec.base_ft_in();
+    let base_n = base * f.ft_out;
+    let n = f.spec.threat_square_factor_rows() * f.width;
+    let active: Vec<u32> = (0..f.spec.ft_in()).map(|i| u32::from(i % 3 != 1)).collect();
+    let shape = DeviceBuffer::from_host(&stream, &f.shape)?;
+    let offsets = DeviceBuffer::from_host(&stream, &f.offsets)?;
+    let members = DeviceBuffer::from_host(&stream, &f.members)?;
+    let mask = DeviceBuffer::from_host(&stream, &active)?;
+    for masked in [false, true] {
+        let grad = DeviceBuffer::from_host(&stream, &f.master)?;
+        if masked {
+            // SAFETY: threads write disjoint square cells and read real Threat cells.
+            unsafe {
+                cuda_launch! {
+                    kernel: partial_ft_reduce_squares_active, stream: stream, module: module,
+                    config: cfg_1d(n),
+                    args: [slice_mut(grad), slice(shape), slice(offsets), slice(members),
+                           f.square_base as u64, n as u64, slice(mask)]
+                }
+            }?;
+        } else {
+            // SAFETY: as above without the mask.
+            unsafe {
+                cuda_launch! {
+                    kernel: partial_ft_reduce_squares, stream: stream, module: module,
+                    config: cfg_1d(n),
+                    args: [slice_mut(grad), slice(shape), slice(offsets), slice(members),
+                           f.square_base as u64, n as u64]
+                }
+            }?;
+        }
+        let got = grad.to_host_vec(&stream)?;
+        assert_eq!(got[..f.square_base], f.master[..f.square_base]);
+        for k in 0..n {
+            let (group, column) = (k / f.width, k % f.width);
+            let mut sum = 0.0_f32;
+            for &row in &f.members[f.offsets[group] as usize..f.offsets[group + 1] as usize] {
+                let row = row as usize;
+                if !masked || active[base + row] != 0 {
+                    sum += f.master[base_n + row * f.width + column];
+                }
+            }
+            assert_eq!(got[f.square_base + k].to_bits(), sum.to_bits(), "cell {k}");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "native")]
+#[test]
+fn threat_square_clamp_bounds_the_folded_threat_weights() -> Result<(), Box<dyn std::error::Error>>
+{
+    let ctx = test_cuda_context()?;
+    let stream = gpu_runtime::create_compute_stream(&ctx)?;
+    let module = load_kernel_module_with_fallback(&ctx, "nnue_train")?;
+    let f = ThreatSquareFixture::new(false);
+    let piece_elements = f.spec.base_ft_in() * f.ft_out;
+    let real_end = f.spec.ft_weight_len(f.ft_out);
+    let virtual_base = f.square_base - f.spec.threat_factorize_pair_count() * f.width;
+    let bound = 0.75_f32;
+    let w = DeviceBuffer::from_host(&stream, &f.master)?;
+    let slow = DeviceBuffer::from_host(&stream, &f.master)?;
+    let counts = DeviceBuffer::<u64>::zeroed(&stream, 2)?;
+    let pairs = DeviceBuffer::from_host(&stream, &f.pairs)?;
+    let partners = DeviceBuffer::from_host(&stream, &f.partners)?;
+    let threat_elements = real_end - piece_elements;
+    // SAFETY: only the real Threat block is written; partners index the virtual Threat rows.
+    unsafe {
+        cuda_launch! {
+            kernel: clamp_threat_ft_weights_squares, stream: stream, module: module,
+            config: cfg_1d(threat_elements),
+            args: [slice_mut(w), slice_mut(slow), slice_mut(counts), slice(pairs),
+                   slice(partners), piece_elements as u64, real_end as u64,
+                   virtual_base as u64, f.square_base as u64, f.width as u32, 1_u32, bound]
+        }
+    }?;
+    let counts = counts.to_host_vec(&stream)?;
+    assert_eq!(counts[1], 0);
+    for clamped in [w.to_host_vec(&stream)?, slow.to_host_vec(&stream)?] {
+        assert_eq!(clamped[..piece_elements], f.master[..piece_elements]);
+        assert_eq!(clamped[real_end..], f.master[real_end..]);
+        let before =
+            nnue_format::layerstack_weights::coalesce_ft_factorized(&f.spec, f.ft_out, &f.master);
+        let after =
+            nnue_format::layerstack_weights::coalesce_ft_factorized(&f.spec, f.ft_out, &clamped);
+        let mut moved = 0;
+        for i in piece_elements..real_end {
+            assert!(after[i].abs() <= bound, "element {i}: {}", after[i]);
+            if before[i].abs() <= bound {
+                assert_eq!(clamped[i], f.master[i]);
+            } else {
+                moved += 1;
+            }
+        }
+        assert_eq!(moved as u64, counts[0]);
+    }
+    Ok(())
+}

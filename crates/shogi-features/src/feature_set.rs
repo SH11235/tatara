@@ -119,6 +119,7 @@ impl FeatureSet {
                 threat_profile: None,
                 threat_width: None,
                 effect_bucket_config: None,
+                threat_square_factorize: false,
             },
             FeatureSet::HalfKaSplit => FeatureSetSpec {
                 feature_set: self,
@@ -134,6 +135,7 @@ impl FeatureSet {
                 threat_profile: None,
                 threat_width: None,
                 effect_bucket_config: None,
+                threat_square_factorize: false,
             },
             FeatureSet::HalfKaMerged => FeatureSetSpec {
                 feature_set: self,
@@ -149,6 +151,7 @@ impl FeatureSet {
                 threat_profile: None,
                 threat_width: None,
                 effect_bucket_config: None,
+                threat_square_factorize: false,
             },
             FeatureSet::HalfKaHmSplit => FeatureSetSpec {
                 feature_set: self,
@@ -164,6 +167,7 @@ impl FeatureSet {
                 threat_profile: None,
                 threat_width: None,
                 effect_bucket_config: None,
+                threat_square_factorize: false,
             },
             FeatureSet::HalfKaHmMerged => FeatureSetSpec {
                 feature_set: self,
@@ -179,6 +183,7 @@ impl FeatureSet {
                 threat_profile: None,
                 threat_width: None,
                 effect_bucket_config: None,
+                threat_square_factorize: false,
             },
         }
     }
@@ -297,6 +302,10 @@ pub struct FeatureSetSpec {
     /// effect bucket で base index 全体を書き換える config。`None` で base と
     /// bit-identical。threat とは同時に使わない。
     effect_bucket_config: Option<EffectBucketConfig>,
+    /// Training-only shared Threat rows per (pair, from square), (pair, to square) and
+    /// (pair, relative offset), appended after the threat-pair virtual rows. Requires the
+    /// FT factorizer and a Threat profile; the exported artifact is unchanged.
+    threat_square_factorize: bool,
 }
 
 /// FT factorizer の仮想行と実特徴の対応。
@@ -388,7 +397,7 @@ impl FeatureSetSpec {
         let pairs = self.threat_factorize_pair_count();
         self.ft_weight_len(ft_out)
             + (self.ft_factorize_virtual_rows() - pairs) * ft_out
-            + pairs * self.threat_width(ft_out)
+            + (pairs + self.threat_square_factor_rows()) * self.threat_width(ft_out)
     }
 
     /// Offset and width of a real feature row in the packed FT matrix.
@@ -463,7 +472,41 @@ impl FeatureSetSpec {
         Self {
             ft_factorize: false,
             ft_factorize_mode: FtFactorizeMode::Base,
+            threat_square_factorize: false,
             ..self
+        }
+    }
+
+    /// Add the Threat square factors (see `threat_square_factor_rows`). The caller
+    /// validates that the FT factorizer and a Threat profile are enabled.
+    pub const fn with_threat_square_factorize(self) -> Self {
+        assert!(
+            self.ft_factorize && self.threat_profile.is_some(),
+            "Threat square factors require the FT factorizer and a Threat profile"
+        );
+        Self {
+            threat_square_factorize: true,
+            ..self
+        }
+    }
+
+    pub const fn threat_square_factorize(&self) -> bool {
+        self.threat_square_factorize
+    }
+
+    /// Number of Threat square factor rows (`from + to + relative` groups of
+    /// `threat::ThreatSquareFactors`), or 0 when disabled.
+    pub const fn threat_square_factor_rows(&self) -> usize {
+        if !self.ft_factorize || !self.threat_square_factorize {
+            return 0;
+        }
+        match self.threat_profile {
+            Some(ThreatProfile::Full) | Some(ThreatProfile::FullSymDedup) => 24_948 * 2 + 5_688,
+            Some(ThreatProfile::SameClass) => 22_176 * 2 + 5_056,
+            Some(ThreatProfile::SameClassMajorPawn) => 20_880 * 2 + 4_512,
+            Some(ThreatProfile::StepAttacker) => 10_692 * 2 + 504,
+            Some(ThreatProfile::CrossSide) => 11_088 * 2 + 2_528,
+            None => 0,
         }
     }
 
@@ -566,7 +609,7 @@ impl FeatureSetSpec {
     /// まま — 仮想行は trainer の dense kernel 経由でのみ読み書きされる。
     pub const fn train_ft_in(&self) -> usize {
         if self.ft_factorize {
-            self.ft_in() + self.ft_factorize_virtual_rows()
+            self.ft_in() + self.ft_factorize_virtual_rows() + self.threat_square_factor_rows()
         } else {
             self.ft_in()
         }
