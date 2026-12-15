@@ -499,8 +499,9 @@ pub(crate) struct Cli {
     #[arg(long, default_value_t = 8.75e-4, global = true)]
     pub(crate) lr: f32,
 
-    /// Learning-rate schedule shape. --lr is the starting (or, for one-cycle,
-    /// the peak) rate. One-cycle can use optimizer updates via --lr-total-steps.
+    /// Learning-rate schedule shape. --lr is the starting (or, for one-cycle and
+    /// wsd, the peak) rate. One-cycle and wsd can use optimizer updates via
+    /// --lr-total-steps.
     ///
     /// - step (default): multiply --lr by --lr-gamma every --lr-step
     ///   superbatches. Bit-identical to the historical behaviour.
@@ -513,6 +514,11 @@ pub(crate) struct Cli {
     /// - one-cycle: warm up from --lr/--lr-div-factor to the peak --lr over the
     ///   first --lr-warmup-pct of the cycle, then cosine-anneal to
     ///   --lr/--lr-div-factor/--lr-final-div-factor.
+    /// - wsd (warmup-stable-decay): rise linearly from --lr/--lr-div-factor to
+    ///   --lr over the first --lr-warmup-pct of the horizon, hold --lr, then
+    ///   cosine-decay over the last --lr-decay-pct to
+    ///   --lr/--lr-div-factor/--lr-final-div-factor. Without --lr-total-steps
+    ///   the horizon is --lr-final-superbatch (defaults to --superbatches).
     #[arg(long, value_enum, default_value_t = LrScheduleArg::Step, global = true)]
     pub(crate) lr_schedule: LrScheduleArg,
 
@@ -536,7 +542,7 @@ pub(crate) struct Cli {
     pub(crate) lr_final: f32,
 
     /// Superbatch by which the linear / cosine / exponential decay reaches
-    /// --lr-final. When omitted, the horizon is taken from (in priority order):
+    /// --lr-final, or the superbatch horizon of wsd. When omitted, the horizon is taken from (in priority order):
     /// the saved horizon in a v5+ --resume checkpoint, else --superbatches.
     /// Passing this flag explicitly always wins, even over a resumed
     /// checkpoint's saved horizon. Without --lr-total-steps, one-cycle restores
@@ -549,29 +555,37 @@ pub(crate) struct Cli {
     /// Warm up the learning rate over the first N batches of the first
     /// superbatch, ramping from a small fraction of the scheduled LR up to it,
     /// on top of any --lr-schedule. Applies to every schedule except one-cycle
-    /// (which carries its own warmup). When omitted, no batch-level warmup.
+    /// and wsd (which carry their own warmup). When omitted, no batch-level
+    /// warmup.
     #[arg(long, global = true)]
     pub(crate) lr_warmup_steps: Option<usize>,
 
-    /// one-cycle only: total optimizer updates, independent of --superbatches.
-    /// Resume preserves the saved value; an explicit different value is rejected.
+    /// one-cycle and wsd: total optimizer updates, independent of --superbatches.
+    /// Resume preserves the saved value. An explicit different value is
+    /// rejected for one-cycle; for wsd it starts a decay of a different length
+    /// from a checkpoint in the stable phase.
     #[arg(long, global = true)]
     pub(crate) lr_total_steps: Option<u64>,
 
-    /// one-cycle only: fraction of the cycle spent warming up from the
-    /// initial LR to the peak --lr before annealing. Must be in [0.0, 1.0].
+    /// one-cycle and wsd: fraction of the horizon spent warming up from the
+    /// initial LR to the peak --lr. Must be in [0.0, 1.0].
     #[arg(long, default_value_t = 0.2, global = true)]
     pub(crate) lr_warmup_pct: f32,
 
-    /// one-cycle only: the initial LR is --lr divided by this factor (the peak
+    /// one-cycle and wsd: the initial LR is --lr divided by this factor (the peak
     /// is --lr). Must be >= 1 so the initial LR does not exceed the peak.
     #[arg(long, default_value_t = 25.0, global = true)]
     pub(crate) lr_div_factor: f32,
 
-    /// one-cycle only: the final LR is the initial LR (--lr / --lr-div-factor)
+    /// one-cycle and wsd: the final LR is the initial LR (--lr / --lr-div-factor)
     /// divided by this factor. Must be > 0.
     #[arg(long, default_value_t = 1e4, global = true)]
     pub(crate) lr_final_div_factor: f32,
+
+    /// wsd only: fraction of the horizon at the end spent decaying from the
+    /// peak --lr to the final LR. Must be in [0.0, 1.0].
+    #[arg(long, default_value_t = 0.25, global = true)]
+    pub(crate) lr_decay_pct: f64,
 
     /// WDL blend lambda (constant and the base of a cosine cycle). Mutually exclusive with the linear-taper
     /// pair `--start-wdl` / `--end-wdl`.
@@ -1691,6 +1705,7 @@ pub(crate) enum LrScheduleArg {
     Exponential,
     #[value(name = "one-cycle")]
     OneCycle,
+    Wsd,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]

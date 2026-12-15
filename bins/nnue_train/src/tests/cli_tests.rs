@@ -3217,3 +3217,144 @@ fn mixing_cli_dual_label_modes_and_validation() {
             .contains("requires PSV")
     );
 }
+
+#[test]
+fn wsd_builds_update_and_superbatch_schedules() {
+    use crate::training::build_lr_scheduler;
+    use nnue_train::schedule::{LrScheduler, LrSchedulerEnum, WsdPhases};
+    let parse = |args: &[&str]| {
+        Cli::try_parse_from(
+            ["nnue-train", "--lr-schedule", "wsd", "--lr", "1e-3"]
+                .into_iter()
+                .chain(args.iter().copied())
+                .chain(["layerstack"]),
+        )
+        .unwrap()
+    };
+    let recipe = [
+        "--lr-warmup-pct",
+        "0.05",
+        "--lr-decay-pct",
+        "0.45",
+        "--lr-final-div-factor",
+        "1e3",
+    ];
+    let with = |extra: &[&str]| {
+        let args: Vec<&str> = recipe.iter().chain(extra).copied().collect();
+        build_lr_scheduler(&parse(&args), None).unwrap()
+    };
+    match with(&["--lr-total-steps", "1220800"]) {
+        LrSchedulerEnum::Wsd(s) => {
+            assert!(s.per_update);
+            assert_eq!(s.phases, WsdPhases::new(1_220_800, 0.05, 0.45));
+            assert_eq!((s.phases.warmup, s.phases.decay_start), (61_040, 671_440));
+            assert_eq!(s.at(61_040), 1e-3);
+            assert!((s.at(1_220_799) - 1e-3 / 25e3).abs() < 1e-14);
+        }
+        other => panic!("expected Wsd, got {other}"),
+    }
+    let by_sb = with(&["--superbatches", "200"]);
+    assert_eq!(by_sb.horizon(), Some(200));
+    assert_eq!(by_sb.total_steps(), None);
+    assert_eq!(by_sb.lr(0, 11), 1e-3);
+    assert!(by_sb.to_string().contains("cosine decay from 110 to"));
+    let explicit = with(&["--superbatches", "999", "--lr-final-superbatch", "600"]);
+    assert_eq!(explicit.horizon(), Some(600));
+    // An f32 0.45 widened to f64 is below 0.45; the boundary uses the decimal value.
+    match build_lr_scheduler(
+        &parse(&["--superbatches", "200", "--lr-warmup-pct", "0.45"]),
+        None,
+    )
+    .unwrap()
+    {
+        LrSchedulerEnum::Wsd(s) => assert_eq!(s.phases.warmup, 90),
+        other => panic!("expected Wsd, got {other}"),
+    }
+    for bad in [
+        &["--lr-decay-pct", "1.5"][..],
+        &["--lr-decay-pct=-0.1"],
+        &["--lr-warmup-pct", "2"],
+        &["--lr-div-factor", "0.5"],
+        &["--lr-final-div-factor", "0"],
+        &["--lr-warmup-steps", "10"],
+        &["--lr-total-steps", "0"],
+    ] {
+        assert!(build_lr_scheduler(&parse(bad), None).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn wsd_resume_keeps_or_retargets_the_saved_horizon() {
+    use crate::training::{build_lr_scheduler, build_resumed_lr_scheduler, validate_wsd_branch};
+    use nnue_train::schedule::LrScheduler;
+    let parse = |args: &[&str]| {
+        Cli::try_parse_from(
+            [
+                "nnue-train",
+                "--lr-schedule",
+                "wsd",
+                "--lr-warmup-pct",
+                "0.05",
+                "--lr-decay-pct",
+                "0.45",
+            ]
+            .into_iter()
+            .chain(args.iter().copied())
+            .chain(["layerstack"]),
+        )
+        .unwrap()
+    };
+    let fresh = build_lr_scheduler(&parse(&["--lr-total-steps", "600"]), None).unwrap();
+    let resumed_cli = parse(&["--resume", "trunk.ckpt", "--superbatches", "77"]);
+    let resumed = build_resumed_lr_scheduler(&resumed_cli, None, Some(600)).unwrap();
+    for step in 0..700 {
+        assert_eq!(
+            fresh.lr_at_step(0, 1, step).to_bits(),
+            resumed.lr_at_step(3, 9, step).to_bits()
+        );
+    }
+    validate_wsd_branch(&resumed_cli, &resumed, None, Some(600), 9, 100).unwrap();
+
+    let branch_cli = parse(&["--resume", "trunk.ckpt", "--lr-total-steps", "200"]);
+    let branch = build_resumed_lr_scheduler(&branch_cli, None, Some(600)).unwrap();
+    assert_eq!(branch.total_steps(), Some(200));
+    for step in 100..=110 {
+        assert_eq!(
+            fresh.lr_at_step(0, 1, step).to_bits(),
+            branch.lr_at_step(0, 1, step).to_bits()
+        );
+    }
+    assert!(branch.lr_at_step(0, 1, 150) < fresh.lr_at_step(0, 1, 150));
+    for (position, ok) in [(29, false), (30, true), (110, true), (111, false)] {
+        assert_eq!(
+            validate_wsd_branch(&branch_cli, &branch, None, Some(600), 1, position).is_ok(),
+            ok,
+            "position {position}"
+        );
+    }
+    // A longer branch from a short trunk is rejected once the trunk has started decaying.
+    let longer_cli = parse(&["--resume", "short.ckpt", "--lr-total-steps", "600"]);
+    let longer = build_resumed_lr_scheduler(&longer_cli, None, Some(200)).unwrap();
+    assert!(validate_wsd_branch(&longer_cli, &longer, None, Some(200), 1, 100).is_ok());
+    assert!(validate_wsd_branch(&longer_cli, &longer, None, Some(200), 1, 111).is_err());
+
+    let sb_cli = parse(&["--resume", "trunk.ckpt", "--lr-final-superbatch", "200"]);
+    let sb_branch = build_resumed_lr_scheduler(&sb_cli, Some(600), None).unwrap();
+    assert_eq!(sb_branch.horizon(), Some(200));
+    assert!(validate_wsd_branch(&sb_cli, &sb_branch, Some(600), None, 111, 0).is_ok());
+    assert!(validate_wsd_branch(&sb_cli, &sb_branch, Some(600), None, 112, 0).is_err());
+    let sb_resume = parse(&["--resume", "trunk.ckpt", "--superbatches", "200"]);
+    let kept = build_resumed_lr_scheduler(&sb_resume, Some(600), None).unwrap();
+    assert_eq!(kept.horizon(), Some(600));
+
+    let one_cycle = Cli::try_parse_from([
+        "nnue-train",
+        "--lr-schedule",
+        "one-cycle",
+        "--lr-total-steps",
+        "200",
+        "layerstack",
+    ])
+    .unwrap();
+    assert!(build_resumed_lr_scheduler(&one_cycle, None, Some(600)).is_err());
+}

@@ -33,6 +33,8 @@ See [Dense QAT](dense-qat.md#warmup) for scope and forward-only resume behavior.
   `--lr-final-superbatch`, then hold.
 - `one-cycle` — warm up over the first `--lr-warmup-pct` of the horizon, then
   cosine-anneal down.
+- `wsd` — warmup-stable-decay: warm up linearly, hold the peak, then
+  cosine-decay over the last `--lr-decay-pct` of the horizon (see below).
 
 With `--lr-schedule one-cycle --lr-total-steps N`, the cycle advances once per
 optimizer update, independently of `--superbatches`. N must be positive; other
@@ -54,8 +56,81 @@ Changing batch size or batches per superbatch preserves the saved update count
 and LR curve. Keep the other one-cycle options unchanged on resume. Omitting
 `--lr-total-steps` on a fresh run retains superbatch scheduling.
 
-`--lr-warmup-steps` additionally wraps any schedule except `one-cycle` (which
-carries its own warmup) in a batch-level warmup over the first superbatch.
+### Warmup-stable-decay (`wsd`)
+
+`--lr-schedule wsd` follows the warmup-stable-decay schedule used in Stockfish
+NNUE training. Over a horizon of T units, with indices counted from zero:
+
+- warmup: the first `W = max(1, floor(T * --lr-warmup-pct))` units rise
+  linearly from `--lr / --lr-div-factor` to `--lr`;
+- stable: `--lr` exactly, up to the decay start
+  `S = max(W, T - max(1, floor(T * --lr-decay-pct)))`;
+- decay: a half-cosine from `--lr` at S to
+  `--lr / --lr-div-factor / --lr-final-div-factor` at index `T - 1`, which is
+  then held.
+
+The percentages are read as the decimal values given on the command line, so
+`floor` sees exactly `T * 0.45` rather than a value just below it.
+
+With `--lr-total-steps N` the unit is the optimizer update (T = N, the index is
+the number of completed updates), as with one-cycle. Without it the unit is the
+superbatch: T is `--lr-final-superbatch` (or `--superbatches` when omitted),
+superbatch n uses index n - 1, and the horizon is saved and restored like the
+decay schedules. The other one-cycle defaults (`--lr-warmup-pct 0.2`,
+`--lr-final-div-factor 1e4`) also apply to wsd, so pass the values you want
+explicitly. For example, a 5% warmup, a 45% decay and a final divisor of 1000:
+
+```bash
+nnue-train --lr-schedule wsd --lr 8.75e-4 \
+  --lr-warmup-pct 0.05 --lr-decay-pct 0.45 \
+  --lr-div-factor 25 --lr-final-div-factor 1e3 \
+  --superbatches 600 --batches-per-superbatch 6104 --lr-total-steps 3662400 \
+  ... layerstack
+```
+
+#### Branching decays from one stable trunk
+
+Because the stable phase is the same for every horizon once the warmup has
+finished, one trunk can produce several run lengths. Run the trunk with the
+longest horizon and save checkpoints during its stable phase (`--save-rate`;
+with `--keep-checkpoints`, copy the branch-point checkpoint and its
+`.loader.json` aside before they are rotated out).
+To end a branch earlier, resume a stable-phase checkpoint with a shorter
+horizon:
+
+```bash
+# trunk: 600 superbatches, checkpoint at superbatch 110 among others
+nnue-train --lr-schedule wsd <recipe> --superbatches 600 \
+  --lr-total-steps 3662400 --save-rate 10 --output trunk/ --net-id trunk ... layerstack
+
+# branch: decay over the last 45% of 200 superbatches, starting from the trunk
+nnue-train --lr-schedule wsd <recipe> --superbatches 200 \
+  --lr-total-steps 1220800 --resume trunk/trunk-110.ckpt \
+  --output branch200/ --net-id branch200 ... layerstack
+```
+
+The 600-superbatch branch is the trunk itself. On resume:
+
+- Omitting `--lr-total-steps` (or, in superbatch mode, `--lr-final-superbatch`)
+  keeps the checkpoint's horizon, so the resumed run reproduces the original
+  sequence.
+- A different value is accepted only when the resume position lies in the
+  stable phase of both the checkpoint's horizon and the new one: after the
+  warmup of each and no later than each decay start. The check uses the
+  current `--lr-warmup-pct` and `--lr-decay-pct` for both, so keep the trunk's
+  values. Otherwise training stops with an error before the first step.
+- Use plain `--resume` with the checkpoint's `.loader.json` next to it, so the
+  branch continues the trunk's teacher stream. `--start-superbatch` and
+  `--resume-input restart` read the teachers from the beginning.
+- Give the branch its own `--output` and `--net-id` so its checkpoints do not
+  overwrite the trunk's.
+
+Both the update-based and the superbatch-based horizon branch this way. The
+update-based one also keeps the curve when the batch size changes on resume.
+
+`--lr-warmup-steps` additionally wraps any schedule except `one-cycle` and
+`wsd` (which carry their own warmup) in a batch-level warmup over the first
+superbatch.
 
 `--l1-lr-mult` multiplies the scheduled rate for the first dense layer’s weights,
 including shared weights in both LayerStacks heads. When omitted, L1 uses
@@ -110,7 +185,7 @@ shuffle window size (`window_records`), input restoration is rejected: use a
 compatible batch size, or explicitly choose `--resume-input restart` to read
 from the beginning.
 
-Learning-rate schedules use superbatch numbers unless one-cycle has `--lr-total-steps`.
+Learning-rate schedules use superbatch numbers unless one-cycle or wsd has `--lr-total-steps`.
 The saved horizon is restored, so changing the batch count does not compress
 the curve. Keep the other schedule options unchanged; they come from the CLI.
 Optimizer moments and step count continue from the checkpoint; smaller batches
@@ -120,15 +195,15 @@ jitter remain measured in batches, so their duration in positions can change.
 ### Horizon and resuming
 
 The schedules with a **horizon** — the superbatch at which the curve reaches its
-terminal LR — are the `linear` / `cosine` / `exponential` decays (their
-`--lr-final-superbatch`) and `one-cycle` without `--lr-total-steps`. When `--lr-final-superbatch`
+terminal LR — are the `linear` / `cosine` / `exponential` decays and `wsd`
+(their `--lr-final-superbatch`) and `one-cycle` / `wsd` without `--lr-total-steps`. When `--lr-final-superbatch`
 is omitted the horizon defaults to `--superbatches`, so a stateless rebuild would
 stretch or shrink the curve whenever you resume with a different `--superbatches`.
 
 To keep the curve reproducible, a checkpoint records the resolved horizon and
 `--resume` restores it. On resume the horizon is taken from, in priority order:
 
-1. an explicit `--lr-final-superbatch` (decay schedules) — always wins;
+1. an explicit `--lr-final-superbatch` (decay schedules and wsd) — always wins;
 2. the horizon saved in the checkpoint;
 3. `--superbatches` — the fallback.
 
