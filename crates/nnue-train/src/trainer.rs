@@ -2546,6 +2546,80 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn wsd_branch_continues_trunk_updates_with_a_shorter_decay() {
+        use crate::schedule::{WsdLR, WsdPhases};
+        let trunk = LrSchedulerEnum::Wsd(WsdLR::new(
+            0.01,
+            25.0,
+            1e3,
+            WsdPhases::new(40, 0.05, 0.45),
+            true,
+        ));
+        let branch = LrSchedulerEnum::Wsd(WsdLR::new(
+            0.01,
+            25.0,
+            1e3,
+            WsdPhases::new(12, 0.05, 0.45),
+            true,
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = TrainingConfig {
+            output_dir: dir.path().into(),
+            batch_size: 4,
+            batches_per_superbatch: 2,
+            end_superbatch: 2,
+            save_rate: 100,
+            threads: 1,
+            ..base_cfg()
+        };
+        let mut before = MockBackend::new();
+        let wdl = ConstantWDL { value: 0.0 };
+        run(
+            &mut before,
+            &[sample_psv_path()],
+            &ShogiProgressKPAbs,
+            &trunk,
+            &wdl,
+            &cfg,
+            None,
+        )
+        .unwrap();
+        let mut after = MockBackend::new();
+        after.steps = before.steps;
+        let resumed = TrainingConfig {
+            batches_per_superbatch: 4,
+            start_superbatch: 3,
+            end_superbatch: 5,
+            ..cfg
+        };
+        run(
+            &mut after,
+            &[sample_psv_path()],
+            &ShogiProgressKPAbs,
+            &branch,
+            &wdl,
+            &resumed,
+            None,
+        )
+        .unwrap();
+        assert_eq!(after.completed_steps(), 16);
+        for (step, value) in before.seen_lr.iter().enumerate() {
+            assert_eq!(
+                value.to_bits(),
+                trunk.lr_at_step(0, 1, step as u64).to_bits()
+            );
+        }
+        for (offset, value) in after.seen_lr.iter().enumerate() {
+            let step = 4 + offset as u64;
+            assert_eq!(value.to_bits(), branch.lr_at_step(0, 1, step).to_bits());
+        }
+        assert_eq!(before.seen_lr[3], 0.01);
+        assert_eq!(after.seen_lr[..3], [0.01; 3]);
+        assert_eq!(after.seen_lr[7..], vec![branch.lr_at_step(0, 1, 11); 5]);
+        assert!(after.seen_lr[7] < 1e-6);
+    }
+
+    #[test]
     fn tree_sample_flag_reaches_external_and_tail_heldout() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("samples.psv");

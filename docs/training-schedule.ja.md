@@ -32,9 +32,11 @@ resume 時の省略は保存値を継承し、異なる値の明示指定は拒�
   `--lr-final-superbatch` までに減衰し、以降は保持。
 - `one-cycle` — horizon の最初の `--lr-warmup-pct` で warmup し、以降は
   cosine で anneal する。
+- `wsd` — warmup-stable-decay。直線で上げ、最大値で保ち、horizon の最後の
+  `--lr-decay-pct` で cosine で下げる（下記）。
 
 `--lr-schedule one-cycle --lr-total-steps N` は通算の optimizer 更新回数で
-進み、`--superbatches` とは独立です。N は正の整数で、他の schedule では指定できません。
+進み、`--superbatches` とは独立です。N は正の整数で、指定できるのは one-cycle と wsd だけです。
 initial は `--lr / --lr-div-factor`、final は initial を `--lr-final-div-factor`
 で割った値です。warmup は浮動小数点の境界 `--lr-warmup-pct * N - 1` で終わり、
 丸めません。0 始まりの更新番号を使い、PyTorch と同じ half-cosine の区間で、warmup は
@@ -45,14 +47,80 @@ initial は `--lr / --lr-div-factor`、final は initial を `--lr-final-div-fac
 warmup 区間になる場合は max LR を使います。
 
 checkpoint に N と完了した更新回数を保存します。resume で N を省略すると保存値を
-使い、異なる N や schedule は拒否します。更新回数の horizon を持たない checkpoint
+使い、異なる N や、one-cycle と wsd 以外の schedule は拒否します。checkpoint は
+どちらで書いたかを記録しないので、resume でも同じ `--lr-schedule` を指定してください。更新回数の horizon を持たない checkpoint
 から、この方式への切り替えも拒否します。batch と 1 superbatch あたりの更新数を
 変えても、保存した更新回数と LR 曲線を引き継ぎます。その他の one-cycle option は
 resume 時にも同じ値を指定してください。新規学習で `--lr-total-steps` を省略すれば
 従来の superbatch 単位の計算です。
 
-`--lr-warmup-steps` は `one-cycle`（自前の warmup を持つ）を除く任意の schedule を、
-最初の superbatch 内の batch 単位 warmup で追加ラップする。
+### Warmup-stable-decay（`wsd`）
+
+`--lr-schedule wsd` は nnue-pytorch の学習器向けに書かれた warmup-stable-decay
+の scheduler に合わせている。horizon を T 単位とし、0 始まりの番号で:
+
+- warmup: 最初の `W = max(1, floor(T * --lr-warmup-pct))` 単位で
+  `--lr / --lr-div-factor` から `--lr` まで直線で上げる。
+- 一定: 減衰の開始 `S = max(W, T - max(1, floor(T * --lr-decay-pct)))` まで
+  `--lr` ちょうどを保つ。
+- 減衰: S の `--lr` から番号 `T - 1` の
+  `--lr / --lr-div-factor / --lr-final-div-factor` まで half-cosine で下げ、以降は保持する。
+
+割合はコマンドラインに書いた 10 進の値のまま使う（warmup の割合は f32 の精度の範囲で）ので、`floor` には `T * 0.45`
+ちょうどが渡る（それより僅かに小さい値にはならない）。
+
+`--lr-total-steps N` を指定すると、one-cycle と同じく単位は optimizer 更新
+（T = N、番号は完了した更新回数）になる。指定しなければ単位は superbatch で、
+T は `--lr-final-superbatch`（省略時は `--superbatches`）、superbatch n は番号
+n - 1 を使い、horizon は減衰 schedule と同じく保存・復元する。one-cycle の既定値
+（`--lr-warmup-pct 0.2`、`--lr-final-div-factor 1e4`）は wsd にも効くので、使う値を
+明示する。warmup 5%・減衰 45%・最後の除数 1000 の例:
+
+```bash
+nnue-train --lr-schedule wsd --lr 8.75e-4 \
+  --lr-warmup-pct 0.05 --lr-decay-pct 0.45 \
+  --lr-div-factor 25 --lr-final-div-factor 1e3 \
+  --superbatches 600 --batches-per-superbatch 6104 --lr-total-steps 3662400 \
+  ... layerstack
+```
+
+#### 1 本の一定区間の幹から減衰の枝を作る
+
+warmup が終われば一定区間はどの horizon でも同じなので、1 本の幹から長さの違う
+run を作れる。幹は最も長い horizon で走らせ、一定区間のうちに checkpoint を
+保存する（`--save-rate`。`--keep-checkpoints` を使うなら、枝を作る checkpoint と
+`.loader.json` を消される前に別の場所へ写す）。早く終える枝は、一定区間の checkpoint から短い horizon で
+再開する:
+
+```bash
+# 幹: 600 superbatch。superbatch 110 などで checkpoint を保存する
+nnue-train --lr-schedule wsd <recipe> --superbatches 600 \
+  --lr-total-steps 3662400 --save-rate 10 --output trunk/ --net-id trunk ... layerstack
+
+# 枝: 200 superbatch の最後の 45% で減衰する。幹の checkpoint から始める
+nnue-train --lr-schedule wsd <recipe> --superbatches 200 \
+  --lr-total-steps 1220800 --resume trunk/trunk-110.ckpt \
+  --output branch200/ --net-id branch200 ... layerstack
+```
+
+600 superbatch の枝は幹そのもの。resume の扱い:
+
+- `--lr-total-steps`（superbatch 単位なら `--lr-final-superbatch`）を省略すると
+  checkpoint の horizon を使い、元の列をそのまま再現する。
+- 異なる値は、再開位置が checkpoint の horizon と新しい horizon の両方で一定区間に
+  あるとき（どちらの warmup も終わり、どちらの減衰の開始も過ぎていない）だけ
+  受け付ける。判定には今の `--lr-warmup-pct` と `--lr-decay-pct` を両方に使うので、
+  幹と同じ値を指定する。外れていれば最初の更新の前にエラーで止まる。
+- 枝は checkpoint の隣にある `.loader.json` と一緒に普通の `--resume` で再開し、幹の
+  教師の続きを読む。`--start-superbatch` と `--resume-input restart` は教師を先頭から
+  読み直す。
+- 枝には別の `--output` と `--net-id` を指定し、幹の checkpoint を上書きしない。
+
+optimizer 更新単位と superbatch 単位のどちらの horizon でも同じように枝を作れる。
+更新単位なら resume で batch サイズを変えても曲線を保つ。
+
+`--lr-warmup-steps` は `one-cycle` と `wsd`（自前の warmup を持つ）を除く任意の
+schedule を、最初の superbatch 内の batch 単位 warmup で追加ラップする。
 
 `--l1-lr-mult` は FT の直後にある全結合層の重みに学習率の倍率を掛ける。
 LayerStacks の両 head で L1 の共有重みも対象になる。省略時は LayerStacks では
@@ -81,20 +149,21 @@ FT の重みに異なる学習率を使うには、native CUDA の融合 optimiz
 
 `--batch-size` と `--batches-per-superbatch` の積を保ちながら変更できる。checkpoint と対応する `.loader.json` を一緒に保管すること。sampling の読みかけ chunk を含め、受理済み局面の位置から新しい batch サイズで再開する。教師の同一性と入力設定の照合は続ける。batch サイズ変更によって実際の shuffle 窓の局面数（`window_records`）が変わる場合は読み位置の復元を拒否する。窓の局面数を変えない batch サイズを選ぶか、`--resume-input restart` を明示して教師の先頭から読み直す。
 
-`--lr-total-steps` を指定した one-cycle 以外は superbatch 番号を基準とし、保存済み horizon を復元するため batch 数の変更では曲線を伸縮しない。その他の schedule option は CLI 由来なので同じ値を指定する。optimizer の moment と step 数は引き継ぎ、小さい batch では 1 superbatch あたりの更新回数が増える。batch 単位の warmup と WDL jitter は引き続き batch 数を基準とするため、局面数で見た長さは変わる。
+`--lr-total-steps` を指定した one-cycle と wsd 以外は superbatch 番号を基準とし、保存済み horizon を復元するため batch 数の変更では曲線を伸縮しない。その他の schedule option は CLI 由来なので同じ値を指定する。optimizer の moment と step 数は引き継ぎ、小さい batch では 1 superbatch あたりの更新回数が増える。batch 単位の warmup と WDL jitter は引き続き batch 数を基準とするため、局面数で見た長さは変わる。
 
 ### Horizon と resume
 
 **horizon**（curve が終端 LR に到達する superbatch）を持つのは
-`linear` / `cosine` / `exponential` 減衰（その `--lr-final-superbatch`）と
-`--lr-total-steps` を指定しない `one-cycle`。`--lr-final-superbatch` 省略時、horizon は
+`linear` / `cosine` / `exponential` 減衰（その `--lr-final-superbatch`）と、
+`--lr-total-steps` を指定しない `one-cycle` と `wsd`（wsd は `--lr-final-superbatch` も
+horizon に使う）。`--lr-final-superbatch` 省略時、horizon は
 `--superbatches` に default するため、stateless な再構築だと `--superbatches` を
 変えて resume するたびに curve が伸縮してしまう。
 
 curve を再現可能に保つため、checkpoint は解決済 horizon を記録し `--resume` で
 復元する。resume 時の horizon は次の優先順位で決まる:
 
-1. 明示した `--lr-final-superbatch`（decay schedule）— 最優先。
+1. 明示した `--lr-final-superbatch`（decay schedule と wsd）— 最優先。
 2. checkpoint に保存された horizon。
 3. `--superbatches` — fallback。
 

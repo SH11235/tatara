@@ -373,6 +373,145 @@ impl Display for StepOneCycleLR {
     }
 }
 
+/// Phase boundaries of a warmup-stable-decay curve over `total` units
+/// (superbatches or optimizer updates), indexed from zero.
+///
+/// The boundaries and curve follow the warmup-stable-decay scheduler written
+/// for the nnue-pytorch trainer (`WSDScheduler`): a linear warmup over
+/// `floor(total * warmup_pct)` units (at least 1), a plateau at the peak, and a
+/// half-cosine decay over the last `floor(total * decay_pct)` units (at least
+/// 1, never starting inside the warmup). Index `total - 1` and later hold the
+/// final rate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WsdPhases {
+    pub warmup: u64,
+    pub decay_start: u64,
+    pub total: u64,
+}
+
+impl WsdPhases {
+    /// `warmup_pct` / `decay_pct` are expected in `[0, 1]` and `total >= 1`.
+    pub fn new(total: u64, warmup_pct: f64, decay_pct: f64) -> Self {
+        let warmup = ((total as f64 * warmup_pct).floor() as u64).max(1);
+        let decay = ((total as f64 * decay_pct).floor() as u64).max(1);
+        Self {
+            warmup,
+            decay_start: total.saturating_sub(decay).max(warmup),
+            total,
+        }
+    }
+
+    /// Whether the rate before update (or superbatch) `index` is the peak and
+    /// stays there until the decay starts.
+    pub fn is_stable(&self, index: u64) -> bool {
+        self.warmup <= index && index <= self.decay_start
+    }
+
+    /// Multiplier of the peak rate at `index`; `start_factor` is the warmup's
+    /// starting multiplier and `final_factor` the decay's end.
+    fn factor(&self, index: u64, start_factor: f64, final_factor: f64) -> f64 {
+        let last = self.total.saturating_sub(1);
+        let i = index.min(last);
+        if i < self.warmup {
+            return start_factor + (1.0 - start_factor) * (i as f64 / self.warmup as f64);
+        }
+        if i < self.decay_start {
+            return 1.0;
+        }
+        if i >= last {
+            return final_factor;
+        }
+        let t = (i - self.decay_start) as f64 / (last - self.decay_start).max(1) as f64;
+        final_factor + 0.5 * (1.0 - final_factor) * (1.0 + (std::f64::consts::PI * t).cos())
+    }
+}
+
+/// Warmup-stable-decay: linear warmup from `max_lr / div_factor` to `max_lr`,
+/// hold `max_lr`, then half-cosine decay to `max_lr / div_factor /
+/// final_div_factor` (see [`WsdPhases`]). `per_update` selects whether the index
+/// is the zero-based optimizer update count or the superbatch number minus one.
+#[derive(Clone, Debug)]
+pub struct WsdLR {
+    pub max_lr: f32,
+    pub start_factor: f64,
+    pub final_factor: f64,
+    pub phases: WsdPhases,
+    pub per_update: bool,
+}
+
+impl WsdLR {
+    pub fn new(
+        max_lr: f32,
+        div_factor: f32,
+        final_div_factor: f32,
+        phases: WsdPhases,
+        per_update: bool,
+    ) -> Self {
+        let div = f64::from(div_factor);
+        Self {
+            max_lr,
+            start_factor: 1.0 / div,
+            final_factor: 1.0 / (div * f64::from(final_div_factor)),
+            phases,
+            per_update,
+        }
+    }
+
+    pub fn at(&self, index: u64) -> f32 {
+        (f64::from(self.max_lr)
+            * self
+                .phases
+                .factor(index, self.start_factor, self.final_factor)) as f32
+    }
+
+    fn unit(&self) -> &'static str {
+        if self.per_update {
+            "optimizer updates"
+        } else {
+            "superbatches"
+        }
+    }
+}
+
+impl LrScheduler for WsdLR {
+    fn lr(&self, _batch: usize, superbatch: usize) -> f32 {
+        if self.per_update {
+            self.at(0)
+        } else {
+            self.at(superbatch.saturating_sub(1) as u64)
+        }
+    }
+
+    fn lr_at_step(&self, batch: usize, superbatch: usize, completed_steps: u64) -> f32 {
+        if self.per_update {
+            self.at(completed_steps)
+        } else {
+            self.lr(batch, superbatch)
+        }
+    }
+
+    fn horizon(&self) -> Option<usize> {
+        (!self.per_update).then_some(self.phases.total as usize)
+    }
+}
+
+impl Display for WsdLR {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let p = &self.phases;
+        write!(
+            f,
+            "wsd {} → max {} (linear warmup {} {unit}) → hold → cosine decay from {} to {} at {} {unit}; last value held",
+            self.at(0),
+            self.max_lr,
+            p.warmup,
+            p.decay_start,
+            self.at(p.total),
+            p.total,
+            unit = self.unit(),
+        )
+    }
+}
+
 /// `warmup_batches` 期間 (superbatch=1 内) で sub-scheduler の lr を warmup。
 #[derive(Clone, Debug)]
 pub struct WarmupLR<LR: LrScheduler> {
@@ -458,10 +597,20 @@ pub enum LrSchedulerEnum {
     ExponentialDecay(ExponentialDecayLR),
     OneCycle(OneCycleLR),
     StepOneCycle(StepOneCycleLR),
+    Wsd(WsdLR),
     Warmup(Box<WarmupLR<LrSchedulerEnum>>),
 }
 
 impl LrSchedulerEnum {
+    /// Total optimizer updates of an update-based schedule, saved in checkpoints.
+    pub fn total_steps(&self) -> Option<u64> {
+        match self {
+            Self::StepOneCycle(s) => Some(s.total_steps),
+            Self::Wsd(s) if s.per_update => Some(s.phases.total),
+            _ => None,
+        }
+    }
+
     /// `self` を `warmup_batches` の [`WarmupLR`] で包む。
     pub fn with_warmup(self, warmup_batches: usize) -> Self {
         Self::Warmup(Box::new(WarmupLR {
@@ -475,6 +624,7 @@ impl LrScheduler for LrSchedulerEnum {
     fn lr_at_step(&self, batch: usize, superbatch: usize, completed_steps: u64) -> f32 {
         match self {
             Self::StepOneCycle(s) => s.at_step(completed_steps),
+            Self::Wsd(s) => s.lr_at_step(batch, superbatch, completed_steps),
             _ => self.lr(batch, superbatch),
         }
     }
@@ -489,6 +639,7 @@ impl LrScheduler for LrSchedulerEnum {
             Self::ExponentialDecay(s) => s.lr(batch, superbatch),
             Self::OneCycle(s) => s.lr(batch, superbatch),
             Self::StepOneCycle(s) => s.lr(batch, superbatch),
+            Self::Wsd(s) => s.lr(batch, superbatch),
             Self::Warmup(s) => s.lr(batch, superbatch),
         }
     }
@@ -503,6 +654,7 @@ impl LrScheduler for LrSchedulerEnum {
             Self::ExponentialDecay(s) => s.horizon(),
             Self::OneCycle(s) => s.horizon(),
             Self::StepOneCycle(s) => s.horizon(),
+            Self::Wsd(s) => s.horizon(),
             Self::Warmup(s) => s.horizon(),
         }
     }
@@ -517,6 +669,7 @@ impl LrScheduler for LrSchedulerEnum {
             Self::ExponentialDecay(s) => s.has_horizon(),
             Self::OneCycle(s) => s.has_horizon(),
             Self::StepOneCycle(s) => s.has_horizon(),
+            Self::Wsd(s) => s.has_horizon(),
             Self::Warmup(s) => s.has_horizon(),
         }
     }
@@ -533,6 +686,7 @@ impl Display for LrSchedulerEnum {
             Self::ExponentialDecay(s) => Display::fmt(s, f),
             Self::OneCycle(s) => Display::fmt(s, f),
             Self::StepOneCycle(s) => Display::fmt(s, f),
+            Self::Wsd(s) => Display::fmt(s, f),
             Self::Warmup(s) => Display::fmt(s, f),
         }
     }
@@ -826,6 +980,137 @@ mod tests {
             }
             assert_eq!(schedule.at_step(0).to_bits(), schedule.initial_lr.to_bits());
         }
+    }
+
+    #[test]
+    fn wsd_phase_boundaries_truncate_like_the_reference() {
+        for (total, warmup, decay_start) in [
+            (200, 10, 110),
+            (600, 30, 330),
+            (1_000, 50, 550),
+            (1_220_800, 61_040, 671_440),
+        ] {
+            assert_eq!(
+                WsdPhases::new(total, 0.05, 0.45),
+                WsdPhases {
+                    warmup,
+                    decay_start,
+                    total
+                }
+            );
+        }
+        // floor(210 * 0.05) = 10, floor(210 * 0.45) = 94.
+        assert_eq!(WsdPhases::new(210, 0.05, 0.45).warmup, 10);
+        assert_eq!(WsdPhases::new(210, 0.05, 0.45).decay_start, 116);
+        // Zero-length phases are widened to one unit; decay never overlaps warmup.
+        assert_eq!(
+            WsdPhases::new(10, 0.0, 0.0),
+            WsdPhases {
+                warmup: 1,
+                decay_start: 9,
+                total: 10
+            }
+        );
+        assert_eq!(WsdPhases::new(10, 0.5, 1.0).decay_start, 5);
+    }
+
+    #[test]
+    fn wsd_degenerate_horizons_are_finite_and_hold_the_last_value() {
+        for total in [1, 2, 3, 10] {
+            for warmup in [0.0, 0.05, 1.0] {
+                for decay in [0.0, 0.45, 1.0] {
+                    let s = WsdLR::new(1.0, 25.0, 1e3, WsdPhases::new(total, warmup, decay), true);
+                    for step in 0..total + 3 {
+                        let lr = s.at(step);
+                        assert!(lr.is_finite() && lr > 0.0 && lr <= 1.0);
+                    }
+                    assert_eq!(s.at(0), 1.0 / 25.0);
+                    assert_eq!(s.at(total + 2), s.at(total - 1));
+                }
+            }
+        }
+        // A one-unit horizon never leaves the warmup start, as in the reference.
+        let one = WsdLR::new(1.0, 25.0, 1e3, WsdPhases::new(1, 0.05, 0.45), true);
+        assert_eq!(one.at(5), 1.0 / 25.0);
+    }
+
+    #[test]
+    fn wsd_curve_matches_reference_values() {
+        // Reference: warmup-stable-decay factor of the nnue-pytorch trainer with
+        // total 1000, warmup 0.05, decay 0.45, start div 25, final div 1e3.
+        let s = WsdLR::new(1.0, 25.0, 1e3, WsdPhases::new(1_000, 0.05, 0.45), true);
+        for (step, want) in [
+            (0, 0.04),
+            (1, 0.0592),
+            (25, 0.52),
+            (49, 0.9808),
+            (50, 1.0),
+            (549, 1.0),
+            (550, 1.0),
+            (551, 0.999_987_761_507_440_6),
+            (700, 0.748_999_450_834_095_9),
+            (774, 0.501_769_142_862_918_6),
+            (998, 5.223_849_255_932_167e-5),
+            (999, 4e-5),
+            (5_000, 4e-5),
+            (u64::MAX, 4e-5),
+        ] {
+            let got = f64::from(s.at(step));
+            assert!(
+                (got - want).abs() <= want * 1e-6,
+                "step {step}: {got} vs {want}"
+            );
+        }
+        for step in 50..550 {
+            assert_eq!(s.at(step).to_bits(), 1.0f32.to_bits());
+        }
+        for step in 1..50 {
+            assert!(s.at(step) > s.at(step - 1));
+        }
+        for step in 551..1_000 {
+            assert!(s.at(step) <= s.at(step - 1));
+        }
+    }
+
+    #[test]
+    fn wsd_superbatch_and_update_indexing() {
+        let phases = WsdPhases::new(200, 0.05, 0.45);
+        let by_sb = LrSchedulerEnum::Wsd(WsdLR::new(1e-3, 25.0, 1e3, phases, false));
+        let by_step = LrSchedulerEnum::Wsd(WsdLR::new(1e-3, 25.0, 1e3, phases, true));
+        assert_eq!(by_sb.horizon(), Some(200));
+        assert!(by_sb.has_horizon());
+        assert_eq!(by_sb.total_steps(), None);
+        assert_eq!(by_step.horizon(), None);
+        assert!(!by_step.has_horizon());
+        assert_eq!(by_step.total_steps(), Some(200));
+        // Superbatch n uses index n - 1: superbatch 1 starts the warmup and
+        // superbatch 200 is the final value.
+        for sb in 1..=260 {
+            let index = sb as u64 - 1;
+            assert_eq!(
+                by_sb.lr_at_step(7, sb, 12_345).to_bits(),
+                by_step.lr_at_step(0, 1, index).to_bits()
+            );
+        }
+        assert!((by_sb.lr(0, 1) - 1e-3 / 25.0).abs() < 1e-12);
+        assert_eq!(by_sb.lr(0, 11), 1e-3);
+        assert_eq!(by_sb.lr(0, 111), 1e-3);
+        assert!(by_sb.lr(0, 112) < 1e-3);
+        assert!((by_sb.lr(0, 200) - 1e-3 / 25e3).abs() < 1e-14);
+        assert_eq!(by_sb.lr(0, 200), by_sb.lr(0, 999));
+    }
+
+    #[test]
+    fn wsd_branches_share_the_trunk_plateau() {
+        let trunk = WsdLR::new(1e-3, 25.0, 1e3, WsdPhases::new(600, 0.05, 0.45), true);
+        let short = WsdLR::new(1e-3, 25.0, 1e3, WsdPhases::new(200, 0.05, 0.45), true);
+        for step in 30..=110 {
+            assert!(trunk.phases.is_stable(step) && short.phases.is_stable(step));
+            assert_eq!(trunk.at(step).to_bits(), short.at(step).to_bits());
+        }
+        assert!(!short.phases.is_stable(111));
+        assert!(!trunk.phases.is_stable(29));
+        assert_eq!(short.at(199), trunk.at(599));
     }
 
     #[test]

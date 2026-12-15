@@ -1412,6 +1412,16 @@ pub(crate) fn run_training(
 
     let lr_scheduler =
         build_layerstack_lr_scheduler(cli, resumed_lr_horizon, trainer.lr_total_steps)?;
+    if let Some(scheduler) = &lr_scheduler {
+        validate_wsd_branch(
+            cli,
+            scheduler,
+            resumed_lr_horizon,
+            trainer.lr_total_steps,
+            start_superbatch,
+            nnue_train::trainer::TrainerBackend::completed_steps(&trainer),
+        )?;
+    }
     let wdl_scheduler = build_wdl_scheduler(cli)?;
     let cfg = TrainingConfig {
         control_file: cli.control_file.clone(),
@@ -1620,10 +1630,7 @@ pub(crate) fn run_training(
         return Ok(());
     };
 
-    trainer.lr_total_steps = match &lr_scheduler {
-        LrSchedulerEnum::StepOneCycle(s) => Some(s.total_steps),
-        _ => None,
-    };
+    trainer.lr_total_steps = lr_scheduler.total_steps();
 
     // ここに到達 = 通常学習 (eval-only / norm-dump は上で return 済)。学習には --data が要る。
     let data = data.ok_or("training requires --data")?;
@@ -1743,8 +1750,13 @@ fn build_lr_scheduler_with_steps(
 ) -> Result<LrSchedulerEnum, Box<dyn std::error::Error>> {
     use nnue_train::schedule::*;
 
-    if total_steps.is_some() && cli.lr_schedule != LrScheduleArg::OneCycle {
-        return Err("--lr-total-steps requires --lr-schedule one-cycle".into());
+    if total_steps.is_some()
+        && !matches!(
+            cli.lr_schedule,
+            LrScheduleArg::OneCycle | LrScheduleArg::Wsd
+        )
+    {
+        return Err("--lr-total-steps requires --lr-schedule one-cycle or wsd".into());
     }
     if total_steps == Some(0) {
         return Err("--lr-total-steps must be positive".into());
@@ -1797,28 +1809,7 @@ fn build_lr_scheduler_with_steps(
             })
         }
         LrScheduleArg::OneCycle => {
-            if !cli.lr_warmup_pct.is_finite() || !(0.0..=1.0).contains(&cli.lr_warmup_pct) {
-                return Err(format!(
-                    "--lr-warmup-pct must be finite and in [0.0, 1.0] (got {})",
-                    cli.lr_warmup_pct
-                )
-                .into());
-            }
-            if !(cli.lr_div_factor.is_finite() && cli.lr_div_factor >= 1.0) {
-                return Err(format!(
-                    "--lr-div-factor must be finite and >= 1 (got {}); the initial LR is \
-                     --lr / --lr-div-factor and must not exceed the peak --lr",
-                    cli.lr_div_factor
-                )
-                .into());
-            }
-            if !(cli.lr_final_div_factor.is_finite() && cli.lr_final_div_factor > 0.0) {
-                return Err(format!(
-                    "--lr-final-div-factor must be finite and > 0 (got {})",
-                    cli.lr_final_div_factor
-                )
-                .into());
-            }
+            validate_cycle_factors(cli)?;
             if let Some(total) = total_steps {
                 LrSchedulerEnum::StepOneCycle(StepOneCycleLR::new(
                     lr,
@@ -1838,17 +1829,92 @@ fn build_lr_scheduler_with_steps(
                 ))
             }
         }
+        LrScheduleArg::Wsd => {
+            validate_cycle_factors(cli)?;
+            if !cli.lr_decay_pct.is_finite() || !(0.0..=1.0).contains(&cli.lr_decay_pct) {
+                return Err(format!(
+                    "--lr-decay-pct must be finite and in [0.0, 1.0] (got {})",
+                    cli.lr_decay_pct
+                )
+                .into());
+            }
+            let (total, per_update) = match total_steps {
+                Some(total) => (total, true),
+                None => {
+                    let horizon = decay_horizon();
+                    if horizon == 0 {
+                        return Err("--lr-final-superbatch must be >= 1".into());
+                    }
+                    (horizon as u64, false)
+                }
+            };
+            LrSchedulerEnum::Wsd(WsdLR::new(
+                lr,
+                cli.lr_div_factor,
+                cli.lr_final_div_factor,
+                wsd_phases(cli, total),
+                per_update,
+            ))
+        }
     };
 
     match cli.lr_warmup_steps {
-        Some(_) if matches!(cli.lr_schedule, LrScheduleArg::OneCycle) => Err(
-            "--lr-warmup-steps cannot be combined with --lr-schedule one-cycle \
-             (one-cycle carries its own warmup)"
-                .into(),
-        ),
+        Some(_)
+            if matches!(
+                cli.lr_schedule,
+                LrScheduleArg::OneCycle | LrScheduleArg::Wsd
+            ) =>
+        {
+            Err(
+                "--lr-warmup-steps cannot be combined with --lr-schedule one-cycle or wsd \
+                 (they carry their own warmup)"
+                    .into(),
+            )
+        }
         Some(w) => Ok(base.with_warmup(w)),
         None => Ok(base),
     }
+}
+
+/// one-cycle と wsd が共有する warmup 割合・初期と最終の除数を検証する。
+#[cfg(any(feature = "gpu", test))]
+fn validate_cycle_factors(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
+    if !cli.lr_warmup_pct.is_finite() || !(0.0..=1.0).contains(&cli.lr_warmup_pct) {
+        return Err(format!(
+            "--lr-warmup-pct must be finite and in [0.0, 1.0] (got {})",
+            cli.lr_warmup_pct
+        )
+        .into());
+    }
+    if !(cli.lr_div_factor.is_finite() && cli.lr_div_factor >= 1.0) {
+        return Err(format!(
+            "--lr-div-factor must be finite and >= 1 (got {}); the initial LR is \
+             --lr / --lr-div-factor and must not exceed the peak --lr",
+            cli.lr_div_factor
+        )
+        .into());
+    }
+    if !(cli.lr_final_div_factor.is_finite() && cli.lr_final_div_factor > 0.0) {
+        return Err(format!(
+            "--lr-final-div-factor must be finite and > 0 (got {})",
+            cli.lr_final_div_factor
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// wsd の phase 境界。`--lr-warmup-pct` は f32 で受けるため、f64 へ直接広げると
+/// 0.45 が 0.44999998... になり `floor(total * pct)` が 1 減る。10 進の最短表現を
+/// 経由して、指定した小数そのものの f64 で境界を求める。
+#[cfg(any(feature = "gpu", test))]
+pub(crate) fn wsd_phases(cli: &Cli, total: u64) -> nnue_train::schedule::WsdPhases {
+    let warmup_pct = cli
+        .lr_warmup_pct
+        .to_string()
+        .parse::<f64>()
+        .unwrap_or(f64::from(cli.lr_warmup_pct));
+    nnue_train::schedule::WsdPhases::new(total, warmup_pct, cli.lr_decay_pct)
 }
 
 #[cfg(any(feature = "gpu", test))]
@@ -1870,12 +1936,14 @@ pub(crate) fn build_resumed_lr_scheduler(
     saved_steps: Option<u64>,
 ) -> Result<LrSchedulerEnum, Box<dyn std::error::Error>> {
     if let Some(saved) = saved_steps {
-        if cli.lr_schedule != LrScheduleArg::OneCycle
-            || cli.lr_total_steps.is_some_and(|n| n != saved)
-        {
-            return Err("resumed optimizer-step one-cycle requires the same --lr-total-steps and --lr-schedule one-cycle".into());
-        }
-        build_lr_scheduler_with_steps(cli, None, Some(saved))
+        // wsd accepts a different total so that a stable-phase checkpoint can
+        // start a shorter or longer decay; validate_wsd_branch checks the position.
+        let total = match cli.lr_schedule {
+            LrScheduleArg::Wsd => cli.lr_total_steps.unwrap_or(saved),
+            LrScheduleArg::OneCycle if cli.lr_total_steps.is_none_or(|n| n == saved) => saved,
+            _ => return Err("resumed optimizer-step one-cycle or wsd checkpoint requires --lr-schedule one-cycle with the same --lr-total-steps, or --lr-schedule wsd".into()),
+        };
+        build_lr_scheduler_with_steps(cli, None, Some(total))
     } else {
         if cli.resume.is_some() && !cli.transfer_radam_momentum && cli.lr_total_steps.is_some() {
             return Err(
@@ -1885,6 +1953,63 @@ pub(crate) fn build_resumed_lr_scheduler(
         }
         build_lr_scheduler(cli, resumed_horizon)
     }
+}
+
+/// wsd を checkpoint から別の終点で再開する (一定区間の幹から減衰の枝を作る) とき、
+/// 再開位置が保存された終点の schedule と新しい schedule の両方で一定区間にあることを
+/// 確かめる。warmup / decay の割合は今の CLI の値を両方に使う。終点が保存値と同じ
+/// 再開、wsd 以外、resume しない run では何もしない。
+///
+/// `next_superbatch` は再開後に最初に学習する superbatch、`completed_steps` は
+/// checkpoint までの optimizer update 数。
+#[cfg(any(feature = "gpu", test))]
+pub(crate) fn validate_wsd_branch(
+    cli: &Cli,
+    scheduler: &LrSchedulerEnum,
+    resumed_horizon: Option<usize>,
+    saved_steps: Option<u64>,
+    next_superbatch: usize,
+    completed_steps: u64,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let LrSchedulerEnum::Wsd(wsd) = scheduler else {
+        return Ok(());
+    };
+    if cli.resume.is_none() || cli.transfer_radam_momentum {
+        return Ok(());
+    }
+    let (saved, position, unit) = if wsd.per_update {
+        (saved_steps, completed_steps, "optimizer update")
+    } else {
+        (
+            resumed_horizon.map(|h| h as u64),
+            next_superbatch.saturating_sub(1) as u64,
+            "superbatch index",
+        )
+    };
+    let Some(saved) = saved.filter(|&saved| saved != wsd.phases.total) else {
+        return Ok(());
+    };
+    let trunk = wsd_phases(cli, saved);
+    if trunk.is_stable(position) && wsd.phases.is_stable(position) {
+        println!(
+            "[train] wsd branch: resuming at {unit} {position} in the stable phase; \
+             horizon {saved} -> {}",
+            wsd.phases.total
+        );
+        return Ok(());
+    }
+    Err(format!(
+        "wsd horizon {} differs from the checkpoint's {saved}, but the resume position \
+         ({unit} {position}) is outside the stable phase of the checkpoint's schedule \
+         [{}, {}] or of the new schedule [{}, {}]; resume from a stable-phase checkpoint \
+         or keep the saved horizon",
+        wsd.phases.total,
+        trunk.warmup,
+        trunk.decay_start,
+        wsd.phases.warmup,
+        wsd.phases.decay_start
+    )
+    .into())
 }
 
 /// LR schedule の horizon (decay の `final_superbatch` / one-cycle の
@@ -2504,10 +2629,7 @@ fn build_experiment_params(
         lr_gamma: finite_or_zero(cli.lr_gamma),
         lr_step: cli.lr_step.max(1),
         qat_warmup_steps: trainer.qat_warmup_steps,
-        lr_total_steps: match lr_schedule {
-            LrSchedulerEnum::StepOneCycle(s) => Some(s.total_steps),
-            _ => None,
-        },
+        lr_total_steps: lr_schedule.total_steps(),
         lr_schedule: lr_schedule.to_string(),
         batch_size: cli.batch_size,
         batches_per_superbatch: cli.batches_per_superbatch,
@@ -3175,10 +3297,15 @@ pub(crate) fn run_simple_training(
     }
 
     let lr_scheduler = build_resumed_lr_scheduler(cli, resumed_lr_horizon, trainer.lr_total_steps)?;
-    trainer.lr_total_steps = match &lr_scheduler {
-        LrSchedulerEnum::StepOneCycle(s) => Some(s.total_steps),
-        _ => None,
-    };
+    validate_wsd_branch(
+        cli,
+        &lr_scheduler,
+        resumed_lr_horizon,
+        trainer.lr_total_steps,
+        start_superbatch,
+        nnue_train::trainer::TrainerBackend::completed_steps(&trainer),
+    )?;
+    trainer.lr_total_steps = lr_scheduler.total_steps();
     let wdl_scheduler = build_wdl_scheduler(cli)?;
     let cfg = TrainingConfig {
         control_file: cli.control_file.clone(),
