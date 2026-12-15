@@ -17,7 +17,8 @@ pub(crate) struct OptimGroupParams {
 }
 
 /// Learning-rate multiplier of the Threat square rows when `--threat-square-virtual-lr-mult`
-/// is omitted, taken from the reference hierarchical factorizer.
+/// is omitted: the default `hier_virtual_lr_mult` of the hierarchical FT factorizer for the
+/// nnue-pytorch trainer, whose Threat factor tables learn at the Threat rate times this value.
 pub(crate) const DEFAULT_THREAT_SQUARE_VIRTUAL_LR_MULT: f32 = 0.15;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
