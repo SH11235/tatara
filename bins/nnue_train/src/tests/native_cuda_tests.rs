@@ -5526,7 +5526,8 @@ fn layerstack_threat_square_factors_train_and_export_equivalently()
         for (row, bucket) in batch.bucket_idx.iter_mut().enumerate() {
             *bucket = (row % options.num_buckets) as i32;
         }
-        for _ in 0..3 {
+        // Cross a Ranger lookahead step, which also moves the slow copies of the square rows.
+        for _ in 0..crate::arch::RANGER_K + 1 {
             let _ = trainer.step(&batch.as_ref(), 1.0e-3, 0.0, SMOKE_LOSS_WRM)?;
         }
         trainer.assert_all_weights_finite()?;

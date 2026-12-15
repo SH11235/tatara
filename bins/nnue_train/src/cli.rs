@@ -1057,7 +1057,7 @@ pub(crate) struct Cli {
     /// from square, to square and relative offset. They are folded into the real
     /// Threat rows on export, so the network file is unchanged. Requires the native
     /// CUDA backend, the layerstack subcommand with the FT factorizer, --threat-profile
-    /// and a --threat-width smaller than --ft-out.
+    /// and a --threat-width smaller than --ft-out and a multiple of 8.
     #[arg(long, global = true)]
     pub(crate) threat_square_factorize: bool,
     /// Multiply the FT learning rate for the shared Threat square rows of

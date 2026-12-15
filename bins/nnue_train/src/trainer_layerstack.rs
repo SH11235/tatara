@@ -251,9 +251,12 @@ pub(crate) fn validate_threat_square_trainer(
     if feature_set.effect_bucket_config().is_some() {
         return Err("--threat-square-factorize cannot be combined with effect buckets".into());
     }
-    if feature_set.threat_width(ft_out) == ft_out {
+    let width = feature_set.threat_width(ft_out);
+    if width == ft_out || !width.is_multiple_of(8) || !ft_out.is_multiple_of(4) {
         return Err(
-            "--threat-square-factorize requires --threat-width smaller than --ft-out".into(),
+            "--threat-square-factorize requires a --threat-width smaller than --ft-out \
+                    and a multiple of 8, and an --ft-out divisible by 4"
+                .into(),
         );
     }
     if norm_loss {
@@ -4283,13 +4286,13 @@ impl GpuTrainer {
         Ok(())
     }
 
-    /// Start of the Threat square factor rows in the train-shaped FT buffers.
+    /// Start of the Threat square factor rows in the train-shaped FT buffers (the end of
+    /// the buffers when the factors are off).
+    #[cfg(feature = "native")]
     fn threat_square_base(&self) -> usize {
         let ft_out = self.ws.ft_out;
-        let pairs = self.feature_set.threat_factorize_pair_count();
-        self.feature_set.ft_weight_len(ft_out)
-            + (self.feature_set.ft_factorize_virtual_rows() - pairs) * ft_out
-            + pairs * self.feature_set.threat_width(ft_out)
+        self.feature_set.train_ft_weight_len(ft_out)
+            - self.feature_set.threat_square_factor_rows() * self.feature_set.threat_width(ft_out)
     }
 
     fn launch_partial_ft_fold(&self) -> Result<(), Box<dyn std::error::Error>> {
@@ -4573,8 +4576,8 @@ impl GpuTrainer {
                 let virtual_base = self.feature_set.train_ft_weight_len(ft_out)
                     - (pair_rows + self.feature_set.threat_square_factor_rows()) * width;
                 memset_zero(&self.stream, &self.ft_weight_clamp_counts)?;
-                let square_base = self.threat_square_base() as u64;
                 if let Some(squares) = &self.threat_squares {
+                    let square_base = self.threat_square_base() as u64;
                     // SAFETY: only the real Threat block is writable; the pair and square tables
                     // index the virtual Threat rows after it. The slow buffer shares the layout.
                     unsafe {
@@ -4590,8 +4593,6 @@ impl GpuTrainer {
                                    square_base, width as u32, u32::from(clamp_slow), bound]
                         }
                     }?;
-                }
-                if self.threat_squares.is_some() {
                     self.read_ft_clamp_counts("Threat FT", threat_elements)?;
                     return self.sync_ft_forward_weight_copy();
                 }

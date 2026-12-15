@@ -2136,6 +2136,9 @@ fn apply_threat_square_factorize(
     if feature_set.threat_profile().is_none() {
         return Err("--threat-square-factorize requires --threat-profile".into());
     }
+    if !cli.precision_steps.is_empty() {
+        return Err("--threat-square-factorize cannot be combined with --precision-steps".into());
+    }
     let feature_set = feature_set.with_threat_square_factorize();
     crate::trainer_layerstack::validate_threat_square_trainer(
         feature_set,
@@ -3930,6 +3933,10 @@ mod shared_cli_tests {
         let mut diagnostic = parse(&["--threat-square-factorize"]);
         diagnostic.precision_steps = vec![1];
         assert!(error(&diagnostic, threat).contains("--precision-steps"));
+        let odd_width = base
+            .with_threat_profile(ThreatProfile::Full)
+            .with_threat_width(500);
+        assert!(error(&on, odd_width).contains("multiple of 8"));
         let square_mult = parse(&["--threat-square-virtual-lr-mult", "0.2"]);
         assert!(error(&square_mult, threat).contains("--threat-square-factorize"));
         let pair_mult = parse(&["--threat-pair-virtual-lr-mult", "0"]);

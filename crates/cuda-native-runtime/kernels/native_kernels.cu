@@ -4784,19 +4784,7 @@ extern "C" __global__ void partial_ft_fold_to_fp16(
 // Threat square factors: each real Threat row also folds three shared rows (from square,
 // to square, relative offset) listed in `square_partners[3 * row]`, relative to
 // `square_base`. The shared rows are summed after the pair row, and the sum is added to the
-// real weight, in the same order as the host export and the clamp kernel below.
-__device__ __forceinline__ float partial_ft_threat_shared(
-    const float* weight, unsigned long long pair_index, const unsigned* square_partners,
-    unsigned long long square_base, unsigned feature, unsigned width, unsigned column) {
-    float shared = weight[pair_index];
-#pragma unroll
-    for (unsigned j = 0; j < 3; ++j) {
-        const auto group = square_partners[3ULL * feature + j];
-        shared = __fadd_rn(shared, weight[square_base + partial_ft_row_offset(group, width) + column]);
-    }
-    return shared;
-}
-
+// real weight, in the same order as the host export and `clamp_threat_ft_weights_squares`.
 extern "C" __global__ void partial_ft_fold_squares(
     const float* weight, unsigned long long, const unsigned* pairs, unsigned long long pair_len,
     const unsigned* shape, unsigned long long, float* comb, unsigned long long n,
@@ -4816,7 +4804,7 @@ extern "C" __global__ void partial_ft_fold_squares(
         const unsigned column = static_cast<unsigned>((k - base_n) % width);
         const auto pair_index = ft_threat_partner_index(feature, column, width,
             real_n + partial_ft_row_offset(shape[5], rows), pairs, pair_len);
-        value = __fadd_rn(value, partial_ft_threat_shared(
+        value = __fadd_rn(value, threat_square_shared(
             weight, pair_index, square_partners, square_base, feature, width, column));
     }
     if (qat) value = ft_qat_value(value, k >= base_n, qat == 2);
@@ -4848,7 +4836,7 @@ extern "C" __global__ void partial_ft_fold_squares_to_fp16(
     __syncthreads();
     for (unsigned col = threadIdx.x; col < row_width; col += blockDim.x) {
         const float shared = threat
-            ? partial_ft_threat_shared(weight, virtual_start + col, square_partners, square_base,
+            ? threat_square_shared(weight, virtual_start + col, square_partners, square_base,
                   feature - base, width, col)
             : weight[virtual_start + col];
         const float value = __fadd_rn(weight[start + col], shared);
