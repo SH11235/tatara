@@ -5567,6 +5567,7 @@ fn layerstack_threat_square_factors_train_and_export_equivalently()
 /// bit for bit across Ranger lookahead steps, including the first one that pulls the weights
 /// towards zero-initialized slow copies.
 #[test]
+#[cfg(feature = "native")]
 fn layerstack_ft_fp16_train_and_export_agree_across_lookahead()
 -> Result<(), Box<dyn std::error::Error>> {
     let context = test_cuda_context_reserving_gib(4)?;
