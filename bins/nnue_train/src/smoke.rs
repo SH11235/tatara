@@ -489,6 +489,7 @@ pub(crate) fn smoke_test(arch_kind: ArchKind) -> Result<(), Box<dyn std::error::
             n_buckets,
         )?;
         trainer.load_layerstack_weights(&weights)?;
+        trainer.sync_ft_forward_weights()?;
         trainer.assert_all_weights_finite()?;
         println!("[smoke] reference weights injected, all finite ✓");
 

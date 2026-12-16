@@ -5526,15 +5526,8 @@ fn layerstack_threat_square_factors_train_and_export_equivalently()
         for (row, bucket) in batch.bucket_idx.iter_mut().enumerate() {
             *bucket = (row % options.num_buckets) as i32;
         }
-        // FP32 crosses a Ranger lookahead step, which also moves the slow copies of the square
-        // rows. After a lookahead step the FP16 forward cache no longer matches a reloaded export
-        // even without any factorizer, so the FP16 case stops before it.
-        let steps = if ft_fp16 {
-            crate::arch::RANGER_K - 1
-        } else {
-            crate::arch::RANGER_K + 1
-        };
-        for _ in 0..steps {
+        // Crossing a Ranger lookahead step also moves the slow copies of the square rows.
+        for _ in 0..crate::arch::RANGER_K + 1 {
             let _ = trainer.step(&batch.as_ref(), 1.0e-3, 0.0, SMOKE_LOSS_WRM)?;
         }
         trainer.assert_all_weights_finite()?;
@@ -5561,10 +5554,73 @@ fn layerstack_threat_square_factors_train_and_export_equivalently()
             },
         )?;
         reference.load_layerstack_weights(&export)?;
+        reference.sync_ft_forward_weights()?;
         let exported = reference
             .validate(&batch.as_ref(), 0.0, SMOKE_LOSS_WRM)?
             .loss;
         assert_eq!(trained.to_bits(), exported.to_bits(), "ft_fp16={ft_fp16}");
+    }
+    Ok(())
+}
+
+/// With FP16 FT weights, the training forward pass and a reload of the exported network agree
+/// bit for bit across Ranger lookahead steps, including the first one that pulls the weights
+/// towards zero-initialized slow copies.
+#[test]
+#[cfg(feature = "native")]
+fn layerstack_ft_fp16_train_and_export_agree_across_lookahead()
+-> Result<(), Box<dyn std::error::Error>> {
+    let context = test_cuda_context_reserving_gib(4)?;
+    let feature_set = FeatureSet::HalfKp.spec();
+    for (ft_fp16_out, fp16_opt_state) in [(false, false), (true, true)] {
+        let options = LayerStackTestOptions {
+            precision: PrecisionFlags {
+                ft_fp16: true,
+                ft_fp16_out,
+                fp16_opt_state,
+                ..PrecisionFlags::default()
+            },
+            ..LayerStackTestOptions::standard()
+        };
+        let mut trainer = create_layerstack_trainer_with_options(&context, true, options)?;
+        let mut batch = BatchData::smoke_dummy(SMOKE_BATCH, feature_set);
+        for (row, bucket) in batch.bucket_idx.iter_mut().enumerate() {
+            *bucket = (row % options.num_buckets) as i32;
+        }
+        // Spread targets so ordinary RAdam steps already move the FP16 copy.
+        for (row, score) in batch.score.iter_mut().enumerate() {
+            *score = (row % 61) as f32 * 40.0 - 1200.0;
+        }
+        let initial = trainer.ft_forward_state_to_host_for_test()?.0;
+        let _ = trainer.step(&batch.as_ref(), 1.0e-3, 0.0, SMOKE_LOSS_WRM)?;
+        assert_ne!(
+            initial,
+            trainer.ft_forward_state_to_host_for_test()?.0,
+            "an ordinary step must change the FP16 forward weights"
+        );
+        for _ in 1..2 * crate::arch::RANGER_K + 1 {
+            let _ = trainer.step(&batch.as_ref(), 1.0e-3, 0.0, SMOKE_LOSS_WRM)?;
+        }
+        let after = trainer.ft_forward_state_to_host_for_test()?.0;
+
+        let trained = trainer.validate(&batch.as_ref(), 0.0, SMOKE_LOSS_WRM)?.loss;
+        let export = trainer.to_layerstack_weights()?;
+        let mut reference = create_layerstack_trainer_with_options(&context, true, options)?;
+        reference.load_layerstack_weights(&export)?;
+        reference.sync_ft_forward_weights()?;
+        assert_eq!(
+            reference.ft_forward_state_to_host_for_test()?.0,
+            after,
+            "ft_fp16_out={ft_fp16_out}"
+        );
+        let exported = reference
+            .validate(&batch.as_ref(), 0.0, SMOKE_LOSS_WRM)?
+            .loss;
+        assert_eq!(
+            trained.to_bits(),
+            exported.to_bits(),
+            "ft_fp16_out={ft_fp16_out}"
+        );
     }
     Ok(())
 }
