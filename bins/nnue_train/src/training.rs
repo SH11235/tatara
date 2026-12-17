@@ -2819,10 +2819,12 @@ fn build_experiment_params(
         init_preset: init_summary_for_log(cli),
         // test_data / test_positions / test_tail_positions は対応する CLI フラグ
         // 指定時のみ Some を記録する (未指定 run の experiment.json では省略)。
+        // test_positions の省略は held-out source の全局面を使う意味になる。
         // test_data と test_tail_positions は clap conflicts_with で同時指定不能。
         test_data: cli.test_data.as_deref().map(file_basename),
-        test_positions: (cli.test_data.is_some() || cli.test_tail_positions.is_some())
-            .then_some(cli.test_positions),
+        test_positions: cli
+            .test_positions
+            .filter(|_| cli.test_data.is_some() || cli.test_tail_positions.is_some()),
         test_tail_positions: cli.test_tail_positions,
         tf32: trainer.tf32,
         ft_fp16: trainer.ft_fp16,

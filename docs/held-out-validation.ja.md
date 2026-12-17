@@ -15,14 +15,20 @@ validation を有効化する。validation 用に「勾配更新に一切使わ�
 |---|---|---|
 | `--test-tail-positions <N>` | held-out の **source**: `--data` の末尾 N 局面 | source A |
 | `--test-data <PATH>` | held-out の **source**: 別 PSV または HCPE ファイル | source B |
-| `--test-positions <K>` | 選んだ source から毎 superbatch **評価する局面数の上限** | evaluation size、両 source 共用 |
+| `--test-positions <K>` | 選んだ source から毎 superbatch **評価する局面数の上限** (省略時は全部) | evaluation size、両 source 共用 |
 
 `--test-tail-positions` と `--test-data` は held-out source の選択肢で、排他
-(どちらか 1 つ、または両方未指定 = held-out 無効)。選んだ source の先頭から
-使用可能な局面を `--test-positions` まで取り、その数を 16 の倍数に切り下げて
-評価する。評価する局面数は学習 batch の大きさに依存せず、十分な局面があれば
-既定値では 10,000 局面を評価する。指定した上限の範囲内で、使用可能な局面が
+(どちらか 1 つ、または両方未指定 = held-out 無効)。`--test-positions` を省くと
+選んだ source の使用可能な局面をすべて評価する (`--test-data` はファイル全体、
+`--test-tail-positions` は取り置いた末尾全体)。`--test-positions` を指定すると、
+source の先頭から使用可能な局面をその数まで取る。どちらの場合も評価する局面数は
+16 の倍数に切り下げ、学習 batch の大きさには依存しない。使用可能な局面が
 16 局面に満たない場合はエラーになる。
+
+検証集合は起動時に一度だけ読み込んでホストのメモリに持ち、毎 superbatch 同じ集合を
+評価する。必要なメモリは局面数に比例し、1 局面あたり約 0.35 KB (Threat 特徴を
+使うネットでは約 1.9 KB) になる。100 万局面なら約 0.35 GB (Threat 特徴ありで約
+1.9 GB) なので、大きな検証ファイルを渡すときは `--test-positions` で上限を付ける。
 
 ## どちらの source を選ぶか
 
@@ -42,7 +48,7 @@ validation を有効化する。validation 用に「勾配更新に一切使わ�
 
 ## 使用例
 
-末尾 100 万局面を holdout に切り分け、うち先頭 1 万局面を毎 superbatch で評価する。
+末尾 100 万局面を holdout に切り分け、毎 superbatch その全部を評価する。
 共有データのディレクトリ構成を使う場合は、[学習 Quickstart](training-quickstart.ja.md#チェックポイントの保存先)に従って
 `SHOGI_DATA` を設定する。
 
@@ -53,7 +59,6 @@ run_dir="${SHOGI_DATA:?Set SHOGI_DATA to your data root}/runs/tatara/$run_name"
 target/release/nnue-train \
   --data <path/to/shuffled-psv.bin> \
   --test-tail-positions 1000000 \
-  --test-positions 10000 \
   --output "${run_dir:?}" --net-id "$run_name" \
   --superbatches <N> --threads <N> \
   layerstack --layerstack-head split-skip --progress-coeff <path/to/progress.bin>
@@ -86,8 +91,8 @@ training の blend は一定の `--wdl`、線形の
 | `--threat-ablate <spec>` | 評価前に threat 特徴 row の pair-class 部分集合を 0 化し、その結果の `test_loss` 増加分でその部分集合の寄与を測る。threat ネット + `--init-from` 限定。 |
 | `--threat-norm-dump` | load した threat 特徴重みの pair-class 別 L2 ノルム分解を出して終了。評価なし・GPU 不要・`--init-from` だけでよい。 |
 
-`--eval-only` は held-out source (`--test-tail-positions` か `--test-data`) と
-`--test-positions >= 16` が要る。source が `--test-data` のときは `--data` は不要
+`--eval-only` は held-out source (`--test-tail-positions` か `--test-data`) が要り、
+`--test-positions` を付けるなら 16 以上にする。source が `--test-data` のときは `--data` は不要
 (`--test-tail-positions` は末尾を `--data` から取るので必須)。`--init-from` ネットの
 feature set (`--threat-profile` 含む) は load 対象のネットと一致させること。
 
