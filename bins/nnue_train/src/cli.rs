@@ -425,17 +425,20 @@ pub(crate) struct Cli {
     /// and validation reads `[file_end - N * R, file_end)`, where R is the record
     /// size (40 for PSV, 38 for HCPE). Useful when the training data is too large
     /// to split into separate files. Mutually exclusive with `--test-data`.
-    /// `--test-positions` limits how much of the reserved tail is evaluated.
+    /// The whole tail is evaluated unless `--test-positions` sets a smaller limit.
     #[arg(long, global = true, conflicts_with = "test_data")]
     pub(crate) test_tail_positions: Option<u64>,
 
-    /// Maximum positions per held-out validation pass. Uses the first usable
-    /// positions in the chosen source, up to this limit, rounded down to a
-    /// multiple of 16 regardless of training batch size. Requires at least
-    /// 16 usable positions within the limit. Used with --test-data or
-    /// --test-tail-positions.
-    #[arg(long, default_value_t = 10000, global = true)]
-    pub(crate) test_positions: usize,
+    /// Maximum positions per held-out validation pass. Omit it to evaluate every
+    /// usable position in the chosen source (the whole `--test-data` file or the
+    /// whole reserved tail). With a limit, the first usable positions up to the
+    /// limit are used. The count is rounded down to a multiple of 16 regardless of
+    /// training batch size, and at least 16 usable positions are required. The
+    /// held-out set is decoded once at startup and kept in host memory (about
+    /// 0.35 KB per position, about 1.9 KB with Threat features). Used with
+    /// --test-data or --test-tail-positions.
+    #[arg(long, global = true)]
+    pub(crate) test_positions: Option<usize>,
 
     /// Output directory for checkpoints (writes `{net_id}-{superbatch}.bin`).
     /// Training also reads control.json here unless --control-file overrides it;

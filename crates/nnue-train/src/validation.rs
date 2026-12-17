@@ -61,8 +61,8 @@ impl HeldoutSet {
     /// test PSV / HCPE file の **先頭から** 固定の検証集合を読み込む
     /// ([`HeldoutSet::load_from_range`] の `[0, file_size)` 特化)。
     ///
-    /// `test_positions` と使用可能な局面数の少ない方を [`TILED_BATCH_ALIGNMENT`] の
-    /// 倍数に切り下げる。末尾の batch は `batch_size` 未満でもよい。
+    /// `test_positions` と使用可能な局面数の少ない方 (`None` なら使用可能な局面数) を
+    /// [`TILED_BATCH_ALIGNMENT`] の倍数に切り下げる。末尾の batch は `batch_size` 未満でもよい。
     /// PSV を逐次読みし EOF で打ち切る (学習 loader のような epoch wrap はしない —
     /// 検証集合に同一局面が重複しないため)。`score_drop_abs` 指定時は学習と同じく
     /// `|score| >= t` の局面を除外し、`score_clamp_abs` 指定時は生き残った局面の
@@ -75,7 +75,7 @@ impl HeldoutSet {
         batch_size: usize,
         score_drop_abs: Option<i32>,
         score_clamp_abs: Option<i16>,
-        test_positions: usize,
+        test_positions: Option<usize>,
         bucket_mode: &(impl Copy + Into<BucketMode>),
         feature_set: FeatureSetSpec,
         num_buckets: usize,
@@ -109,7 +109,7 @@ impl HeldoutSet {
         batch_size: usize,
         score_drop_abs: Option<i32>,
         score_clamp_abs: Option<i16>,
-        test_positions: usize,
+        test_positions: Option<usize>,
         bucket_mode: &(impl Copy + Into<BucketMode>),
         feature_set: FeatureSetSpec,
         num_buckets: usize,
@@ -139,7 +139,7 @@ impl HeldoutSet {
         batch_size: usize,
         score_drop_abs: Option<i32>,
         score_clamp_abs: Option<i16>,
-        test_positions: usize,
+        test_positions: Option<usize>,
         bucket_mode: &(impl Copy + Into<BucketMode>),
         feature_set: FeatureSetSpec,
         num_buckets: usize,
@@ -201,7 +201,7 @@ impl HeldoutSet {
         batch_size: usize,
         score_drop_abs: Option<i32>,
         score_clamp_abs: Option<i16>,
-        test_positions: usize,
+        test_positions: Option<usize>,
         bucket_mode: &(impl Copy + Into<BucketMode>),
         feature_set: FeatureSetSpec,
         num_buckets: usize,
@@ -216,7 +216,7 @@ impl HeldoutSet {
         }
         assert!(num_buckets >= 1, "num_buckets must be >= 1");
         let bucket_mode = (*bucket_mode).into();
-        let limit = test_positions - test_positions % TILED_BATCH_ALIGNMENT;
+        let limit = test_positions.map_or(usize::MAX, |t| t - t % TILED_BATCH_ALIGNMENT);
         let mut batches = Vec::new();
         let mut n_positions = 0;
         while n_positions < limit {
@@ -254,9 +254,11 @@ impl HeldoutSet {
         }
 
         if n_positions == 0 {
+            let within = test_positions
+                .map(|t| format!(" within the requested limit of {t}"))
+                .unwrap_or_default();
             return Err(io::Error::other(format!(
-                "held-out validation needs at least {TILED_BATCH_ALIGNMENT} usable positions in {} \
-                 within the requested limit of {test_positions}",
+                "held-out validation needs at least {TILED_BATCH_ALIGNMENT} usable positions in {}{within}",
                 path.display()
             )));
         }
@@ -395,7 +397,7 @@ mod tests {
             16,
             None,
             None,
-            128,
+            Some(128),
             &BucketMode::KingRank9,
             test_spec(),
             9,
@@ -435,7 +437,7 @@ mod tests {
             16,
             None,
             None,
-            16,
+            Some(16),
             &BucketMode::KingRank9,
             test_spec(),
             9,
@@ -478,7 +480,7 @@ mod tests {
             32,
             None,
             None,
-            55,
+            Some(55),
             &ShogiProgressKPAbs,
             test_spec(),
             9,
@@ -499,7 +501,7 @@ mod tests {
                 batch_size,
                 None,
                 None,
-                55,
+                Some(55),
                 &BucketMode::KingRank9,
                 test_spec(),
                 9,
@@ -599,7 +601,7 @@ mod tests {
             64,
             None,
             None,
-            100_000,
+            Some(100_000),
             &ShogiProgressKPAbs,
             test_spec(),
             9,
@@ -612,6 +614,27 @@ mod tests {
     }
 
     #[test]
+    fn heldout_set_without_limit_uses_every_usable_position() {
+        let load = |test_positions| {
+            HeldoutSet::load(
+                &sample_psv_path(),
+                64,
+                None,
+                None,
+                test_positions,
+                &ShogiProgressKPAbs,
+                test_spec(),
+                9,
+            )
+            .expect("load held-out set")
+        };
+        let whole = load(None);
+        assert_eq!(whole.n_positions(), 96);
+        assert_eq!(whole.n_batches(), 2);
+        assert_eq!(whole.n_positions(), load(Some(100_000)).n_positions());
+    }
+
+    #[test]
     fn heldout_set_score_clamp_saturates_batch_scores() {
         // sample.psv (実教師局面 = |score| > 10 を含む) を clamp 10 で読むと、
         // 全 batch の score が [-10, 10] に収まる。
@@ -621,7 +644,7 @@ mod tests {
             16,
             None,
             Some(10),
-            96,
+            Some(96),
             &progress,
             test_spec(),
             9,
@@ -650,7 +673,7 @@ mod tests {
             32,
             None,
             None,
-            100,
+            Some(100),
             &ShogiProgressKPAbs,
             test_spec(),
             9,
@@ -679,7 +702,7 @@ mod tests {
                 16,
                 Some(200),
                 None,
-                16,
+                Some(16),
                 &BucketMode::KingRank9,
                 test_spec(),
                 9,
@@ -698,7 +721,7 @@ mod tests {
             16,
             None,
             None,
-            16,
+            Some(16),
             &BucketMode::KingRank9,
             test_spec(),
             9,
@@ -717,7 +740,7 @@ mod tests {
             16,
             None,
             None,
-            16,
+            Some(16),
             &BucketMode::KingRank9,
             test_spec(),
             9,
@@ -752,7 +775,7 @@ mod tests {
             16,
             None,
             None,
-            16,
+            Some(16),
             &BucketMode::KingRank9,
             test_spec(),
             9,
@@ -783,7 +806,7 @@ mod tests {
             16,
             None,
             None,
-            16,
+            Some(16),
             &BucketMode::KingRank9,
             test_spec(),
             9,
@@ -807,7 +830,7 @@ mod tests {
             16,
             None,
             None,
-            16,
+            Some(16),
             &progress,
             test_spec(),
             9,
@@ -831,7 +854,7 @@ mod tests {
                 32,
                 drop_abs,
                 None,
-                limit,
+                Some(limit),
                 &ShogiProgressKPAbs,
                 test_spec(),
                 9,
@@ -856,7 +879,7 @@ mod tests {
                 16,
                 None,
                 None,
-                16,
+                Some(16),
                 &progress,
                 test_spec(),
                 9,
@@ -893,7 +916,7 @@ mod tests {
                 16,
                 None,
                 None,
-                16,
+                Some(16),
                 &progress,
                 test_spec(),
                 9,

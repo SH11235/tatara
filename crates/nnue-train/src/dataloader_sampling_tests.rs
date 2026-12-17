@@ -136,7 +136,7 @@ fn skip_in_check_filters_psv_hcpe_and_all_mixed_pools() {
             16,
             None,
             None,
-            96,
+            Some(96),
             &BucketMode::KingRank9,
             FeatureSet::HalfKaHmMerged.spec(),
             9,

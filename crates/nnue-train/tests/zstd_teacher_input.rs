@@ -260,7 +260,7 @@ fn compressed_dual_label_heldout_and_ranges_match_uncompressed() {
             16,
             None,
             None,
-            100,
+            Some(100),
             &BucketMode::KingRank9,
             FeatureSet::HalfKaHmMerged.spec(),
             9,

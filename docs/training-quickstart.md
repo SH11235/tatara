@@ -233,7 +233,7 @@ change for real training are:
 | `--no-teacher-shuffle` | OFF | Disables only the within-window shuffle while retaining double-buffered sequential read-ahead. Use it to separate the effects of I/O read-ahead and reordering. Takes effect only when `--teacher-shuffle-buffer-mib > 0` |
 | `--teacher-shuffle-seed` | 0 | Base seed combined with the dataset epoch and window index (takes effect only when `--teacher-shuffle-buffer-mib > 0`). The same value reproduces each window permutation; training delivers decoded batches in input order even with multiple workers |
 | `--test-tail-positions` | none | Reserve the last N positions of `--data` as a held-out validation set in the same file (see "Held-out validation" below). Recommended whenever you want held-out validation |
-| `--test-positions` | 10000 | Maximum usable positions evaluated per superbatch with `--test-tail-positions` or `--test-data`. The count rounds down to a multiple of 16 independently of the training batch size (10,000 at the default if enough are available) |
+| `--test-positions` | none (all) | Maximum usable positions evaluated per superbatch with `--test-tail-positions` or `--test-data`. When omitted, every usable position in the held-out source is evaluated. The count rounds down to a multiple of 16 independently of the training batch size |
 | `--bucket-mode` (`layerstack`) | progresskpabs | `progresskpabs` routes by the KP-absolute progress estimate. `progresskpabsq16` routes by the same estimate in integer Q16 arithmetic. `kingrank9` matches YaneuraOu KingRank9, requires 9 buckets, and rejects `--progress-coeff` |
 | `--num-buckets` (`layerstack`) | 8 (9 for `kingrank9`) | In `progresskpabs` / `progresskpabsq16` mode, an integer in `[1, 64]`; positions route to `min(N-1, floor(progress * N))`. In `kingrank9` mode this must be 9. Pass `--num-buckets 9` to `--resume` / `--init-from` a 9-bucket checkpoint or `.bin` |
 
@@ -561,8 +561,8 @@ effective QAT state.
 To watch for overfitting and divergence (NaN) without waiting for SPRT
 self-play, add held-out validation: positions that are never used for a
 gradient update, scored each superbatch and reported as `test_loss` /
-`test_acc`. Enable it with `--test-tail-positions` (or `--test-data`) plus
-`--test-positions`; see [Held-out validation](held-out-validation.md) for the
+`test_acc`. Enable it with `--test-tail-positions` (or `--test-data`); every
+usable held-out position is evaluated unless `--test-positions` sets a limit. See [Held-out validation](held-out-validation.md) for the
 flags, how to pick the held-out source, and how to read the metrics.
 
 ## Interrupting and resuming training

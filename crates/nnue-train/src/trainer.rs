@@ -502,9 +502,10 @@ pub struct TrainingConfig {
     /// `Some` のとき held-out validation 用 PSV / HCPE file。各 superbatch 末に
     /// forward-only 検証を走らせ test_loss / test_accuracy を report する。
     pub test_data: Option<PathBuf>,
-    /// held-out validation 1 回あたりの検証局面数の上限。
+    /// held-out validation 1 回あたりの検証局面数の上限。`None` は held-out source の
+    /// 使用可能な局面をすべて使う。
     /// `test_data` / `test_tail_positions` がいずれも `None` のときは無視される。
-    pub test_positions: usize,
+    pub test_positions: Option<usize>,
     /// `Some(n)` のとき `data_path` 末尾 `n` 局面を training stream から除外し
     /// held-out 専用に分離する (`--test-tail-positions`)。training は
     /// `[0, file_size - n * record_bytes)`、validation は
@@ -542,7 +543,10 @@ pub struct TrainingConfig {
 impl TrainingConfig {
     /// held-out で少なくとも 1 tile を評価できる上限かを確認する。
     pub fn validate_test_positions(&self) -> io::Result<()> {
-        if self.test_positions < TILED_BATCH_ALIGNMENT {
+        if self
+            .test_positions
+            .is_some_and(|limit| limit < TILED_BATCH_ALIGNMENT)
+        {
             return Err(io::Error::other(format!(
                 "--test-positions must be >= {TILED_BATCH_ALIGNMENT} for held-out validation"
             )));
@@ -2459,7 +2463,7 @@ pub(crate) mod tests {
             teacher_shuffle_seed: 0,
             threads: 2,
             test_data: None,
-            test_positions: 0,
+            test_positions: None,
             test_tail_positions: None,
             compute_bucket: true,
             num_buckets: 9,
@@ -2634,7 +2638,7 @@ pub(crate) mod tests {
                 test_data: (!tail).then_some(path.clone()),
                 test_tail_positions: tail.then_some(16),
                 batch_size: 16,
-                test_positions: 32,
+                test_positions: Some(32),
                 ..base_cfg()
             };
             let mut backend = MockBackend::new();
@@ -2694,7 +2698,7 @@ pub(crate) mod tests {
         let wdl = ConstantWDL { value: 0.0 };
         let cfg = TrainingConfig {
             test_tail_positions: Some(100),
-            test_positions: TILED_BATCH_ALIGNMENT,
+            test_positions: Some(TILED_BATCH_ALIGNMENT),
             ..base_cfg()
         };
         let mut backend = MockBackend::new();
@@ -3041,7 +3045,7 @@ pub(crate) mod tests {
                 save_rate: 1,
                 threads: 1,
                 test_data: Some(path.clone()),
-                test_positions: 96,
+                test_positions: Some(96),
                 skip_mask: enabled.then(|| mask.clone()),
                 mix_sources: vec![crate::dataloader::MixSource::new(path.clone(), 0.25)],
                 ..base_cfg()
@@ -3134,7 +3138,7 @@ pub(crate) mod tests {
                 save_rate: 1,
                 threads: 1,
                 test_data: Some(sample_psv_path()),
-                test_positions: 96,
+                test_positions: Some(96),
                 sampling: crate::sampling::Sampling {
                     skip_in_check: enabled,
                     ..Default::default()
@@ -3988,7 +3992,7 @@ pub(crate) mod tests {
             save_rate: 1,
             test_data: Some(data.clone()),
             batch_size: 16,
-            test_positions: 16,
+            test_positions: Some(16),
             wdl_jitter: WdlJitter {
                 sample_std: 0.1,
                 batch_std: 0.15,
@@ -4090,7 +4094,7 @@ pub(crate) mod tests {
         let cfg = TrainingConfig {
             test_data: Some(sample_psv_path()),
             batch_size: 16,
-            test_positions: 16,
+            test_positions: Some(16),
             ..base_cfg()
         };
         let mut backend = MockBackend::new();
@@ -4135,7 +4139,7 @@ pub(crate) mod tests {
         let cfg = TrainingConfig {
             test_data: Some(sample_psv_path()),
             batch_size: 16,
-            test_positions: 16,
+            test_positions: Some(16),
             ..base_cfg()
         };
         let mut backend = MockBackend::new();
@@ -4274,13 +4278,16 @@ pub(crate) mod tests {
             let mut cfg = TrainingConfig {
                 test_data,
                 test_tail_positions,
-                test_positions: TILED_BATCH_ALIGNMENT - 1,
+                test_positions: Some(TILED_BATCH_ALIGNMENT - 1),
                 ..base_cfg()
             };
             let err = cfg.validate().expect_err("less than one tile");
             assert!(err.to_string().contains("--test-positions must be >= 16"));
-            cfg.test_positions = TILED_BATCH_ALIGNMENT;
+            cfg.test_positions = Some(TILED_BATCH_ALIGNMENT);
             cfg.validate().expect("one tile is valid");
+            cfg.test_positions = None;
+            cfg.validate()
+                .expect("omitting the limit uses the whole source");
         }
     }
 
@@ -4289,7 +4296,7 @@ pub(crate) mod tests {
         // 同時指定は held-out source 二重で意味不明 → error。
         let err = TrainingConfig {
             test_data: Some(sample_psv_path()),
-            test_positions: TILED_BATCH_ALIGNMENT,
+            test_positions: Some(TILED_BATCH_ALIGNMENT),
             test_tail_positions: Some(16),
             ..base_cfg()
         }
@@ -4302,7 +4309,7 @@ pub(crate) mod tests {
     fn config_validate_rejects_zero_tail() {
         let err = TrainingConfig {
             test_tail_positions: Some(0),
-            test_positions: TILED_BATCH_ALIGNMENT,
+            test_positions: Some(TILED_BATCH_ALIGNMENT),
             ..base_cfg()
         }
         .validate()

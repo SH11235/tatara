@@ -416,7 +416,8 @@ pub struct Params {
     /// held-out validation の検証局面数の上限 (`--test-positions` の要求値)。
     /// 実際の評価数は上限内の使用可能な局面数を 16 の倍数に切り下げた値で、
     /// 学習 batch の大きさに依存しない。
-    /// `--test-data` または `--test-tail-positions` 指定時のみ `Some`。
+    /// `--test-data` または `--test-tail-positions` と `--test-positions` を指定した
+    /// ときだけ `Some`。省略した run は held-out source の全局面を評価する。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub test_positions: Option<usize>,
     /// `--test-tail-positions` の値 (training PSV 末尾を holdout に分離する局面数)。

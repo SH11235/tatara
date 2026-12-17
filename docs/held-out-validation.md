@@ -16,15 +16,22 @@ console), and `experiment.json` records the same numbers as `test_loss` /
 |---|---|---|
 | `--test-tail-positions <N>` | Held-out **source**: the last N positions of `--data` itself | source A |
 | `--test-data <PATH>` | Held-out **source**: a separate PSV or HCPE file | source B |
-| `--test-positions <K>` | Maximum positions **evaluated** per superbatch from the chosen source | evaluation size, shared |
+| `--test-positions <K>` | Maximum positions **evaluated** per superbatch from the chosen source (all when omitted) | evaluation size, shared |
 
 `--test-tail-positions` and `--test-data` are alternative held-out sources and
 are mutually exclusive — pick one (or neither, to disable held-out
-validation). Each validation pass uses the first usable positions in the
-chosen source up to `--test-positions`, rounding the count down to a multiple
-of 16 independently of the training batch size. The default evaluates 10,000
-positions when enough are available. Validation requires at least 16 usable
-positions within that limit.
+validation). Without `--test-positions`, each validation pass evaluates every
+usable position in the chosen source (the whole `--test-data` file, or the whole
+reserved tail for `--test-tail-positions`). With `--test-positions`, it uses the
+first usable positions in the source up to that limit. Either way the count is
+rounded down to a multiple of 16 independently of the training batch size, and
+validation requires at least 16 usable positions.
+
+The held-out set is decoded once at startup, kept in host memory, and evaluated
+again each superbatch. Memory grows with the number of positions: about 0.35 KB
+per position, or about 1.9 KB with Threat features. One million positions take
+about 0.35 GB (about 1.9 GB with Threat features), so pass `--test-positions`
+to cap a large validation file.
 
 ## Which source to pick
 
@@ -47,7 +54,7 @@ positions within that limit.
 
 ## Example
 
-Reserve the last 1M positions as held-out and evaluate 10K of them each superbatch.
+Reserve the last 1M positions as held-out and evaluate all of them each superbatch.
 For the shared data layout, set `SHOGI_DATA` as shown in the
 [training quickstart](training-quickstart.md#choosing-a-checkpoint-directory).
 
@@ -58,7 +65,6 @@ run_dir="${SHOGI_DATA:?Set SHOGI_DATA to your data root}/runs/tatara/$run_name"
 target/release/nnue-train \
   --data <path/to/shuffled-psv.bin> \
   --test-tail-positions 1000000 \
-  --test-positions 10000 \
   --output "${run_dir:?}" --net-id "$run_name" \
   --superbatches <N> --threads <N> \
   layerstack --layerstack-head split-skip --progress-coeff <path/to/progress.bin>
@@ -92,7 +98,7 @@ without retraining. They operate on the `layerstack` subcommand only.
 | `--threat-norm-dump` | Print a pair-class L2-norm breakdown of the loaded threat feature weights and exit. No eval, no GPU — just `--init-from`. |
 
 `--eval-only` still needs a held-out source (`--test-tail-positions` or
-`--test-data`) and `--test-positions >= 16`. It does **not** require `--data`
+`--test-data`); a `--test-positions` limit, when given, must be at least 16. It does **not** require `--data`
 when the source is `--test-data`; `--test-tail-positions` does, because the
 tail comes from `--data`. The `--init-from` net's feature set (including
 `--threat-profile`) must match the net being loaded.
