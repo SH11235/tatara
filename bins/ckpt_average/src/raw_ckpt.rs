@@ -242,10 +242,14 @@ fn training_feature_spec(id: &CkptIdentity, ft_out: usize) -> io::Result<Feature
     } else {
         None
     };
-    let threats = ThreatProfile::ALL.map(|profile| {
-        let spec = base.with_threat_profile(profile);
-        width.map_or(spec, |width| spec.with_threat_width(width))
-    });
+    let defended = base
+        .with_threat_profile(ThreatProfile::CrossSide)
+        .with_threat_defended();
+    let threats = ThreatProfile::ALL
+        .into_iter()
+        .map(|profile| base.with_threat_profile(profile))
+        .chain(std::iter::once(defended))
+        .map(|spec| width.map_or(spec, |width| spec.with_threat_width(width)));
     let effect_buckets = [
         EffectBucketConfig::KINGFIXED_2X2,
         EffectBucketConfig::KINGBUCKETED_2X2,
@@ -273,6 +277,8 @@ fn training_feature_spec(id: &CkptIdentity, ft_out: usize) -> io::Result<Feature
                     Some(shared),
                     Some(spec.with_ft_factorize_mode(FtFactorizeMode::PerEffectBucket)),
                 ]
+            } else if id.ft_factorize && spec.threat_defended() {
+                [Some(shared), Some(shared.with_threat_square_factorize())]
             } else {
                 [Some(shared), None]
             };
@@ -1090,6 +1096,16 @@ pub(crate) mod tests {
             ("compact-sgd", compact, 14, Sgd, false, false),
             ("compact-radam", compact, 15, RAdam, false, false),
             ("compact-shared", compact, 15, RAdam, true, false),
+            (
+                "defended-compact-factors",
+                compact
+                    .with_threat_defended()
+                    .with_threat_square_factorize(),
+                15,
+                RAdam,
+                false,
+                false,
+            ),
             ("psqt", plain.with_ft_factorize(), 11, Ranger, false, true),
             (
                 "psqt-shared",
