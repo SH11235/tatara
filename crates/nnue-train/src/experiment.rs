@@ -132,6 +132,10 @@ pub fn recipe_fingerprint(params: &Params, data_name: &str) -> u64 {
     if default_beta1 == Some(params.beta1) {
         recipe.remove("beta1");
     }
+    // Checkpoints without the flag must have the same fingerprint as an explicit false.
+    if !params.threat_defended {
+        recipe.remove("threat_defended");
+    }
     recipe.insert(
         "data".to_string(),
         serde_json::Value::String(data_name.to_string()),
@@ -232,6 +236,9 @@ pub struct Params {
     pub ft_in: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub threat_width: Option<usize>,
+    /// Whether CrossSide Threat rows are split by target defense.
+    #[serde(default)]
+    pub threat_defended: bool,
     /// FT factorizer (学習時仮想特徴) を有効にした run なら `Some(true)`。
     /// 無効の run では省略 (factorizer 以前の run の JSON と同形)。
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1229,6 +1236,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn threat_defended_is_recorded_and_changes_the_recipe_fingerprint() {
+        let mut params = sample_params();
+        let off = recipe_fingerprint(&params, "teacher.psv");
+        assert_eq!(
+            serde_json::to_value(&params).unwrap()["threat_defended"],
+            false
+        );
+        params.threat_defended = true;
+        assert_eq!(
+            serde_json::to_value(&params).unwrap()["threat_defended"],
+            true
+        );
+        assert_ne!(recipe_fingerprint(&params, "teacher.psv"), off);
+    }
+
     /// 指紋は checkpoint に保存して版をまたいで比較するので、計算方法が変わったら検出する。
     #[test]
     fn recipe_fingerprint_is_stable() {
@@ -1376,6 +1399,7 @@ mod tests {
             ft_piece_lr_mult: None,
             threat_lr_mult: None,
             threat_square_factorize: None,
+            threat_defended: false,
             threat_square_virtual_lr_mult: None,
             threat_pair_virtual_lr_mult: None,
             norm_loss_factor: None,

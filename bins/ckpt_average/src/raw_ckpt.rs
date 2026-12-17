@@ -242,10 +242,14 @@ fn training_feature_spec(id: &CkptIdentity, ft_out: usize) -> io::Result<Feature
     } else {
         None
     };
-    let threats = ThreatProfile::ALL.map(|profile| {
-        let spec = base.with_threat_profile(profile);
-        width.map_or(spec, |width| spec.with_threat_width(width))
-    });
+    let defended = base
+        .with_threat_profile(ThreatProfile::CrossSide)
+        .with_threat_defended();
+    let threats = ThreatProfile::ALL
+        .into_iter()
+        .map(|profile| base.with_threat_profile(profile))
+        .chain(std::iter::once(defended))
+        .map(|spec| width.map_or(spec, |width| spec.with_threat_width(width)));
     let effect_buckets = [
         EffectBucketConfig::KINGFIXED_2X2,
         EffectBucketConfig::KINGBUCKETED_2X2,
@@ -273,6 +277,8 @@ fn training_feature_spec(id: &CkptIdentity, ft_out: usize) -> io::Result<Feature
                     Some(shared),
                     Some(spec.with_ft_factorize_mode(FtFactorizeMode::PerEffectBucket)),
                 ]
+            } else if id.ft_factorize && spec.threat_defended() {
+                [Some(shared), Some(shared.with_threat_square_factorize())]
             } else {
                 [Some(shared), None]
             };
@@ -893,6 +899,14 @@ pub(crate) mod tests {
                         if spec.ft_factorize() {
                             weights[spec.ft_weight_len(FT_OUT)] = scale / ft_qa.scale() as f32;
                         }
+                        if let Some(factors) =
+                            shogi_features::threat::ThreatSquareFactors::for_spec(spec)
+                        {
+                            let width = spec.threat_width(FT_OUT);
+                            let start = spec.train_ft_weight_len(FT_OUT) - factors.rows() * width;
+                            let group = factors.partners[spec.threat_dims() / 2][0] as usize;
+                            weights[start + group * width] = scale / ft_qa.scale() as f32;
+                        }
                     }
                     1 => weights[0] = scale / ft_qa.scale() as f32,
                     6 | 8 | 10 | 12 => weights[0] = (scale + group as f32) / QB as f32,
@@ -1090,6 +1104,16 @@ pub(crate) mod tests {
             ("compact-sgd", compact, 14, Sgd, false, false),
             ("compact-radam", compact, 15, RAdam, false, false),
             ("compact-shared", compact, 15, RAdam, true, false),
+            (
+                "defended-compact-factors",
+                compact
+                    .with_threat_defended()
+                    .with_threat_square_factorize(),
+                15,
+                RAdam,
+                false,
+                false,
+            ),
             ("psqt", plain.with_ft_factorize(), 11, Ranger, false, true),
             (
                 "psqt-shared",
@@ -1164,6 +1188,13 @@ pub(crate) mod tests {
             .unwrap();
             assert_eq!(weights.bucket_spec.unwrap().to_string(), "ownking:2");
             let expected = 2.0 / QA as f32;
+            if spec.threat_defended() {
+                let base = spec.base_ft_in();
+                let undefended = spec.ft_row_layout(base, FT_OUT).0;
+                let defended = spec.ft_row_layout(base + spec.threat_dims() / 2, FT_OUT).0;
+                assert_eq!(weights.ft_w[undefended], 0.0, "{name}");
+                assert_eq!(weights.ft_w[defended], expected, "{name}");
+            }
             assert_eq!(weights.ft_w.last(), Some(&expected), "{name}");
             assert_eq!(weights.ft_b[0], expected, "{name}");
             assert_eq!(

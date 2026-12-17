@@ -2144,6 +2144,10 @@ pub(crate) struct LayerstackArgs {
     #[arg(long = "threat-profile", default_value = "off")]
     pub(crate) threat_profile: String,
 
+    /// Split Threat rows by whether the target is defended. Requires --threat-profile cross-side.
+    #[arg(long)]
+    pub(crate) threat_defended: bool,
+
     /// Threat accumulator width (positive even number, at most --ft-out). Defaults to --ft-out.
     #[arg(long)]
     pub(crate) threat_width: Option<usize>,

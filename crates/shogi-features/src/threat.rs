@@ -270,7 +270,7 @@ fn attacks_empty_board(class: ThreatClass, color: Color, from: Square) -> ([u8; 
         count += 1;
     };
     let pt = piece_type_for_walk(class);
-    walk_attacks(pt, color, from, &mut push, |_| false);
+    walk_attacks::<false, _, _>(pt, color, from, &mut push, |_| false);
 
     // raw 値昇順で挿入ソート (count は最大 ~20)。attack_order は raw 昇順 0-index。
     for i in 1..count {
@@ -343,7 +343,7 @@ impl Occupied {
 /// `pt` の駒の攻撃先を座標 ray-walk で列挙し `emit` へ渡す。slider は各マスを
 /// emit した後 `blocked(sq)` が true なら break する (遮蔽はマス自体を含む =
 /// 占有駒も攻撃対象)。
-fn walk_attacks<E: FnMut(Square), B: Fn(Square) -> bool>(
+fn walk_attacks<const INCLUDE_KING: bool, E: FnMut(Square), B: Fn(Square) -> bool>(
     pt: PieceType,
     color: Color,
     from: Square,
@@ -439,7 +439,20 @@ fn walk_attacks<E: FnMut(Square), B: Fn(Square) -> bool>(
                 step(df, dr, emit);
             }
         }
-        // King / None は threat に含まない。
+        PieceType::King if INCLUDE_KING => {
+            for (df, dr) in [
+                (-1, -1),
+                (0, -1),
+                (1, -1),
+                (-1, 0),
+                (1, 0),
+                (-1, 1),
+                (0, 1),
+                (1, 1),
+            ] {
+                step(df, dr, emit);
+            }
+        }
         PieceType::King | PieceType::None => {}
     }
 }
@@ -454,7 +467,7 @@ pub fn for_each_attack<F: FnMut(Square)>(
     occ: &Occupied,
     mut callback: F,
 ) {
-    walk_attacks(pt, color, from, &mut callback, |sq| occ.is_occupied(sq.0));
+    walk_attacks::<false, _, _>(pt, color, from, &mut callback, |sq| occ.is_occupied(sq.0));
 }
 
 /// Whether the side-to-move king is attacked. A missing king is not in check.
@@ -896,6 +909,27 @@ impl ThreatIndexer {
         board: &ShogiBoard,
         stm: Color,
         nstm: Color,
+        f: F,
+    ) {
+        self.for_each_pair::<false, _>(board, stm, nstm, f);
+    }
+
+    pub(crate) fn for_each_defended_index_pair<F: FnMut(usize, usize)>(
+        &self,
+        board: &ShogiBoard,
+        stm: Color,
+        nstm: Color,
+        f: F,
+    ) {
+        debug_assert_eq!(self.profile, ThreatProfile::CrossSide);
+        self.for_each_pair::<true, _>(board, stm, nstm, f);
+    }
+
+    fn for_each_pair<const DEFENDED: bool, F: FnMut(usize, usize)>(
+        &self,
+        board: &ShogiBoard,
+        stm: Color,
+        nstm: Color,
         mut f: F,
     ) {
         let stm_king = board.king_square(stm);
@@ -907,6 +941,19 @@ impl ThreatIndexer {
         let nstm_hm = is_hm_mirror(nstm_king, nstm);
 
         let occ = Occupied::from_board(board);
+
+        let mut attacks = [0u128; 2];
+        if DEFENDED {
+            for (sq, piece) in board.board.iter().enumerate().filter(|(_, p)| p.is_some()) {
+                walk_attacks::<true, _, _>(
+                    piece.piece_type,
+                    piece.color,
+                    Square(sq as u8),
+                    &mut |to| attacks[piece.color as usize] |= 1u128 << to.0,
+                    |to| occ.is_occupied(to.0),
+                );
+            }
+        }
 
         for sq_raw in 0..81u8 {
             let from_sq = Square(sq_raw);
@@ -958,7 +1005,14 @@ impl ThreatIndexer {
                         "threat edge active on only one perspective (asymmetric exclusion?)"
                     );
                     if let (Some(s), Some(n)) = (stm_idx, nstm_idx) {
-                        f(s, n);
+                        let offset = if DEFENDED
+                            && attacks[target.color as usize] & (1u128 << to_sq.0) != 0
+                        {
+                            self.threat_dims
+                        } else {
+                            0
+                        };
+                        f(s + offset, n + offset);
                     }
                 },
             );
@@ -1017,13 +1071,21 @@ fn intern<K: std::hash::Hash + Eq>(ids: &mut std::collections::HashMap<K, u32>, 
 
 impl ThreatSquareFactors {
     pub fn new(profile: ThreatProfile) -> Self {
+        Self::from_spec(
+            crate::FeatureSet::HalfKaHmMerged
+                .spec()
+                .with_threat_profile(profile),
+        )
+    }
+
+    fn from_spec(spec: crate::FeatureSetSpec) -> Self {
         use std::collections::HashMap;
-        let mut partners = vec![[u32::MAX; 3]; threat_dimensions_of(profile)];
+        let mut partners = vec![[u32::MAX; 3]; spec.threat_dims()];
         let mut from_ids: HashMap<(usize, u8), u32> = HashMap::new();
         let mut to_ids: HashMap<(usize, u8), u32> = HashMap::new();
         let mut relative_ids: HashMap<(usize, i8, i8), u32> = HashMap::new();
         let mut pair = 0usize;
-        for_each_threat_pair_range(profile, |attacker_side, class, _, _, base, width| {
+        spec.for_each_threat_pair_range(|attacker_side, class, _, _, base, width| {
             let oriented = if attacker_side == 0 {
                 Color::Black
             } else {
@@ -1080,6 +1142,18 @@ impl ThreatSquareFactors {
             ThreatProfile::CrossSide => 5,
         };
         TABLES[slot].get_or_init(|| Self::new(profile))
+    }
+
+    pub fn for_spec(spec: crate::FeatureSetSpec) -> Option<&'static Self> {
+        let profile = spec
+            .threat_profile()
+            .filter(|_| spec.threat_square_factorize())?;
+        if spec.threat_defended() {
+            static DEFENDED: std::sync::OnceLock<ThreatSquareFactors> = std::sync::OnceLock::new();
+            Some(DEFENDED.get_or_init(|| Self::from_spec(spec)))
+        } else {
+            Some(Self::shared(profile))
+        }
     }
 
     pub fn rows(&self) -> usize {
