@@ -66,6 +66,9 @@ resume 時にも同じ値を指定してください。新規学習で `--lr-tot
 - 減衰: S の `--lr` から番号 `T - 1` の
   `--lr / --lr-div-factor / --lr-final-div-factor` まで half-cosine で下げ、以降は保持する。
 
+wsd では `--lr-warmup-pct` を 1.0 未満にする。horizon 全体が warmup だと、ピークにも
+減衰にも届かないため。
+
 割合はコマンドラインに書いた 10 進の値のまま使う（warmup の割合は f32 の精度の範囲で）ので、`floor` には `T * 0.45`
 ちょうどが渡る（それより僅かに小さい値にはならない）。
 

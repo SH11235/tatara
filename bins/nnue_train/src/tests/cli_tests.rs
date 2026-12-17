@@ -3274,6 +3274,7 @@ fn wsd_builds_update_and_superbatch_schedules() {
         &["--lr-decay-pct", "1.5"][..],
         &["--lr-decay-pct=-0.1"],
         &["--lr-warmup-pct", "2"],
+        &["--lr-warmup-pct", "1"],
         &["--lr-div-factor", "0.5"],
         &["--lr-final-div-factor", "0"],
         &["--lr-warmup-steps", "10"],

@@ -70,6 +70,9 @@ nnue-pytorch trainer. Over a horizon of T units, with indices counted from zero:
   `--lr / --lr-div-factor / --lr-final-div-factor` at index `T - 1`, which is
   then held.
 
+`--lr-warmup-pct` must be below 1.0 for wsd, because a warmup over the whole
+horizon would never reach the peak or the decay.
+
 The percentages are applied as the decimal values written on the command line
 (the warmup percentage within f32 precision), so `floor` sees `T * 0.45` rather
 than a value just below it.

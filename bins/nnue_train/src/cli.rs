@@ -577,7 +577,7 @@ pub(crate) struct Cli {
     pub(crate) lr_total_steps: Option<u64>,
 
     /// one-cycle and wsd: fraction of the horizon spent warming up from the
-    /// initial LR to the peak --lr. Must be in [0.0, 1.0].
+    /// initial LR to the peak --lr. Must be in [0.0, 1.0], and below 1.0 for wsd.
     #[arg(long, default_value_t = 0.2, global = true)]
     pub(crate) lr_warmup_pct: f32,
 
