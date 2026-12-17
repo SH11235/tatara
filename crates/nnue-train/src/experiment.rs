@@ -132,6 +132,10 @@ pub fn recipe_fingerprint(params: &Params, data_name: &str) -> u64 {
     if default_beta1 == Some(params.beta1) {
         recipe.remove("beta1");
     }
+    // Checkpoints without the flag must have the same fingerprint as an explicit false.
+    if !params.threat_defended {
+        recipe.remove("threat_defended");
+    }
     recipe.insert(
         "data".to_string(),
         serde_json::Value::String(data_name.to_string()),
@@ -1233,6 +1237,22 @@ mod tests {
     }
 
     /// 指紋は checkpoint に保存して版をまたいで比較するので、計算方法が変わったら検出する。
+    #[test]
+    fn threat_defended_is_recorded_and_changes_the_recipe_fingerprint() {
+        let mut params = sample_params();
+        let off = recipe_fingerprint(&params, "teacher.psv");
+        assert_eq!(
+            serde_json::to_value(&params).unwrap()["threat_defended"],
+            false
+        );
+        params.threat_defended = true;
+        assert_eq!(
+            serde_json::to_value(&params).unwrap()["threat_defended"],
+            true
+        );
+        assert_ne!(recipe_fingerprint(&params, "teacher.psv"), off);
+    }
+
     #[test]
     fn recipe_fingerprint_is_stable() {
         assert_eq!(
