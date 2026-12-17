@@ -1236,7 +1236,6 @@ mod tests {
         }
     }
 
-    /// 指紋は checkpoint に保存して版をまたいで比較するので、計算方法が変わったら検出する。
     #[test]
     fn threat_defended_is_recorded_and_changes_the_recipe_fingerprint() {
         let mut params = sample_params();
@@ -1253,6 +1252,7 @@ mod tests {
         assert_ne!(recipe_fingerprint(&params, "teacher.psv"), off);
     }
 
+    /// 指紋は checkpoint に保存して版をまたいで比較するので、計算方法が変わったら検出する。
     #[test]
     fn recipe_fingerprint_is_stable() {
         assert_eq!(
