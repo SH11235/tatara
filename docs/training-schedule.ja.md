@@ -170,7 +170,8 @@ native CUDA backend・layerstack・`--ft-out` より小さく 8 の倍数の `--
 必要。`--init-from`・`--no-ft-factorize`・effect bucket・`--psqt`・norm loss・
 `--precision-steps` とは併用できない。畳み込みは融合 optimizer の後の別の手順で行う。
 checkpoint の FT の行数が増えるので、resume には同じ指定が要る。食い違いは checkpoint を
-読むときに報告する。`ckpt_average` はこの checkpoint を読めない。
+読むときに報告する。`ckpt_average` はこの checkpoint を平均するとき、升の行を本物の
+Threat の行に畳み込む。
 
 ### resume 時の batch サイズ変更
 

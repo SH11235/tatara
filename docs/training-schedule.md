@@ -206,8 +206,9 @@ The option requires the native CUDA backend, the layerstack subcommand and a
 combined with `--init-from`, `--no-ft-factorize`, effect buckets, `--psqt`,
 norm loss or `--precision-steps`. The fold runs as a separate step after the
 fused optimizer. The checkpoint has more FT rows, so resuming requires the same
-setting; a mismatch is reported when the checkpoint is read. `ckpt_average` does
-not read these checkpoints.
+setting; a mismatch is reported when the checkpoint is read. `ckpt_average`
+folds the square rows into the real Threat rows when it averages these
+checkpoints.
 
 ### Changing batch size on resume
 

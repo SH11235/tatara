@@ -277,7 +277,8 @@ fn training_feature_spec(id: &CkptIdentity, ft_out: usize) -> io::Result<Feature
                     Some(shared),
                     Some(spec.with_ft_factorize_mode(FtFactorizeMode::PerEffectBucket)),
                 ]
-            } else if id.ft_factorize && spec.threat_defended() {
+            } else if id.ft_factorize && spec.threat_profile().is_some() {
+                // The training row count shows whether the Threat square factors were trained.
                 [Some(shared), Some(shared.with_threat_square_factorize())]
             } else {
                 [Some(shared), None]
@@ -1104,6 +1105,14 @@ pub(crate) mod tests {
             ("compact-sgd", compact, 14, Sgd, false, false),
             ("compact-radam", compact, 15, RAdam, false, false),
             ("compact-shared", compact, 15, RAdam, true, false),
+            (
+                "compact-factors",
+                compact.with_threat_square_factorize(),
+                15,
+                RAdam,
+                false,
+                false,
+            ),
             (
                 "defended-compact-factors",
                 compact
