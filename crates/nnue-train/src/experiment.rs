@@ -232,6 +232,9 @@ pub struct Params {
     pub ft_in: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub threat_width: Option<usize>,
+    /// Whether CrossSide Threat rows are split by target defense.
+    #[serde(default)]
+    pub threat_defended: bool,
     /// FT factorizer (学習時仮想特徴) を有効にした run なら `Some(true)`。
     /// 無効の run では省略 (factorizer 以前の run の JSON と同形)。
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1376,6 +1379,7 @@ mod tests {
             ft_piece_lr_mult: None,
             threat_lr_mult: None,
             threat_square_factorize: None,
+            threat_defended: false,
             threat_square_virtual_lr_mult: None,
             threat_pair_virtual_lr_mult: None,
             norm_loss_factor: None,

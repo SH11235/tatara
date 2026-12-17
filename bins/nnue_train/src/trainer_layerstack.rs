@@ -2930,19 +2930,19 @@ impl GpuTrainer {
                 None
             };
         #[cfg(feature = "native")]
-        let threat_squares = match feature_set.threat_profile() {
-            Some(profile) if feature_set.threat_square_factorize() => {
-                let factors = shogi_features::threat::ThreatSquareFactors::shared(profile);
-                let partners: Vec<u32> = factors.partners.iter().flatten().copied().collect();
-                let (offsets, members) = factors.members();
-                Some(ThreatSquareBuffers {
-                    partners: DeviceBuffer::from_host(&stream, &partners)?,
-                    offsets: DeviceBuffer::from_host(&stream, &offsets)?,
-                    members: DeviceBuffer::from_host(&stream, &members)?,
-                })
-            }
-            _ => None,
-        };
+        let threat_squares =
+            match shogi_features::threat::ThreatSquareFactors::for_spec(feature_set) {
+                Some(factors) => {
+                    let partners: Vec<u32> = factors.partners.iter().flatten().copied().collect();
+                    let (offsets, members) = factors.members();
+                    Some(ThreatSquareBuffers {
+                        partners: DeviceBuffer::from_host(&stream, &partners)?,
+                        offsets: DeviceBuffer::from_host(&stream, &offsets)?,
+                        members: DeviceBuffer::from_host(&stream, &members)?,
+                    })
+                }
+                _ => None,
+            };
 
         // lookahead slow weight は **0 初期化**。ranger の初回 lerp (`step % k == 0`)
         // で `weights = alpha*weights + (1-alpha)*0 = alpha*weights` となる。
@@ -3654,25 +3654,7 @@ impl GpuTrainer {
             // 後も export 形状に残り、`save_quantised` が Threat block / hash /
             // arch_str token に反映する必要がある (factorizer だけ落として base 名に
             // 戻すと threat が silent に drop され次元不整合になる)。
-            feature_set: if self.feature_set.ft_factorize() {
-                let base = self.feature_set.feature_set().spec();
-                if let Some(profile) = self.feature_set.threat_profile() {
-                    {
-                        let spec = base.with_threat_profile(profile);
-                        if self.partial_threat() {
-                            spec.with_threat_width(self.feature_set.threat_width(self.ws.ft_out))
-                        } else {
-                            spec
-                        }
-                    }
-                } else if let Some(config) = self.feature_set.effect_bucket_config() {
-                    base.with_effect_bucket_config(config)
-                } else {
-                    base
-                }
-            } else {
-                self.feature_set
-            },
+            feature_set: self.feature_set.without_ft_factorize(),
             num_buckets: self.num_buckets,
             bucket_spec: match self.bucket_mode {
                 BucketMode::Spec(s) => Some(s),

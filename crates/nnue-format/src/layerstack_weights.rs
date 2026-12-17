@@ -129,6 +129,7 @@ pub fn feature_spec_from_arch(
         };
         spec = spec.with_effect_bucket_config(config);
     }
+    let defended = threat_defended_from_arch(arch)?;
     if let Some(dims) = token("Threat=")? {
         if effect_bucket.is_some() {
             return Err(invalid(
@@ -143,13 +144,19 @@ pub fn feature_spec_from_arch(
             .into_iter()
             .find(|profile| profile.profile_id() == id)
             .ok_or_else(|| invalid(format!("unsupported ThreatProfile id {id}")))?;
-        let expected = shogi_features::threat_dimensions_of(profile);
+        spec = spec.with_threat_profile(profile);
+        if defended {
+            if profile != ThreatProfile::CrossSide {
+                return Err(invalid("ThreatDefended requires ThreatProfile=10".into()));
+            }
+            spec = spec.with_threat_defended();
+        }
+        let expected = spec.threat_dims();
         if dims.parse::<usize>().ok() != Some(expected) {
             return Err(invalid(format!(
                 "Threat dims/profile mismatch in arch string: dims={dims}, profile={profile}, expected={expected}"
             )));
         }
-        spec = spec.with_threat_profile(profile);
         if let Some(width) = token("ThreatWidth=")? {
             let width = width
                 .parse::<usize>()
@@ -158,8 +165,21 @@ pub fn feature_spec_from_arch(
                 .ok_or_else(|| invalid("invalid ThreatWidth".into()))?;
             spec = spec.with_threat_width(width);
         }
+    } else if defended {
+        return Err(invalid("ThreatDefended requires Threat".into()));
     }
     Ok(spec)
+}
+
+fn threat_defended_from_arch(arch: &str) -> io::Result<bool> {
+    match parse_single_arch_token(arch, "ThreatDefended=") {
+        Ok(None) => Ok(false),
+        Ok(Some("1")) => Ok(true),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid ThreatDefended token",
+        )),
+    }
 }
 
 // =============================================================================
@@ -736,10 +756,7 @@ pub fn coalesce_ft_factorized(
     let threat_pair_starts = feature_set.threat_factorize_pair_starts();
     let width = feature_set.threat_width(ft_out);
     let pair_virtual_base = virtual_base + base_virtual_rows * ft_out;
-    let squares = feature_set
-        .threat_profile()
-        .filter(|_| feature_set.threat_square_factorize())
-        .map(shogi_features::threat::ThreatSquareFactors::shared);
+    let squares = shogi_features::threat::ThreatSquareFactors::for_spec(*feature_set);
     let square_base = pair_virtual_base + (threat_pair_starts.len().saturating_sub(1)) * width;
     for pair in 0..threat_pair_starts.len().saturating_sub(1) {
         let start = base_ft_in + threat_pair_starts[pair];
@@ -961,6 +978,9 @@ impl LayerStackWeights {
                 .find(',')
                 .map_or(arch_str.len(), |end| start + end);
             arch_str.replace_range(start..end, &dense_concat_network(ft_out, l1_out, l2_out));
+        }
+        if self.feature_set.threat_defended() {
+            arch_str.push_str(",ThreatDefended=1");
         }
         let width = self.feature_set.threat_width(ft_out);
         if width == 0 || !width.is_multiple_of(2) || width > ft_out {
@@ -1498,6 +1518,12 @@ impl LayerStackWeights {
                     format!("arch_str has multiple EffectBucket= tokens: `{arch_str}`"),
                 )
             })?;
+        if threat_defended_from_arch(&arch_str)? != expected.threat_defended() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ThreatDefended mismatch",
+            ));
+        }
         let expected_threat = expected
             .threat_profile()
             .map(|p| (expected.threat_dims(), p.profile_id()));
@@ -3937,6 +3963,58 @@ mod bucket_spec_tests {
         assert!(bucket_spec_from_arch("ls_bucket=ownking:0").is_err());
         w.num_buckets = 3;
         assert!(w.save_quantised(&mut Vec::new(), None).is_err());
+    }
+
+    #[test]
+    fn defended_threat_header_and_both_row_ranges_roundtrip() {
+        let plain = FeatureSet::HalfKaHmMerged
+            .spec()
+            .with_threat_profile(ThreatProfile::CrossSide)
+            .with_threat_width(2);
+        let defended = plain.with_threat_defended();
+        for spec in [plain, defended] {
+            let mut weights = LayerStackWeights::zeroed(spec, 4, 4, 4, 3);
+            let first = spec.ft_row_layout(spec.base_ft_in(), 4).0;
+            weights.ft_w[first] = -1.0;
+            *weights.ft_w.last_mut().unwrap() = 1.0;
+            let mut bytes = Vec::new();
+            weights.save_quantised(&mut bytes, None).unwrap();
+            let arch = read_layerstack_arch(&mut &bytes[..]).unwrap();
+            assert!(arch.contains(if spec.threat_defended() {
+                "Threat=192640,ThreatProfile=10,"
+            } else {
+                "Threat=96320,ThreatProfile=10,"
+            }));
+            assert_eq!(arch.contains(",ThreatDefended=1"), spec.threat_defended());
+            assert_eq!(
+                feature_spec_from_arch(spec.feature_set(), &arch, 4).unwrap(),
+                spec
+            );
+            let load =
+                |features| LayerStackWeights::load_quantised(&mut &bytes[..], features, 4, 4, 4, 3);
+            assert_eq!(load(spec).unwrap().ft_w, weights.ft_w);
+            assert!(
+                load(if spec.threat_defended() {
+                    plain
+                } else {
+                    defended
+                })
+                .is_err()
+            );
+        }
+        for arch in [
+            "Threat=192640,ThreatProfile=10",
+            "Threat=96320,ThreatProfile=10,ThreatDefended=1",
+            "Threat=192640,ThreatProfile=1,ThreatDefended=1",
+            "Threat=192640,ThreatProfile=10,ThreatDefended=0",
+            "Threat=192640,ThreatProfile=10,ThreatDefended=1,ThreatDefended=1",
+            "ThreatDefended=1",
+        ] {
+            assert!(
+                feature_spec_from_arch(FeatureSet::HalfKaHmMerged, arch, 4).is_err(),
+                "{arch}"
+            );
+        }
     }
 
     #[test]

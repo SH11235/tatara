@@ -110,7 +110,7 @@ fn dispatch(
             #[cfg(feature = "gpu")]
             {
                 if !cli.data.is_empty()
-                    || matches!(&cli.arch, cli::ArchCommand::LayerStack(args) if args.qat.is_some() || args.qat_warmup_steps.is_some())
+                    || matches!(&cli.arch, cli::ArchCommand::LayerStack(args) if args.qat.is_some() || args.qat_warmup_steps.is_some() || args.threat_defended)
                     || layerstack_head == Some(nnue_format::LayerStackHead::DenseConcat)
                     || (layerstack_head.is_some() && cli.resume.is_some())
                     || cli.eval_only
@@ -160,6 +160,12 @@ fn main() -> std::process::ExitCode {
         .and_then(|()| training::validate_init_seed(&cli))
         .and_then(|()| cli.resolve_layerstack_head())
         .and_then(|head| {
+            if let cli::ArchCommand::LayerStack(args) = &cli.arch
+                && args.threat_defended
+                && args.threat_profile != "cross-side"
+            {
+                return Err("--threat-defended requires --threat-profile cross-side".into());
+            }
             cli.resolve_bucket_metadata()?;
             cli.validate_score_sources()?;
             cli.validate_wdl_jitter()?;

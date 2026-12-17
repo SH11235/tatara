@@ -286,6 +286,9 @@ impl Fingerprint {
             ("bucket_mode", cfg.bucket_mode.identity()),
             ("num_buckets", cfg.num_buckets.to_string()),
         ];
+        if cfg.feature_set.threat_defended() {
+            pairs.push(("threat_defended", "true".to_string()));
+        }
         if let Some(coeff) = &cfg.progress_coeff {
             pairs.push(("progress_coeff_path", coeff.canonical.display().to_string()));
             pairs.push(("progress_coeff_sha256", coeff.sha256.clone()));

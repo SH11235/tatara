@@ -8,6 +8,23 @@ nnue-train --data /path/to/train.psv --output /path/to/run layerstack --layersta
 
 Use the normal training data, output and schedule options for your run. `--threat-width` is a LayerStack option, requires a Threat profile and accepts a positive even number no larger than `--ft-out`. Omitting it uses the full FT output width. An explicit full width has the same training and artifact layout as omission. `experiment.json` records a partial width as `params.threat_width`; the field is omitted for full width.
 
+## Defended targets
+
+LayerStack accepts `--threat-defended` with `--threat-profile cross-side`. It uses the
+same Threat edges and splits their 96,320 rows into two banks. Add 96,320 to the
+Threat-local index in both perspectives when a piece of the target's color,
+including the king, attacks the target square with the current board occupancy.
+The base features and the number of active indices are unchanged. Training-only
+Threat factors are allocated per bank.
+
+The exported architecture contains `Threat=192640`, `ThreatProfile=10` and
+`ThreatDefended=1`. The feature hash is the CrossSide hash XOR the FNV-1a 32-bit
+hash of `threat-defended`. The stream retains its existing layout, with 192,640
+Threat rows. Without the flag, the CrossSide header and row layout stay the same.
+The run records the flag as `params.threat_defended` in `experiment.json`. When
+loading weights for training or evaluation, choose the same setting as the file.
+
+
 For FT output width L and Threat width T, compact Threat column j maps to FT column j for j < T/2, and to L/2 + j - T/2 otherwise. Thus each pairwise half receives its first T/2 Threat columns. Piece rows and FT bias retain width L. Feature indexing, Threat profile, quantization scale and PSQT behavior are unchanged.
 
 The training matrix is packed as `[piece real × L, Threat real × T, piece virtual × L, Threat virtual × T]`. Virtual rows exist only with the FT factorizer; the Threat virtual block holds the threat-pair rows followed, with `--threat-square-factorize`, by the Threat square rows (see [Training schedules](training-schedule.md#threat-square-factors---threat-square-factorize)). Optimizer moments and lookahead weights use the same packed layout. Forward reads a packed cache with factorizer contributions folded once after each optimizer step and after checkpoint loading. FP16 weight mode rounds the folded weight to FP16 before caching; the compact cache stores those rounded values as FP32. FP16 outputs and optimizer states are supported. Native forward groups positions by king bucket and loads four columns together when both widths are divisible by eight. The native fused optimizer updates the packed piece and Threat blocks with their respective row widths when the Threat width is divisible by eight and the FT width is divisible by four. Other widths and the cuda-oxide backend use separate optimizer kernels. FT norm reduction partitions rows across the GPU; fused updates accumulate the norms for the following step. Gradient gathering keeps the packed layout. FT precision sampling with `--precision-steps` requires full width.

@@ -853,7 +853,12 @@ pub(crate) fn run_training(
     let feature_set = match (threat_profile, effect_bucket_config) {
         (Some(profile), None) => {
             println!("[train] --threat-profile {profile} → FT input extended by threat dims");
-            feature_set.with_threat_profile(profile)
+            let spec = feature_set.with_threat_profile(profile);
+            if layerstack.threat_defended {
+                spec.with_threat_defended()
+            } else {
+                spec
+            }
         }
         (None, Some(config)) => {
             println!(
@@ -2783,6 +2788,7 @@ fn build_experiment_params(
         adam_bias_correction: cli.adam_bias_correction.then_some(true),
         ft_piece_lr_mult: cli.ft_piece_lr_mult,
         threat_lr_mult: cli.threat_lr_mult,
+        threat_defended: matches!(&cli.arch, ArchCommand::LayerStack(args) if args.threat_defended),
         threat_square_factorize: cli.threat_square_factorize.then_some(true),
         threat_square_virtual_lr_mult: cli.threat_square_factorize.then(|| {
             cli.threat_square_virtual_lr_mult

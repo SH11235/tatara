@@ -118,6 +118,7 @@ impl FeatureSet {
                 ft_factorize_mode: FtFactorizeMode::Base,
                 threat_profile: None,
                 threat_width: None,
+                threat_defended: false,
                 effect_bucket_config: None,
                 threat_square_factorize: false,
             },
@@ -134,6 +135,7 @@ impl FeatureSet {
                 ft_factorize_mode: FtFactorizeMode::Base,
                 threat_profile: None,
                 threat_width: None,
+                threat_defended: false,
                 effect_bucket_config: None,
                 threat_square_factorize: false,
             },
@@ -150,6 +152,7 @@ impl FeatureSet {
                 ft_factorize_mode: FtFactorizeMode::Base,
                 threat_profile: None,
                 threat_width: None,
+                threat_defended: false,
                 effect_bucket_config: None,
                 threat_square_factorize: false,
             },
@@ -166,6 +169,7 @@ impl FeatureSet {
                 ft_factorize_mode: FtFactorizeMode::Base,
                 threat_profile: None,
                 threat_width: None,
+                threat_defended: false,
                 effect_bucket_config: None,
                 threat_square_factorize: false,
             },
@@ -182,6 +186,7 @@ impl FeatureSet {
                 ft_factorize_mode: FtFactorizeMode::Base,
                 threat_profile: None,
                 threat_width: None,
+                threat_defended: false,
                 effect_bucket_config: None,
                 threat_square_factorize: false,
             },
@@ -299,6 +304,7 @@ pub struct FeatureSetSpec {
     /// 追加で配線する)。PSQT との併用のみ CLI が hard-error にする。
     threat_profile: Option<ThreatProfile>,
     threat_width: Option<usize>,
+    threat_defended: bool,
     /// effect bucket で base index 全体を書き換える config。`None` で base と
     /// bit-identical。threat とは同時に使わない。
     effect_bucket_config: Option<EffectBucketConfig>,
@@ -351,10 +357,30 @@ impl FeatureSetSpec {
         self.effect_bucket_config
     }
 
+    pub const fn threat_defended(&self) -> bool {
+        self.threat_defended
+    }
+
+    /// Split CrossSide rows by whether the target is defended.
+    pub const fn with_threat_defended(self) -> Self {
+        assert!(matches!(
+            self.threat_profile,
+            Some(ThreatProfile::CrossSide)
+        ));
+        Self {
+            threat_defended: true,
+            ..self
+        }
+    }
+
+    const fn threat_variants(&self) -> usize {
+        1 + self.threat_defended as usize
+    }
+
     /// 連結 threat 次元数 (threat 無効時 0)。
     pub const fn threat_dims(&self) -> usize {
         match self.threat_profile {
-            Some(p) => crate::threat::threat_dimensions_of(p),
+            Some(p) => crate::threat::threat_dimensions_of(p) * self.threat_variants(),
             None => 0,
         }
     }
@@ -505,7 +531,7 @@ impl FeatureSetSpec {
             Some(ThreatProfile::SameClass) => 22_176 * 2 + 5_056,
             Some(ThreatProfile::SameClassMajorPawn) => 20_880 * 2 + 4_512,
             Some(ThreatProfile::StepAttacker) => 10_692 * 2 + 504,
-            Some(ThreatProfile::CrossSide) => 11_088 * 2 + 2_528,
+            Some(ThreatProfile::CrossSide) => (11_088 * 2 + 2_528) * self.threat_variants(),
             None => 0,
         }
     }
@@ -523,6 +549,7 @@ impl FeatureSetSpec {
         }
         FeatureSetSpec {
             threat_profile: Some(profile),
+            threat_defended: self.threat_defended && profile == ThreatProfile::CrossSide,
             ..self
         }
     }
@@ -578,7 +605,7 @@ impl FeatureSetSpec {
             Some(ThreatProfile::SameClass) => 288,
             Some(ThreatProfile::SameClassMajorPawn) => 272,
             Some(ThreatProfile::StepAttacker) => 144,
-            Some(ThreatProfile::CrossSide) => 144,
+            Some(ThreatProfile::CrossSide) => 144 * self.threat_variants(),
             None => 0,
         }
     }
@@ -588,19 +615,30 @@ impl FeatureSetSpec {
     /// 返り値は threat block 内 offset の prefix table で、pair ordinal `p` の範囲は
     /// `[starts[p], starts[p + 1])`。factorizer 無効または threat 無効なら空。
     pub fn threat_factorize_pair_starts(&self) -> Vec<usize> {
-        let Some(profile) = self.threat_profile else {
-            return Vec::new();
-        };
-        if !self.ft_factorize {
+        if !self.ft_factorize || self.threat_profile.is_none() {
             return Vec::new();
         }
         let mut starts = Vec::with_capacity(self.threat_factorize_pair_count() + 1);
         starts.push(0);
-        crate::threat::for_each_threat_pair_range(profile, |_, _, _, _, base, width| {
+        self.for_each_threat_pair_range(|_, _, _, _, base, width| {
             debug_assert_eq!(starts.last().copied(), Some(base));
             starts.push(base + width);
         });
         starts
+    }
+
+    pub fn for_each_threat_pair_range(
+        &self,
+        mut f: impl FnMut(usize, crate::ThreatClass, usize, crate::ThreatClass, usize, usize),
+    ) {
+        if let Some(profile) = self.threat_profile {
+            let dims = crate::threat::threat_dimensions_of(profile);
+            for variant in 0..self.threat_variants() {
+                crate::threat::for_each_threat_pair_range(profile, |a, ac, d, dc, base, width| {
+                    f(a, ac, d, dc, variant * dims + base, width);
+                });
+            }
+        }
     }
 
     /// 学習時の FT weight 行数。factorizer 有効時は mode ごとの virtual piece-input rows
@@ -622,7 +660,14 @@ impl FeatureSetSpec {
     pub const fn feature_hash(&self) -> u32 {
         match (self.effect_bucket_config, self.threat_profile) {
             (Some(cfg), _) => self.feature_hash ^ effect_bucket_config_hash(cfg),
-            (None, Some(p)) => self.feature_hash ^ threat_profile_hash(p),
+            (None, Some(p)) => {
+                let hash = self.feature_hash ^ threat_profile_hash(p);
+                if self.threat_defended {
+                    hash ^ fnv1a32("threat-defended")
+                } else {
+                    hash
+                }
+            }
             (None, None) => self.feature_hash,
         }
     }
@@ -727,15 +772,8 @@ impl FeatureSetSpec {
 
         // Threat 特徴 (profile 有効時のみ)。base の `ft_in` (= `base_ft_in`) 直後に
         // 連結するので offset を足して emit する。
-        if let Some(profile) = self.threat_profile {
-            let base = self.base_ft_in();
-            ThreatIndexer::shared(profile).for_each_active_threat_index_pair(
-                board,
-                stm,
-                nstm,
-                |s, n| f(base + s, base + n),
-            );
-        }
+        let base = self.base_ft_in();
+        self.for_each_threat_index_pair(board, stm, nstm, |s, n| f(base + s, base + n));
     }
 
     /// 特徴インデックスを `Vec<(stm_idx, nstm_idx)>` として収集する。
@@ -900,23 +938,34 @@ impl FeatureSetSpec {
         // の範囲に限り、超過分は数えるだけにする。caller (dataloader) が
         // `total > max_active` を hard-error 検出するための signal。
         let mut total = count;
-        if let Some(profile) = self.threat_profile {
-            let base = self.base_ft_in();
-            ThreatIndexer::shared(profile).for_each_active_threat_index_pair(
-                board,
-                stm,
-                nstm,
-                |s, n| {
-                    if total < cap {
-                        stm_out[total] = (base + s) as i32;
-                        nstm_out[total] = (base + n) as i32;
-                    }
-                    total += 1;
-                },
-            );
-        }
+        let base = self.base_ft_in();
+        self.for_each_threat_index_pair(board, stm, nstm, |s, n| {
+            if total < cap {
+                stm_out[total] = (base + s) as i32;
+                nstm_out[total] = (base + n) as i32;
+            }
+            total += 1;
+        });
 
         total
+    }
+
+    #[inline]
+    fn for_each_threat_index_pair(
+        &self,
+        board: &ShogiBoard,
+        stm: Color,
+        nstm: Color,
+        f: impl FnMut(usize, usize),
+    ) {
+        if let Some(profile) = self.threat_profile {
+            let indexer = ThreatIndexer::shared(profile);
+            if self.threat_defended {
+                indexer.for_each_defended_index_pair(board, stm, nstm, f);
+            } else {
+                indexer.for_each_active_threat_index_pair(board, stm, nstm, f);
+            }
+        }
     }
 
     /// `perspective_ctx` の crate 内 expose (parity test 用)。
