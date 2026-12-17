@@ -125,6 +125,13 @@ pub fn recipe_fingerprint(params: &Params, data_name: &str) -> u64 {
             .collect(),
         _ => std::collections::BTreeMap::new(),
     };
+    // beta1 を記録していなかった run の指紋と揃えるため、種別の既定値と同じ beta1 は
+    // 指紋に含めない。
+    let default_beta1 =
+        crate::optimizer::OptimizerKind::parse(&params.optimizer).map(|k| k.default_beta1());
+    if default_beta1 == Some(params.beta1) {
+        recipe.remove("beta1");
+    }
     recipe.insert(
         "data".to_string(),
         serde_json::Value::String(data_name.to_string()),
@@ -241,6 +248,9 @@ pub struct Params {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub num_buckets: Option<usize>,
     pub optimizer: String,
+    /// optimizer に渡した beta1 (`--beta1` か種別の既定値)。記録の無い古い
+    /// experiment.json は種別の既定値で学習している。
+    pub beta1: f32,
     /// bucket mode の canonical 名 (`progresskpabs` 等)。bucket 無しアーキでは未指定。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bucket_mode: Option<String>,
@@ -1228,6 +1238,32 @@ mod tests {
         );
     }
 
+    /// 既定値の beta1 は指紋に入らないので、beta1 を記録していなかった版の
+    /// checkpoint と同じ指紋になる (`recipe_fingerprint_is_stable` の固定値が同じ根拠)。
+    #[test]
+    fn beta1_is_recorded_and_only_a_non_default_value_changes_the_recipe() {
+        let base = sample_params();
+        assert_eq!(
+            serde_json::to_value(&base).unwrap()["beta1"],
+            serde_json::json!(0.99_f32)
+        );
+        let original = recipe_fingerprint(&base, "teacher.psv");
+
+        let mut overridden = base.clone();
+        overridden.beta1 = 0.9;
+        assert_ne!(recipe_fingerprint(&overridden, "teacher.psv"), original);
+
+        let mut radam = base.clone();
+        radam.optimizer = "radam".to_string();
+        radam.beta1 = 0.9;
+        let mut radam_overridden = radam.clone();
+        radam_overridden.beta1 = 0.99;
+        assert_ne!(
+            recipe_fingerprint(&radam, "teacher.psv"),
+            recipe_fingerprint(&radam_overridden, "teacher.psv")
+        );
+    }
+
     #[test]
     fn ft_qa_255_is_recorded_in_the_recipe() {
         let mut params = sample_params();
@@ -1297,6 +1333,7 @@ mod tests {
             l2: 32,
             num_buckets: Some(9),
             optimizer: "ranger".to_string(),
+            beta1: 0.99,
             bucket_mode: Some("progresskpabs".to_string()),
             activation: None,
             progress_coeff: Some("progress.bin".to_string()),

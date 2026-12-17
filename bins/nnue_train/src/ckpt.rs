@@ -120,7 +120,9 @@ impl RawCkptHeader {
             if self.version != PARTIAL_THREAT_RADAM_CKPT_VERSION {
                 self.check_radam_producer(path)?;
             }
-            // Both optimizers store the same gradient EMA with beta1 = 0.9.
+            // RAdam's m is a normalized gradient EMA, which SGD reads as (1 - beta1)
+            // times its momentum buffer, so m carries over even if the two runs use
+            // different beta1 values.
             for (_, _, variance, slow) in groups {
                 variance.fill(0.0);
                 slow.fill(0.0);

@@ -1564,6 +1564,7 @@ impl GpuTrainer {
             .optimizer
             .kernel_scalars(
                 self.step_count,
+                self.beta1(),
                 BETA2,
                 N_SMA_THRESHOLD,
                 EPS,
@@ -2020,6 +2021,8 @@ pub(crate) struct GpuTrainer {
     freeze_ft: bool,
     optimizer: OptimizerKind,
     pub(crate) adam_bias_correction: bool,
+    /// `--beta1` の値。`None` なら optimizer 種別の既定値を使う。
+    pub(crate) beta1_override: Option<f32>,
     step_count: u64,
     pub(crate) qat_warmup_steps: Option<u64>,
     pub(crate) lr_total_steps: Option<u64>,
@@ -2574,6 +2577,11 @@ fn uniform_optim_group_layout(psqt_enabled: bool) -> Vec<(&'static str, OptimGro
 }
 
 impl GpuTrainer {
+    /// optimizer の kernel に渡す beta1 (`--beta1` か種別の既定値)。
+    pub(crate) fn beta1(&self) -> f32 {
+        self.optimizer.resolve_beta1(self.beta1_override)
+    }
+
     /// CUDA context を作成し、kernel module を load、10 weight groups + optimizer state +
     /// 中間 activation workspace (`batch_size` 分) を確保。
     ///
@@ -3133,6 +3141,7 @@ impl GpuTrainer {
             feature_set,
             optim_groups,
             adam_bias_correction: false,
+            beta1_override: None,
             norm_loss_factor,
             norm_scratch: DeviceBuffer::<f32>::zeroed(&stream, norm_scratch_len)?,
             num_buckets,
@@ -7523,14 +7532,15 @@ impl GpuTrainer {
         // ===== OPTIMIZER STEP =====
         let lookahead_now =
             self.optimizer.uses_lookahead() && self.step_count.is_multiple_of(RANGER_K);
+        let beta1 = self.beta1();
         let (step_size, denom, optimizer_eps, decay_mult) = self.optimizer.kernel_scalars(
             self.step_count,
+            beta1,
             BETA2,
             N_SMA_THRESHOLD,
             EPS,
             self.adam_bias_correction,
         );
-        let beta1 = self.optimizer.beta1();
         let beta2 = self.optimizer.kernel_beta2(BETA2);
         // param-group config を copy で取り出す (`Copy`)。後段の uniform_groups は
         // `&mut self.*` を保持するので、loop 内で `self.optim_groups` を参照すると
@@ -7552,7 +7562,7 @@ impl GpuTrainer {
         // 形状の comb で train 形状の elementwise step からは書けないため、master
         // のみ更新し step 末の fold が comb を再生成する (`launch_ft_fold`)。
         let ft_factorize = self.feature_set.ft_factorize();
-        let ft_wd = optimizer.kernel_weight_decay(ft_wd) * decay_mult;
+        let ft_wd = optimizer.kernel_weight_decay(ft_wd, beta1) * decay_mult;
         #[cfg(feature = "native")]
         let diagnosed =
             !self.freeze_ft && self.precision_optimizer(ft_lr, step_size, denom, ft_wd, beta1)?;
@@ -7790,7 +7800,7 @@ impl GpuTrainer {
             // を resolve する。全 group 既定 (override 無し) なら decay = 大域値・
             // lr = scheduled_lr で単一 weight_decay 経路と bit-identical。
             let (wd, lr_g) = optim_groups.effective(g.kind, lr);
-            let wd = optimizer.kernel_weight_decay(wd) * decay_mult;
+            let wd = optimizer.kernel_weight_decay(wd, beta1) * decay_mult;
             unsafe {
                 // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
                 // stream の完了を待つ同期点まで生存する device allocation。
@@ -7816,7 +7826,7 @@ impl GpuTrainer {
                             stream: self.stream, module: self.module, config: cfg_1d($n),
                             args: [
                                 slice_mut(layer.$field), slice_mut(layer.$m), slice_mut(layer.$v),
-                                slice_mut(layer.$grad), $lr, step_size, denom, optimizer.kernel_weight_decay($wd) * decay_mult,
+                                slice_mut(layer.$grad), $lr, step_size, denom, optimizer.kernel_weight_decay($wd, beta1) * decay_mult,
                                 beta1, beta2, optimizer_eps, $min, $max, ($n) as u32
                             ]
                         }

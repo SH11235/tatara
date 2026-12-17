@@ -979,9 +979,15 @@ pub(crate) struct Cli {
     #[arg(long, default_value_t = 0.5, global = true)]
     pub(crate) loss_weight_boost_w2: f32,
     /// Optimizer: ranger (RAdam with Lookahead), radam, adamw, or sgd (classical
-    /// momentum 0.9). A raw checkpoint training resume uses the original optimizer.
+    /// momentum). A raw checkpoint training resume uses the original optimizer.
     #[arg(long, default_value = "ranger", global = true)]
     pub(crate) optimizer: String,
+
+    /// First-moment decay (beta1) for every optimizer, in [0, 1). When omitted,
+    /// each optimizer uses its own default: 0.99 for ranger, 0.9 for radam,
+    /// adamw, and sgd (the SGD momentum).
+    #[arg(long, global = true)]
+    pub(crate) beta1: Option<f32>,
 
     /// Start SGD from the raw RAdam checkpoint passed to --resume. Keeps the
     /// weights and gradient momentum and starts new learning-rate and input
