@@ -2375,3 +2375,21 @@ impl Cli {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Cli;
+    use clap::Parser;
+
+    #[test]
+    fn test_positions_defaults_to_whole_heldout_source() {
+        let parse = |extra: &[&str]| {
+            let mut args = vec!["nnue-train", "--test-data", "heldout.psv"];
+            args.extend_from_slice(extra);
+            args.extend(["layerstack", "--layerstack-head", "split-skip"]);
+            Cli::try_parse_from(args).unwrap().test_positions
+        };
+        assert_eq!(parse(&[]), None);
+        assert_eq!(parse(&["--test-positions", "10000"]), Some(10000));
+    }
+}
