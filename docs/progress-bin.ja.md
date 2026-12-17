@@ -66,7 +66,7 @@ target/release/progress-kpabs-train \
 cargo build --release -p progress-bucket-survey
 target/release/progress-bucket-survey \
   --data teacher.psv --progress "${progress_dir:?}/progress.bin" --num-buckets 8 \
-  --compare-bucket-spec 'ownking:2/3/7+oppking:2/3/7' --samples 200000
+  --compare-bucket-spec 'ownking:4/7+oppking:4/7' --samples 200000
 ```
 
 既定では各ファイルに等間隔で配置した最大 32 個の窓から局面を読む。

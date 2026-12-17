@@ -72,7 +72,7 @@ give `--bucket-spec`. To cross-tabulate two definitions, add
 cargo build --release -p progress-bucket-survey
 target/release/progress-bucket-survey \
   --data teacher.psv --progress "${progress_dir:?}/progress.bin" --num-buckets 8 \
-  --compare-bucket-spec 'ownking:2/3/7+oppking:2/3/7' --samples 200000
+  --compare-bucket-spec 'ownking:4/7+oppking:4/7' --samples 200000
 ```
 
 The default samples up to 32 evenly spaced windows per file. A quota of one

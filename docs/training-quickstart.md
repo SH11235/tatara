@@ -133,10 +133,13 @@ rejected).
 output dimension can be changed with `--ft-out` (a multiple of 128, default
 1536).
 
-Use `--bucket-mode spec --bucket-spec 'ownking:2/3/7+oppking:2/3/7'` to route by
-both kings' ranks into 16 buckets. Join up to three axes with `+`. The leftmost
-axis is most significant. For example, `handmajor4+ownking:2/3/7+oppking:2/3/7`
-gives 64 buckets. `ownking` / `oppking` measure ranks from each king's home rank (1).
+Use `--bucket-mode spec --bucket-spec '<axis>+<axis>'` to route by position attributes.
+For example, the same split as KingRank9 (k3k3 in YaneuraOu), which divides both kings' ranks
+into three bands of three ranks for 9 buckets, is `--bucket-spec 'ownking:4/7+oppking:4/7'`
+(the bucket numbering differs from `--bucket-mode kingrank9`).
+Join up to three axes with `+`. The leftmost
+axis is most significant. For example, `handmajor4+ownking:4/7+oppking:4/7`
+gives 36 buckets. `ownking` / `oppking` measure ranks from each king's home rank (1).
 `ownking:2/3` gives bands 1, 2, and 3–9: each cut less than or equal to the
 rank advances the band. `handmajor3` gives 0 when neither or both sides hold a
 rook or bishop, 1 when only the side to move does, and 2 when only its opponent
@@ -308,7 +311,7 @@ progress while training with king-rank routing.
 nnue-train --data teacher.psv \
   --keep-progress-coeff progress.bin --keep-num-buckets 8 \
   --bucket-keep-rates 1,1,1,1,0.9,0.7,0.5,0.3 \
-  layerstack --layerstack-head split-skip --bucket-mode spec --bucket-spec 'ownking:2/3/7+oppking:2/3/7'
+  layerstack --layerstack-head split-skip --bucket-mode spec --bucket-spec 'ownking:4/7+oppking:4/7'
 ```
 
 For spec-based thinning, use `--keep-bucket-spec 'handmajor3'` with three rates.

@@ -116,9 +116,11 @@ KingRank9 を使う場合は末尾を次のように置き換える:
 
 `layerstack` は既定で `--feature-set halfka-hm-merged` / 8 bucket。FT 出力次元は `--ft-out`(128 の倍数、既定 1536)で変えられる。
 
-`--bucket-mode spec --bucket-spec 'ownking:2/3/7+oppking:2/3/7'` は局面の属性で
-出力を 16 bucket に分ける。1〜3 軸を `+` で結び、左端の軸を最上位桁とする。
-たとえば `handmajor4+ownking:2/3/7+oppking:2/3/7` は 64 bucket に分ける。
+`--bucket-mode spec --bucket-spec '<軸>+<軸>'` は局面の属性で出力の bucket を分ける。
+たとえば KingRank9 (やねうら王でいう k3k3) と同じ、両玉の段を 3 段ずつに分ける 9 bucket は
+`--bucket-spec 'ownking:4/7+oppking:4/7'` と書ける (bucket の番号の並びは `--bucket-mode kingrank9` と異なる)。
+1〜3 軸を `+` で結び、左端の軸を最上位桁とする。
+たとえば `handmajor4+ownking:4/7+oppking:4/7` は 36 bucket に分ける。
 `ownking` / `oppking` は各玉の自陣最下段を 1 とした段で、cut 以下ではなく
 **cut 以上**の値を次の帯に入れる。`ownking:2/3` は 1、2、3〜9 の 3 帯。
 `handmajor3` は双方に手駒の飛角が無い／双方にある=0、手番側だけ=1、相手だけ=2。
@@ -279,7 +281,7 @@ recipe fingerprint に含めます。全項目が既定値（seed 0 を含む）
 nnue-train --data teacher.psv \
   --keep-progress-coeff progress.bin --keep-num-buckets 8 \
   --bucket-keep-rates 1,1,1,1,0.9,0.7,0.5,0.3 \
-  layerstack --layerstack-head split-skip --bucket-mode spec --bucket-spec 'ownking:2/3/7+oppking:2/3/7'
+  layerstack --layerstack-head split-skip --bucket-mode spec --bucket-spec 'ownking:4/7+oppking:4/7'
 ```
 
 spec を使って間引く場合は、たとえば `--keep-bucket-spec 'handmajor3'` に
