@@ -2823,6 +2823,7 @@ fn build_experiment_params(
                 dual_label_psv: source
                     .dual_label_psv
                     .map(|mode| mode.canonical_name().to_string()),
+                score_override: source.score_override.as_deref().map(file_basename),
             })
             .collect(),
         mix_seed: (!cli.mix_data.is_empty()).then_some(cli.mix_seed),

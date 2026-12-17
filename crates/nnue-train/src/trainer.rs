@@ -1018,6 +1018,24 @@ where
     if mix_dual_label.iter().any(Option::is_some) {
         settings["mix_dual_label_psv"] = serde_json::json!(mix_dual_label);
     }
+    if cfg
+        .mix_sources
+        .iter()
+        .any(|source| source.score_override.is_some())
+    {
+        let identities = cfg
+            .mix_sources
+            .iter()
+            .map(|source| {
+                source
+                    .score_override
+                    .as_ref()
+                    .map(|path| crate::loader_state::LoaderState::identities(&[path]))
+                    .transpose()
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        settings["mix_score_override"] = serde_json::json!(identities);
+    }
     if mix_keep.iter().any(Option::is_some) {
         settings["mix_keep_rate"] = serde_json::json!(mix_keep);
     }

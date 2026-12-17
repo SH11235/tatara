@@ -361,6 +361,13 @@ bucket 指定なしでは、従来どおり生 record の塊一つを一つの b
 PSV 専用で、tree-sample マーク (byte 39 bit 1) のある追加教師とは併用できない。
 解決したモードは `params.mix_data` の `dual_label_psv` に記録し、再開時にも照合する。
 
+追加教師ごとに評価値の sidecar を渡すには、`--mix-score-override PATH|none` を
+`--mix-data` と同じ順序でファイルごとに一つ、サブコマンドの片側に指定する。
+sidecar は各行に対応する little-endian i16 の列で、評価値の drop・clamp より先に反映する。
+sidecar を使わない教師には `none` を指定する。両方のオプションを使う場合は、sidecar
+を使う教師の `--mix-dual-label-psv` に `none` を指定する。sidecar のファイル名は
+`params.mix_data` に記録し、入力再開時はファイルの同一性も照合する。
+
 勝敗の無い局面は result を 0 (draw) として記録し、`--wdl-ignore-draws` を指定すれば
 評価値だけで学習できる。
 この指定は主の教師を含む全教師の実際の引き分けにも効き、勝敗の付いた局面には効かない。

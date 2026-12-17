@@ -440,6 +440,36 @@ fn window_shuffle_follows_mixing_and_preserves_provenance() {
 }
 
 #[test]
+fn mixed_score_override_tracks_rows_through_filtering_and_wraparound() {
+    let dir = tempfile::tempdir().unwrap();
+    let main = teacher(dir.path(), "main.psv", &[10, 11]);
+    let extra = teacher(dir.path(), "extra.psv", &[20, 21, 22]);
+    let scores = dir.path().join("extra.i16");
+    std::fs::write(
+        &scores,
+        [500i16, -150, 80].map(i16::to_le_bytes).as_flattened(),
+    )
+    .unwrap();
+    let mut source = MixSource {
+        score_override: Some(scores),
+        score_drop_abs: Some(400),
+        score_clamp_abs: Some(100),
+        ..MixSource::new(extra, 0.5)
+    };
+    let mut reader =
+        MixedTeacherReader::new(main_reader(&main, None, None), &[source.clone()], 0).unwrap();
+    assert_mixed_scores(&mut reader, [&[10, 11], &[-100, 80]]);
+
+    source.dual_label_psv = Some(DualLabelMode::Gated);
+    let error = validate_mix_sources(&[source]).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("cannot combine dual labels and a score override")
+    );
+}
+
+#[test]
 fn batches_count_only_delivered_records_and_unmixed_order_is_unchanged() {
     let dir = tempfile::tempdir().unwrap();
     let main = teacher(dir.path(), "main.psv", &[1, 2, 3]);
