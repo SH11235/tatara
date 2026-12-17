@@ -355,7 +355,7 @@ bucket 指定なしでは、従来どおり生 record の塊一つを一つの b
 `--data` にだけ適用する。`--data` とスコアの取得元を指定するオプションは、サブコマンドの
 同じ側に置く。追加教師には `--mix-dual-label-psv all|gated|none|inherit` を
 `--mix-data` と同じ順序でファイルごとに一つ、サブコマンドの片側に指定する。
-省略時と `none` は通常のスコア欄を使う。`all` と `gated` は主教師と同じ規則で
+省略時と `none` は第二ラベルを選ばない。`all` と `gated` は主教師と同じ規則で
 第二ラベルを選び、`inherit` は `--dual-label-psv` のモードを使う。主教師のモードが
 未指定なら `inherit` はエラーになる。ラベル選択はスコアの drop・clamp より先に行う。
 PSV 専用で、tree-sample マーク (byte 39 bit 1) のある追加教師とは併用できない。

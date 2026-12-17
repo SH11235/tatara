@@ -401,7 +401,7 @@ pub(crate) struct Cli {
     pub(crate) mix_keep_rate: Vec<Option<f64>>,
 
     /// Dual-label selection for each --mix-data file, repeated in matching order.
-    /// Omit or use none for stored scores; inherit requires --dual-label-psv.
+    /// Omit or use none to disable dual-label selection; inherit requires --dual-label-psv.
     #[arg(long, global = true, value_enum)]
     pub(crate) mix_dual_label_psv: Vec<MixDualLabelPsvArg>,
 
