@@ -1518,10 +1518,15 @@ impl LayerStackWeights {
                     format!("arch_str has multiple EffectBucket= tokens: `{arch_str}`"),
                 )
             })?;
-        if threat_defended_from_arch(&arch_str)? != expected.threat_defended() {
+        let file_threat_defended = threat_defended_from_arch(&arch_str)?;
+        if file_threat_defended != expected.threat_defended() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "ThreatDefended mismatch",
+                format!(
+                    "ThreatDefended mismatch: file {file_threat_defended}, expected {} \
+                     (set --threat-defended to match the file): `{arch_str}`",
+                    expected.threat_defended()
+                ),
             ));
         }
         let expected_threat = expected

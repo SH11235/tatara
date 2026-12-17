@@ -66,6 +66,9 @@ resume 時にも同じ値を指定してください。新規学習で `--lr-tot
 - 減衰: S の `--lr` から番号 `T - 1` の
   `--lr / --lr-div-factor / --lr-final-div-factor` まで half-cosine で下げ、以降は保持する。
 
+wsd では `--lr-warmup-pct` を 1.0 未満にする。horizon 全体が warmup だと、ピークにも
+減衰にも届かないため。
+
 割合はコマンドラインに書いた 10 進の値のまま使う（warmup の割合は f32 の精度の範囲で）ので、`floor` には `T * 0.45`
 ちょうどが渡る（それより僅かに小さい値にはならない）。
 
@@ -170,7 +173,8 @@ native CUDA backend・layerstack・`--ft-out` より小さく 8 の倍数の `--
 必要。`--init-from`・`--no-ft-factorize`・effect bucket・`--psqt`・norm loss・
 `--precision-steps` とは併用できない。畳み込みは融合 optimizer の後の別の手順で行う。
 checkpoint の FT の行数が増えるので、resume には同じ指定が要る。食い違いは checkpoint を
-読むときに報告する。`ckpt_average` はこの checkpoint を読めない。
+読むときに報告する。`ckpt_average` はこの checkpoint を平均するとき、升の行を本物の
+Threat の行に畳み込む。
 
 ### resume 時の batch サイズ変更
 

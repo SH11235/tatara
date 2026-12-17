@@ -1847,6 +1847,14 @@ fn build_lr_scheduler_with_steps(
         }
         LrScheduleArg::Wsd => {
             validate_cycle_factors(cli)?;
+            if cli.lr_warmup_pct >= 1.0 {
+                return Err(format!(
+                    "--lr-warmup-pct must be below 1.0 for --lr-schedule wsd (got {}); a warmup \
+                     over the whole schedule never reaches the peak or the decay",
+                    cli.lr_warmup_pct
+                )
+                .into());
+            }
             if !cli.lr_decay_pct.is_finite() || !(0.0..=1.0).contains(&cli.lr_decay_pct) {
                 return Err(format!(
                     "--lr-decay-pct must be finite and in [0.0, 1.0] (got {})",

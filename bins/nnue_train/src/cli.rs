@@ -577,7 +577,7 @@ pub(crate) struct Cli {
     pub(crate) lr_total_steps: Option<u64>,
 
     /// one-cycle and wsd: fraction of the horizon spent warming up from the
-    /// initial LR to the peak --lr. Must be in [0.0, 1.0].
+    /// initial LR to the peak --lr. Must be in [0.0, 1.0], and below 1.0 for wsd.
     #[arg(long, default_value_t = 0.2, global = true)]
     pub(crate) lr_warmup_pct: f32,
 
@@ -1063,8 +1063,9 @@ pub(crate) struct Cli {
     /// virtual rows keep the FT learning rate.
     #[arg(long, global = true)]
     pub(crate) ft_piece_lr_mult: Option<f32>,
-    /// Multiply the LayerStack FT learning rate for real Threat rows. Virtual
-    /// threat-pair rows keep the FT learning rate. Requires Threat features.
+    /// Multiply the LayerStack FT learning rate for real Threat rows and for the
+    /// shared Threat square rows of --threat-square-factorize. Shared threat-pair
+    /// rows use --threat-pair-virtual-lr-mult instead. Requires Threat features.
     #[arg(long, global = true)]
     pub(crate) threat_lr_mult: Option<f32>,
     /// Add training-only shared Threat rows for each attacker/attacked piece pair and
