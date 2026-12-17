@@ -371,7 +371,7 @@ pub(crate) struct Cli {
     /// Additional teacher file, sampled independently of the concatenated --data stream.
     /// Repeat with --mix-rate in matching order. Must use the same record format as --data
     /// (PSV and compressed PSV can be combined).
-    /// Uses the stored score unless --mix-dual-label-psv is set. Score overrides apply to --data only.
+    /// Uses the stored score unless a mixed-teacher label option is set.
     #[arg(long, global = true,
         conflicts_with_all = ["eval_only", "rescore_input"])]
     pub(crate) mix_data: Vec<PathBuf>,
@@ -401,9 +401,14 @@ pub(crate) struct Cli {
     pub(crate) mix_keep_rate: Vec<Option<f64>>,
 
     /// Dual-label selection for each --mix-data file, repeated in matching order.
-    /// Omit or use none for stored scores; inherit requires --dual-label-psv.
+    /// Omit or use none to disable dual-label selection; inherit requires --dual-label-psv.
     #[arg(long, global = true, value_enum)]
     pub(crate) mix_dual_label_psv: Vec<MixDualLabelPsvArg>,
+
+    /// Score sidecar for each --mix-data file in matching order. Use none for
+    /// files without a sidecar. A sidecar conflicts with dual-label selection for that file.
+    #[arg(long, global = true, value_name = "PATH|none")]
+    pub(crate) mix_score_override: Vec<PathBuf>,
 
     /// Seed hashed with the mixed-stream position number to select each teacher.
     /// Teacher selection has no mutable random-generator state.
@@ -1442,6 +1447,7 @@ impl Cli {
             ("--mix-score-clamp-abs", self.mix_score_clamp_abs.len()),
             ("--mix-keep-rate", self.mix_keep_rate.len()),
             ("--mix-dual-label-psv", self.mix_dual_label_psv.len()),
+            ("--mix-score-override", self.mix_score_override.len()),
         ] {
             let given = argv
                 .iter()
@@ -1476,6 +1482,11 @@ impl Cli {
                 score_drop_abs: self.mix_score_drop_abs.get(i).copied().flatten(),
                 score_clamp_abs: self.mix_score_clamp_abs.get(i).copied().flatten(),
                 keep_rate: self.mix_keep_rate.get(i).copied().flatten(),
+                score_override: self
+                    .mix_score_override
+                    .get(i)
+                    .filter(|path| path.as_os_str() != "none")
+                    .cloned(),
                 dual_label_psv: match self.mix_dual_label_psv.get(i) {
                     Some(MixDualLabelPsvArg::All) => {
                         Some(nnue_train::dataloader::DualLabelMode::All)
@@ -1569,6 +1580,7 @@ impl Cli {
             ("--mix-score-clamp-abs", self.mix_score_clamp_abs.len()),
             ("--mix-keep-rate", self.mix_keep_rate.len()),
             ("--mix-dual-label-psv", self.mix_dual_label_psv.len()),
+            ("--mix-score-override", self.mix_score_override.len()),
         ] {
             if count != 0 && count != self.mix_data.len() {
                 return Err(format!(

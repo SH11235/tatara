@@ -355,11 +355,18 @@ bucket 指定なしでは、従来どおり生 record の塊一つを一つの b
 `--data` にだけ適用する。`--data` とスコアの取得元を指定するオプションは、サブコマンドの
 同じ側に置く。追加教師には `--mix-dual-label-psv all|gated|none|inherit` を
 `--mix-data` と同じ順序でファイルごとに一つ、サブコマンドの片側に指定する。
-省略時と `none` は通常のスコア欄を使う。`all` と `gated` は主教師と同じ規則で
+省略時と `none` は第二ラベルを選ばない。`all` と `gated` は主教師と同じ規則で
 第二ラベルを選び、`inherit` は `--dual-label-psv` のモードを使う。主教師のモードが
 未指定なら `inherit` はエラーになる。ラベル選択はスコアの drop・clamp より先に行う。
 PSV 専用で、tree-sample マーク (byte 39 bit 1) のある追加教師とは併用できない。
 解決したモードは `params.mix_data` の `dual_label_psv` に記録し、再開時にも照合する。
+
+追加教師ごとに評価値の sidecar を渡すには、`--mix-score-override PATH|none` を
+`--mix-data` と同じ順序でファイルごとに一つ、サブコマンドの片側に指定する。
+sidecar は各行に対応する little-endian i16 の列で、評価値の drop・clamp より先に反映する。
+sidecar を使わない教師には `none` を指定する。両方のオプションを使う場合は、sidecar
+を使う教師の `--mix-dual-label-psv` に `none` を指定する。sidecar のファイル名は
+`params.mix_data` に記録し、入力再開時はファイルの同一性も照合する。
 
 勝敗の無い局面は result を 0 (draw) として記録し、`--wdl-ignore-draws` を指定すれば
 評価値だけで学習できる。

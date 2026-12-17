@@ -121,6 +121,7 @@ pub struct MixSource {
     pub score_clamp_abs: Option<i16>,
     pub keep_rate: Option<f64>,
     pub dual_label_psv: Option<DualLabelMode>,
+    pub score_override: Option<PathBuf>,
 }
 
 impl MixSource {
@@ -132,6 +133,15 @@ impl MixSource {
             score_clamp_abs: None,
             keep_rate: None,
             dual_label_psv: None,
+            score_override: None,
+        }
+    }
+
+    fn score_source(&self) -> Option<ScoreSource<&Path>> {
+        if let Some(scores) = self.score_override.as_deref() {
+            Some(ScoreSource::Sidecar { scores, mask: None })
+        } else {
+            self.dual_label_psv.map(ScoreSource::DualLabel)
         }
     }
 }
@@ -139,7 +149,16 @@ impl MixSource {
 pub fn validate_mix_sources(sources: &[MixSource]) -> io::Result<()> {
     let mut total = 0.0;
     for source in sources {
-        LabelOptions::from(source.dual_label_psv.map(ScoreSource::DualLabel))
+        if source.dual_label_psv.is_some() && source.score_override.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "mixed teacher {} cannot combine dual labels and a score override",
+                    source.path.display()
+                ),
+            ));
+        }
+        LabelOptions::from(source.score_source())
             .validate_format(TeacherFormat::for_path(&source.path)?, &source.path)?;
         if !source.rate.is_finite() || source.rate <= 0.0 {
             return Err(io::Error::new(
@@ -2413,7 +2432,7 @@ impl MixedTeacherReader {
                 score_drop_abs,
                 score_clamp_abs,
                 LabelOptions {
-                    score_source: mix.dual_label_psv.map(ScoreSource::DualLabel),
+                    score_source: mix.score_source(),
                     tree_sample_eval_only: main.tree_sample_eval_only,
                 },
             )?;

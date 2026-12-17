@@ -392,12 +392,20 @@ each raw chunk remains one batch.
 only to the concatenated `--data` stream. Put `--data` and its score-source
 options on the same side of the subcommand. For additional teachers, repeat
 `--mix-dual-label-psv all|gated|none|inherit` once per `--mix-data` file in matching
-order, on one side of the subcommand. Omission or `none` uses the stored score.
+order, on one side of the subcommand. Omission or `none` disables dual-label selection.
 `all` and `gated` select the second label as for the main teacher; `inherit` uses
 `--dual-label-psv` and is rejected when that option is absent. Selection precedes
 score dropping and clamping. These modes require PSV and cannot be used with
 mixed teachers marked as tree samples (byte 39 bit 1). Resolved modes are recorded
 as `dual_label_psv` in `params.mix_data` and checked on resume.
+
+For a separate score sidecar per additional teacher, repeat
+`--mix-score-override PATH|none` once per `--mix-data` file in matching order,
+on one side of the subcommand. Each sidecar contains one little-endian i16 per
+record and replaces scores before dropping or clamping. Use `none` for teachers
+with no sidecar. To use both option lists, specify `--mix-dual-label-psv none`
+for each teacher with a sidecar. The sidecar basename is recorded in
+`params.mix_data`, and its file identity is checked when resuming the input.
 
 For positions without a game result, encode result 0 (draw) and use
 `--wdl-ignore-draws` to train on the score only. This also affects genuine draws in every teacher, including the main teacher;

@@ -173,6 +173,8 @@ pub struct MixDataParam {
     pub keep_rate: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dual_label_psv: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub score_override: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -1178,6 +1180,7 @@ mod tests {
             score_clamp_abs: None,
             keep_rate: None,
             dual_label_psv: None,
+            score_override: None,
         }];
         mixed.mix_seed = Some(0);
         let hash = recipe_fingerprint(&mixed, "main.psv");
