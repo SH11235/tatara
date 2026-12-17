@@ -6517,7 +6517,8 @@ fn simple_optimizer_kinds_drive_expected_decay_trajectory() -> Result<(), Box<dy
             // CPU 参照: kernel と同じ f32 演算順序で decay 係数を 1 step ずつ適用する。
             let mut factor = 1.0_f32;
             for step in 1..=steps {
-                let (step_size, _denom) = kind.step_size_denom(step, BETA2, N_SMA_THRESHOLD);
+                let (step_size, _denom) =
+                    kind.step_size_denom(step, kind.default_beta1(), BETA2, N_SMA_THRESHOLD);
                 factor *= 1.0_f32 - decay * (lr * step_size);
             }
             for (i, (&g, &w)) in got.iter().zip(&w0).enumerate() {
@@ -6599,8 +6600,8 @@ fn simple_beta1_follows_optimizer_kind() -> Result<(), Box<dyn std::error::Error
         ),
     ];
 
-    let c_ranger = 1.0_f32 - OptimizerKind::Ranger.beta1();
-    let c_radam = 1.0_f32 - OptimizerKind::RAdam.beta1();
+    let c_ranger = 1.0_f32 - OptimizerKind::Ranger.default_beta1();
+    let c_radam = 1.0_f32 - OptimizerKind::RAdam.default_beta1();
 
     for (label, precision, tol) in precisions {
         let mut ft_moments: Vec<(OptimizerKind, Vec<f32>)> = Vec::new();
@@ -6661,6 +6662,105 @@ fn simple_beta1_follows_optimizer_kind() -> Result<(), Box<dyn std::error::Error
     Ok(())
 }
 
+/// `--beta1` の上書きが Simple の全 FT kernel variant と dense の kernel に届くことを、
+/// lr=0 の 1 step 後の 1st moment で確認する。beta1=0.9 に上書きした ranger と既定の
+/// radam は、lookahead が step 6 まで発火しないので m が一致する。beta1=0.5 の radam は
+/// `m = 0.5 * g` で既定 radam (`m = 0.1 * g`) の 5 倍になる。
+#[test]
+fn simple_beta1_override_reaches_the_kernels() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::trainer_simple::SimpleGpuTrainer;
+    use nnue_format::{SimpleActivation, SimpleId};
+    use nnue_train::init::SimpleInit;
+    use shogi_features::FeatureSet;
+
+    let ctx = CudaContext::new(0)?;
+    let init = SimpleInit::default_uniform();
+    let id = SimpleId {
+        feature_set: FeatureSet::HalfKp.spec(),
+        activation: SimpleActivation::CReLU,
+        ft_out: 256,
+        l1_out: 32,
+        l2_out: 32,
+    };
+    let mut batch = BatchData::smoke_dummy(SMOKE_BATCH, id.feature_set);
+    for s in batch.score.iter_mut() {
+        *s = 200.0;
+    }
+    let precisions = [
+        ("f32", PrecisionFlags::default(), 1e-4_f32),
+        (
+            "ft_fp16",
+            PrecisionFlags {
+                ft_fp16: true,
+                ..PrecisionFlags::default()
+            },
+            1e-4,
+        ),
+        (
+            "fp16_opt_state",
+            PrecisionFlags {
+                fp16_opt_state: true,
+                ..PrecisionFlags::default()
+            },
+            1e-2,
+        ),
+        (
+            "ft_fp16+fp16_opt_state",
+            PrecisionFlags {
+                ft_fp16: true,
+                fp16_opt_state: true,
+                ..PrecisionFlags::default()
+            },
+            1e-2,
+        ),
+    ];
+    let cases = [
+        (OptimizerKind::RAdam, None, 1.0_f32),
+        (OptimizerKind::Ranger, Some(0.9_f32), 1.0),
+        (OptimizerKind::RAdam, Some(0.5), 5.0),
+    ];
+
+    for (label, precision, tol) in precisions {
+        let mut moments = Vec::new();
+        for (kind, beta1, _) in cases {
+            let mut trainer = SimpleGpuTrainer::new(
+                &ctx,
+                SMOKE_BATCH,
+                id,
+                kind,
+                0.0,
+                None,
+                16,
+                precision,
+                &init,
+            )?;
+            trainer.beta1_override = beta1;
+            let loss = trainer.step(&batch.as_ref(), 0.0, 0.0, SMOKE_LOSS_SIGMOID)?;
+            assert!(loss.is_finite(), "{label}/{kind:?}: loss must be finite");
+            moments.push((trainer.ft_w_m_to_host()?, trainer.l1_w_m_to_host()?));
+        }
+        let (base_ft, base_l1) = &moments[0];
+        for (case, (ft, l1)) in cases.iter().zip(&moments).skip(1) {
+            let (kind, beta1, ratio) = *case;
+            for (tensor, base, got) in [("ft_w", base_ft, ft), ("l1_w", base_l1, l1)] {
+                if tensor == "l1_w" && label != "f32" {
+                    continue;
+                }
+                let max_abs = base.iter().fold(0.0_f32, |a, &x| a.max(x.abs()));
+                assert!(max_abs > 0.0, "{label}: {tensor} grads must be non-trivial");
+                for (i, (&g, &b)) in got.iter().zip(base).enumerate() {
+                    assert!(
+                        (g - b * ratio).abs() <= max_abs * ratio * tol,
+                        "{label} {kind:?} beta1={beta1:?} {tensor} m[{i}]: got {g}, \
+                         default radam {b}"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Simple トレーナ実体を lr>0 の 1 step で駆動し、`denom` が種別どおり kernel に
 /// 届くことを weight 更新式で確認する。step 1 では radam (rectified schedule) は
 /// n_sma が閾値未満で `denom=0` → `w -= rate * m`、adamw は `denom=1` →
@@ -6707,14 +6807,15 @@ fn simple_denom_follows_optimizer_kind() -> Result<(), Box<dyn std::error::Error
         let w1 = trainer.l1_w_to_host()?;
         let m = trainer.l1_w_m_to_host()?;
 
-        let (step_size, denom) = kind.step_size_denom(1, BETA2, N_SMA_THRESHOLD);
+        let (step_size, denom) =
+            kind.step_size_denom(1, kind.default_beta1(), BETA2, N_SMA_THRESHOLD);
         let rate = lr * step_size;
         let max_abs_w = w0.iter().fold(0.0_f32, |a, &x| a.max(x.abs()));
         let mut updated = 0usize;
         for i in 0..w0.len() {
             let mut val = m[i];
             if denom != 0 {
-                let g = m[i] / (1.0_f32 - kind.beta1());
+                let g = m[i] / (1.0_f32 - kind.default_beta1());
                 let v = (1.0_f32 - BETA2) * g * g;
                 val /= v.sqrt() + EPS;
             }
@@ -6831,8 +6932,8 @@ fn layerstack_lookahead_and_beta1_follow_optimizer_kind() -> Result<(), Box<dyn 
             "l3_b m[{i}]: adamw {ma} vs radam {md} (both beta1=0.9)"
         );
     }
-    let c_ranger = 1.0_f32 - OptimizerKind::Ranger.beta1().powi(RANGER_K as i32);
-    let c_radam = 1.0_f32 - OptimizerKind::RAdam.beta1().powi(RANGER_K as i32);
+    let c_ranger = 1.0_f32 - OptimizerKind::Ranger.default_beta1().powi(RANGER_K as i32);
+    let c_radam = 1.0_f32 - OptimizerKind::RAdam.default_beta1().powi(RANGER_K as i32);
     for (i, (&mr, &md)) in m_ranger.iter().zip(m_radam).enumerate() {
         let lhs = mr * c_radam;
         let rhs = md * c_ranger;
@@ -6840,6 +6941,89 @@ fn layerstack_lookahead_and_beta1_follow_optimizer_kind() -> Result<(), Box<dyn 
             (lhs - rhs).abs() <= max_abs * c_radam * 1e-5,
             "l3_b m[{i}]: ranger {mr} vs radam {md} violate the (1 - beta1^6) ratio"
         );
+    }
+    Ok(())
+}
+
+/// `--beta1` の上書きが LayerStack の optimizer に届くことを確認する。lr=0 で
+/// RANGER_K step 駆動すると m は `(1 - beta1^6) * g` に閉じるので、beta1=0.9 に
+/// 上書きした ranger は既定の radam と、beta1=0.99 に上書きした radam は既定の
+/// ranger と m が一致する。上書きしても lookahead の有無は種別のまま変わらない。
+#[test]
+fn layerstack_beta1_override_reaches_the_optimizer() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::trainer_layerstack::{GpuTrainer, OptimGroupConfig};
+    use nnue_train::init::LayerStackInit;
+    use shogi_features::FeatureSet;
+
+    let ctx = CudaContext::new(0)?;
+    let feature_set = FeatureSet::HalfKp.spec();
+    let mut batch = BatchData::smoke_dummy(SMOKE_BATCH, feature_set);
+    for s in batch.score.iter_mut() {
+        *s = 200.0;
+    }
+    let mut runs: Vec<(Vec<f32>, bool)> = Vec::new();
+    for (kind, beta1) in [
+        (OptimizerKind::RAdam, None),
+        (OptimizerKind::Ranger, None),
+        (OptimizerKind::Ranger, Some(0.9_f32)),
+        (OptimizerKind::RAdam, Some(0.99_f32)),
+    ] {
+        let mut trainer = GpuTrainer::new(
+            &ctx,
+            SMOKE_BATCH,
+            128,
+            DEFAULT_L1_OUT,
+            DEFAULT_L2_OUT,
+            nnue_format::LayerStackHead::SplitSkip,
+            9,
+            nnue_train::dataloader::BucketMode::ProgressKpAbs,
+            PrecisionFlags::default(),
+            feature_set,
+            kind,
+            OptimGroupConfig::resolve(0.0, None, None, None, None, None, None),
+            None,
+            None,
+            &LayerStackInit::default_uniform(),
+        )?;
+        trainer.beta1_override = beta1;
+        let w0 = trainer.to_layerstack_weights()?;
+        for _ in 0..RANGER_K {
+            let loss = trainer.step(&batch.as_ref(), 0.0, 0.0, SMOKE_LOSS_SIGMOID)?;
+            assert!(loss.is_finite(), "{kind:?}: loss must be finite");
+        }
+        let unchanged = trainer.to_layerstack_weights()?.l1_w == w0.l1_w;
+        runs.push((trainer.l3_b_m_to_host()?, unchanged));
+    }
+    let [
+        (radam, _),
+        (ranger, _),
+        (ranger_09, ranger_09_unchanged),
+        (radam_099, radam_099_unchanged),
+    ] = <[(Vec<f32>, bool); 4]>::try_from(runs).expect("four runs");
+    assert!(
+        !ranger_09_unchanged,
+        "ranger keeps its lookahead lerp under --beta1"
+    );
+    assert!(
+        radam_099_unchanged,
+        "radam stays without lookahead under --beta1"
+    );
+
+    let max_abs = radam.iter().fold(0.0_f32, |a, &x| a.max(x.abs()));
+    assert!(
+        max_abs > 0.0,
+        "l3_b grads must be non-trivial for the m check"
+    );
+    for (label, got, expected) in [
+        ("ranger beta1=0.9 vs radam", &ranger_09, &radam),
+        ("radam beta1=0.99 vs ranger", &radam_099, &ranger),
+    ] {
+        for (i, (&g, &e)) in got.iter().zip(expected).enumerate() {
+            assert!(
+                (g - e).abs() <= max_abs * 1e-5,
+                "{label} l3_b m[{i}]: got {g} exp {e}"
+            );
+        }
     }
     Ok(())
 }
@@ -6854,9 +7038,9 @@ fn corrected_adamw_step_matches_unbiased_cpu_reference() -> Result<(), Box<dyn s
         let variance = vec![1e-10_f32; n];
         let gradients = vec![0.0001_f32; n];
         let (lr, decay, eps) = (0.03_f32, 0.2_f32, 1e-4_f32);
-        let beta1 = OptimizerKind::AdamW.beta1();
+        let beta1 = OptimizerKind::AdamW.default_beta1();
         let (step_size, denom, epsilon, decay_mult) =
-            OptimizerKind::AdamW.kernel_scalars(step, BETA2, N_SMA_THRESHOLD, eps, true);
+            OptimizerKind::AdamW.kernel_scalars(step, beta1, BETA2, N_SMA_THRESHOLD, eps, true);
         let kernel_decay = decay * decay_mult;
         let mut w = DeviceBuffer::from_host(&stream, &weights)?;
         let mut m = DeviceBuffer::from_host(&stream, &mean)?;

@@ -228,6 +228,8 @@ pub(crate) struct SimpleGpuTrainer {
     pub(crate) wdl_ignore_draws: bool,
     pub(crate) l1_lr_mult: f32,
     pub(crate) adam_bias_correction: bool,
+    /// `--beta1` の値。`None` なら optimizer 種別の既定値を使う。
+    pub(crate) beta1_override: Option<f32>,
     stream: std::sync::Arc<CudaStream>,
     module: std::sync::Arc<CudaModule>,
     /// `dense_bias_grad_tiled` の grid 上限を実機 SM 数から導出するための occupancy
@@ -395,6 +397,11 @@ impl Drop for SimpleGpuTrainer {
 }
 
 impl SimpleGpuTrainer {
+    /// optimizer の kernel に渡す beta1 (`--beta1` か種別の既定値)。
+    pub(crate) fn beta1(&self) -> f32 {
+        self.optimizer.resolve_beta1(self.beta1_override)
+    }
+
     /// 数値精度と optimizer state の形式は [`PrecisionFlags`] で指定する。
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
@@ -526,6 +533,7 @@ impl SimpleGpuTrainer {
             wdl_ignore_draws: false,
             l1_lr_mult: 1.0,
             adam_bias_correction: false,
+            beta1_override: None,
             ft_w,
             ft_b,
             l1_w,
@@ -2436,16 +2444,17 @@ impl SimpleGpuTrainer {
     /// Runs the optimizer after the backward pass.
     pub(crate) fn run_optimizer_step(&mut self, lr: f32) -> Result<(), Box<dyn std::error::Error>> {
         self.step_count += 1;
+        let beta1 = self.beta1();
         let (step_size, denom, optimizer_eps, decay_mult) = self.optimizer.kernel_scalars(
             self.step_count,
+            beta1,
             BETA2,
             N_SMA_THRESHOLD,
             EPS,
             self.adam_bias_correction,
         );
-        let beta1 = self.optimizer.beta1();
         let beta2 = self.optimizer.kernel_beta2(BETA2);
-        let decay = self.optimizer.kernel_weight_decay(self.weight_decay) * decay_mult;
+        let decay = self.optimizer.kernel_weight_decay(self.weight_decay, beta1) * decay_mult;
         let l1_lr = lr * self.l1_lr_mult;
 
         let ft_out = self.id.ft_out;

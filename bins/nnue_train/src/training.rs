@@ -195,6 +195,7 @@ struct SharedCliValidation {
     feature_set: FeatureSetSpec,
     precision: SharedPrecisionFlags,
     optimizer: OptimizerKind,
+    beta1_override: Option<f32>,
 }
 
 #[cfg(feature = "gpu")]
@@ -505,6 +506,9 @@ fn validate_shared_cli(
             cli.optimizer
         )
     })?;
+    if let Some(beta1) = cli.beta1 {
+        nnue_train::optimizer::validate_beta1(beta1)?;
+    }
     if cli.adam_bias_correction && optimizer != OptimizerKind::AdamW {
         return Err("--adam-bias-correction requires --optimizer adamw".into());
     }
@@ -564,6 +568,7 @@ fn validate_shared_cli(
     Ok(SharedCliValidation {
         feature_set,
         optimizer,
+        beta1_override: cli.beta1,
         precision: SharedPrecisionFlags {
             ft_fp16: cli.ft_fp16 || cli.all_optim,
             ft_fp16_out: ft_fp16_out_raw || cli.all_optim,
@@ -1060,6 +1065,10 @@ pub(crate) fn run_training(
     let ctx = CudaContext::new(0)?;
     println!("[train] CUDA context ready, building GpuTrainer (LayerStack)...");
     println!("[train] optimizer: {}", shared.optimizer.name());
+    println!(
+        "[train] beta1: {}",
+        shared.optimizer.resolve_beta1(shared.beta1_override)
+    );
     // `--all-optim` は 4 risky 速度 flag を一括 ON にする shortcut (個別 flag と OR)。
     // 実効値は起動時 log に展開出力し reproducibility 確保。
     let SharedPrecisionFlags {
@@ -1229,6 +1238,7 @@ pub(crate) fn run_training(
     // rescore の fingerprint 用に、ロード時点で固定した artifact identity。
     let mut rescore_net_identity: Option<crate::rescore_driver::LoadedArtifact> = None;
     trainer.adam_bias_correction = cli.adam_bias_correction;
+    trainer.beta1_override = shared.beta1_override;
     let (resumed_superbatch, resume_producer, resumed_lr_horizon): (
         Option<usize>,
         Option<crate::ckpt::ResumeProducer>,
@@ -2703,6 +2713,14 @@ fn build_experiment_params(
     trainer: ExperimentTrainerParams,
 ) -> std::io::Result<Params> {
     let is_wrm = cli.win_rate_model;
+    let beta1 = OptimizerKind::parse(&cli.optimizer)
+        .map(|kind| kind.resolve_beta1(cli.beta1))
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("--optimizer '{}' is not a known optimizer", cli.optimizer),
+            )
+        })?;
     Ok(Params {
         qat: trainer.qat,
         trainer_build: Some(crate::build_identity::trainer_build()),
@@ -2718,6 +2736,7 @@ fn build_experiment_params(
         l2: trainer.l2,
         num_buckets: trainer.num_buckets,
         optimizer: cli.optimizer.to_ascii_lowercase(),
+        beta1,
         bucket_mode: trainer.bucket_mode,
         activation: trainer.activation,
         progress_coeff: trainer.progress_coeff,
@@ -3253,6 +3272,10 @@ pub(crate) fn run_simple_training(
     let ctx = CudaContext::new(0)?;
     println!("[train] CUDA context ready, building SimpleGpuTrainer...");
     println!("[train] optimizer: {}", shared.optimizer.name());
+    println!(
+        "[train] beta1: {}",
+        shared.optimizer.resolve_beta1(shared.beta1_override)
+    );
     // 推論側 evaluation scale。FT 活性化出力は活性化に依らず 127-scale のため
     // fv_scale も活性化非依存。override 未指定時は
     // round(FT_OUTPUT_QA × QB / 学習 scale) で導出する。`cli.scale` は前段で
@@ -3319,6 +3342,7 @@ pub(crate) fn run_simple_training(
     trainer.l1_lr_mult = cli.l1_lr_mult.unwrap_or(1.0);
 
     trainer.adam_bias_correction = cli.adam_bias_correction;
+    trainer.beta1_override = shared.beta1_override;
     let (resumed_superbatch, resume_producer, resumed_lr_horizon, checkpoint_fv_scale): (
         Option<usize>,
         Option<crate::ckpt::ResumeProducer>,
@@ -4162,6 +4186,41 @@ mod shared_cli_tests {
     }
 
     #[test]
+    fn beta1_defaults_per_optimizer_and_is_overridden_when_given() {
+        for (optimizer, default) in [
+            ("ranger", 0.99),
+            ("radam", 0.9),
+            ("adamw", 0.9),
+            ("sgd", 0.9),
+        ] {
+            let shared = validate_shared_cli(&parse(&["--optimizer", optimizer]), false, false)
+                .expect("valid shared CLI");
+            assert_eq!(shared.beta1_override, None);
+            assert_eq!(
+                shared.optimizer.resolve_beta1(shared.beta1_override),
+                default
+            );
+
+            let shared = validate_shared_cli(
+                &parse(&["--optimizer", optimizer, "--beta1", "0.95"]),
+                false,
+                false,
+            )
+            .expect("valid shared CLI");
+            assert_eq!(shared.beta1_override, Some(0.95));
+            assert_eq!(shared.optimizer.resolve_beta1(shared.beta1_override), 0.95);
+        }
+        assert!(validate_shared_cli(&parse(&["--beta1", "0"]), false, false).is_ok());
+        for bad in ["1", "1.5", "-0.1", "NaN"] {
+            let arg = format!("--beta1={bad}");
+            assert!(
+                shared_cli_error(&[&arg], false).contains("--beta1 must be in [0, 1)"),
+                "{arg}"
+            );
+        }
+    }
+
+    #[test]
     fn radam_momentum_transfer_requires_checkpoint_rate_and_data() {
         let with_checkpoint = [
             "nnue-trainer",
@@ -4499,6 +4558,18 @@ mod tests {
         };
         let disabled = build(&[]);
         let json = read(&disabled);
+        assert_eq!(json["params"]["beta1"].as_f64().unwrap() as f32, 0.99_f32);
+        let explicit_beta1 = build(&["--beta1", "0.99"]);
+        let beta1 = build(&["--beta1", "0.9"]);
+        assert_eq!(
+            read(&beta1)["params"]["beta1"].as_f64().unwrap() as f32,
+            0.9_f32
+        );
+        assert_eq!(
+            disabled.recipe_fingerprint(),
+            explicit_beta1.recipe_fingerprint()
+        );
+        assert_ne!(disabled.recipe_fingerprint(), beta1.recipe_fingerprint());
         assert!(json["params"].get("ft_weight_clamp_i8").is_none());
         assert!(json["params"].get("threat_weight_clamp_i8").is_none());
         assert!(json["params"].get("ft_weight_clamp_i8_interval").is_none());

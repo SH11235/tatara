@@ -1143,7 +1143,7 @@ fn adam_bias_correction_matches_reference_with_fused_and_unfused_ft() -> TestRes
                         },
                     )?;
                     t.optimizer_step(&mut context)?;
-                    let b1 = f64::from(OptimizerKind::AdamW.beta1());
+                    let b1 = f64::from(OptimizerKind::AdamW.default_beta1());
                     let b2 = f64::from(BETA2);
                     m = b1 * m + (1.0 - b1) * f64::from(g);
                     v = b2 * v + (1.0 - b2) * f64::from(g).powi(2);

@@ -190,7 +190,8 @@ spec routing は対応する reader が必要。
 | `--keep-checkpoints` | 全保持 | 通常保存の raw `.ckpt` (weight + optimizer state) を直近 N 個に保つ。既定の全保持が学習失敗の追跡には無難。ただし `--save-rate 20` で 400 sb 学習すると `.ckpt` 20 本 × 約 1.8 GB (既定 LayerStack アーキ) ≈ 36 GB になるため、ストレージが逼迫する場合は制限する。量子化 `.bin` は常に全保持 |
 | `--win-rate-model` | OFF (layerstack) / 必須 (simple) | WRM (win-rate-model) loss。`net_output ≈ cp / --wrm-nnue2score` で収束する。`layerstack` では任意 (未指定なら plain sigmoid-MSE)。`simple` トレーナは必須で、`simple --fv-scale` 省略時は weight 読み込みの有無にかかわらず `--scale = --wrm-nnue2score` も必須。上の例は両方を 290 とし、`FV_SCALE=28` になる。loss の調整パラメータは [WRM loss のチューニング](wrm-loss-tuning.ja.md) を参照 |
 | `--fv-scale` (`simple`) | なし | export するアーキ文字列に書く正の整数の評価値スケール。明示値が常に最優先。省略時は v9 以降の `--resume` checkpoint、`--init-from` の入力 net、`round(127 × QB / --scale)` の導出値の順に解決し、weight 読み込みの有無にかかわらず `--scale = --wrm-nnue2score` が必須。v9 以降は再指定不要。v8 以前では override を再指定しないと導出値へ戻る |
-| `--optimizer` | ranger | `ranger`、`radam`、`adamw`、`sgd`（momentum 0.9）から選ぶ。raw `.ckpt` からの通常再開は元と同じ optimizer を指定する。 |
+| `--optimizer` | ranger | `ranger`、`radam`、`adamw`、`sgd`（古典的な momentum）から選ぶ。raw `.ckpt` からの通常再開は元と同じ optimizer を指定する。 |
+| `--beta1` | optimizer ごと | 一次モーメントの減衰率 beta1 を、どの optimizer でもこの値にする。`[0, 1)` の範囲で指定する。省略時は `ranger` が 0.99、`radam`・`adamw`・`sgd` が 0.9（`sgd` では momentum）。使った値は experiment.json の `beta1` に記録される。再開では元と同じ値を指定し、`--lineage-kind` を指定せず続きか派生かを自動で判定するとき、違う値にした run は派生として記録される。 |
 | `--init-seed <u64>` | 組み込みのシード | `layerstack` と `simple` の乱数による重み初期化のシード。乱数を使う `--init-*` の指定にも適用する。`--init-from` との併用には `--init-ft-only` が必要で、新しく初期化する出力層に適用する。`--resume` ではチェックポイントの重みを読み込み、レシピの照合には元のシードを再指定する。 |
 | `--transfer-radam-momentum` | off | `--optimizer sgd --resume <RAdam の .ckpt> --lr <SGD の初期学習率>` と併用する。量子化前の重みと勾配の一次モーメントを引き継ぎ、SGD の更新回数・学習率スケジュール・教師の読み位置を最初から始める。元の run が `--optimizer radam` だったことを確認し、新しい出力先または net ID を指定する。 |
 | `--score-drop-abs` | なし | `|score| >=` この値の局面を loss から除外する (詰み近傍の極端な評価値を弾く) |
