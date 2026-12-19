@@ -2145,7 +2145,6 @@ pub(crate) fn ft_row_lr_flags(cli: &Cli) -> [(&'static str, Option<f32>); 4] {
 pub(crate) fn validate_threat_square_trainer(
     feature_set: FeatureSetSpec,
     ft_out: usize,
-    norm_loss: bool,
     psqt: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if !cfg!(feature = "native") {
@@ -2166,9 +2165,6 @@ pub(crate) fn validate_threat_square_trainer(
                     and a multiple of 8, and an --ft-out divisible by 4"
                 .into(),
         );
-    }
-    if norm_loss {
-        return Err("--threat-square-factorize cannot be combined with norm loss".into());
     }
     if psqt {
         return Err("--threat-square-factorize cannot be combined with --psqt".into());
@@ -2200,12 +2196,7 @@ fn apply_threat_square_factorize(
         return Err("--threat-square-factorize cannot be combined with --precision-steps".into());
     }
     let feature_set = feature_set.with_threat_square_factorize();
-    validate_threat_square_trainer(
-        feature_set,
-        layerstack.ft_out,
-        cli.norm_loss,
-        layerstack.psqt,
-    )?;
+    validate_threat_square_trainer(feature_set, layerstack.ft_out, layerstack.psqt)?;
     Ok(feature_set)
 }
 
@@ -4000,9 +3991,8 @@ mod shared_cli_tests {
         assert!(error(&on, threat.without_ft_factorize()).contains("FT factorizer"));
         let full_width = base.with_threat_profile(ThreatProfile::Full);
         assert!(error(&on, full_width).contains("--threat-width"));
-        let mut norm = parse(&["--threat-square-factorize"]);
-        norm.norm_loss = true;
-        assert!(error(&norm, threat).contains("norm loss"));
+        let norm = parse(&["--threat-square-factorize", "--norm-loss"]);
+        assert_eq!(apply(&norm, threat).unwrap(), spec);
         let mut psqt = parse(&["--threat-square-factorize"]);
         if let ArchCommand::LayerStack(args) = &mut psqt.arch {
             args.psqt = true;

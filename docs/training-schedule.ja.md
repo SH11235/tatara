@@ -170,11 +170,16 @@ threat-pair 仮想行が共有される。`--threat-square-factorize` は、実�
 Threat の行には掛からない。
 
 native CUDA backend・layerstack・`--ft-out` より小さく 8 の倍数の `--threat-width` が
-必要。`--init-from`・`--no-ft-factorize`・effect bucket・`--psqt`・norm loss・
+必要。`--init-from`・`--no-ft-factorize`・effect bucket・`--psqt`・
 `--precision-steps` とは併用できない。畳み込みは融合 optimizer の後の別の手順で行う。
 checkpoint の FT の行数が増えるので、resume には同じ指定が要る。食い違いは checkpoint を
 読むときに報告する。`ckpt_average` はこの checkpoint を平均するとき、升の行を本物の
 Threat の行に畳み込む。
+
+`--norm-loss` は FT の出力列ごとに、学習する FP32 重みの L2 ノルムを使う。
+実の行と、駒・Threat の組・升の仮想行をそれぞれ 1 回ずつ数える。圧縮された Threat の列は
+FT の前半・後半の対応する列に入る。FT factorizer が学習パラメータに適用する正則化を
+升の行にも適用する。先に畳み込むと、共有重みがそれを使う実の行の数だけ集計に入る。
 
 ### resume 時の batch サイズ変更
 

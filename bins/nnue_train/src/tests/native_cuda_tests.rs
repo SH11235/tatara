@@ -5517,6 +5517,7 @@ fn layerstack_threat_square_factors_train_and_export_equivalently()
         let options = LayerStackTestOptions {
             feature_set: factorized,
             precision,
+            norm_loss_factor: Some(1.0e-4),
             optim_groups: OptimGroupConfig::resolve(0.0, None, None, None, None, None, None)
                 .with_ft_row_lr_mults(Some(0.25), Some(0.5)),
             ..LayerStackTestOptions::standard()
@@ -5528,7 +5529,8 @@ fn layerstack_threat_square_factors_train_and_export_equivalently()
         }
         // Crossing a Ranger lookahead step also moves the slow copies of the square rows.
         for _ in 0..crate::arch::RANGER_K + 1 {
-            let _ = trainer.step(&batch.as_ref(), 1.0e-3, 0.0, SMOKE_LOSS_WRM)?;
+            let step = trainer.step(&batch.as_ref(), 1.0e-3, 0.0, SMOKE_LOSS_WRM)?;
+            assert!(step.is_finite());
         }
         trainer.assert_all_weights_finite()?;
         let (_, groups) = trainer.raw_checkpoint_state_to_host()?;
