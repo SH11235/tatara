@@ -207,11 +207,18 @@ features, not to Threat rows.
 The option requires the native CUDA backend, the layerstack subcommand and a
 `--threat-width` smaller than `--ft-out` that is a multiple of 8. It cannot be
 combined with `--init-from`, `--no-ft-factorize`, effect buckets, `--psqt`,
-norm loss or `--precision-steps`. The fold runs as a separate step after the
+or `--precision-steps`. The fold runs as a separate step after the
 fused optimizer. The checkpoint has more FT rows, so resuming requires the same
 setting; a mismatch is reported when the checkpoint is read. `ckpt_average`
 folds the square rows into the real Threat rows when it averages these
 checkpoints.
+
+With `--norm-loss`, each FT output column is regularized using the L2 norm of
+its trainable FP32 weights. This includes the real rows and the virtual piece,
+Threat-pair, and square rows, each counted once. The packed Threat columns
+contribute to the corresponding columns of the two FT halves. This extends the
+same parameter-level regularization used by the FT factorizer to the square
+rows. Folding first would count a shared weight in every real row that uses it.
 
 ### Changing batch size on resume
 

@@ -5249,25 +5249,28 @@ extern "C" __global__ void partial_ft_reduce_squares_active(
 }
 
 extern "C" __global__ void partial_ft_norm(
-    const float* weight, unsigned long long, const unsigned* shape, unsigned long long,
+    const float* weight, unsigned long long n, const unsigned* shape, unsigned long long,
     double* sums, unsigned long long) {
     unsigned long long k = static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;
     unsigned rows = shape[0];
     if (k >= partial_ft_row_offset(rows, 256)) return;
     unsigned col = k % rows, partition = k / rows;
     unsigned base = shape[1], threats = shape[2], width = shape[3];
-    unsigned piece = shape[6] ? shape[5] : 0, pairs = shape[8];
+    unsigned piece = shape[6] ? shape[5] : 0;
     unsigned long long base_n = partial_ft_row_offset(base, rows);
     unsigned long long real_n = base_n + partial_ft_row_offset(threats, width);
+    unsigned long long virtual_threat_start = real_n + partial_ft_row_offset(piece, rows);
+    // The packed tail includes every virtual Threat row in the master.
+    unsigned long long virtual_threat_rows = (n - virtual_threat_start) / width;
     unsigned c = col % (rows / 2), pc = c + (col >= rows / 2 ? width / 2 : 0);
     double sum = 0.0;
-    for (unsigned row = partition; row < base + piece + threats + pairs; row += 256) {
+    for (unsigned row = partition; row < base + piece + threats + virtual_threat_rows; row += 256) {
         unsigned long long offset;
         if (row < base) offset = partial_ft_row_offset(row, rows) + col;
         else if (row < base + piece) offset = real_n + partial_ft_row_offset(row - base, rows) + col;
         else if (c < width / 2) {
             if (row < base + piece + threats) offset = base_n + partial_ft_row_offset(row - base - piece, width) + pc;
-            else offset = real_n + partial_ft_row_offset(piece, rows) +
+            else offset = virtual_threat_start +
                 partial_ft_row_offset(row - base - piece - threats, width) + pc;
         } else continue;
         double v = weight[offset];

@@ -1097,6 +1097,73 @@ impl ThreatSquareFixture {
     }
 }
 
+#[cfg(feature = "native")]
+#[test]
+fn threat_square_norm_loss_matches_cpu() -> Result<(), Box<dyn std::error::Error>> {
+    let f = ThreatSquareFixture::new(false);
+    let ctx = test_cuda_context()?;
+    let stream = gpu_runtime::create_compute_stream(&ctx)?;
+    let module = load_kernel_module_with_fallback(&ctx, "nnue_train")?;
+    let weights = DeviceBuffer::from_host(&stream, &f.master)?;
+    let shape = DeviceBuffer::from_host(&stream, &f.shape)?;
+    let sums = DeviceBuffer::<f64>::zeroed(&stream, f.ft_out * 256)?;
+    let norms = DeviceBuffer::<f32>::zeroed(&stream, f.ft_out)?;
+    let ft_out = f.ft_out;
+    let real_piece_end = f.spec.base_ft_in() * ft_out;
+    let real_end = f.spec.ft_weight_len(ft_out);
+    let virtual_piece_end = f.square_base - f.spec.threat_factorize_pair_count() * f.width;
+    let column = |index: usize| match index {
+        i if i < real_piece_end => i % ft_out,
+        i if i < real_end => {
+            let packed = (i - real_piece_end) % f.width;
+            packed + usize::from(packed >= f.width / 2) * (ft_out - f.width) / 2
+        }
+        i if i < virtual_piece_end => (i - real_end) % ft_out,
+        i => {
+            let packed = (i - virtual_piece_end) % f.width;
+            packed + usize::from(packed >= f.width / 2) * (ft_out - f.width) / 2
+        }
+    };
+    let mut expected_sums = vec![0.0_f64; ft_out];
+    for (index, &weight) in f.master.iter().enumerate() {
+        expected_sums[column(index)] += f64::from(weight).powi(2);
+    }
+    let expected_norms: Vec<f32> = expected_sums.iter().map(|sum| sum.sqrt() as f32).collect();
+    let factor = 0.1_f32;
+    let lr = 0.01_f32;
+    // SAFETY: the buffers follow the packed shape, with 256 partial sums per FT column.
+    unsafe {
+        cuda_launch! {
+            kernel: partial_ft_norm, stream: stream, module: module, config: cfg_1d(ft_out * 256),
+            args: [slice(weights), slice(shape), slice(sums)]
+        }?;
+        cuda_launch! {
+            kernel: partial_ft_norm_finalize, stream: stream, module: module, config: cfg_1d(ft_out),
+            args: [slice(sums), slice(norms), ft_out as u32]
+        }?;
+        cuda_launch! {
+            kernel: partial_ft_norm_apply, stream: stream, module: module, config: cfg_1d(f.master.len()),
+            args: [slice(weights), slice(shape), slice(norms), factor, lr]
+        }?;
+    }
+    for (col, actual) in norms.to_host_vec(&stream)?.into_iter().enumerate() {
+        let expected = expected_norms[col];
+        assert!(
+            (actual - expected).abs() <= expected * 1.0e-6,
+            "column {col}: {actual} vs {expected}"
+        );
+    }
+    for (index, actual) in weights.to_host_vec(&stream)?.into_iter().enumerate() {
+        let norm = expected_norms[column(index)];
+        let expected = f.master[index] * (1.0 - lr * 2.0 * factor * (1.0 - 1.0 / (norm + 1.0e-8)));
+        assert!(
+            (actual - expected).abs() < 1.0e-6,
+            "weight {index}: {actual} vs {expected}"
+        );
+    }
+    Ok(())
+}
+
 /// The square-factor fold kernels write exactly the export coalesce, so the exported
 /// network evaluates like the training forward pass.
 #[cfg(feature = "native")]

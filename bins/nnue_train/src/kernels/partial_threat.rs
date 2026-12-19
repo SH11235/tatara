@@ -309,13 +309,15 @@ pub fn partial_ft_norm(weight: &[f32], shape: &[u32], mut sums: DisjointSlice<f6
     let threats = shape[2] as usize;
     let w = shape[3] as usize;
     let piece = if shape[6] != 0 { shape[5] as usize } else { 0 };
-    let pairs = shape[8] as usize;
     let real_n = base * r + threats * w;
+    let virtual_threat_start = real_n + piece * r;
+    // The packed tail includes every virtual Threat row in the master.
+    let virtual_threat_rows = (weight.len() - virtual_threat_start) / w;
     let c = col % (r / 2);
     let pc = c + if col >= r / 2 { w / 2 } else { 0 };
     let mut sum = 0.0_f64;
     let mut row = partition;
-    while row < base + piece + threats + pairs {
+    while row < base + piece + threats + virtual_threat_rows {
         let offset;
         if row < base {
             offset = row * r + col;
@@ -325,7 +327,7 @@ pub fn partial_ft_norm(weight: &[f32], shape: &[u32], mut sums: DisjointSlice<f6
             if row < base + piece + threats {
                 offset = base * r + (row - base - piece) * w + pc;
             } else {
-                offset = real_n + piece * r + (row - base - piece - threats) * w + pc;
+                offset = virtual_threat_start + (row - base - piece - threats) * w + pc;
             }
         } else {
             row += 256;

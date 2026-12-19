@@ -2720,7 +2720,6 @@ impl GpuTrainer {
             crate::training::validate_threat_square_trainer(
                 feature_set,
                 ft_out,
-                norm_loss_factor.is_some(),
                 psqt_init.is_some(),
             )?;
         }
