@@ -920,6 +920,17 @@ pub(crate) fn run_training(
     } else {
         feature_set
     };
+    if cli.king_aux_weight != 0.0
+        && (!cli.king_aux_weight.is_finite()
+            || cli.king_aux_weight < 0.0
+            || !cfg!(feature = "native")
+            || layerstack.ft_out < 3
+            || cli.freeze_ft
+            || feature_set.feature_set() != shogi_features::FeatureSet::HalfKaHmMerged
+            || feature_set.effect_bucket_config().is_some())
+    {
+        return Err("--king-aux-weight requires a finite nonnegative weight, native HalfKA_hm-merged, trainable FT with at least three columns and no effect buckets".into());
+    }
     let mut feature_set = apply_threat_square_factorize(cli, layerstack, feature_set)?;
     if cli.king_region_factorize {
         validate_king_region_trainer(feature_set, layerstack.ft_out, layerstack.psqt)?;
@@ -1241,6 +1252,7 @@ pub(crate) fn run_training(
         }
     })?;
     trainer.wdl_ignore_draws = cli.wdl_ignore_draws;
+    trainer.king_aux_weight = cli.king_aux_weight;
     #[cfg(feature = "native")]
     if !cli.precision_steps.is_empty() {
         trainer.configure_precision_diagnostic(
@@ -2352,6 +2364,9 @@ pub(crate) fn reject_simple_unsupported_flags(cli: &Cli) -> Result<(), Box<dyn s
                 .into(),
         );
     }
+    if cli.king_aux_weight != 0.0 {
+        return Err("--king-aux-weight requires LayerStack".into());
+    }
     if cli.king_region_factorize {
         return Err(
             "--king-region-factorize is only supported with the layerstack subcommand".into(),
@@ -2833,6 +2848,7 @@ fn build_experiment_params(
         threat_lr_mult: cli.threat_lr_mult,
         threat_defended: matches!(&cli.arch, ArchCommand::LayerStack(args) if args.threat_defended),
         king_region_factorize: cli.king_region_factorize.then_some(true),
+        king_aux_weight: (cli.king_aux_weight > 0.0).then_some(cli.king_aux_weight),
         threat_square_factorize: cli.threat_square_factorize.then_some(true),
         threat_square_virtual_lr_mult: cli.threat_square_factorize.then(|| {
             cli.threat_square_virtual_lr_mult

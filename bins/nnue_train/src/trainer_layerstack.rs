@@ -1838,6 +1838,7 @@ pub(crate) struct GpuTrainer {
     #[cfg(feature = "native")]
     qat_workspace: Option<qat_impl::QatWorkspace>,
     pub(crate) wdl_ignore_draws: bool,
+    pub(crate) king_aux_weight: f32,
     stream: std::sync::Arc<CudaStream>,
     module: std::sync::Arc<CudaModule>,
     device_occupancy: DeviceOccupancy,
@@ -2989,6 +2990,7 @@ impl GpuTrainer {
             #[cfg(feature = "native")]
             qat_workspace: None,
             wdl_ignore_draws: false,
+            king_aux_weight: 0.0,
             stream: stream.clone(),
             module,
             device_occupancy,
@@ -7108,6 +7110,53 @@ impl GpuTrainer {
             }?;
         }
 
+        #[cfg(feature = "native")]
+        if self.king_aux_weight > 0.0 {
+            macro_rules! add_king_gradient {
+                ($indices:expr, $output:expr, $gradient:expr, $scale:expr) => {
+                    // SAFETY: both output buffers have b rows of ft_out columns.
+                    // The scale selects their validated storage type.
+                    unsafe {
+                        cuda_launch! {
+                            kernel: ft_king_aux_gradient, stream: self.stream, module: self.module,
+                            config: cfg_1d(b),
+                            args: [slice($indices), slice(self.ws.nnz_dev), slice($output), slice(ft_bias),
+                                   slice_mut($gradient), slice(self.ft_b_grad), slice(self.fp16_clamp_counter),
+                                   b_u32, self.ws.max_active as u32, ft_out as u32, self.king_aux_weight, $scale]
+                        }
+                    }?
+                };
+            }
+            if self.ft_fp16_out {
+                add_king_gradient!(
+                    self.ws.stm_idx_dev,
+                    self.ws.ft_stm_out_h.as_ref().expect("FP16 FT outputs"),
+                    self.ws.dft_stm_out_h.as_mut().expect("FP16 FT gradients"),
+                    dft_scale
+                );
+                add_king_gradient!(
+                    self.ws.nstm_idx_dev,
+                    self.ws.ft_nstm_out_h.as_ref().expect("FP16 FT outputs"),
+                    self.ws.dft_nstm_out_h.as_mut().expect("FP16 FT gradients"),
+                    dft_scale
+                );
+                self.fp16_clamp_elems_written =
+                    self.fp16_clamp_elems_written.saturating_add(6 * b as u64);
+            } else {
+                add_king_gradient!(
+                    self.ws.stm_idx_dev,
+                    self.ws.ft_stm_out,
+                    self.ws.dft_stm_out,
+                    0.0_f32
+                );
+                add_king_gradient!(
+                    self.ws.nstm_idx_dev,
+                    self.ws.ft_nstm_out,
+                    self.ws.dft_nstm_out,
+                    0.0_f32
+                );
+            }
+        }
         prof_tick!("bwd_ftpost");
 
         // -- Backward 1+2 reverse: sparse_ft_backward × 2 を inverse-index pipeline で実装。

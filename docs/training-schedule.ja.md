@@ -344,3 +344,9 @@ cycle run では `wdl_cycle_delta` と `wdl_cycle_warmup_pct` も記録され、
 `wdl_schedule_superbatch` は明示した場合のみ記録される。`validation_wdl` は
 指定時のみ、`wdl_ignore_draws` と `tree_sample_eval_only` は true の場合のみ記録される。
 どちらかの jitter の標準偏差が正なら、設定を `wdl_jitter` に記録する。
+
+### 玉周辺の補助回帰
+
+`--king-aux-weight` は既定値 0。正の値で各視点の FT の先頭 3 列（バイアス加算後、活性化前）を固定読み出しとし、玉を外した盤で相手の利きがある隣接升の数 / 8、逃げられる隣接升の数 / 8、敵陣の盤上駒と持ち駒の宣言点 / 54 を予測する。6 出力の二乗誤差の平均に指定係数を掛け、訓練時だけ勾配を加える。表示する損失は主目的のみ。追加の推論パラメータはない。
+
+native LayerStack の HalfKA_hm-merged、利きバケットなし、FT 更新あり、FT 幅 3 以上が必要。`--all-optim`、`--ft-fp16-out`、`--king-features pins` と併用できる。学習を再開する際は同じ重みを指定する。
