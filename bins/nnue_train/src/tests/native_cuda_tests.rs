@@ -501,16 +501,18 @@ fn every_layerstack_native_kernel_is_exported() {
     for source in launch_sources {
         required.extend(cuda_launch_symbols(source));
     }
-    assert_eq!(required.len(), 128, "LayerStack kernel inventory changed");
+    assert_eq!(required.len(), 130, "LayerStack kernel inventory changed");
     assert!(required.contains("clamp_piece_ft_weights"));
     assert!(required.contains("clamp_threat_ft_weights"));
+    assert!(required.contains("partial_ft_fold_king_regions"));
+    assert!(required.contains("partial_ft_reduce_king_regions"));
     assert_native_exports(&required);
 }
 
 #[test]
 fn every_production_cuda_launch_is_exported() {
     let required = production_cuda_launch_symbols();
-    assert_eq!(required.len(), 146, "production kernel inventory changed");
+    assert_eq!(required.len(), 148, "production kernel inventory changed");
     assert_native_exports(&required);
 }
 
@@ -5562,6 +5564,67 @@ fn layerstack_threat_square_factors_train_and_export_equivalently()
             .loss;
         assert_eq!(trained.to_bits(), exported.to_bits(), "ft_fp16={ft_fp16}");
     }
+    Ok(())
+}
+
+#[cfg(feature = "native")]
+#[test]
+fn layerstack_king_region_factors_train_with_threat_squares_and_qat()
+-> Result<(), Box<dyn std::error::Error>> {
+    let context = test_cuda_context_reserving_gib(4)?;
+    let plain = FeatureSet::HalfKaHmMerged
+        .spec()
+        .with_threat_profile(ThreatProfile::StepAttacker)
+        .with_threat_width(64);
+    let spec = plain
+        .with_ft_factorize()
+        .with_threat_square_factorize()
+        .with_king_region_factorize();
+    let options = LayerStackTestOptions {
+        feature_set: spec,
+        norm_loss_factor: Some(1.0e-4),
+        ..LayerStackTestOptions::standard()
+    };
+    let mut trainer = create_layerstack_trainer_with_options(&context, true, options)?;
+    trainer.enable_ft_weight_qat()?;
+    trainer.sync_ft_forward_weights()?;
+    let mut batch = BatchData::smoke_dummy(SMOKE_BATCH, spec);
+    for (row, score) in batch.score.iter_mut().enumerate() {
+        *score = (row % 61) as f32 * 40.0 - 1200.0;
+    }
+    for _ in 0..crate::arch::RANGER_K + 1 {
+        assert!(
+            trainer
+                .step(&batch.as_ref(), 1.0e-3, 0.0, SMOKE_LOSS_WRM)?
+                .is_finite()
+        );
+    }
+    let (_, groups) = trainer.raw_checkpoint_state_to_host()?;
+    let ft_w = &groups.iter().find(|(name, _)| *name == "ft_w").unwrap().1.0;
+    let region_base = ft_w.len() - spec.king_region_factor_rows() * options.ft_out;
+    for band in ft_w[region_base..].chunks_exact(spec.piece_inputs() * options.ft_out) {
+        assert!(band.iter().any(|&w| w != 0.0));
+    }
+    let trained = trainer.validate(&batch.as_ref(), 0.0, SMOKE_LOSS_WRM)?.loss;
+    let export = trainer.to_layerstack_weights()?;
+    let mut reference = create_layerstack_trainer_with_options(
+        &context,
+        true,
+        LayerStackTestOptions {
+            feature_set: plain,
+            ..options
+        },
+    )?;
+    reference.load_layerstack_weights(&export)?;
+    reference.enable_ft_weight_qat()?;
+    reference.sync_ft_forward_weights()?;
+    assert_eq!(
+        trained.to_bits(),
+        reference
+            .validate(&batch.as_ref(), 0.0, SMOKE_LOSS_WRM)?
+            .loss
+            .to_bits()
+    );
     Ok(())
 }
 

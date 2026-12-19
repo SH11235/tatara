@@ -1075,6 +1075,11 @@ pub(crate) struct Cli {
     /// and a --threat-width smaller than --ft-out and a multiple of 8.
     #[arg(long, global = true)]
     pub(crate) threat_square_factorize: bool,
+
+    /// Share additional piece FT rows within king ranks 1–3 and 4–6. Native LayerStack
+    /// with compact Threat rows and HalfKA_hm-merged only.
+    #[arg(long, global = true)]
+    pub(crate) king_region_factorize: bool,
     /// Multiply the FT learning rate for the shared Threat square rows of
     /// --threat-square-factorize, on top of --threat-lr-mult. Defaults to 0.15.
     #[arg(long, global = true)]

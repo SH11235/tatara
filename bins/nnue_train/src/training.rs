@@ -908,7 +908,14 @@ pub(crate) fn run_training(
     } else {
         feature_set
     };
-    let feature_set = apply_threat_square_factorize(cli, layerstack, feature_set)?;
+    let mut feature_set = apply_threat_square_factorize(cli, layerstack, feature_set)?;
+    if cli.king_region_factorize {
+        validate_king_region_trainer(feature_set, layerstack.ft_out, layerstack.psqt)?;
+        if !cli.precision_steps.is_empty() {
+            return Err("--king-region-factorize cannot be combined with --precision-steps".into());
+        }
+        feature_set = feature_set.with_king_region_factorize();
+    }
 
     validate_ft_row_lr_mults(cli, layerstack, feature_set)?;
     // The forward-copy refresh after a clamp (fold / FP16 mirror) launches with a 32-bit element count,
@@ -2172,6 +2179,25 @@ pub(crate) fn validate_threat_square_trainer(
     Ok(())
 }
 
+#[cfg(any(feature = "gpu", test))]
+pub(crate) fn validate_king_region_trainer(
+    spec: FeatureSetSpec,
+    ft_out: usize,
+    psqt: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !cfg!(feature = "native")
+        || spec.feature_set() != shogi_features::FeatureSet::HalfKaHmMerged
+        || !spec.ft_factorize()
+        || spec.effect_bucket_config().is_some()
+        || spec.threat_width(ft_out) == ft_out
+        || !ft_out.is_multiple_of(4)
+        || psqt
+    {
+        return Err("--king-region-factorize requires native LayerStack, HalfKA_hm-merged, FT factorization, compact Threat rows, FT width divisible by 4, and PSQT disabled".into());
+    }
+    Ok(())
+}
+
 /// Adds the Threat square factors to the LayerStack feature set when requested.
 #[cfg(any(feature = "gpu", test))]
 fn apply_threat_square_factorize(
@@ -2311,6 +2337,11 @@ pub(crate) fn reject_simple_unsupported_flags(cli: &Cli) -> Result<(), Box<dyn s
             "--rescore-input / --rescore-output / --rescore-score-scale are only supported \
              with the layerstack subcommand"
                 .into(),
+        );
+    }
+    if cli.king_region_factorize {
+        return Err(
+            "--king-region-factorize is only supported with the layerstack subcommand".into(),
         );
     }
     if cli.threat_square_factorize {
@@ -2788,6 +2819,7 @@ fn build_experiment_params(
         ft_piece_lr_mult: cli.ft_piece_lr_mult,
         threat_lr_mult: cli.threat_lr_mult,
         threat_defended: matches!(&cli.arch, ArchCommand::LayerStack(args) if args.threat_defended),
+        king_region_factorize: cli.king_region_factorize.then_some(true),
         threat_square_factorize: cli.threat_square_factorize.then_some(true),
         threat_square_virtual_lr_mult: cli.threat_square_factorize.then(|| {
             cli.threat_square_virtual_lr_mult
@@ -3953,6 +3985,25 @@ mod shared_cli_tests {
                 .unwrap_err()
                 .to_string()
                 .contains("--threat-lr-mult requires Threat features")
+        );
+    }
+
+    #[test]
+    fn king_region_factors_require_native_compact_halfka_hm_merged() {
+        use shogi_features::{FeatureSet, ThreatProfile};
+
+        let plain = FeatureSet::HalfKaHmMerged
+            .spec()
+            .with_threat_profile(ThreatProfile::StepAttacker)
+            .with_ft_factorize();
+        let compact = plain.with_threat_width(64);
+        assert!(validate_king_region_trainer(plain, 128, false).is_err());
+        assert!(validate_king_region_trainer(compact, 128, true).is_err());
+        assert!(validate_king_region_trainer(compact.without_ft_factorize(), 128, false).is_err());
+        assert_eq!(
+            validate_king_region_trainer(compact.with_threat_square_factorize(), 128, false)
+                .is_ok(),
+            cfg!(feature = "native"),
         );
     }
 

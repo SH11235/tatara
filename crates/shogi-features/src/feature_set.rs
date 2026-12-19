@@ -121,6 +121,7 @@ impl FeatureSet {
                 threat_defended: false,
                 effect_bucket_config: None,
                 threat_square_factorize: false,
+                king_region_factorize: false,
             },
             FeatureSet::HalfKaSplit => FeatureSetSpec {
                 feature_set: self,
@@ -138,6 +139,7 @@ impl FeatureSet {
                 threat_defended: false,
                 effect_bucket_config: None,
                 threat_square_factorize: false,
+                king_region_factorize: false,
             },
             FeatureSet::HalfKaMerged => FeatureSetSpec {
                 feature_set: self,
@@ -155,6 +157,7 @@ impl FeatureSet {
                 threat_defended: false,
                 effect_bucket_config: None,
                 threat_square_factorize: false,
+                king_region_factorize: false,
             },
             FeatureSet::HalfKaHmSplit => FeatureSetSpec {
                 feature_set: self,
@@ -172,6 +175,7 @@ impl FeatureSet {
                 threat_defended: false,
                 effect_bucket_config: None,
                 threat_square_factorize: false,
+                king_region_factorize: false,
             },
             FeatureSet::HalfKaHmMerged => FeatureSetSpec {
                 feature_set: self,
@@ -189,6 +193,7 @@ impl FeatureSet {
                 threat_defended: false,
                 effect_bucket_config: None,
                 threat_square_factorize: false,
+                king_region_factorize: false,
             },
         }
     }
@@ -312,6 +317,7 @@ pub struct FeatureSetSpec {
     /// (pair, relative offset), appended after the threat-pair virtual rows. Requires the
     /// FT factorizer and a Threat profile; the exported artifact is unchanged.
     threat_square_factorize: bool,
+    king_region_factorize: bool,
 }
 
 /// FT factorizer の仮想行と実特徴の対応。
@@ -424,6 +430,7 @@ impl FeatureSetSpec {
         self.ft_weight_len(ft_out)
             + (self.ft_factorize_virtual_rows() - pairs) * ft_out
             + (pairs + self.threat_square_factor_rows()) * self.threat_width(ft_out)
+            + self.king_region_factor_rows() * ft_out
     }
 
     /// Offset and width of a real feature row in the packed FT matrix.
@@ -499,6 +506,7 @@ impl FeatureSetSpec {
             ft_factorize: false,
             ft_factorize_mode: FtFactorizeMode::Base,
             threat_square_factorize: false,
+            king_region_factorize: false,
             ..self
         }
     }
@@ -534,6 +542,36 @@ impl FeatureSetSpec {
             Some(ThreatProfile::CrossSide) => (11_088 * 2 + 2_528) * self.threat_variants(),
             None => 0,
         }
+    }
+
+    /// Add the two training-only piece row groups for HalfKA_hm-merged.
+    pub fn with_king_region_factorize(self) -> Self {
+        assert!(self.ft_factorize && self.feature_set == FeatureSet::HalfKaHmMerged);
+        Self {
+            king_region_factorize: true,
+            ..self
+        }
+    }
+
+    pub const fn king_region_factorize(&self) -> bool {
+        self.king_region_factorize
+    }
+
+    pub const fn king_region_factor_rows(&self) -> usize {
+        if self.king_region_factorize {
+            2 * self.piece_inputs
+        } else {
+            0
+        }
+    }
+
+    /// Group ordinal within the appended king-region rows.
+    pub fn king_region_factor_partner(&self, real_row: usize) -> Option<usize> {
+        if !self.king_region_factorize || real_row >= self.base_ft_in() {
+            return None;
+        }
+        let rank = (real_row / self.piece_inputs) % 9;
+        (rank < 6).then(|| (rank / 3) * self.piece_inputs + real_row % self.piece_inputs)
     }
 
     /// Threat profile を連結した spec を返す (modifier 適用の唯一の経路)。
@@ -647,7 +685,10 @@ impl FeatureSetSpec {
     /// まま — 仮想行は trainer の dense kernel 経由でのみ読み書きされる。
     pub const fn train_ft_in(&self) -> usize {
         if self.ft_factorize {
-            self.ft_in() + self.ft_factorize_virtual_rows() + self.threat_square_factor_rows()
+            self.ft_in()
+                + self.ft_factorize_virtual_rows()
+                + self.threat_square_factor_rows()
+                + self.king_region_factor_rows()
         } else {
             self.ft_in()
         }
