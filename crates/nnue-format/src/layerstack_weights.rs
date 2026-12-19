@@ -745,12 +745,24 @@ pub fn coalesce_ft_factorized(
     let mut out = ft_w_train[..virtual_base].to_vec();
     let base_virtual_rows =
         feature_set.ft_factorize_virtual_rows() - feature_set.threat_factorize_pair_count();
+    let region_base = ft_w_train.len() - feature_set.king_region_factor_rows() * ft_out;
     for (feat, factor) in
         piece_ft_factor_rows(feature_set, ft_out, &ft_w_train[virtual_base..]).enumerate()
     {
         let real = &mut out[feat * ft_out..(feat + 1) * ft_out];
-        for (weight, &shared) in real.iter_mut().zip(factor) {
-            *weight += shared;
+        if let Some(group) = feature_set.king_region_factor_partner(feat) {
+            let start = region_base + group * ft_out;
+            for ((weight, &shared), &region) in real
+                .iter_mut()
+                .zip(factor)
+                .zip(&ft_w_train[start..start + ft_out])
+            {
+                *weight += shared + region;
+            }
+        } else {
+            for (weight, &shared) in real.iter_mut().zip(factor) {
+                *weight += shared;
+            }
         }
     }
     let threat_pair_starts = feature_set.threat_factorize_pair_starts();

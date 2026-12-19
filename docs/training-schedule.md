@@ -220,6 +220,21 @@ contribute to the corresponding columns of the two FT halves. This extends the
 same parameter-level regularization used by the FT factorizer to the square
 rows. Folding first would count a shared weight in every real row that uses it.
 
+### King-region piece factors (`--king-region-factorize`)
+
+By default this option is off. It adds one shared piece row per piece input
+for kings in the enemy camp (ranks 1–3) and one for kings on the middle
+ranks (4–6). HalfKA_hm-merged rotates the board 180 degrees for the white
+king before assigning ranks. Kings on ranks 7–9
+use the existing global piece factor alone. The new rows use the FT group's
+learning rate and are folded into the exported network's real piece rows.
+
+This option requires native CUDA LayerStack, `halfka-hm-merged`, compact
+Threat rows, an FT width divisible by four, and the FT factorizer. It works
+with norm loss, i8 FT and Threat clamps, FT weight QAT, and
+`--threat-square-factorize`. PSQT and FT precision sampling are unsupported.
+Keep the option setting when resuming a raw checkpoint.
+
 ### Changing batch size on resume
 
 You can change `--batch-size` and `--batches-per-superbatch` together while

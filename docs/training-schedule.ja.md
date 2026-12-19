@@ -181,6 +181,18 @@ Threat の行に畳み込む。
 FT の前半・後半の対応する列に入る。FT factorizer が学習パラメータに適用する正則化を
 升の行にも適用する。先に畳み込むと、共有重みがそれを使う実の行の数だけ集計に入る。
 
+### 駒特徴の玉位置因子（`--king-region-factorize`）
+
+既定では無効。駒の入力ごとに、玉が敵陣（1〜3段）と中段（4〜6段）にいる場合の
+共有行を1行ずつ学習する。段は HalfKA_hm-merged と同じく、後手側を180度回転して数える。
+自陣（7〜9段）では既存の全体の共有行を使う。追加行は FT グループの学習率を使い、
+ネットの書き出し時に駒の実特徴行へ畳み込む。
+
+native CUDA の LayerStack、`halfka-hm-merged`、幅を縮めた Threat、4の倍数の FT 幅、
+FT 因子分解が必要。norm loss、駒と Threat の i8 制限、FT 重みの QAT、
+`--threat-square-factorize` と併用できる。PSQT と FT 精度診断は対象外。
+raw チェックポイントから再開する際は、このオプションの有効・無効を揃える。
+
 ### resume 時の batch サイズ変更
 
 `--batch-size` と `--batches-per-superbatch` の積を保ちながら変更できる。checkpoint と対応する `.loader.json` を一緒に保管すること。sampling の読みかけ chunk を含め、受理済み局面の位置から新しい batch サイズで再開する。教師の同一性と入力設定の照合は続ける。batch サイズ変更によって実際の shuffle 窓の局面数（`window_records`）が変わる場合は読み位置の復元を拒否する。窓の局面数を変えない batch サイズを選ぶか、`--resume-input restart` を明示して教師の先頭から読み直す。

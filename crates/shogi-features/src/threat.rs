@@ -1162,25 +1162,35 @@ impl ThreatSquareFactors {
 
     /// Members of each shared row as CSR `(offsets, threat rows)`, rows ascending.
     pub fn members(&self) -> (Vec<u32>, Vec<u32>) {
-        let mut counts = vec![0u32; self.rows() + 1];
-        for row in &self.partners {
-            for &group in row {
-                counts[group as usize + 1] += 1;
-            }
-        }
-        for i in 1..counts.len() {
-            counts[i] += counts[i - 1];
-        }
-        let mut cursor = counts.clone();
-        let mut members = vec![0u32; counts[self.rows()] as usize];
-        for (row, groups) in self.partners.iter().enumerate() {
-            for &group in groups {
-                members[cursor[group as usize] as usize] = row as u32;
-                cursor[group as usize] += 1;
-            }
-        }
-        (counts, members)
+        factor_members(
+            self.rows(),
+            self.partners.iter().map(|groups| groups.iter().copied()),
+        )
     }
+}
+
+/// Invert a per-feature factor table into CSR, with real rows in ascending order.
+pub fn factor_members<I, G>(groups: usize, partners: I) -> (Vec<u32>, Vec<u32>)
+where
+    I: Iterator<Item = G> + Clone,
+    G: IntoIterator<Item = u32>,
+{
+    let mut offsets = vec![0u32; groups + 1];
+    for group in partners.clone().flatten() {
+        offsets[group as usize + 1] += 1;
+    }
+    for i in 1..offsets.len() {
+        offsets[i] += offsets[i - 1];
+    }
+    let mut cursor = offsets.clone();
+    let mut members = vec![0u32; offsets[groups] as usize];
+    for (row, groups) in partners.enumerate() {
+        for group in groups {
+            members[cursor[group as usize] as usize] = row as u32;
+            cursor[group as usize] += 1;
+        }
+    }
+    (offsets, members)
 }
 
 #[cfg(test)]

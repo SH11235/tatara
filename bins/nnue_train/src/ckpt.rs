@@ -407,16 +407,27 @@ pub(crate) fn read_raw_ckpt_header<R: std::io::Read>(
         }
         if ckpt_ft_in != want.train_ft_in() as u64 {
             let other = if want.threat_square_factorize() {
-                Some(
-                    want.without_ft_factorize()
-                        .with_ft_factorize_mode(want.ft_factorize_mode()),
-                )
+                let plain = want
+                    .without_ft_factorize()
+                    .with_ft_factorize_mode(want.ft_factorize_mode());
+                Some(if want.king_region_factorize() {
+                    plain.with_king_region_factorize()
+                } else {
+                    plain
+                })
             } else if want.ft_factorize() && want.threat_profile().is_some() {
                 Some(want.with_threat_square_factorize())
             } else {
                 None
             };
+            let region_rows = (2 * want.piece_inputs()) as u64;
             let hint = match other {
+                _ if want.feature_set() == shogi_features::FeatureSet::HalfKaHmMerged
+                    && want.threat_profile().is_some()
+                    && ckpt_ft_in.abs_diff(want.train_ft_in() as u64) == region_rows =>
+                {
+                    " (the checkpoint and the command line differ in --king-region-factorize)"
+                }
                 Some(other) if ckpt_ft_in == other.train_ft_in() as u64 => {
                     " (the checkpoint and the command line differ in --threat-square-factorize)"
                 }

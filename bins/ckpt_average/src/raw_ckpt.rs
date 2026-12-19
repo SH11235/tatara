@@ -271,19 +271,25 @@ fn training_feature_spec(id: &CkptIdentity, ft_out: usize) -> io::Result<Feature
             } else {
                 spec
             };
-            let modes = if id.ft_factorize && spec.effect_bucket_config().is_some() {
-                // The training row count distinguishes the two effect-bucket factorizer modes.
-                [
-                    Some(shared),
-                    Some(spec.with_ft_factorize_mode(FtFactorizeMode::PerEffectBucket)),
-                ]
+            let alternative = if id.ft_factorize && spec.effect_bucket_config().is_some() {
+                Some(spec.with_ft_factorize_mode(FtFactorizeMode::PerEffectBucket))
             } else if id.ft_factorize && spec.threat_profile().is_some() {
-                // The training row count shows whether the Threat square factors were trained.
-                [Some(shared), Some(shared.with_threat_square_factorize())]
+                Some(shared.with_threat_square_factorize())
             } else {
-                [Some(shared), None]
+                None
             };
-            modes.into_iter().flatten().find(|spec| {
+            let modes = std::iter::once(shared).chain(alternative);
+            let region_modes = modes
+                .clone()
+                .filter(|spec| {
+                    id.ft_factorize
+                        && width.is_some()
+                        && spec.feature_set() == FeatureSet::HalfKaHmMerged
+                        && spec.threat_profile().is_some()
+                        && ft_out.is_multiple_of(4)
+                })
+                .map(FeatureSetSpec::with_king_region_factorize);
+            modes.chain(region_modes).find(|spec| {
                 let max_active = spec.max_active() as u64;
                 id.train_ft_in == spec.train_ft_in() as u64
                     && (id.max_active == max_active
@@ -900,11 +906,15 @@ pub(crate) mod tests {
                         if spec.ft_factorize() {
                             weights[spec.ft_weight_len(FT_OUT)] = scale / ft_qa.scale() as f32;
                         }
+                        let region_start = len - spec.king_region_factor_rows() * FT_OUT;
+                        if spec.king_region_factorize() {
+                            weights[region_start] = scale / ft_qa.scale() as f32;
+                        }
                         if let Some(factors) =
                             shogi_features::threat::ThreatSquareFactors::for_spec(spec)
                         {
                             let width = spec.threat_width(FT_OUT);
-                            let start = spec.train_ft_weight_len(FT_OUT) - factors.rows() * width;
+                            let start = region_start - factors.rows() * width;
                             let group = factors.partners[spec.threat_dims() / 2][0] as usize;
                             weights[start + group * width] = scale / ft_qa.scale() as f32;
                         }
@@ -1089,6 +1099,21 @@ pub(crate) mod tests {
             .spec()
             .with_threat_profile(ThreatProfile::CrossSide);
         let compact = threat.with_threat_width(2).with_ft_factorize();
+        let king_regions = plain
+            .with_threat_profile(ThreatProfile::StepAttacker)
+            .with_threat_width(2)
+            .with_ft_factorize()
+            .with_king_region_factorize();
+        for profile in ThreatProfile::ALL {
+            assert_ne!(
+                king_regions.king_region_factor_rows(),
+                plain
+                    .with_threat_profile(profile)
+                    .with_ft_factorize()
+                    .with_threat_square_factorize()
+                    .threat_square_factor_rows(),
+            );
+        }
         let effect = plain.with_effect_bucket_config(EffectBucketConfig::KINGFIXED_2X2);
         for (name, spec, version, optimizer, shared_delta, psqt) in [
             ("plain", plain, 11, Ranger, false, false),
@@ -1105,6 +1130,15 @@ pub(crate) mod tests {
             ("compact-sgd", compact, 14, Sgd, false, false),
             ("compact-radam", compact, 15, RAdam, false, false),
             ("compact-shared", compact, 15, RAdam, true, false),
+            ("king-region", king_regions, 15, RAdam, false, false),
+            (
+                "king-region-and-threat",
+                king_regions.with_threat_square_factorize(),
+                15,
+                RAdam,
+                false,
+                false,
+            ),
             (
                 "compact-factors",
                 compact.with_threat_square_factorize(),
@@ -1208,9 +1242,18 @@ pub(crate) mod tests {
             assert_eq!(weights.ft_b[0], expected, "{name}");
             assert_eq!(
                 weights.ft_w[0],
-                if spec.ft_factorize() { expected } else { 0.0 },
+                expected
+                    * (usize::from(spec.ft_factorize()) + usize::from(spec.king_region_factorize()))
+                        as f32,
                 "{name}"
             );
+            if spec.king_region_factorize() {
+                assert_eq!(
+                    weights.ft_w[6 * spec.piece_inputs() * FT_OUT],
+                    expected,
+                    "{name}"
+                );
+            }
             for (group, tensor, width, divisor) in [
                 (6, &weights.l2_w, (L1 - 1) * 2 * L2, QB),
                 (7, &weights.l2_b, L2, QA * QB),

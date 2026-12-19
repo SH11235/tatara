@@ -212,10 +212,9 @@ enum PartialFold {
     Separate,
 }
 
-/// Device tables of the Threat square factors (`shogi_features::threat::ThreatSquareFactors`):
-/// three shared-row ids per real Threat row and the member rows of each shared row (CSR).
+/// Device tables for folding real rows and reducing their gradients in reverse (CSR).
 #[cfg(feature = "native")]
-struct ThreatSquareBuffers {
+struct FtFactorTables {
     partners: DeviceBuffer<u32>,
     offsets: DeviceBuffer<u32>,
     members: DeviceBuffer<u32>,
@@ -1363,12 +1362,14 @@ impl GpuTrainer {
         let (piece_lr, threat_lr) = self.optim_groups.ft_row_learning_rates(step.lr);
         let (pair_lr, square_lr) = self.optim_groups.threat_virtual_learning_rates(step.lr);
         let pair_end = self.threat_square_base();
+        let square_end = self.king_region_base();
         // Each launch uses a uniform packed row width; virtual rows precede the real updates.
         let ranges = if self.partial_threat() {
             [
                 (real_n, virtual_piece_end, 0, ft_out, step.lr),
                 (virtual_piece_end, pair_end, 0, width, pair_lr),
-                (pair_end, train_n, 0, width, square_lr),
+                (pair_end, square_end, 0, width, square_lr),
+                (square_end, train_n, 0, ft_out, step.lr),
                 (0, real_piece_end, packed_output, ft_out, piece_lr),
                 (real_piece_end, real_n, packed_output, width, threat_lr),
             ]
@@ -1392,6 +1393,7 @@ impl GpuTrainer {
                 (piece_virtual_end, train_n, 0, ft_out, pair_lr),
                 (0, split, output_flags, ft_out, piece_lr),
                 (split, real_n, output_flags, ft_out, threat_lr),
+                (0, 0, 0, ft_out, step.lr),
                 (0, 0, 0, ft_out, step.lr),
             ]
         };
@@ -1878,7 +1880,9 @@ pub(crate) struct GpuTrainer {
     #[cfg(feature = "native")]
     partial_ft_virtual_rows: Option<DeviceBuffer<u32>>,
     #[cfg(feature = "native")]
-    threat_squares: Option<ThreatSquareBuffers>,
+    threat_squares: Option<FtFactorTables>,
+    #[cfg(feature = "native")]
+    king_regions: Option<FtFactorTables>,
     partial_norm_sums: DeviceBuffer<f64>,
     empty_threat_pair_starts: DeviceBuffer<u32>,
     ft_b: DeviceBuffer<f32>,
@@ -2723,6 +2727,13 @@ impl GpuTrainer {
                 psqt_init.is_some(),
             )?;
         }
+        if feature_set.king_region_factorize() {
+            crate::training::validate_king_region_trainer(
+                feature_set,
+                ft_out,
+                psqt_init.is_some(),
+            )?;
+        }
         #[cfg(feature = "native")]
         let partial_forward_wide = if precision.ft_fp16_out && width < ft_out {
             let wide = match std::env::var("TATARA_PARTIAL_FORWARD").as_deref() {
@@ -2756,6 +2767,7 @@ impl GpuTrainer {
             let mode = if width.is_multiple_of(8)
                 && ft_out.is_multiple_of(4)
                 && !feature_set.threat_square_factorize()
+                && !feature_set.king_region_factorize()
             {
                 requested
             } else {
@@ -2934,7 +2946,7 @@ impl GpuTrainer {
                 Some(factors) => {
                     let partners: Vec<u32> = factors.partners.iter().flatten().copied().collect();
                     let (offsets, members) = factors.members();
-                    Some(ThreatSquareBuffers {
+                    Some(FtFactorTables {
                         partners: DeviceBuffer::from_host(&stream, &partners)?,
                         offsets: DeviceBuffer::from_host(&stream, &offsets)?,
                         members: DeviceBuffer::from_host(&stream, &members)?,
@@ -2942,6 +2954,30 @@ impl GpuTrainer {
                 }
                 _ => None,
             };
+
+        #[cfg(feature = "native")]
+        let king_regions = if feature_set.king_region_factorize() {
+            let partners: Vec<u32> = (0..feature_set.base_ft_in())
+                .map(|row| {
+                    feature_set
+                        .king_region_factor_partner(row)
+                        .map_or(u32::MAX, |v| v as u32)
+                })
+                .collect();
+            let (offsets, members) = shogi_features::threat::factor_members(
+                feature_set.king_region_factor_rows(),
+                partners
+                    .iter()
+                    .map(|&group| (group != u32::MAX).then_some(group)),
+            );
+            Some(FtFactorTables {
+                partners: DeviceBuffer::from_host(&stream, &partners)?,
+                offsets: DeviceBuffer::from_host(&stream, &offsets)?,
+                members: DeviceBuffer::from_host(&stream, &members)?,
+            })
+        } else {
+            None
+        };
 
         // lookahead slow weight は **0 初期化**。ranger の初回 lerp (`step % k == 0`)
         // で `weights = alpha*weights + (1-alpha)*0 = alpha*weights` となる。
@@ -3017,6 +3053,8 @@ impl GpuTrainer {
             partial_ft_virtual_rows,
             #[cfg(feature = "native")]
             threat_squares,
+            #[cfg(feature = "native")]
+            king_regions,
             partial_ft_shape: DeviceBuffer::from_host(
                 &stream,
                 &[
@@ -3033,6 +3071,7 @@ impl GpuTrainer {
                     } else {
                         0
                     },
+                    feature_set.king_region_factor_rows() as u32,
                 ],
             )?,
             partial_norm_sums: DeviceBuffer::<f64>::zeroed(
@@ -4245,16 +4284,53 @@ impl GpuTrainer {
         Ok(())
     }
 
-    /// Start of the Threat square factor rows in the train-shaped FT buffers (the end of
-    /// the buffers when the factors are off).
     #[cfg(feature = "native")]
     fn threat_square_base(&self) -> usize {
         let ft_out = self.ws.ft_out;
-        self.feature_set.train_ft_weight_len(ft_out)
+        self.king_region_base()
             - self.feature_set.threat_square_factor_rows() * self.feature_set.threat_width(ft_out)
     }
 
+    #[cfg(feature = "native")]
+    fn king_region_base(&self) -> usize {
+        let ft_out = self.ws.ft_out;
+        self.feature_set.train_ft_weight_len(ft_out)
+            - self.feature_set.king_region_factor_rows() * ft_out
+    }
+
     fn launch_partial_ft_fold(&self) -> Result<(), Box<dyn std::error::Error>> {
+        self.launch_partial_ft_base_fold()?;
+        #[cfg(feature = "native")]
+        if let Some(regions) = &self.king_regions {
+            let config = cfg_partial_ft_1d(self.ft_threat_start());
+            let base = self.king_region_base() as u64;
+            let real_end = self.feature_set.ft_weight_len(self.ws.ft_out) as u64;
+            let qat = self.ft_weight_qat_mode();
+            macro_rules! fold_regions {
+                ($comb:expr, $half:expr) => {{
+                    // SAFETY: the table covers the real piece block, and its non-sentinel
+                    // entries index full-width rows within the appended region block.
+                    unsafe {
+                        cuda_launch! {
+                            kernel: partial_ft_fold_king_regions, stream: self.stream, module: self.module,
+                            config: config,
+                            args: [slice(self.ft_w), slice($comb), slice(regions.partners),
+                                   real_end, base, self.ws.ft_out as u32,
+                                   self.feature_set.piece_inputs() as u32, qat, $half]
+                        }
+                    }?;
+                }};
+            }
+            if let Some(comb) = &self.partial_ft_w_h {
+                fold_regions!(comb, 1_u32);
+            } else if let Some(comb) = &self.ft_w_fold32 {
+                fold_regions!(comb, 0_u32);
+            }
+        }
+        Ok(())
+    }
+
+    fn launch_partial_ft_base_fold(&self) -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(feature = "native")]
         if let Some(squares) = &self.threat_squares {
             return self.launch_partial_ft_fold_squares(squares);
@@ -4293,7 +4369,7 @@ impl GpuTrainer {
     #[cfg(feature = "native")]
     fn launch_partial_ft_fold_squares(
         &self,
-        squares: &ThreatSquareBuffers,
+        squares: &FtFactorTables,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let square_base = self.threat_square_base() as u64;
         if let Some(comb) = &self.partial_ft_w_h {
@@ -4332,7 +4408,7 @@ impl GpuTrainer {
     #[cfg(feature = "native")]
     fn launch_partial_ft_reduce_squares(
         &self,
-        squares: &ThreatSquareBuffers,
+        squares: &FtFactorTables,
         active_rows_only: bool,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let square_base = self.threat_square_base() as u64;
@@ -4511,6 +4587,12 @@ impl GpuTrainer {
                 } else {
                     (0, 0, 0)
                 };
+                let (region_partners, region_base) = self
+                    .king_regions
+                    .as_ref()
+                    .map_or((&self.threat_pair_starts, 0), |regions| {
+                        (&regions.partners, self.king_region_base() as u64)
+                    });
                 memset_zero(&self.stream, &self.ft_weight_clamp_counts)?;
                 // SAFETY: piece rows are contiguous and precede the virtual block in both
                 // buffers. Only Ranger training has its slow buffer read and written.
@@ -4523,7 +4605,8 @@ impl GpuTrainer {
                         args: [slice_mut(self.ft_w), slice_mut(self.ft_w_slow),
                                slice_mut(self.ft_weight_clamp_counts),
                                piece_elements as u64, real_end as u64, ft_out as u32,
-                               piece_inputs, fold_mode, u32::from(clamp_slow), bound]
+                               piece_inputs, fold_mode, u32::from(clamp_slow), bound,
+                               slice(region_partners), region_base]
                     }
                 }?;
                 self.read_ft_clamp_counts("piece FT", piece_elements)?;
@@ -4532,8 +4615,7 @@ impl GpuTrainer {
                 let width = self.feature_set.threat_width(ft_out);
                 let threat_elements = real_end - piece_elements;
                 let pair_rows = self.threat_pair_starts.len() - 1;
-                let virtual_base = self.feature_set.train_ft_weight_len(ft_out)
-                    - (pair_rows + self.feature_set.threat_square_factor_rows()) * width;
+                let virtual_base = self.threat_square_base() - pair_rows * width;
                 memset_zero(&self.stream, &self.ft_weight_clamp_counts)?;
                 if let Some(squares) = &self.threat_squares {
                     let square_base = self.threat_square_base() as u64;
@@ -7305,6 +7387,21 @@ impl GpuTrainer {
                 if let Some(squares) = &self.threat_squares {
                     self.launch_partial_ft_reduce_squares(squares, active_rows_only)?;
                 }
+                #[cfg(feature = "native")]
+                if let Some(regions) = &self.king_regions {
+                    let n = self.feature_set.king_region_factor_rows() * ft_out;
+                    // SAFETY: CSR members index only real piece rows. Each thread writes
+                    // one cell of the disjoint region-gradient block.
+                    unsafe {
+                        cuda_launch! {
+                            kernel: partial_ft_reduce_king_regions, stream: self.stream, module: self.module,
+                            config: cfg_partial_ft_1d(n),
+                            args: [slice_mut(self.ft_w_grad), slice(regions.offsets), slice(regions.members),
+                                   self.king_region_base() as u64, n as u64, ft_out as u32,
+                                   slice(self.ws.ft_active_rows), u32::from(active_rows_only)]
+                        }
+                    }?;
+                }
             } else if active_rows_only {
                 #[cfg(feature = "native")]
                 self.launch_ft_reduce_active(ft_out)?;
@@ -8214,6 +8311,24 @@ mod tests {
             ),
             (compact.with_ft_factorize(), true, false, false),
             (base, true, false, false),
+            (
+                compact
+                    .with_ft_factorize()
+                    .with_threat_square_factorize()
+                    .with_king_region_factorize(),
+                true,
+                false,
+                false,
+            ),
+            (
+                compact
+                    .with_ft_factorize()
+                    .with_threat_square_factorize()
+                    .with_king_region_factorize(),
+                false,
+                false,
+                true,
+            ),
             (threat.with_ft_factorize(), false, false, true),
             (threat.with_ft_factorize(), true, false, true),
             (compact.with_ft_factorize(), false, false, true),
@@ -8249,6 +8364,10 @@ mod tests {
             master[..6].copy_from_slice(&[1.25, -1.25, 0.25, -0.0, 0.9, -0.9]);
             let threat_width = spec.threat_width(width);
             let pair_starts = spec.threat_factorize_pair_starts();
+            let region_base = trainer.king_region_base();
+            if spec.king_region_factorize() {
+                master[region_base..region_base + 2].copy_from_slice(&[0.75, -0.75]);
+            }
             if spec.threat_dims() != 0 {
                 master[piece_elements..piece_elements + 4]
                     .copy_from_slice(&[2.0, -2.0, -0.0, 0.25]);
@@ -8274,7 +8393,8 @@ mod tests {
                 master[virtual_base + partner * width] = 0.375;
             }
             if !pair_starts.is_empty() {
-                let virtual_threat_base = master.len() - (pair_starts.len() - 1) * threat_width;
+                let virtual_threat_base =
+                    trainer.threat_square_base() - (pair_starts.len() - 1) * threat_width;
                 for pair in [0, pair_starts.len() / 2, pair_starts.len() - 2] {
                     let end = piece_elements + pair_starts[pair + 1] * threat_width;
                     let shared = virtual_threat_base + pair * threat_width;
@@ -8291,7 +8411,8 @@ mod tests {
             if spec.threat_dims() != 0 {
                 slow[piece_elements..piece_elements + 2].copy_from_slice(&[-2.0, 2.0]);
                 if !pair_starts.is_empty() {
-                    let virtual_threat_base = master.len() - (pair_starts.len() - 1) * threat_width;
+                    let virtual_threat_base =
+                        trainer.threat_square_base() - (pair_starts.len() - 1) * threat_width;
                     slow[virtual_threat_base..virtual_threat_base + 2]
                         .copy_from_slice(&[0.375, -0.625]);
                 }

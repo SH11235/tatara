@@ -353,6 +353,9 @@ pub struct Params {
     /// `true` when the shared Threat square rows are trained; omitted otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub threat_square_factorize: Option<bool>,
+    /// `true` when the shared king-region piece rows are trained.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub king_region_factorize: Option<bool>,
     /// Effective learning-rate multiplier of the Threat square rows (with the factorization only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub threat_square_virtual_lr_mult: Option<f32>,
@@ -1402,6 +1405,7 @@ mod tests {
             ft_piece_lr_mult: None,
             threat_lr_mult: None,
             threat_square_factorize: None,
+            king_region_factorize: None,
             threat_defended: false,
             threat_square_virtual_lr_mult: None,
             threat_pair_virtual_lr_mult: None,
