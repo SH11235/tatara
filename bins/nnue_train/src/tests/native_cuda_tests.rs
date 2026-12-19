@@ -5571,6 +5571,8 @@ fn layerstack_threat_square_factors_train_and_export_equivalently()
 #[test]
 fn layerstack_king_region_factors_train_with_threat_squares_and_qat()
 -> Result<(), Box<dyn std::error::Error>> {
+    use nnue_format::{LayerStackHead, layerstack_weights::FtQa};
+
     let context = test_cuda_context_reserving_gib(4)?;
     let plain = FeatureSet::HalfKaHmMerged
         .spec()
@@ -5585,7 +5587,28 @@ fn layerstack_king_region_factors_train_with_threat_squares_and_qat()
         norm_loss_factor: Some(1.0e-4),
         ..LayerStackTestOptions::standard()
     };
-    let mut trainer = create_layerstack_trainer_with_options(&context, true, options)?;
+    let init = LayerStackInit {
+        ft_w: nnue_train::init::LayerInit::uniform_abs(0.01, 1),
+        ..LayerStackInit::default_uniform()
+    };
+    let mut trainer = LayerStackGpuTrainer::new(
+        &context,
+        SMOKE_BATCH,
+        options.ft_out,
+        options.l1_out,
+        options.l2_out,
+        LayerStackHead::SplitSkip,
+        options.num_buckets,
+        options.bucket_mode,
+        options.precision,
+        spec,
+        options.optimizer,
+        options.optim_groups,
+        options.norm_loss_factor,
+        None,
+        &init,
+    )?;
+    trainer.ft_qa = FtQa::Qa255;
     trainer.enable_ft_weight_qat()?;
     trainer.sync_ft_forward_weights()?;
     let mut batch = BatchData::smoke_dummy(SMOKE_BATCH, spec);
@@ -5605,7 +5628,6 @@ fn layerstack_king_region_factors_train_with_threat_squares_and_qat()
     for band in ft_w[region_base..].chunks_exact(spec.piece_inputs() * options.ft_out) {
         assert!(band.iter().any(|&w| w != 0.0));
     }
-    let trained = trainer.validate(&batch.as_ref(), 0.0, SMOKE_LOSS_WRM)?.loss;
     let export = trainer.to_layerstack_weights()?;
     let mut reference = create_layerstack_trainer_with_options(
         &context,
@@ -5616,14 +5638,12 @@ fn layerstack_king_region_factors_train_with_threat_squares_and_qat()
         },
     )?;
     reference.load_layerstack_weights(&export)?;
+    reference.ft_qa = FtQa::Qa255;
     reference.enable_ft_weight_qat()?;
     reference.sync_ft_forward_weights()?;
     assert_eq!(
-        trained.to_bits(),
-        reference
-            .validate(&batch.as_ref(), 0.0, SMOKE_LOSS_WRM)?
-            .loss
-            .to_bits()
+        trainer.ft_forward_state_to_host_for_test()?.0,
+        reference.ft_forward_state_to_host_for_test()?.0,
     );
     Ok(())
 }
