@@ -932,12 +932,16 @@ pub(crate) fn run_training(
         return Err("--king-aux-weight requires a finite nonnegative weight, native HalfKA_hm-merged, trainable FT with at least three columns and no effect buckets".into());
     }
     let mut feature_set = apply_threat_square_factorize(cli, layerstack, feature_set)?;
-    if cli.king_region_factorize {
+    if cli.king_region_factorize || cli.king_relative_factorize {
         validate_king_region_trainer(feature_set, layerstack.ft_out, layerstack.psqt)?;
         if !cli.precision_steps.is_empty() {
             return Err("--king-region-factorize cannot be combined with --precision-steps".into());
         }
-        feature_set = feature_set.with_king_region_factorize();
+        feature_set = if cli.king_relative_factorize {
+            feature_set.with_king_relative_factorize()
+        } else {
+            feature_set.with_king_region_factorize()
+        };
     }
 
     validate_ft_row_lr_mults(cli, layerstack, feature_set)?;
@@ -2364,7 +2368,7 @@ pub(crate) fn reject_simple_unsupported_flags(cli: &Cli) -> Result<(), Box<dyn s
                 .into(),
         );
     }
-    if cli.king_region_factorize {
+    if cli.king_region_factorize || cli.king_relative_factorize {
         return Err(
             "--king-region-factorize is only supported with the layerstack subcommand".into(),
         );
@@ -2864,6 +2868,7 @@ fn build_experiment_params(
         threat_defended: matches!(&cli.arch, ArchCommand::LayerStack(args) if args.threat_defended),
         king_region_factorize: cli.king_region_factorize.then_some(true),
         king_aux_weight: (cli.king_aux_weight > 0.0).then_some(cli.king_aux_weight),
+        king_relative_factorize: cli.king_relative_factorize.then_some(true),
         threat_square_factorize: cli.threat_square_factorize.then_some(true),
         threat_square_virtual_lr_mult: cli.threat_square_factorize.then(|| {
             cli.threat_square_virtual_lr_mult

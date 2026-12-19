@@ -2194,6 +2194,21 @@ mod tests {
     }
 
     #[test]
+    fn coalesce_relative_piece_rows() {
+        let spec = shogi_features::FeatureSet::HalfKaHmMerged
+            .spec()
+            .with_ft_factorize()
+            .with_king_relative_factorize();
+        let mut w = vec![1.0; spec.train_ft_weight_len(2)];
+        let start = w.len() - spec.king_region_factor_rows() * 2;
+        w[start + 2 * spec.king_region_factor_partner(100).unwrap()] = 3.0;
+        let out = coalesce_ft_factorized(&spec, 2, &w);
+        assert_eq!(out[2], 2.0);
+        assert_eq!(out[200], 5.0);
+        assert_eq!(out[(10 * spec.piece_inputs() + 110) * 2], 5.0);
+        assert_eq!(out[201], 3.0);
+    }
+    #[test]
     fn coalesce_ft_factorized_folds_virtual_rows() {
         use shogi_features::FeatureSet;
         let base = FeatureSet::HalfKp.spec();

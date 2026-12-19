@@ -293,7 +293,12 @@ fn training_feature_spec(id: &CkptIdentity, ft_out: usize) -> io::Result<Feature
                         && spec.threat_profile().is_some()
                         && ft_out.is_multiple_of(4)
                 })
-                .map(FeatureSetSpec::with_king_region_factorize);
+                .flat_map(|s| {
+                    [
+                        s.with_king_region_factorize(),
+                        s.with_king_relative_factorize(),
+                    ]
+                });
             modes.chain(region_modes).find(|spec| {
                 let max_active = spec.max_active() as u64;
                 id.train_ft_in == spec.train_ft_in() as u64

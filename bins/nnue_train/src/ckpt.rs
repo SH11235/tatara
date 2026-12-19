@@ -416,7 +416,9 @@ pub(crate) fn read_raw_ckpt_header<R: std::io::Read>(
                 let plain = want
                     .without_ft_factorize()
                     .with_ft_factorize_mode(want.ft_factorize_mode());
-                Some(if want.king_region_factorize() {
+                Some(if want.king_relative_factorize() {
+                    plain.with_king_relative_factorize()
+                } else if want.king_region_factorize() {
                     plain.with_king_region_factorize()
                 } else {
                     plain

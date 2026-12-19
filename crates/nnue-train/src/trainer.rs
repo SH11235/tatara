@@ -2994,6 +2994,7 @@ pub(crate) mod tests {
             threat_square_factorize: None,
             king_region_factorize: None,
             king_aux_weight: None,
+            king_relative_factorize: None,
             threat_defended: false,
             threat_square_virtual_lr_mult: None,
             threat_pair_virtual_lr_mult: None,
