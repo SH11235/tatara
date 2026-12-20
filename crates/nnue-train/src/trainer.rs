@@ -1896,8 +1896,8 @@ fn prune_old_raw_checkpoints(output_dir: &Path, net_id: &str, keep: usize) {
                     && e.kind() != ErrorKind::NotFound
                 {
                     eprintln!(
-                        "[train] warning: failed to prune {}: {e}",
-                        sidecar.display()
+                        "[train] warning: failed to prune {}",
+                        crate::artifact::path_error(&sidecar, e)
                     );
                 }
                 println!(
@@ -1906,8 +1906,8 @@ fn prune_old_raw_checkpoints(output_dir: &Path, net_id: &str, keep: usize) {
                 );
             }
             Err(e) => eprintln!(
-                "[train] warning: failed to prune {} (sb {sb}): {e}",
-                path.display()
+                "[train] warning: failed to prune checkpoint at sb {sb}: {}",
+                crate::artifact::path_error(&path, e)
             ),
         }
     }
@@ -2144,7 +2144,7 @@ impl LatestCheckpoints {
         match std::fs::symlink_metadata(&bin) {
             Ok(metadata) => Ok((!metadata.is_dir()).then_some(bin)),
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
+            Err(error) => Err(crate::artifact::path_error(&bin, error)),
         }
     }
 
@@ -2197,10 +2197,7 @@ impl LatestCheckpoints {
             Ok(()) => println!("[train] latest checkpoint pruned: {}", path.display()),
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(e) => {
-                return Err(io::Error::new(
-                    e.kind(),
-                    format!("cannot remove {}: {e}", path.display()),
-                ));
+                return Err(crate::artifact::path_error(path, e));
             }
         }
         Ok(())

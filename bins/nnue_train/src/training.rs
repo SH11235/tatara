@@ -591,20 +591,18 @@ fn lock_sgd_transfer_destination(
         .ok_or("invalid --net-id")?
         .to_lowercase();
     let directory = namespace.parent().ok_or("invalid --output")?;
-    std::fs::create_dir_all(directory)?;
+    std::fs::create_dir_all(directory)
+        .map_err(|error| nnue_train::artifact::path_error(directory, error))?;
     let lock_path = directory.join(format!(".{prefix}sgd-transfer.lock"));
     let lock = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(&lock_path)?;
-    lock.try_lock().map_err(|error| {
-        format!(
-            "cannot lock SGD transfer destination {}: {error}",
-            lock_path.display()
-        )
-    })?;
+        .open(&lock_path)
+        .map_err(|error| nnue_train::artifact::path_error(&lock_path, error))?;
+    lock.try_lock()
+        .map_err(|error| nnue_train::artifact::path_error(&lock_path, error.into()))?;
     let latest_namespace = validate_checkpoint_net_id(output, net_id, true)
         .is_ok()
         .then(|| output.join(LATEST_CHECKPOINTS_DIR).join(&filename_prefix));
@@ -623,10 +621,11 @@ fn lock_sgd_transfer_destination(
             {
                 continue;
             }
-            Err(e) => return Err(e.into()),
+            Err(error) => return Err(nnue_train::artifact::path_error(directory, error).into()),
         };
         for entry in entries {
-            let entry = entry?;
+            let entry =
+                entry.map_err(|error| nnue_train::artifact::path_error(directory, error))?;
             let name = entry.file_name().to_string_lossy().to_lowercase();
             let Some((sb, extension)) = name
                 .strip_prefix(&prefix)

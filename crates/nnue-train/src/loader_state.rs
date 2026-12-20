@@ -187,7 +187,7 @@ impl LoaderState {
         serde_json::to_writer_pretty(&mut temp, self).map_err(|error| context(error.into()))?;
         temp.as_file().sync_all().map_err(context)?;
         temp.persist(destination)
-            .map_err(|error| context(error.error))?;
+            .map_err(|error| context(path_error(error.file.path(), error.error)))?;
         Ok(())
     }
 
