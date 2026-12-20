@@ -166,6 +166,13 @@ fn main() -> std::process::ExitCode {
             {
                 return Err("--threat-defended requires --threat-profile cross-side".into());
             }
+            #[cfg(feature = "king-features")]
+            if let cli::ArchCommand::LayerStack(args) = &cli.arch
+                && args.king_features == "pins"
+                && args.threat_profile != "full"
+            {
+                return Err("--king-features pins requires --threat-profile full".into());
+            }
             cli.resolve_bucket_metadata()?;
             cli.validate_score_sources()?;
             cli.validate_wdl_jitter()?;

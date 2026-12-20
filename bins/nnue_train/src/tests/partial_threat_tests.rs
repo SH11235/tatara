@@ -1047,9 +1047,14 @@ impl ThreatSquareFixture {
     fn new(half: bool) -> Self {
         use shogi_features::{FeatureSet, ThreatProfile, threat::ThreatSquareFactors};
         let (ft_out, width) = (16, 8);
-        let spec = FeatureSet::HalfKaHmMerged
-            .spec()
-            .with_threat_profile(ThreatProfile::StepAttacker)
+        let base = FeatureSet::HalfKaHmMerged.spec();
+        #[cfg(feature = "king-features")]
+        let spec = base
+            .with_threat_profile(ThreatProfile::Full)
+            .with_pinned_pieces();
+        #[cfg(not(feature = "king-features"))]
+        let spec = base.with_threat_profile(ThreatProfile::StepAttacker);
+        let spec = spec
             .with_threat_width(width)
             .with_ft_factorize()
             .with_threat_square_factorize();
@@ -1061,8 +1066,10 @@ impl ThreatSquareFixture {
             .into_iter()
             .map(|x| x as u32)
             .collect();
-        let factors = ThreatSquareFactors::shared(ThreatProfile::StepAttacker);
+        let factors = ThreatSquareFactors::for_spec(spec).unwrap();
         let (offsets, members) = factors.members();
+        let mut partners: Vec<u32> = factors.partners.iter().flatten().copied().collect();
+        partners.resize(spec.threat_dims() * 3, u32::MAX);
         let piece_virtual = spec.ft_factorize_virtual_rows() - spec.threat_factorize_pair_count();
         let square_base = spec.ft_weight_len(ft_out)
             + piece_virtual * ft_out
@@ -1089,7 +1096,7 @@ impl ThreatSquareFixture {
             master,
             shape,
             pairs,
-            partners: factors.partners.iter().flatten().copied().collect(),
+            partners,
             offsets,
             members,
             square_base,

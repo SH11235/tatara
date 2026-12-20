@@ -106,4 +106,5 @@ squares, one for each side relative to the perspective. The extra rows share
 a pair factor per side when FT factorization is enabled. Threat square
 factors apply to the existing attack rows. Exported nets carry the
 `PinnedPieces=1` header token and require an engine that accepts it.
-The default is `--king-features off`.
+The default is `--king-features off`. Build `eval-sfen` and `ckpt-average`
+with the same Cargo feature to inspect pinned nets and export their checkpoints.

@@ -1162,6 +1162,20 @@ pub(crate) mod tests {
                 false,
                 false,
             ),
+            #[cfg(feature = "king-features")]
+            (
+                "pinned-compact-factors",
+                plain
+                    .with_threat_profile(ThreatProfile::Full)
+                    .with_pinned_pieces()
+                    .with_threat_width(compact.threat_width(FT_OUT))
+                    .with_ft_factorize()
+                    .with_threat_square_factorize(),
+                15,
+                RAdam,
+                false,
+                false,
+            ),
             ("psqt", plain.with_ft_factorize(), 11, Ranger, false, true),
             (
                 "psqt-shared",

@@ -64,7 +64,8 @@ fn lance_pin_uses_own_and_opposing_square_blocks() {
         .with_threat_profile(ThreatProfile::Full);
     let pinned = plain.with_pinned_pieces();
     for (sfen, expected) in [
-        ("4k4/9/4l4/9/4G4/9/9/9/4K4 b - 1", Some((40, 121))),
+        ("4k4/9/2l6/2G6/9/9/9/9/2K6 b - 1", Some((21, 104))),
+        ("2k6/9/9/9/2g6/9/2L6/9/4K4 w - 1", Some((22, 139))),
         ("4k4/9/4l4/9/4G4/4S4/9/9/4K4 b - 1", None),
         ("4k4/9/4L4/9/4g4/9/9/9/4K4 w - 1", None),
     ] {

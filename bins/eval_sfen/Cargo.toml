@@ -15,6 +15,9 @@ workspace = true
 name = "eval_sfen"
 path = "src/main.rs"
 
+[features]
+king-features = ["nnue-format/king-features"]
+
 [dependencies]
 clap = { workspace = true }
 gpu-kernels = { workspace = true }
