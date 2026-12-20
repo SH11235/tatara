@@ -8,6 +8,9 @@ authors = { workspace = true }
 rust-version = { workspace = true }
 publish = false
 
+[features]
+king-features = ["shogi-features/king-features"]
+
 [lints]
 workspace = true
 

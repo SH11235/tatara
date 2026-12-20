@@ -82,3 +82,9 @@ jobs:
         run: |
           cargo test --workspace --exclude gpu-runtime --exclude progress-kpabs-train --exclude nnue-trainer
           cargo test -p nnue-trainer --no-default-features
+
+      - name: Optional pinned-piece features
+        if: steps.ws.outputs.empty == 'false'
+        run: |
+          cargo clippy -p shogi-features -p nnue-format -p ckpt-average -p eval-sfen -p nnue-trainer --no-default-features --features king-features --all-targets -- -D warnings
+          cargo test -p shogi-features -p nnue-format -p ckpt-average --features king-features

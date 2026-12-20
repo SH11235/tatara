@@ -248,8 +248,13 @@ fn training_feature_spec(id: &CkptIdentity, ft_out: usize) -> io::Result<Feature
     let threats = ThreatProfile::ALL
         .into_iter()
         .map(|profile| base.with_threat_profile(profile))
-        .chain(std::iter::once(defended))
-        .map(|spec| width.map_or(spec, |width| spec.with_threat_width(width)));
+        .chain(std::iter::once(defended));
+    #[cfg(feature = "king-features")]
+    let threats = threats.chain(std::iter::once(
+        base.with_threat_profile(ThreatProfile::Full)
+            .with_pinned_pieces(),
+    ));
+    let threats = threats.map(|spec| width.map_or(spec, |width| spec.with_threat_width(width)));
     let effect_buckets = [
         EffectBucketConfig::KINGFIXED_2X2,
         EffectBucketConfig::KINGBUCKETED_2X2,
@@ -1151,6 +1156,20 @@ pub(crate) mod tests {
                 "defended-compact-factors",
                 compact
                     .with_threat_defended()
+                    .with_threat_square_factorize(),
+                15,
+                RAdam,
+                false,
+                false,
+            ),
+            #[cfg(feature = "king-features")]
+            (
+                "pinned-compact-factors",
+                plain
+                    .with_threat_profile(ThreatProfile::Full)
+                    .with_pinned_pieces()
+                    .with_threat_width(compact.threat_width(FT_OUT))
+                    .with_ft_factorize()
                     .with_threat_square_factorize(),
                 15,
                 RAdam,

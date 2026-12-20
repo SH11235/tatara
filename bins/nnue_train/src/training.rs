@@ -807,6 +807,14 @@ pub(crate) fn run_training(
             },
         )?),
     };
+    #[cfg(feature = "king-features")]
+    if layerstack.king_features != "off"
+        && (threat_profile != Some(ThreatProfile::Full) || layerstack.threat_defended)
+    {
+        return Err(
+            "--king-features requires --threat-profile full without --threat-defended".into(),
+        );
+    }
     let effect_bucket_config = parse_effect_bucket_config(&layerstack.effect_bucket_config)?;
     if cli.output_format == OutputFormatArg::Yaneuraou
         && cli.ft_qa() == nnue_format::layerstack_weights::FtQa::Qa255
@@ -853,6 +861,11 @@ pub(crate) fn run_training(
         (Some(profile), None) => {
             println!("[train] --threat-profile {profile} → FT input extended by threat dims");
             let spec = feature_set.with_threat_profile(profile);
+            #[cfg(feature = "king-features")]
+            let spec = match layerstack.king_features.as_str() {
+                "pins" => spec.with_pinned_pieces(),
+                _ => spec,
+            };
             if layerstack.threat_defended {
                 spec.with_threat_defended()
             } else {

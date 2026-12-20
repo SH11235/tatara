@@ -109,7 +109,21 @@ fn dispatch(
             )?;
             #[cfg(feature = "gpu")]
             {
+                #[cfg(feature = "king-features")]
+                let pinned_pieces = matches!(&cli.arch, cli::ArchCommand::LayerStack(args) if args.king_features == "pins");
+                #[cfg(not(feature = "king-features"))]
+                let pinned_pieces = false;
+                if pinned_pieces
+                    && cli.data.is_empty()
+                    && !cli.eval_only
+                    && cli.rescore_input.is_none()
+                    && cli.threat_ablate.is_none()
+                    && !cli.threat_norm_dump
+                {
+                    return Err("--king-features pins requires training data (--data)".into());
+                }
                 if !cli.data.is_empty()
+                    || pinned_pieces
                     || matches!(&cli.arch, cli::ArchCommand::LayerStack(args) if args.qat.is_some() || args.qat_warmup_steps.is_some() || args.threat_defended)
                     || layerstack_head == Some(nnue_format::LayerStackHead::DenseConcat)
                     || (layerstack_head.is_some() && cli.resume.is_some())
@@ -165,6 +179,13 @@ fn main() -> std::process::ExitCode {
                 && args.threat_profile != "cross-side"
             {
                 return Err("--threat-defended requires --threat-profile cross-side".into());
+            }
+            #[cfg(feature = "king-features")]
+            if let cli::ArchCommand::LayerStack(args) = &cli.arch
+                && args.king_features == "pins"
+                && args.threat_profile != "full"
+            {
+                return Err("--king-features pins requires --threat-profile full".into());
             }
             cli.resolve_bucket_metadata()?;
             cli.validate_score_sources()?;
