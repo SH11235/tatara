@@ -701,6 +701,41 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn sidecar_save_crosses_max_path_as_superbatch_number_grows() -> io::Result<()> {
+        use std::os::windows::ffi::OsStrExt;
+
+        let temp = tempfile::tempdir()?;
+        let root = std::path::absolute(temp.path())?.join("checkpoints");
+        std::fs::create_dir_all(&root)?;
+        let path = root.join(r"unused\..");
+        let name_len = 259 - root.as_os_str().encode_wide().count() - r"\-99.loader.json".len();
+        let name = "n".repeat(name_len);
+        for sb in [99, 100] {
+            let checkpoint = path.join(format!("{name}-{sb}.ckpt"));
+            let sidecar = checkpoint.with_extension("loader.json");
+            assert!(sidecar.as_os_str().encode_wide().count() >= 260);
+            assert_eq!(
+                std::path::absolute(&sidecar)?
+                    .as_os_str()
+                    .encode_wide()
+                    .count(),
+                259 + usize::from(sb == 100)
+            );
+            let state = LoaderState::from_position(
+                sb,
+                &[],
+                &[],
+                &TeacherPosition::default(),
+                &serde_json::json!({}),
+            )?;
+            state.save(&checkpoint)?;
+            assert_eq!(LoaderState::load(&checkpoint)?.unwrap().superbatch, sb);
+        }
+        Ok(())
+    }
+
     #[test]
     fn old_checkpoint_without_sidecar_still_loads() {
         let dir = tempfile::tempdir().unwrap();

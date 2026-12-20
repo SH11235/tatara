@@ -71,6 +71,9 @@ pub(crate) fn tempfile_path(
                 .collect();
             return Ok(std::borrow::Cow::Owned(OsString::from_wide(&wide).into()));
         }
+        if path.as_os_str().encode_wide().count() + _extra_units >= 260 {
+            return Ok(std::borrow::Cow::Owned(absolute));
+        }
     }
     Ok(std::borrow::Cow::Borrowed(path))
 }
@@ -248,7 +251,7 @@ where
     let temporary_path = temporary
         .into_temp_path()
         .keep()
-        .map_err(|error| path_error(path, error.error))?;
+        .map_err(|error| path_error(&error.path, error.error))?;
     if let Err(error) = std::fs::rename(&temporary_path, path) {
         let _ = std::fs::remove_file(&temporary_path);
         return Err(path_error(path, error).into());
@@ -279,7 +282,10 @@ mod tests {
         let directory = format!(r"C:\{}\..\{}", "nested", "b".repeat(101));
         let short = Path::new(&directory).join(format!("{name}-99.loader.json"));
         let long = Path::new(&directory).join(format!("{name}-100.loader.json"));
-        assert_eq!(tempfile_path(&short, 0)?.as_ref(), short);
+        assert_eq!(
+            tempfile_path(&short, 0)?.as_ref(),
+            std::path::absolute(&short)?
+        );
         let absolute = std::path::absolute(&long)?;
         let prefixed = tempfile_path(&long, 0)?;
         assert_eq!(
