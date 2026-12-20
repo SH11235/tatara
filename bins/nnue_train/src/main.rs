@@ -109,7 +109,12 @@ fn dispatch(
             )?;
             #[cfg(feature = "gpu")]
             {
+                #[cfg(feature = "king-features")]
+                let pinned_pieces = matches!(&cli.arch, cli::ArchCommand::LayerStack(args) if args.king_features == "pins");
+                #[cfg(not(feature = "king-features"))]
+                let pinned_pieces = false;
                 if !cli.data.is_empty()
+                    || pinned_pieces
                     || matches!(&cli.arch, cli::ArchCommand::LayerStack(args) if args.qat.is_some() || args.qat_warmup_steps.is_some() || args.threat_defended)
                     || layerstack_head == Some(nnue_format::LayerStackHead::DenseConcat)
                     || (layerstack_head.is_some() && cli.resume.is_some())
