@@ -147,18 +147,21 @@ impl RawCkptHeader {
     }
 
     fn check_radam_producer(&self, checkpoint: &Path) -> Result<(), Box<dyn std::error::Error>> {
-        let missing_metadata = || {
-            if self.version == PARTIAL_THREAT_CKPT_VERSION {
-                Err(invalid_data(
-                    "--transfer-radam-momentum requires producer metadata identifying RAdam for a version 13 compact checkpoint"
-                        .to_string(),
-                ))
-            } else {
-                Ok(())
+        let missing_metadata = |path: Option<&Path>| {
+            if self.version != PARTIAL_THREAT_CKPT_VERSION {
+                return Ok(());
             }
+            let error = std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "--transfer-radam-momentum requires producer metadata identifying RAdam for a version 13 compact checkpoint",
+            );
+            Err(match path {
+                Some(path) => nnue_train::artifact::path_error(path, error).into(),
+                None => error.into(),
+            })
         };
         let Some(run_id) = self.producer_run_id.as_deref() else {
-            return missing_metadata();
+            return missing_metadata(None);
         };
         let run_path = Path::new(run_id);
         if !run_path
@@ -169,19 +172,22 @@ impl RawCkptHeader {
                 "invalid checkpoint producer run id".to_string(),
             ));
         }
-        let checkpoint = checkpoint.canonicalize()?;
+        let checkpoint = checkpoint
+            .canonicalize()
+            .map_err(|error| nnue_train::artifact::path_error(checkpoint, error))?;
         let Some(directory) = checkpoint.ancestors().nth(run_path.components().count()) else {
-            return missing_metadata();
+            return missing_metadata(None);
         };
         let metadata = directory.join("experiments").join(format!("{run_id}.json"));
-        let file = match std::fs::File::open(&metadata) {
+        let file = match nnue_train::artifact::open(&metadata) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return missing_metadata();
+                return missing_metadata(Some(&metadata));
             }
             Err(error) => return Err(error.into()),
         };
-        let experiment: serde_json::Value = serde_json::from_reader(std::io::BufReader::new(file))?;
+        let experiment: serde_json::Value = serde_json::from_reader(std::io::BufReader::new(file))
+            .map_err(|error| nnue_train::artifact::path_error(&metadata, error.into()))?;
         if experiment["id"].as_str() != Some(run_id)
             || experiment["params"]["optimizer"].as_str() != Some("radam")
         {
@@ -651,7 +657,8 @@ pub(crate) fn save_raw_checkpoint_file(
 
     nnue_train::artifact::write_atomic(path, |w| -> Result<(), Box<dyn std::error::Error>> {
         let header_meta = RawCkptMeta { run_id, ..*meta };
-        write_raw_ckpt_header(w, arch, &header_meta, groups.len() as u64)?;
+        write_raw_ckpt_header(w, arch, &header_meta, groups.len() as u64)
+            .map_err(|error| nnue_train::artifact::path_error(path, error))?;
         for g in groups {
             let (w_host, m_host, v_host, slow_host) = g.to_host(stream)?;
             // 念のため device buffer の要素数を arch 期待値と照合 (内部整合性)。
@@ -669,7 +676,8 @@ pub(crate) fn save_raw_checkpoint_file(
                     .into());
                 }
             }
-            write_raw_ckpt_group(w, [&w_host, &m_host, &v_host, &slow_host])?;
+            write_raw_ckpt_group(w, [&w_host, &m_host, &v_host, &slow_host])
+                .map_err(|error| nnue_train::artifact::path_error(path, error))?;
         }
         Ok(())
     })
@@ -686,8 +694,14 @@ pub(crate) fn load_raw_checkpoint_file(
     expected_arch: &RawCkptArch,
     expected_groups: &[(&'static str, usize)],
 ) -> Result<(RawCkptHeader, Vec<RawCkptGroup>), Box<dyn std::error::Error>> {
-    let mut r = std::io::BufReader::new(std::fs::File::open(path)?);
-    let header = read_raw_ckpt_header(&mut r, expected_arch)?;
+    let mut r = std::io::BufReader::new(nnue_train::artifact::open(path)?);
+    let context = |error: Box<dyn std::error::Error>| -> Box<dyn std::error::Error> {
+        match error.downcast::<std::io::Error>() {
+            Ok(error) => nnue_train::artifact::path_error(path, *error).into(),
+            Err(error) => error,
+        }
+    };
+    let header = read_raw_ckpt_header(&mut r, expected_arch).map_err(context)?;
     if header.num_groups != expected_groups.len() as u64 {
         return Err(invalid_data(format!(
             "raw checkpoint num_groups {} != expected {}; for LayerStack, check whether \
@@ -698,7 +712,7 @@ pub(crate) fn load_raw_checkpoint_file(
     }
     let mut groups = Vec::with_capacity(expected_groups.len());
     for &(name, expected_len) in expected_groups {
-        groups.push(read_raw_ckpt_group(&mut r, name, expected_len)?);
+        groups.push(read_raw_ckpt_group(&mut r, name, expected_len).map_err(context)?);
     }
     Ok((header, groups))
 }

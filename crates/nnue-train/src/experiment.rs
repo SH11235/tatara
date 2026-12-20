@@ -820,8 +820,10 @@ impl ExperimentLogger {
     /// 書き込みと同期が成功するまで既存の JSON を保持する。
     pub fn write(&self) -> io::Result<()> {
         crate::artifact::write_atomic(&self.path, |writer| {
-            serde_json::to_writer_pretty(&mut *writer, &self.doc).map_err(io::Error::other)?;
-            writer.write_all(b"\n")
+            let context = |error| crate::artifact::path_error(&self.path, error);
+            serde_json::to_writer_pretty(&mut *writer, &self.doc)
+                .map_err(|error| context(error.into()))?;
+            writer.write_all(b"\n").map_err(context)
         })
     }
 

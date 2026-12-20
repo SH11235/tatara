@@ -17,13 +17,65 @@ const MAX_ATTRIBUTED_NAME_BYTES: usize = 200;
 
 const TEMPORARY_RANDOM_CHARS: usize = 6;
 
-// tempfile は Windows で一時ファイルを確定するとき path を `\\?\` なしで
-// `SetFileAttributesW` に渡すので、long path を有効にしていない Windows では
-// 一時ファイルの絶対 path が MAX_PATH (終端の NUL を含めて 260) 未満でないと確定できない。
+// UTF-16 の終端 NUL に 1 単位を残せば、短い一時ファイル名で MAX_PATH に収まる。
 #[cfg(windows)]
 const TEMPORARY_PATH_LIMIT_UNITS: Option<usize> = Some(259);
 #[cfg(not(windows))]
 const TEMPORARY_PATH_LIMIT_UNITS: Option<usize> = None;
+
+pub fn path_error(path: &Path, error: io::Error) -> io::Error {
+    #[cfg(windows)]
+    let absolute = std::path::absolute(path);
+    #[cfg(windows)]
+    let path = absolute.as_deref().unwrap_or(path);
+    #[cfg(windows)]
+    let length = {
+        use std::os::windows::ffi::OsStrExt;
+        path.as_os_str().encode_wide().count()
+    };
+    #[cfg(not(windows))]
+    let length = path.as_os_str().to_string_lossy().chars().count();
+    io::Error::new(
+        error.kind(),
+        format!("{} ({length} characters): {error}", path.display()),
+    )
+}
+
+pub fn open(path: &Path) -> io::Result<File> {
+    File::open(path).map_err(|error| path_error(path, error))
+}
+
+// std::fs handles long paths. tempfile's keep and persist pass paths directly to Win32.
+pub(crate) fn tempfile_path(
+    path: &Path,
+    _extra_units: usize,
+) -> io::Result<std::borrow::Cow<'_, Path>> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        use std::path::{Component, Prefix};
+
+        let absolute = std::path::absolute(path).map_err(|error| path_error(path, error))?;
+        if absolute.as_os_str().encode_wide().count() + _extra_units >= 260 {
+            let (prefix, skip) = match absolute.components().next() {
+                Some(Component::Prefix(prefix)) => match prefix.kind() {
+                    Prefix::Disk(_) => (r"\\?\", 0),
+                    Prefix::UNC(_, _) => (r"\\?\UNC\", 2),
+                    _ => return Ok(std::borrow::Cow::Owned(absolute)),
+                },
+                _ => return Ok(std::borrow::Cow::Owned(absolute)),
+            };
+            let wide: Vec<_> = prefix
+                .encode_utf16()
+                .chain(absolute.as_os_str().encode_wide().skip(skip))
+                .collect();
+            return Ok(std::borrow::Cow::Owned(OsString::from_wide(&wide).into()));
+        }
+        Ok(std::borrow::Cow::Owned(absolute))
+    }
+    #[cfg(not(windows))]
+    Ok(std::borrow::Cow::Borrowed(path))
+}
 
 pub(crate) fn artifact_bytes_identity(bytes: &[u8]) -> serde_json::Value {
     let digest = Sha256::digest(bytes);
@@ -91,7 +143,7 @@ fn ensure_destination_writable(path: &Path) -> io::Result<()> {
     match File::options().write(true).open(path) {
         Ok(_) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
+        Err(error) => Err(path_error(path, error)),
     }
 }
 
@@ -134,7 +186,7 @@ where
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent)?;
+    std::fs::create_dir_all(parent).map_err(|error| path_error(parent, error))?;
     let prefix = temporary_prefix(path, parent, TEMPORARY_PATH_LIMIT_UNITS);
     let mut builder = tempfile::Builder::new();
     builder
@@ -156,36 +208,52 @@ where
         }
         permissions
     };
-    let mut temporary = match builder.tempfile_in(parent) {
+    #[cfg(windows)]
+    let temp_parent_path = tempfile_path(
+        parent,
+        prefix.to_string_lossy().encode_utf16().count()
+            + TEMPORARY_RANDOM_CHARS
+            + TEMPORARY_SUFFIX.len()
+            + 1,
+    )?;
+    #[cfg(windows)]
+    let temp_parent = temp_parent_path.as_ref();
+    #[cfg(not(windows))]
+    let temp_parent = parent;
+    let mut temporary = match builder.tempfile_in(temp_parent) {
         Ok(temporary) => temporary,
         // 出力名を含む一時ファイル名は出力名より長い。Windows の path 長上限のように、
         // 出力自体は作れても一時ファイル名だけが収まらない場合は短い名前で作り直す。
         Err(_) if prefix != FALLBACK_TEMPORARY_PREFIX => builder
             .prefix(FALLBACK_TEMPORARY_PREFIX)
-            .tempfile_in(parent)?,
-        Err(error) => return Err(error.into()),
+            .tempfile_in(temp_parent)
+            .map_err(|error| path_error(path, error))?,
+        Err(error) => return Err(path_error(path, error).into()),
     };
     {
         let mut writer = BufWriter::new(temporary.as_file_mut());
         write(&mut writer)?;
-        writer.flush()?;
+        writer.flush().map_err(|error| path_error(path, error))?;
     }
     #[cfg(unix)]
     if let Some(permissions) = existing_permissions {
         // creation の umask で既存ファイルの mode を狭めない。
         temporary.as_file().set_permissions(permissions)?;
     }
-    temporary.as_file().sync_all()?;
+    temporary
+        .as_file()
+        .sync_all()
+        .map_err(|error| path_error(path, error))?;
     // Windows の `std::fs::rename` は、置換が拒否されると read-only 属性を無視する
     // POSIX semantics で再試行する。tempfile の persist にはこの再試行が無いため、
     // 自動削除を外した path を `std::fs::rename` に渡し、失敗時の削除は自前で行う。
     let temporary_path = temporary
         .into_temp_path()
         .keep()
-        .map_err(|error| error.error)?;
+        .map_err(|error| path_error(&error.path, error.error))?;
     if let Err(error) = std::fs::rename(&temporary_path, path) {
         let _ = std::fs::remove_file(&temporary_path);
-        return Err(error.into());
+        return Err(path_error(path, path_error(&temporary_path, error)).into());
     }
     match sync_directory(parent) {
         Ok(()) => Ok(None),
@@ -205,6 +273,77 @@ where
 mod tests {
     use super::*;
     use std::sync::{Arc, Barrier};
+
+    #[cfg(windows)]
+    #[test]
+    fn tempfile_path_prefixes_paths_at_the_windows_limit() -> io::Result<()> {
+        let name = "a".repeat(139);
+        let directory = format!(r"C:\{}\..\{}", "nested", "b".repeat(101));
+        let short = Path::new(&directory).join(format!("{name}-99.loader.json"));
+        let long = Path::new(&directory).join(format!("{name}-100.loader.json"));
+        assert_eq!(
+            tempfile_path(&short, 0)?.as_ref(),
+            std::path::absolute(&short)?
+        );
+        let absolute = std::path::absolute(&long)?;
+        let prefixed = tempfile_path(&long, 0)?;
+        assert_eq!(
+            prefixed.as_os_str(),
+            format!(r"\\?\{}", absolute.display()).as_str()
+        );
+        assert_eq!(tempfile_path(&prefixed, 0)?, prefixed);
+        let unc = Path::new(r"\\server\share").join("あ".repeat(250));
+        let expected = format!(r"\\?\UNC\server\share\{}", "あ".repeat(250));
+        assert_eq!(tempfile_path(&unc, 0)?.as_os_str(), expected.as_str());
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn relative_tempfile_parent_is_normalized_before_tempfile_joins_it() -> io::Result<()> {
+        if std::env::var_os("TATARA_TEST_RELATIVE_TEMPFILE_PARENT").is_some() {
+            let parent = std::path::PathBuf::from("unused".repeat(20)).join(r"..\out");
+            let path = tempfile_path(&parent, 32)?;
+            assert_eq!(path.file_name().unwrap(), "out");
+            assert!(path.is_absolute());
+            assert!(
+                !path
+                    .components()
+                    .any(|part| part == std::path::Component::ParentDir)
+            );
+            write_atomic(&parent.join("checkpoint.bin"), |writer| {
+                writer.write_all(b"net")
+            })?;
+            assert_eq!(std::fs::read("out/checkpoint.bin")?, b"net");
+            return Ok(());
+        }
+
+        let temp = tempfile::tempdir()?;
+        let cwd = temp.path().join("training".repeat(21));
+        std::fs::create_dir(&cwd)?;
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "artifact::tests::relative_tempfile_parent_is_normalized_before_tempfile_joins_it",
+            ])
+            .env("TATARA_TEST_RELATIVE_TEMPFILE_PARENT", "1")
+            .current_dir(&cwd)
+            .status()?;
+        assert!(status.success());
+        assert_eq!(std::fs::read(cwd.join("out/checkpoint.bin"))?, b"net");
+        Ok(())
+    }
+
+    #[test]
+    fn open_error_identifies_the_path_and_its_length() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("missing.ckpt");
+        let error = open(&path).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert!(error.to_string().contains(&format!("{} (", path.display())));
+        assert!(error.to_string().contains(" characters)"));
+        Ok(())
+    }
 
     #[test]
     fn replaces_complete_artifacts_and_creates_parent_directories() -> io::Result<()> {

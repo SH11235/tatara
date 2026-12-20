@@ -591,20 +591,18 @@ fn lock_sgd_transfer_destination(
         .ok_or("invalid --net-id")?
         .to_lowercase();
     let directory = namespace.parent().ok_or("invalid --output")?;
-    std::fs::create_dir_all(directory)?;
+    std::fs::create_dir_all(directory)
+        .map_err(|error| nnue_train::artifact::path_error(directory, error))?;
     let lock_path = directory.join(format!(".{prefix}sgd-transfer.lock"));
     let lock = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(&lock_path)?;
-    lock.try_lock().map_err(|error| {
-        format!(
-            "cannot lock SGD transfer destination {}: {error}",
-            lock_path.display()
-        )
-    })?;
+        .open(&lock_path)
+        .map_err(|error| nnue_train::artifact::path_error(&lock_path, error))?;
+    lock.try_lock()
+        .map_err(|error| nnue_train::artifact::path_error(&lock_path, error.into()))?;
     let latest_namespace = validate_checkpoint_net_id(output, net_id, true)
         .is_ok()
         .then(|| output.join(LATEST_CHECKPOINTS_DIR).join(&filename_prefix));
@@ -623,10 +621,11 @@ fn lock_sgd_transfer_destination(
             {
                 continue;
             }
-            Err(e) => return Err(e.into()),
+            Err(error) => return Err(nnue_train::artifact::path_error(directory, error).into()),
         };
         for entry in entries {
-            let entry = entry?;
+            let entry =
+                entry.map_err(|error| nnue_train::artifact::path_error(directory, error))?;
             let name = entry.file_name().to_string_lossy().to_lowercase();
             let Some((sb, extension)) = name
                 .strip_prefix(&prefix)
@@ -998,7 +997,8 @@ pub(crate) fn run_training(
         .into());
     }
     head.validate_dimensions(layerstack.l1, layerstack.l2)?;
-    std::fs::create_dir_all(&cli.output)?;
+    std::fs::create_dir_all(&cli.output)
+        .map_err(|error| nnue_train::artifact::path_error(&cli.output, error))?;
     let _transfer_lock = cli
         .transfer_radam_momentum
         .then(|| lock_sgd_transfer_destination(&cli.output, &cli.net_id))
@@ -1057,7 +1057,7 @@ pub(crate) fn run_training(
             .init_from
             .as_ref()
             .ok_or("--threat-norm-dump requires --init-from")?;
-        let mut reader = std::io::BufReader::new(std::fs::File::open(init)?);
+        let mut reader = std::io::BufReader::new(nnue_train::artifact::open(init)?);
         let weights = LayerStackWeights::load_quantised_with_psqt(
             &mut reader,
             feature_set,
@@ -1293,7 +1293,7 @@ pub(crate) fn run_training(
                 layerstack.psqt,
             )?
         } else {
-            let mut reader = std::io::BufReader::new(std::fs::File::open(init)?);
+            let mut reader = std::io::BufReader::new(nnue_train::artifact::open(init)?);
             LayerStackWeights::load_quantised_with_psqt(
                 &mut reader,
                 feature_set,
@@ -3296,7 +3296,8 @@ pub(crate) fn run_simple_training(
     // 早期 reject する (CUDA context 作成のコストを払わせない)。
     let init_spec = build_simple_init_spec(cli)?;
 
-    std::fs::create_dir_all(&cli.output)?;
+    std::fs::create_dir_all(&cli.output)
+        .map_err(|error| nnue_train::artifact::path_error(&cli.output, error))?;
     let _transfer_lock = cli
         .transfer_radam_momentum
         .then(|| lock_sgd_transfer_destination(&cli.output, &cli.net_id))
@@ -3391,7 +3392,7 @@ pub(crate) fn run_simple_training(
             "[train] injecting pretrained weights from {} (optimizer state reset)",
             init.display()
         );
-        let mut reader = std::io::BufReader::new(std::fs::File::open(init)?);
+        let mut reader = std::io::BufReader::new(nnue_train::artifact::open(init)?);
         let weights = SimpleWeights::load(&mut reader, id)?;
         trainer.load_simple_weights(&weights)?;
         (None, None, None, None)
@@ -4924,7 +4925,7 @@ fn load_ft_source(
 ) -> Result<LayerStackWeights, Box<dyn std::error::Error>> {
     use nnue_format::layerstack_weights::{read_layerstack_arch, stored_num_buckets};
     use std::io::{Read, Seek};
-    let mut file = std::io::BufReader::new(std::fs::File::open(path)?);
+    let mut file = std::io::BufReader::new(nnue_train::artifact::open(path)?);
     let arch = read_layerstack_arch(&mut file)?;
     let affine_dims: Vec<usize> = arch
         .split("AffineTransform[")
