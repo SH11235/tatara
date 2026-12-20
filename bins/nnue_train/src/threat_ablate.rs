@@ -122,6 +122,15 @@ pub fn apply(
                 zeroed_pairs += 1;
             }
         });
+    if spec == "all" && zeroed_dims < threat_dims {
+        let start = weights
+            .feature_set
+            .ft_row_layout(base_ft_in + zeroed_dims, ft_out)
+            .0;
+        let end = weights.feature_set.ft_weight_len(ft_out);
+        weights.ft_w[start..end].fill(0.0);
+        zeroed_dims = threat_dims;
+    }
     Ok(AblationStats {
         zeroed_dims,
         zeroed_pairs,
@@ -148,6 +157,7 @@ pub fn norm_dump(weights: &LayerStackWeights, ft_out: usize) {
     };
 
     let mut total = 0.0f64;
+    let mut attack_rows = 0;
     let mut by_class = [0.0f64; 9];
     let mut by_class_dims = [0usize; 9];
     let (mut attack, mut defense) = (0.0f64, 0.0f64);
@@ -162,6 +172,7 @@ pub fn norm_dump(weights: &LayerStackWeights, ft_out: usize) {
                 ss += row_sumsq(fbase + i);
             }
             total += ss;
+            attack_rows += width;
             by_class[ac as usize] += ss;
             by_class_dims[ac as usize] += width;
             if a_s == ds {
@@ -180,6 +191,15 @@ pub fn norm_dump(weights: &LayerStackWeights, ft_out: usize) {
                 cross_class += ss;
             }
         });
+
+    if attack_rows < threat_dims {
+        let pins: f64 = (attack_rows..threat_dims).map(row_sumsq).sum();
+        total += pins;
+        println!(
+            "[norm-dump] pinned-piece rows L2^2={pins:.3} dims={}",
+            threat_dims - attack_rows
+        );
+    }
 
     const NAMES: [&str; 9] = [
         "Pawn", "Lance", "Knight", "Silver", "GoldLike", "Bishop", "Rook", "Horse", "Dragon",

@@ -152,14 +152,12 @@ pub fn feature_spec_from_arch(
             }
             spec = spec.with_threat_defended();
         }
+        if pinned_pieces && (profile != ThreatProfile::Full || defended) {
+            return Err(invalid("PinnedPieces requires full Threat".into()));
+        }
+        #[cfg(feature = "king-features")]
         if pinned_pieces {
-            if profile != ThreatProfile::Full || defended {
-                return Err(invalid("PinnedPieces requires full Threat".into()));
-            }
-            #[cfg(feature = "king-features")]
-            {
-                spec = spec.with_pinned_pieces();
-            }
+            spec = spec.with_pinned_pieces();
         }
         let expected = spec.threat_dims();
         if dims.parse::<usize>().ok() != Some(expected) {

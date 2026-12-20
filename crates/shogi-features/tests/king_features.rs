@@ -56,3 +56,26 @@ fn king_feature_rows() {
         }
     }
 }
+
+#[test]
+fn lance_pin_uses_own_and_opposing_square_blocks() {
+    let plain = FeatureSet::HalfKaHmMerged
+        .spec()
+        .with_threat_profile(ThreatProfile::Full);
+    let pinned = plain.with_pinned_pieces();
+    for (sfen, expected) in [
+        ("4k4/9/4l4/9/4G4/9/9/9/4K4 b - 1", Some((40, 121))),
+        ("4k4/9/4l4/9/4G4/4S4/9/9/4K4 b - 1", None),
+        ("4k4/9/4L4/9/4g4/9/9/9/4K4 w - 1", None),
+    ] {
+        let board = sfen::parse_sfen(sfen).unwrap();
+        let offset = plain.ft_in();
+        let mut rows = Vec::new();
+        pinned.map_features_board(&board, |a, b| {
+            if a >= offset {
+                rows.push((a - offset, b - offset));
+            }
+        });
+        assert_eq!(rows, expected.into_iter().collect::<Vec<_>>(), "{sfen}");
+    }
+}
