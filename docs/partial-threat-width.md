@@ -97,3 +97,13 @@ cargo test -p nnue-trainer --release -j 4 partial_threat_ -- --test-threads=1
 cargo test -p nnue-trainer --release -j 4 fused_ft_optimizer_matches_separate_launches -- --test-threads=1
 cargo test -p nnue-trainer --release -j 4 explicit_full_threat_width_preserves_training -- --test-threads=1
 ```
+
+## Pinned pieces
+
+Build `nnue-trainer` with Cargo feature `king-features` and pass
+`--king-features pins` with `--threat-profile full` to learn two sets of pin
+squares, one for each side relative to the perspective. The extra rows share
+a pair factor per side when FT factorization is enabled. Threat square
+factors apply to the existing attack rows. Exported nets carry the
+`PinnedPieces=1` header token and require an engine that accepts it.
+The default is `--king-features off`.

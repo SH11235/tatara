@@ -2944,7 +2944,10 @@ impl GpuTrainer {
         let threat_squares =
             match shogi_features::threat::ThreatSquareFactors::for_spec(feature_set) {
                 Some(factors) => {
-                    let partners: Vec<u32> = factors.partners.iter().flatten().copied().collect();
+                    let mut partners: Vec<u32> =
+                        factors.partners.iter().flatten().copied().collect();
+                    // Pin rows have a pair factor, but no from/to-square factors.
+                    partners.resize(feature_set.threat_dims() * 3, u32::MAX);
                     let (offsets, members) = factors.members();
                     Some(FtFactorTables {
                         partners: DeviceBuffer::from_host(&stream, &partners)?,

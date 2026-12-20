@@ -118,6 +118,8 @@ impl FeatureSet {
                 ft_factorize_mode: FtFactorizeMode::Base,
                 threat_profile: None,
                 threat_width: None,
+                #[cfg(feature = "king-features")]
+                pinned_pieces: false,
                 threat_defended: false,
                 effect_bucket_config: None,
                 threat_square_factorize: false,
@@ -136,6 +138,8 @@ impl FeatureSet {
                 ft_factorize_mode: FtFactorizeMode::Base,
                 threat_profile: None,
                 threat_width: None,
+                #[cfg(feature = "king-features")]
+                pinned_pieces: false,
                 threat_defended: false,
                 effect_bucket_config: None,
                 threat_square_factorize: false,
@@ -154,6 +158,8 @@ impl FeatureSet {
                 ft_factorize_mode: FtFactorizeMode::Base,
                 threat_profile: None,
                 threat_width: None,
+                #[cfg(feature = "king-features")]
+                pinned_pieces: false,
                 threat_defended: false,
                 effect_bucket_config: None,
                 threat_square_factorize: false,
@@ -172,6 +178,8 @@ impl FeatureSet {
                 ft_factorize_mode: FtFactorizeMode::Base,
                 threat_profile: None,
                 threat_width: None,
+                #[cfg(feature = "king-features")]
+                pinned_pieces: false,
                 threat_defended: false,
                 effect_bucket_config: None,
                 threat_square_factorize: false,
@@ -190,6 +198,8 @@ impl FeatureSet {
                 ft_factorize_mode: FtFactorizeMode::Base,
                 threat_profile: None,
                 threat_width: None,
+                #[cfg(feature = "king-features")]
+                pinned_pieces: false,
                 threat_defended: false,
                 effect_bucket_config: None,
                 threat_square_factorize: false,
@@ -310,6 +320,8 @@ pub struct FeatureSetSpec {
     threat_profile: Option<ThreatProfile>,
     threat_width: Option<usize>,
     threat_defended: bool,
+    #[cfg(feature = "king-features")]
+    pinned_pieces: bool,
     /// effect bucket で base index 全体を書き換える config。`None` で base と
     /// bit-identical。threat とは同時に使わない。
     effect_bucket_config: Option<EffectBucketConfig>,
@@ -379,6 +391,26 @@ impl FeatureSetSpec {
         }
     }
 
+    /// Append two board-sized blocks of absolute pin squares.
+    #[cfg(feature = "king-features")]
+    pub const fn with_pinned_pieces(mut self) -> Self {
+        assert!(matches!(self.threat_profile, Some(ThreatProfile::Full)));
+        self.pinned_pieces = true;
+        self
+    }
+
+    /// Whether this feature set contains absolute pin squares.
+    pub const fn pinned_pieces(&self) -> bool {
+        #[cfg(feature = "king-features")]
+        return self.pinned_pieces;
+        #[cfg(not(feature = "king-features"))]
+        false
+    }
+
+    const fn pin_groups(&self) -> usize {
+        self.pinned_pieces() as usize * 2
+    }
+
     const fn threat_variants(&self) -> usize {
         1 + self.threat_defended as usize
     }
@@ -386,7 +418,10 @@ impl FeatureSetSpec {
     /// 連結 threat 次元数 (threat 無効時 0)。
     pub const fn threat_dims(&self) -> usize {
         match self.threat_profile {
-            Some(p) => crate::threat::threat_dimensions_of(p) * self.threat_variants(),
+            Some(p) => {
+                let dims = crate::threat::threat_dimensions_of(p) * self.threat_variants();
+                dims + self.pin_groups() * 81
+            }
             None => 0,
         }
     }
@@ -463,7 +498,7 @@ impl FeatureSetSpec {
     pub const fn max_active(&self) -> usize {
         match (self.effect_bucket_config, self.threat_profile) {
             (Some(_), _) => self.max_active,
-            (None, Some(_)) => self.max_active + THREAT_MAX_ACTIVE,
+            (None, Some(_)) => self.max_active + THREAT_MAX_ACTIVE + self.pin_groups() * 8,
             (None, None) => self.max_active,
         }
     }
@@ -587,6 +622,8 @@ impl FeatureSetSpec {
         }
         FeatureSetSpec {
             threat_profile: Some(profile),
+            #[cfg(feature = "king-features")]
+            pinned_pieces: profile == ThreatProfile::Full && self.pinned_pieces,
             threat_defended: self.threat_defended && profile == ThreatProfile::CrossSide,
             ..self
         }
@@ -639,7 +676,9 @@ impl FeatureSetSpec {
     /// Threat profile に残る pair 数。virtual threat-pair rows の行数に使う。
     pub const fn threat_factorize_pair_count(&self) -> usize {
         match self.threat_profile {
-            Some(ThreatProfile::Full) | Some(ThreatProfile::FullSymDedup) => 324,
+            Some(ThreatProfile::Full) | Some(ThreatProfile::FullSymDedup) => {
+                324 + self.pin_groups()
+            }
             Some(ThreatProfile::SameClass) => 288,
             Some(ThreatProfile::SameClassMajorPawn) => 272,
             Some(ThreatProfile::StepAttacker) => 144,
@@ -662,6 +701,9 @@ impl FeatureSetSpec {
             debug_assert_eq!(starts.last().copied(), Some(base));
             starts.push(base + width);
         });
+        for _ in 0..self.pin_groups() {
+            starts.push(starts.last().unwrap() + 81);
+        }
         starts
     }
 
@@ -703,6 +745,10 @@ impl FeatureSetSpec {
             (Some(cfg), _) => self.feature_hash ^ effect_bucket_config_hash(cfg),
             (None, Some(p)) => {
                 let hash = self.feature_hash ^ threat_profile_hash(p);
+                #[cfg(feature = "king-features")]
+                if self.pinned_pieces {
+                    return hash ^ fnv1a32("king-features") ^ 1;
+                }
                 if self.threat_defended {
                     hash ^ fnv1a32("threat-defended")
                 } else {
@@ -1001,6 +1047,10 @@ impl FeatureSetSpec {
     ) {
         if let Some(profile) = self.threat_profile {
             let indexer = ThreatIndexer::shared(profile);
+            #[cfg(feature = "king-features")]
+            if self.pinned_pieces {
+                return indexer.for_each_pinned_pair(board, stm, nstm, f);
+            }
             if self.threat_defended {
                 indexer.for_each_defended_index_pair(board, stm, nstm, f);
             } else {

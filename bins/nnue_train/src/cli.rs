@@ -2165,6 +2165,10 @@ pub(crate) struct LayerstackArgs {
     /// Split Threat rows by whether the target is defended. Requires --threat-profile cross-side.
     #[arg(long)]
     pub(crate) threat_defended: bool,
+    /// Add absolute pin squares to full Threat.
+    #[cfg(feature = "king-features")]
+    #[arg(long,value_parser=["off","pins"],default_value="off")]
+    pub(crate) king_features: String,
 
     /// Threat accumulator width (positive even number, at most --ft-out). Defaults to --ft-out.
     #[arg(long)]

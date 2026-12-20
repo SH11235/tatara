@@ -11,6 +11,8 @@ rust-version = { workspace = true }
 publish = false
 
 [features]
+king-features = ["shogi-features/king-features","nnue-format/king-features"]
+
 # `--no-default-features` は CI 用の CPU-testable subset のみを compile し、生成 binary では学習を実行できない。
 default = ["gpu", "native"]
 gpu = ["dep:gpu-runtime", "dep:sysinfo"]

@@ -7,6 +7,9 @@ repository = { workspace = true }
 authors = { workspace = true }
 rust-version = { workspace = true }
 
+[features]
+king-features = []
+
 [lints]
 workspace = true
 

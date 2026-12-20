@@ -925,6 +925,70 @@ impl ThreatIndexer {
         self.for_each_pair::<true, _>(board, stm, nstm, f);
     }
 
+    #[cfg(feature = "king-features")]
+    pub(crate) fn for_each_pinned_pair(
+        &self,
+        board: &ShogiBoard,
+        stm: Color,
+        nstm: Color,
+        mut f: impl FnMut(usize, usize),
+    ) {
+        let kings = [board.king_square(stm), board.king_square(nstm)];
+        if kings.iter().any(|s| !s.is_valid()) {
+            return;
+        }
+        let hm = [is_hm_mirror(kings[0], stm), is_hm_mirror(kings[1], nstm)];
+        let base = self.threat_dimensions();
+        for (side, color) in [stm, nstm].into_iter().enumerate() {
+            let k = kings[side];
+            for (df, dr) in [
+                (-1, -1),
+                (-1, 0),
+                (-1, 1),
+                (0, -1),
+                (0, 1),
+                (1, -1),
+                (1, 0),
+                (1, 1),
+            ] {
+                let mut x = k.file() as i8 + df;
+                let mut y = k.rank() as i8 + dr;
+                let mut blocker = None;
+                while (0..9).contains(&x) && (0..9).contains(&y) {
+                    let sq = Square::new(x as u8, y as u8);
+                    let piece = board.piece_on(sq);
+                    if piece.is_some() {
+                        if piece.color == color {
+                            if blocker.is_some() {
+                                break;
+                            }
+                            blocker = Some(sq);
+                        } else {
+                            let pins = match piece.piece_type {
+                                PieceType::Bishop | PieceType::Horse => df != 0 && dr != 0,
+                                PieceType::Rook | PieceType::Dragon => df == 0 || dr == 0,
+                                PieceType::Lance => {
+                                    df == 0 && dr == if color == Color::Black { -1 } else { 1 }
+                                }
+                                _ => false,
+                            };
+                            if pins && let Some(b) = blocker {
+                                f(
+                                    base + side * 81 + normalize_sq(b, stm, hm[0]).index(),
+                                    base + (1 - side) * 81 + normalize_sq(b, nstm, hm[1]).index(),
+                                );
+                            }
+                            break;
+                        }
+                    }
+                    x += df;
+                    y += dr;
+                }
+            }
+        }
+        self.for_each_active_threat_index_pair(board, stm, nstm, f);
+    }
+
     fn for_each_pair<const DEFENDED: bool, F: FnMut(usize, usize)>(
         &self,
         board: &ShogiBoard,

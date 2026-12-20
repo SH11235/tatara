@@ -130,6 +130,7 @@ pub fn feature_spec_from_arch(
         spec = spec.with_effect_bucket_config(config);
     }
     let defended = threat_defended_from_arch(arch)?;
+    let pinned_pieces = pinned_pieces_from_arch(arch)?;
     if let Some(dims) = token("Threat=")? {
         if effect_bucket.is_some() {
             return Err(invalid(
@@ -151,6 +152,15 @@ pub fn feature_spec_from_arch(
             }
             spec = spec.with_threat_defended();
         }
+        if pinned_pieces {
+            if profile != ThreatProfile::Full || defended {
+                return Err(invalid("PinnedPieces requires full Threat".into()));
+            }
+            #[cfg(feature = "king-features")]
+            {
+                spec = spec.with_pinned_pieces();
+            }
+        }
         let expected = spec.threat_dims();
         if dims.parse::<usize>().ok() != Some(expected) {
             return Err(invalid(format!(
@@ -165,10 +175,27 @@ pub fn feature_spec_from_arch(
                 .ok_or_else(|| invalid("invalid ThreatWidth".into()))?;
             spec = spec.with_threat_width(width);
         }
+    } else if pinned_pieces {
+        return Err(invalid("PinnedPieces requires Threat".into()));
     } else if defended {
         return Err(invalid("ThreatDefended requires Threat".into()));
     }
     Ok(spec)
+}
+
+fn pinned_pieces_from_arch(arch: &str) -> io::Result<bool> {
+    match parse_single_arch_token(arch, "PinnedPieces=") {
+        Ok(None) => Ok(false),
+        Ok(Some("1")) if cfg!(feature = "king-features") => Ok(true),
+        Ok(Some("1")) => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "PinnedPieces requires king-features",
+        )),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid PinnedPieces token",
+        )),
+    }
 }
 
 fn threat_defended_from_arch(arch: &str) -> io::Result<bool> {
@@ -776,14 +803,13 @@ pub fn coalesce_ft_factorized(
         let src = pair_virtual_base + pair * width;
         for feat in start..end {
             let (dst, _) = feature_set.ft_row_layout(feat, ft_out);
-            match squares {
+            match squares.and_then(|squares| squares.partners.get(feat - base_ft_in)) {
                 None => {
                     for o in 0..width {
                         out[dst + o] += ft_w_train[src + o];
                     }
                 }
-                Some(squares) => {
-                    let partners = squares.partners[feat - base_ft_in];
+                Some(partners) => {
                     for o in 0..width {
                         out[dst + o] += threat_shared_value(
                             ft_w_train,
@@ -993,6 +1019,9 @@ impl LayerStackWeights {
         }
         if self.feature_set.threat_defended() {
             arch_str.push_str(",ThreatDefended=1");
+        }
+        if self.feature_set.pinned_pieces() {
+            arch_str.push_str(",PinnedPieces=1");
         }
         let width = self.feature_set.threat_width(ft_out);
         if width == 0 || !width.is_multiple_of(2) || width > ft_out {
@@ -1530,6 +1559,12 @@ impl LayerStackWeights {
                     format!("arch_str has multiple EffectBucket= tokens: `{arch_str}`"),
                 )
             })?;
+        if pinned_pieces_from_arch(&arch_str)? != expected.pinned_pieces() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "PinnedPieces mismatch",
+            ));
+        }
         let file_threat_defended = threat_defended_from_arch(&arch_str)?;
         if file_threat_defended != expected.threat_defended() {
             return Err(io::Error::new(

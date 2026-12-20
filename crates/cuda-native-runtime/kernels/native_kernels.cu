@@ -884,7 +884,9 @@ __device__ __forceinline__ float threat_square_shared(
 #pragma unroll
     for (unsigned j = 0; j < 3; ++j) {
         const auto group = static_cast<unsigned long long>(square_partners[3ULL * feature + j]);
-        shared = __fadd_rn(shared, weights[square_base + group * width + column]);
+        if (group != 0xffffffffU) {
+            shared = __fadd_rn(shared, weights[square_base + group * width + column]);
+        }
     }
     return shared;
 }
