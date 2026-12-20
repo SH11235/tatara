@@ -253,7 +253,7 @@ where
         .map_err(|error| path_error(&error.path, error.error))?;
     if let Err(error) = std::fs::rename(&temporary_path, path) {
         let _ = std::fs::remove_file(&temporary_path);
-        return Err(path_error(path, error).into());
+        return Err(path_error(path, path_error(&temporary_path, error)).into());
     }
     match sync_directory(parent) {
         Ok(()) => Ok(None),
