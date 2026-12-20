@@ -156,7 +156,8 @@ impl LoaderState {
         let path = checkpoint.with_extension("loader.json");
         match std::fs::read(&path) {
             Ok(bytes) => {
-                let state: Self = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+                let state: Self = serde_json::from_slice(&bytes)
+                    .map_err(|error| path_error(&path, io::Error::other(error)))?;
                 if state.version != LOADER_STATE_VERSION {
                     return Err(io::Error::other(format!(
                         "unsupported loader state version: {}",

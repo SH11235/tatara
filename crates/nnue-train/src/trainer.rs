@@ -1856,19 +1856,29 @@ fn prune_old_raw_checkpoints(output_dir: &Path, net_id: &str, keep: usize) {
         return;
     }
     let prefix = format!("{net_id}-");
+    let warn = |error| {
+        eprintln!(
+            "[train] warning: cannot list raw checkpoints for pruning: {}",
+            crate::artifact::path_error(output_dir, error)
+        );
+    };
     let entries = match std::fs::read_dir(output_dir) {
-        Ok(e) => e,
-        Err(e) => {
-            eprintln!(
-                "[train] warning: cannot read {} to prune raw checkpoints: {e}",
-                output_dir.display()
-            );
+        Ok(entries) => entries,
+        Err(error) => {
+            warn(error);
             return;
         }
     };
     // (superbatch 番号, パス) を収集。`{net_id}-<digits>.ckpt` だけ対象。
     let mut found: Vec<(usize, PathBuf)> = Vec::new();
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                warn(error);
+                return;
+            }
+        };
         let path = entry.path();
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;

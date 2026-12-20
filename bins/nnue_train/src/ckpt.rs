@@ -169,7 +169,9 @@ impl RawCkptHeader {
                 "invalid checkpoint producer run id".to_string(),
             ));
         }
-        let checkpoint = checkpoint.canonicalize()?;
+        let checkpoint = checkpoint
+            .canonicalize()
+            .map_err(|error| nnue_train::artifact::path_error(checkpoint, error))?;
         let Some(directory) = checkpoint.ancestors().nth(run_path.components().count()) else {
             return missing_metadata();
         };
@@ -181,7 +183,8 @@ impl RawCkptHeader {
             }
             Err(error) => return Err(error.into()),
         };
-        let experiment: serde_json::Value = serde_json::from_reader(std::io::BufReader::new(file))?;
+        let experiment: serde_json::Value = serde_json::from_reader(std::io::BufReader::new(file))
+            .map_err(|error| nnue_train::artifact::path_error(&metadata, error.into()))?;
         if experiment["id"].as_str() != Some(run_id)
             || experiment["params"]["optimizer"].as_str() != Some("radam")
         {
