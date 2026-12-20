@@ -998,7 +998,8 @@ pub(crate) fn run_training(
         .into());
     }
     head.validate_dimensions(layerstack.l1, layerstack.l2)?;
-    std::fs::create_dir_all(&cli.output)?;
+    std::fs::create_dir_all(&cli.output)
+        .map_err(|error| nnue_train::artifact::path_error(&cli.output, error))?;
     let _transfer_lock = cli
         .transfer_radam_momentum
         .then(|| lock_sgd_transfer_destination(&cli.output, &cli.net_id))
@@ -1057,7 +1058,7 @@ pub(crate) fn run_training(
             .init_from
             .as_ref()
             .ok_or("--threat-norm-dump requires --init-from")?;
-        let mut reader = std::io::BufReader::new(std::fs::File::open(init)?);
+        let mut reader = std::io::BufReader::new(nnue_train::artifact::open(init)?);
         let weights = LayerStackWeights::load_quantised_with_psqt(
             &mut reader,
             feature_set,
@@ -1293,7 +1294,7 @@ pub(crate) fn run_training(
                 layerstack.psqt,
             )?
         } else {
-            let mut reader = std::io::BufReader::new(std::fs::File::open(init)?);
+            let mut reader = std::io::BufReader::new(nnue_train::artifact::open(init)?);
             LayerStackWeights::load_quantised_with_psqt(
                 &mut reader,
                 feature_set,
@@ -3296,7 +3297,8 @@ pub(crate) fn run_simple_training(
     // 早期 reject する (CUDA context 作成のコストを払わせない)。
     let init_spec = build_simple_init_spec(cli)?;
 
-    std::fs::create_dir_all(&cli.output)?;
+    std::fs::create_dir_all(&cli.output)
+        .map_err(|error| nnue_train::artifact::path_error(&cli.output, error))?;
     let _transfer_lock = cli
         .transfer_radam_momentum
         .then(|| lock_sgd_transfer_destination(&cli.output, &cli.net_id))
@@ -3391,7 +3393,7 @@ pub(crate) fn run_simple_training(
             "[train] injecting pretrained weights from {} (optimizer state reset)",
             init.display()
         );
-        let mut reader = std::io::BufReader::new(std::fs::File::open(init)?);
+        let mut reader = std::io::BufReader::new(nnue_train::artifact::open(init)?);
         let weights = SimpleWeights::load(&mut reader, id)?;
         trainer.load_simple_weights(&weights)?;
         (None, None, None, None)
@@ -4924,7 +4926,7 @@ fn load_ft_source(
 ) -> Result<LayerStackWeights, Box<dyn std::error::Error>> {
     use nnue_format::layerstack_weights::{read_layerstack_arch, stored_num_buckets};
     use std::io::{Read, Seek};
-    let mut file = std::io::BufReader::new(std::fs::File::open(path)?);
+    let mut file = std::io::BufReader::new(nnue_train::artifact::open(path)?);
     let arch = read_layerstack_arch(&mut file)?;
     let affine_dims: Vec<usize> = arch
         .split("AffineTransform[")

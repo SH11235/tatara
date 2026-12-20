@@ -174,7 +174,7 @@ impl RawCkptHeader {
             return missing_metadata();
         };
         let metadata = directory.join("experiments").join(format!("{run_id}.json"));
-        let file = match std::fs::File::open(&metadata) {
+        let file = match nnue_train::artifact::open(&metadata) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return missing_metadata();
@@ -651,7 +651,8 @@ pub(crate) fn save_raw_checkpoint_file(
 
     nnue_train::artifact::write_atomic(path, |w| -> Result<(), Box<dyn std::error::Error>> {
         let header_meta = RawCkptMeta { run_id, ..*meta };
-        write_raw_ckpt_header(w, arch, &header_meta, groups.len() as u64)?;
+        write_raw_ckpt_header(w, arch, &header_meta, groups.len() as u64)
+            .map_err(|error| nnue_train::artifact::path_error(path, error))?;
         for g in groups {
             let (w_host, m_host, v_host, slow_host) = g.to_host(stream)?;
             // 念のため device buffer の要素数を arch 期待値と照合 (内部整合性)。
@@ -669,7 +670,8 @@ pub(crate) fn save_raw_checkpoint_file(
                     .into());
                 }
             }
-            write_raw_ckpt_group(w, [&w_host, &m_host, &v_host, &slow_host])?;
+            write_raw_ckpt_group(w, [&w_host, &m_host, &v_host, &slow_host])
+                .map_err(|error| nnue_train::artifact::path_error(path, error))?;
         }
         Ok(())
     })
@@ -686,7 +688,7 @@ pub(crate) fn load_raw_checkpoint_file(
     expected_arch: &RawCkptArch,
     expected_groups: &[(&'static str, usize)],
 ) -> Result<(RawCkptHeader, Vec<RawCkptGroup>), Box<dyn std::error::Error>> {
-    let mut r = std::io::BufReader::new(std::fs::File::open(path)?);
+    let mut r = std::io::BufReader::new(nnue_train::artifact::open(path)?);
     let header = read_raw_ckpt_header(&mut r, expected_arch)?;
     if header.num_groups != expected_groups.len() as u64 {
         return Err(invalid_data(format!(

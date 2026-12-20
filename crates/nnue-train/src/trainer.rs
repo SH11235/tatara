@@ -803,9 +803,14 @@ fn apply_control(
 }
 
 fn append_control_history(path: &Path, entry: &impl Serialize) -> io::Result<()> {
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-    serde_json::to_writer(&mut file, entry).map_err(io::Error::other)?;
-    file.write_all(b"\n")
+    let context = |error| crate::artifact::path_error(path, error);
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(context)?;
+    serde_json::to_writer(&mut file, entry).map_err(|error| context(error.into()))?;
+    file.write_all(b"\n").map_err(context)
 }
 
 /// superbatch training loop を実行し、`cfg.output_dir` 配下に checkpoint を書き出す。
@@ -1647,7 +1652,8 @@ where
                 &settings,
             )?;
             if saved {
-                std::fs::create_dir_all(&cfg.output_dir)?;
+                std::fs::create_dir_all(&cfg.output_dir)
+                    .map_err(|error| crate::artifact::path_error(&cfg.output_dir, error))?;
                 let path = cfg.output_dir.join(format!("{}-{}.bin", cfg.net_id, sb));
                 backend.save_checkpoint(&path, cfg.fv_scale, cfg.output_format)?;
                 println!("[train] checkpoint saved: {}", path.display());
@@ -2028,6 +2034,7 @@ impl LatestCheckpoints {
             self.sync_ancestors = true;
         }
         std::fs::create_dir_all(&self.directory)
+            .map_err(|error| crate::artifact::path_error(&self.directory, error))
     }
 
     fn files(&self, extension: &str) -> io::Result<Vec<(usize, PathBuf)>> {
@@ -2419,7 +2426,9 @@ pub(crate) mod tests {
         ) -> io::Result<()> {
             self.saves.push(path.to_path_buf());
             if self.write_checkpoints {
-                std::fs::write(path, b"mock quantised checkpoint")?;
+                crate::artifact::write_atomic(path, |writer| {
+                    writer.write_all(b"mock quantised checkpoint")
+                })?;
             }
             Ok(())
         }
@@ -2435,7 +2444,9 @@ pub(crate) mod tests {
             self.resume_lr_horizons.push(lr_horizon);
             self.resume_run_ids.push(producer.run_id.to_string());
             if self.write_checkpoints {
-                std::fs::write(path, b"mock resume checkpoint")?;
+                crate::artifact::write_atomic(path, |writer| {
+                    writer.write_all(b"mock resume checkpoint")
+                })?;
             }
             Ok(())
         }
@@ -3356,6 +3367,72 @@ pub(crate) mod tests {
         assert!(error.to_string().contains("non-finite training loss"));
         assert!(backend.saves.is_empty());
         assert!(backend.resume_saves.is_empty());
+    }
+
+    #[test]
+    fn long_output_paths_allow_training_and_resume() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("training".repeat(21));
+        let output = root.join("checkpoints".repeat(16));
+        let experiment_path = root.join("experiment".repeat(16)).join("experiment.json");
+        let history_path = output.join("control_history.jsonl");
+        let mut logger = experiment_logger(experiment_path.clone(), "long-path");
+        let cfg = TrainingConfig {
+            output_dir: output.clone(),
+            batch_size: 8,
+            batches_per_superbatch: 1,
+            end_superbatch: 2,
+            save_rate: 1,
+            threads: 1,
+            ..base_cfg()
+        };
+        let lr = StepLR {
+            start: 1e-3,
+            gamma: 0.9,
+            step: 1,
+        };
+        let wdl = ConstantWDL { value: 0.0 };
+        let progress = ShogiProgressKPAbs;
+        let mut backend = MockBackend::new().with_file_writes();
+        run(
+            &mut backend,
+            &[sample_psv_path()],
+            &progress,
+            &lr,
+            &wdl,
+            &cfg,
+            Some(&mut logger),
+        )?;
+
+        let checkpoint = output.join("test-2.ckpt");
+        let sidecar = checkpoint.with_extension("loader.json");
+        let network = checkpoint.with_extension("bin");
+        for path in [&sidecar, &checkpoint, &network, &experiment_path] {
+            assert!(path.as_os_str().to_string_lossy().chars().count() > 260);
+            assert!(crate::artifact::open(path)?.metadata()?.len() > 0);
+        }
+        append_control_history(&history_path, &serde_json::json!({"superbatch": 2}))?;
+        assert!(!std::fs::read(&history_path)?.is_empty());
+
+        let resumed = TrainingConfig {
+            start_superbatch: 3,
+            end_superbatch: 3,
+            resume_checkpoint: Some(checkpoint),
+            ..cfg
+        };
+        run(
+            &mut backend,
+            &[sample_psv_path()],
+            &progress,
+            &lr,
+            &wdl,
+            &resumed,
+            None,
+        )?;
+        let state = crate::loader_state::LoaderState::load(&output.join("test-3.ckpt"))?;
+        assert!(state.is_some());
+        assert_eq!(backend.steps, 3);
+        Ok(())
     }
 
     #[test]

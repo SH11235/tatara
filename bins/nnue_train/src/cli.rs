@@ -2342,7 +2342,12 @@ impl Cli {
                         std::io::BufReader::new(file),
                     )
                 })
-                .map_err(|error| format!("checkpoint '{}': {error}", path.display()))?;
+                .map_err(|error| {
+                    format!(
+                        "checkpoint {}",
+                        nnue_train::artifact::path_error(path, error)
+                    )
+                })?;
             (head, "checkpoint")
         } else if read_only {
             let Some(path) = &self.init_from else {
@@ -2353,7 +2358,9 @@ impl Cli {
                     nnue_format::layerstack_weights::read_layerstack_arch(&mut file)
                 })
                 .and_then(|arch| LayerStackHead::from_arch(&arch))
-                .map_err(|error| format!("network '{}': {error}", path.display()))?;
+                .map_err(|error| {
+                    format!("network {}", nnue_train::artifact::path_error(path, error))
+                })?;
             (head, "network")
         } else {
             return requested.map(Some).ok_or_else(|| {
@@ -2380,7 +2387,7 @@ impl Cli {
         if let Some(path) = &self.init_from
             && !self.init_ft_only
         {
-            let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+            let mut file = nnue_train::artifact::open(path).map_err(|e| e.to_string())?;
             let arch = nnue_format::layerstack_weights::read_layerstack_arch(&mut file)
                 .map_err(|e| e.to_string())?;
             if let Some(spec) = nnue_format::layerstack_weights::bucket_spec_from_arch(&arch)

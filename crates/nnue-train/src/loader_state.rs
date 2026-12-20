@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::artifact::artifact_bytes_identity;
+use crate::artifact::{artifact_bytes_identity, path_error, tempfile_path};
 use crate::dataloader::TeacherPosition;
 
 const LOADER_STATE_VERSION: u32 = 1;
@@ -153,7 +153,8 @@ impl LoaderState {
     }
 
     pub fn load(checkpoint: &Path) -> io::Result<Option<Self>> {
-        match std::fs::read(checkpoint.with_extension("loader.json")) {
+        let path = checkpoint.with_extension("loader.json");
+        match std::fs::read(&path) {
             Ok(bytes) => {
                 let state: Self = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
                 if state.version != LOADER_STATE_VERSION {
@@ -165,16 +166,28 @@ impl LoaderState {
                 Ok(Some(state))
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
+            Err(e) => Err(path_error(&path, e)),
         }
     }
 
     pub fn save(&self, checkpoint: &Path) -> io::Result<()> {
         let path = checkpoint.with_extension("loader.json");
-        let mut temp = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
-        serde_json::to_writer_pretty(&mut temp, self).map_err(io::Error::other)?;
-        temp.as_file().sync_all()?;
-        temp.persist(&path).map_err(|e| e.error)?;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let mut builder = tempfile::Builder::new();
+        let prefix = ".tmp";
+        let random_chars = 6;
+        builder.prefix(prefix).rand_bytes(random_chars);
+        let temp_parent = tempfile_path(parent, 1 + prefix.len() + random_chars)?;
+        let destination = tempfile_path(&path, 0)?;
+        let context = |error| path_error(&path, error);
+        let mut temp = builder.tempfile_in(temp_parent).map_err(context)?;
+        serde_json::to_writer_pretty(&mut temp, self).map_err(|error| context(error.into()))?;
+        temp.as_file().sync_all().map_err(context)?;
+        temp.persist(destination)
+            .map_err(|error| context(error.error))?;
         Ok(())
     }
 

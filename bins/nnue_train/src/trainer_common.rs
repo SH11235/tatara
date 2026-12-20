@@ -531,6 +531,7 @@ macro_rules! trainer_backend_impl {
                     .map_err(|e| std::io::Error::other(format!($weights_error, e)))?;
                 nnue_train::artifact::write_atomic_keeping_read_only(path, |writer| {
                     weights.save_quantised_export(writer, fv_scale, output_format)
+                        .map_err(|error| nnue_train::artifact::path_error(path, error))
                 })
             }
 
