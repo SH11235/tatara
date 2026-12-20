@@ -710,7 +710,10 @@ mod tests {
         let root = std::path::absolute(temp.path())?.join("checkpoints");
         std::fs::create_dir_all(&root)?;
         let path = root.join(r"unused\..");
-        let name_len = 259 - root.as_os_str().encode_wide().count() - r"\-99.loader.json".len();
+        let fixed_len = root.as_os_str().encode_wide().count() + r"\-99.loader.json".len();
+        let Some(name_len) = 259_usize.checked_sub(fixed_len) else {
+            return Ok(());
+        };
         let name = "n".repeat(name_len);
         for sb in [99, 100] {
             let checkpoint = path.join(format!("{name}-{sb}.ckpt"));

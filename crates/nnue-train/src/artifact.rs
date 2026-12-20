@@ -17,7 +17,7 @@ const MAX_ATTRIBUTED_NAME_BYTES: usize = 200;
 
 const TEMPORARY_RANDOM_CHARS: usize = 6;
 
-// Windows では短い一時ファイル名で収まる場合に従来のパス形式を保つ。
+// UTF-16 の終端 NUL に 1 単位を残せば、短い一時ファイル名で MAX_PATH に収まる。
 #[cfg(windows)]
 const TEMPORARY_PATH_LIMIT_UNITS: Option<usize> = Some(259);
 #[cfg(not(windows))]
@@ -71,10 +71,9 @@ pub(crate) fn tempfile_path(
                 .collect();
             return Ok(std::borrow::Cow::Owned(OsString::from_wide(&wide).into()));
         }
-        if path.as_os_str().encode_wide().count() + _extra_units >= 260 {
-            return Ok(std::borrow::Cow::Owned(absolute));
-        }
+        Ok(std::borrow::Cow::Owned(absolute))
     }
+    #[cfg(not(windows))]
     Ok(std::borrow::Cow::Borrowed(path))
 }
 
@@ -296,6 +295,42 @@ mod tests {
         let unc = Path::new(r"\\server\share").join("あ".repeat(250));
         let expected = format!(r"\\?\UNC\server\share\{}", "あ".repeat(250));
         assert_eq!(tempfile_path(&unc, 0)?.as_os_str(), expected.as_str());
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn relative_tempfile_parent_is_normalized_before_tempfile_joins_it() -> io::Result<()> {
+        if std::env::var_os("TATARA_TEST_RELATIVE_TEMPFILE_PARENT").is_some() {
+            let parent = std::path::PathBuf::from("unused".repeat(20)).join(r"..\out");
+            let path = tempfile_path(&parent, 32)?;
+            assert_eq!(path.file_name().unwrap(), "out");
+            assert!(path.is_absolute());
+            assert!(
+                !path
+                    .components()
+                    .any(|part| part == std::path::Component::ParentDir)
+            );
+            write_atomic(&parent.join("checkpoint.bin"), |writer| {
+                writer.write_all(b"net")
+            })?;
+            assert_eq!(std::fs::read("out/checkpoint.bin")?, b"net");
+            return Ok(());
+        }
+
+        let temp = tempfile::tempdir()?;
+        let cwd = temp.path().join("training".repeat(21));
+        std::fs::create_dir(&cwd)?;
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "artifact::tests::relative_tempfile_parent_is_normalized_before_tempfile_joins_it",
+            ])
+            .env("TATARA_TEST_RELATIVE_TEMPFILE_PARENT", "1")
+            .current_dir(&cwd)
+            .status()?;
+        assert!(status.success());
+        assert_eq!(std::fs::read(cwd.join("out/checkpoint.bin"))?, b"net");
         Ok(())
     }
 

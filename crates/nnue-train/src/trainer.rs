@@ -2041,11 +2041,12 @@ impl LatestCheckpoints {
         let entries = match std::fs::read_dir(&self.directory) {
             Ok(entries) => entries,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(e),
+            Err(error) => return Err(crate::artifact::path_error(&self.directory, error)),
         };
         let mut found = Vec::new();
         for entry in entries {
-            let entry = entry?;
+            let entry =
+                entry.map_err(|error| crate::artifact::path_error(&self.directory, error))?;
             let name = entry.file_name();
             if let Some(digits) = name
                 .to_str()
@@ -2056,7 +2057,10 @@ impl LatestCheckpoints {
                 .and_then(|name| name.strip_suffix(extension))
                 && digits.bytes().all(|byte| byte.is_ascii_digit())
                 && let Ok(sb) = digits.parse::<usize>()
-                && !entry.file_type()?.is_dir()
+                && !entry
+                    .file_type()
+                    .map_err(|error| crate::artifact::path_error(&entry.path(), error))?
+                    .is_dir()
             {
                 found.push((sb, entry.path()));
             }
