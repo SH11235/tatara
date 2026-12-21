@@ -283,13 +283,13 @@ pub(crate) fn validate_initial_ft_qat(
     bias: &[f32],
 ) -> Result<(), &'static str> {
     let scale = qa.scale() as f32;
-    if bias
-        .iter()
-        .chain(weights)
-        .all(|&x| (x * scale).round_ties_even() == 0.0)
+    if bias.iter().all(|&x| (x * scale).round_ties_even() <= 0.0)
+        && weights
+            .iter()
+            .all(|&x| (x * scale).round_ties_even() == 0.0)
     {
         return Err(
-            "All initial FT weights and biases round to zero under --ft-weight-qat, so the FT cannot learn. Use a positive bias such as --init-ft-bias const:0.1 or delay rounding with --ft-weight-qat-start-sb N (N >= 2).",
+            "Under --ft-weight-qat, all initial FT weights round to zero and no rounded FT bias is positive, so the FT cannot learn. Use a positive bias such as --init-ft-bias const:0.1 or delay rounding with --ft-weight-qat-start-sb N (N >= 2).",
         );
     }
     Ok(())
@@ -2671,7 +2671,7 @@ impl GpuTrainer {
     /// `save_raw_checkpoint` は明示エラーになる。held-out 評価 (`--eval-only`) が
     /// 使う。
     #[allow(clippy::too_many_arguments)]
-    #[cfg(all(test, feature = "native"))]
+    #[cfg(all(test, any(feature = "native", feature = "oxide-parity")))]
     pub(crate) fn new_forward_only(
         ctx: &std::sync::Arc<CudaContext>,
         batch_size: usize,

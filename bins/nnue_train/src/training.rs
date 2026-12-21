@@ -2620,8 +2620,8 @@ pub(crate) fn init_summary_for_log(cli: &Cli) -> Option<String> {
         return None;
     }
     let overridden: Vec<&str> = [
-        ("ft", cli.init_ft.is_some()),
-        ("ft_bias", cli.init_ft_bias.is_some()),
+        ("ft", !cli.init_ft_only && cli.init_ft.is_some()),
+        ("ft_bias", !cli.init_ft_only && cli.init_ft_bias.is_some()),
         ("l1", cli.init_l1.is_some()),
         ("l1_shared_weight", cli.init_l1_shared.is_some()),
         ("l2", cli.init_l2.is_some()),
@@ -4550,6 +4550,48 @@ mod tests {
     }
 
     #[test]
+    fn trainer_rejects_inactive_quantized_ft_at_construction()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let ctx = crate::tests::gpu_test_context::test_cuda_context()?;
+        let build = |bias: &str| {
+            let cli = parse(&[
+                "--ft-weight-qat",
+                "--init-ft",
+                "zero",
+                "--init-ft-bias",
+                bias,
+            ]);
+            GpuTrainer::new_with_options(
+                &ctx,
+                17,
+                640,
+                16,
+                32,
+                nnue_format::LayerStackHead::SplitSkip,
+                2,
+                BucketMode::ProgressKpAbs,
+                PrecisionFlags::default(),
+                FeatureSet::HalfKaHmMerged.spec(),
+                OptimizerKind::RAdam,
+                OptimGroupConfig::resolve(0.0, None, None, None, None, None, None),
+                None,
+                None,
+                &build_layerstack_init_spec(&cli),
+                is_forward_only(&cli),
+                initial_ft_qat(&cli),
+            )
+        };
+        for bias in ["zero", "const:-0.1", "const:0.001"] {
+            let err = build(bias)
+                .err()
+                .expect("inactive FT must fail construction");
+            assert!(err.to_string().contains("--init-ft-bias"), "{err}");
+        }
+        build("const:0.1")?;
+        Ok(())
+    }
+
+    #[test]
     fn initial_ft_qat_checks_only_fresh_first_superbatch() {
         use nnue_train::init::{WeightShape, sample, sample_ft};
         let features = FeatureSet::HalfKaHmMerged
@@ -4586,9 +4628,28 @@ mod tests {
             nnue_format::layerstack_weights::FtQa::Qa255,
         ] {
             let tie = 0.5 / qa.scale() as f32;
+            assert!(validate_initial_ft_qat(qa, &[0.0], &[-0.1, tie]).is_err());
+            assert!(validate_initial_ft_qat(qa, &[0.0], &[-0.1, tie.next_up()]).is_ok());
             assert!(validate_initial_ft_qat(qa, &[-tie], &[tie]).is_err());
             assert!(validate_initial_ft_qat(qa, &[tie.next_up()], &[0.0]).is_ok());
         }
+    }
+
+    #[test]
+    fn init_ft_only_logs_only_output_overrides() {
+        let mut args = vec![
+            "--init-from",
+            "base.bin",
+            "--init-ft-only",
+            "--init-ft-bias",
+            "const:0.1",
+        ];
+        assert_eq!(init_summary_for_log(&parse(&args)), None);
+        args.extend(["--init-ft", "zero", "--init-l3", "zero"]);
+        assert_eq!(
+            init_summary_for_log(&parse(&args)).as_deref(),
+            Some("overrides: l3")
+        );
     }
 
     #[test]
