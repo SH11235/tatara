@@ -1499,6 +1499,22 @@ fn forward_only_resume_skips_optimizer_step_schedule_check() {
     crate::ckpt::write_raw_ckpt_header(&mut bytes, &arch, &meta, 0).unwrap();
     let header = read_raw_ckpt_header(&mut Cursor::new(&bytes), &arch).unwrap();
     assert_eq!(header.lr_total_steps, Some(500));
+    assert_eq!(header.king_virtual_lr_mult, 1.0);
+
+    bytes.clear();
+    crate::ckpt::write_raw_ckpt_header(
+        &mut bytes,
+        &arch,
+        &RawCkptMeta {
+            king_virtual_lr_mult: 0.5,
+            ..meta
+        },
+        0,
+    )
+    .unwrap();
+    let header = read_raw_ckpt_header(&mut Cursor::new(&bytes), &arch).unwrap();
+    assert_eq!(header.lr_total_steps, Some(500));
+    assert_eq!(header.king_virtual_lr_mult, 0.5);
 
     let parse = |mode: &[&str]| {
         let cli = crate::Cli::try_parse_from(

@@ -34,11 +34,12 @@ use crate::trainer_common::MomentBuf;
 // layout (全 little-endian):
 //
 //   magic        b"RNRC"             (4 bytes)
-//   version      u32 (11..=19)             (4 bytes)
+//   version      u32 (1..=20)              (4 bytes)
 //   v16 envelope u32 layout (11..=15) + u64 LR total steps; remainder uses layout
 //   v17 envelope u32 layout + u64 LR total steps (0 = absent) + u8 Adam bias correction
 //   v18 envelope v17 fields + u64 QAT warmup steps
 //   v19 envelope v17 fields + u16 FT scale + u8 warmup flag + optional u64 QAT warmup steps
+//   v20 envelope v19 fields + f32 king virtual learning-rate multiplier
 //   fs_name_len  u32                 (4 bytes、feature set canonical 名の長さ)
 //   fs_name      UTF-8 [fs_name_len]  (feature set canonical 名、例 "halfka-hm-merged")
 //   ft_in        u64                 (学習側 FT 入力次元、feature set 依存)

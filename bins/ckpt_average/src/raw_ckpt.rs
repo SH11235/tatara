@@ -899,7 +899,11 @@ pub(crate) mod tests {
             fv_scale: None,
             net_id: "net",
             recipe_fingerprint: None,
-            king_virtual_lr_mult: 1.0,
+            king_virtual_lr_mult: if spec.king_region_factorize() {
+                0.5
+            } else {
+                1.0
+            },
         };
         let mut file = std::io::BufWriter::new(File::create(path).unwrap());
         write_raw_ckpt_header(&mut file, &arch, &meta, lengths.len() as u64).unwrap();
