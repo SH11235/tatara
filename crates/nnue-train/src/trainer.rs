@@ -2949,6 +2949,7 @@ pub(crate) mod tests {
             num_buckets: Some(9),
             optimizer: "ranger".to_string(),
             beta1: 0.99,
+            lookahead_init: None,
             bucket_mode: Some("progresskpabs".to_string()),
             activation: None,
             progress_coeff: None,

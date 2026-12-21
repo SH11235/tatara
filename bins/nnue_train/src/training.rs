@@ -1414,6 +1414,9 @@ pub(crate) fn run_training(
         (None, None, None)
     };
 
+    if cli.resume.is_none() && layerstack.lookahead_init.as_deref() == Some("fast") {
+        trainer.initialize_lookahead_from_master()?;
+    }
     trainer.configure_qat(layerstack.qat)?;
     trainer.qat_warmup_steps = crate::qat::resolve_warmup(
         layerstack.qat_warmup_steps,
@@ -2808,6 +2811,10 @@ fn build_experiment_params(
         num_buckets: trainer.num_buckets,
         optimizer: cli.optimizer.to_ascii_lowercase(),
         beta1,
+        lookahead_init: match &cli.arch {
+            ArchCommand::LayerStack(args) => args.lookahead_init.clone(),
+            _ => None,
+        },
         bucket_mode: trainer.bucket_mode,
         activation: trainer.activation,
         progress_coeff: trainer.progress_coeff,
@@ -4747,7 +4754,12 @@ mod tests {
         let data = dir.join("teacher.psv");
         std::fs::write(&data, [0u8; PSV_RECORD_BYTES as usize]).unwrap();
         let build = |extra: &[&str]| {
-            let mut cli = parse(extra);
+            let mut cli = Cli::try_parse_from(
+                ["nnue-trainer", "layerstack"]
+                    .into_iter()
+                    .chain(extra.iter().copied()),
+            )
+            .unwrap();
             cli.output = dir.clone();
             let ArchCommand::LayerStack(ref layerstack) = cli.arch else {
                 unreachable!()
@@ -4785,6 +4797,12 @@ mod tests {
         let disabled = build(&[]);
         let json = read(&disabled);
         assert_eq!(json["params"]["beta1"].as_f64().unwrap() as f32, 0.99_f32);
+        assert!(json["params"].get("lookahead_init").is_none());
+        for mode in ["zero", "fast"] {
+            let logger = build(&["--lookahead-init", mode]);
+            assert_eq!(read(&logger)["params"]["lookahead_init"], mode);
+            assert_eq!(disabled.recipe_fingerprint(), logger.recipe_fingerprint());
+        }
         let explicit_beta1 = build(&["--beta1", "0.99"]);
         let beta1 = build(&["--beta1", "0.9"]);
         assert_eq!(

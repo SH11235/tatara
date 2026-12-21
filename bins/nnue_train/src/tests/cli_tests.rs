@@ -1558,6 +1558,22 @@ fn yaneuraou_output_format_parses_and_simple_rejects_it() {
     assert!(error.to_string().contains("--bucket-mode kingrank9"));
 }
 
+#[test]
+fn lookahead_init_is_optional_and_validated() {
+    assert_eq!(layerstack_args(&[]).lookahead_init, None);
+    for mode in ["zero", "fast"] {
+        assert_eq!(
+            layerstack_args(&["--lookahead-init", mode])
+                .lookahead_init
+                .as_deref(),
+            Some(mode)
+        );
+    }
+    assert!(
+        Cli::try_parse_from(["nnue-train", "layerstack", "--lookahead-init", "invalid"]).is_err()
+    );
+}
+
 fn layerstack_args(argv: &[&str]) -> LayerstackArgs {
     let mut full = vec![
         "nnue-train",
