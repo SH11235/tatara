@@ -2441,24 +2441,6 @@ impl Cli {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::Cli;
-    use clap::Parser;
-
-    #[test]
-    fn test_positions_defaults_to_whole_heldout_source() {
-        let parse = |extra: &[&str]| {
-            let mut args = vec!["nnue-train", "--test-data", "heldout.psv"];
-            args.extend_from_slice(extra);
-            args.extend(["layerstack", "--layerstack-head", "split-skip"]);
-            Cli::try_parse_from(args).unwrap().test_positions
-        };
-        assert_eq!(parse(&[]), None);
-        assert_eq!(parse(&["--test-positions", "10000"]), Some(10000));
-    }
-}
-
 pub(crate) fn validate_king_factor_flags(cli: &Cli) -> Result<(), &'static str> {
     if cli.king_relative_factorize && cli.king_region_factorize {
         return Err("--king-relative-factorize and --king-region-factorize are mutually exclusive");
@@ -2475,4 +2457,22 @@ pub(crate) fn validate_king_factor_flags(cli: &Cli) -> Result<(), &'static str> 
         return Err("king factorization requires the layerstack subcommand");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Cli;
+    use clap::Parser;
+
+    #[test]
+    fn test_positions_defaults_to_whole_heldout_source() {
+        let parse = |extra: &[&str]| {
+            let mut args = vec!["nnue-train", "--test-data", "heldout.psv"];
+            args.extend_from_slice(extra);
+            args.extend(["layerstack", "--layerstack-head", "split-skip"]);
+            Cli::try_parse_from(args).unwrap().test_positions
+        };
+        assert_eq!(parse(&[]), None);
+        assert_eq!(parse(&["--test-positions", "10000"]), Some(10000));
+    }
 }
