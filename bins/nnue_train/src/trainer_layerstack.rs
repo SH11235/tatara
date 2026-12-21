@@ -4,8 +4,10 @@ use nnue_format::LayerStackHead;
 use nnue_format::layerstack_weights::FtQa;
 use std::path::Path;
 
+/// 実測で経路の向きが分かれた 6 MiB と 96 MiB の間に置く境目。報告値が公称より小さくても
+/// 96 MiB 級の GPU が下に落ちないよう、余裕を持たせる。
 #[cfg(feature = "native")]
-const LARGE_L2_BYTES: usize = 96 * 1024 * 1024;
+const LARGE_L2_BYTES: usize = 80 * 1024 * 1024;
 
 #[cfg(feature = "native")]
 fn ft_gradient_tiles_supported(l2_bytes: usize, fallback_name: &str) -> bool {

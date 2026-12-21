@@ -134,6 +134,8 @@ fn ft_gradient_tiles_device_selection() {
     const MIB: usize = 1024 * 1024;
     assert!(ft_gradient_tiles_supported(6 * MIB, ""));
     assert!(ft_gradient_tiles_supported(64 * MIB, ""));
+    assert!(ft_gradient_tiles_supported(72 * MIB, ""));
+    assert!(!ft_gradient_tiles_supported(88 * MIB, ""));
     assert!(!ft_gradient_tiles_supported(96 * MIB, ""));
     assert!(!ft_gradient_tiles_supported(0, " NVIDIA GeForce RTX 5090 "));
     assert!(ft_gradient_tiles_supported(0, "NVIDIA GeForce RTX 3080 Ti"));
@@ -148,7 +150,7 @@ fn partial_gather_device_selection() {
     assert_eq!(select("auto", 6 * MIB, 65536, 1536, 512), Ok(Tile));
     assert_eq!(select("auto", 6 * MIB, 16384, 1536, 512), Ok(Row));
     assert_eq!(select("auto", 16 * MIB, 65536, 1536, 512), Ok(Row));
-    for l2 in [0, 96 * MIB] {
+    for l2 in [0, 88 * MIB, 96 * MIB] {
         for batch in [16384, 65536, 524288] {
             assert_eq!(select("auto", l2, batch, 1536, 512), Ok(Row));
             assert_eq!(select("auto", l2, batch, 4096, 1020), Ok(Row));
