@@ -277,6 +277,24 @@ pub(crate) fn partial_ft_gather_tile_config(features: usize, width: usize) -> La
     }
 }
 
+pub(crate) fn validate_initial_ft_qat(
+    qa: FtQa,
+    weights: &[f32],
+    bias: &[f32],
+) -> Result<(), &'static str> {
+    let scale = qa.scale() as f32;
+    if bias.iter().all(|&x| (x * scale).round_ties_even() <= 0.0)
+        && weights
+            .iter()
+            .all(|&x| (x * scale).round_ties_even() == 0.0)
+    {
+        return Err(
+            "Under --ft-weight-qat, all initial FT weights round to zero and no rounded FT bias is positive, so the FT cannot learn. Use a positive bias such as --init-ft-bias const:0.1 or delay rounding with --ft-weight-qat-start-sb N (N >= 2).",
+        );
+    }
+    Ok(())
+}
+
 #[cfg(feature = "native")]
 impl GpuTrainer {
     /// Whether this step updates FT weights with `ft_fused_optimizer_step` instead of the
@@ -2057,7 +2075,7 @@ pub(crate) struct GpuTrainer {
     ft_norm_sums_current: bool,
     /// true なら forward + loss (`validate`) 専用 trainer。optimizer state
     /// (`m` / `v` / `slow`)・全 `*_grad`・backward workspace を 0-byte で確保して
-    /// device memory を forward 経路の分だけに抑える ([`GpuTrainer::new_forward_only`])。
+    /// device memory を forward 経路の分だけに抑える。
     /// 学習 (`step`) と resume checkpoint 書き出し (`save_raw_checkpoint`) は
     /// 0-byte buffer を読み書きしてしまうため明示エラーで拒否し、weight load 経路
     /// (`load_layerstack_weights` / `load_raw_checkpoint`) は optimizer state の
@@ -2620,7 +2638,7 @@ impl GpuTrainer {
         psqt_init: Option<&[f32]>,
         init_spec: &LayerStackInit,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        Self::new_impl(
+        Self::new_with_options(
             ctx,
             batch_size,
             ft_out,
@@ -2637,6 +2655,7 @@ impl GpuTrainer {
             psqt_init,
             init_spec,
             false,
+            None,
         )
     }
 
@@ -2652,6 +2671,7 @@ impl GpuTrainer {
     /// `save_raw_checkpoint` は明示エラーになる。held-out 評価 (`--eval-only`) が
     /// 使う。
     #[allow(clippy::too_many_arguments)]
+    #[cfg(all(test, any(feature = "native", feature = "oxide-parity")))]
     pub(crate) fn new_forward_only(
         ctx: &std::sync::Arc<CudaContext>,
         batch_size: usize,
@@ -2669,7 +2689,7 @@ impl GpuTrainer {
         psqt_init: Option<&[f32]>,
         init_spec: &LayerStackInit,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        Self::new_impl(
+        Self::new_with_options(
             ctx,
             batch_size,
             ft_out,
@@ -2686,11 +2706,12 @@ impl GpuTrainer {
             psqt_init,
             init_spec,
             true,
+            None,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn new_impl(
+    pub(crate) fn new_with_options(
         ctx: &std::sync::Arc<CudaContext>,
         batch_size: usize,
         ft_out: usize,
@@ -2707,6 +2728,7 @@ impl GpuTrainer {
         psqt_init: Option<&[f32]>,
         init_spec: &LayerStackInit,
         forward_only: bool,
+        initial_ft_qat: Option<FtQa>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         assert!(
             (1..=MAX_SUPPORTED_NUM_BUCKETS).contains(&num_buckets),
@@ -2838,6 +2860,14 @@ impl GpuTrainer {
         let ft_w_init =
             init::sample_ft(feature_set, ft_out, &init_spec.ft_w, init_spec.threat_seed);
         let ft_b_init = init::sample(WeightShape::flat(ft_b_n, base_ft_in), &init_spec.ft_b);
+        if let Some(qa) = initial_ft_qat {
+            // sample_ft zeroes every virtual row, so folding leaves the real rows unchanged.
+            validate_initial_ft_qat(
+                qa,
+                &ft_w_init[..feature_set.ft_weight_len(ft_out)],
+                &ft_b_init,
+            )?;
+        }
         let l1_w_init = init::sample(
             WeightShape::bucketed(l1_w_n, num_buckets, ft_out),
             &init_spec.l1_w,

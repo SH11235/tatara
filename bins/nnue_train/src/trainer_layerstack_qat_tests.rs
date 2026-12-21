@@ -163,6 +163,48 @@ fn qat_dense_lattice_integer_recovery_is_exact() {
 }
 
 #[test]
+fn ft_weight_qat_positive_bias_updates_zero_master() -> TestResult {
+    let ctx = test_cuda_context()?;
+    let features = FeatureSet::HalfKaHmMerged.spec().with_ft_factorize();
+    let mut spec = LayerStackInit::default_uniform();
+    spec.ft_w = init::LayerInit::zeroed();
+    spec.apply_ft_bias_override(init::parse_layer_init_spec("const:0.1")?, None);
+    let mut t = GpuTrainer::new(
+        &ctx,
+        16,
+        128,
+        16,
+        32,
+        nnue_format::LayerStackHead::SplitSkip,
+        2,
+        BucketMode::ProgressKpAbs,
+        PrecisionFlags::default(),
+        features,
+        OptimizerKind::RAdam,
+        OptimGroupConfig::resolve(0.0, None, None, None, None, None, None),
+        None,
+        None,
+        &spec,
+    )?;
+    t.ft_qa = FtQa::Qa255;
+    t.enable_ft_weight_qat()?;
+    t.sync_ft_forward_weights()?;
+    let mut batch = BatchData::smoke_dummy(16, features);
+    batch.score.fill(200.0);
+    for _ in 0..3 {
+        t.step(&batch.as_ref(), 0.001, 0.0, SMOKE_LOSS_WRM)?;
+    }
+    let master = t.ft_w.to_host_vec(&t.stream)?;
+    assert!(master.iter().all(|x| x.is_finite()));
+    assert!(
+        master[..features.ft_weight_len(128)]
+            .iter()
+            .any(|&x| x != 0.0)
+    );
+    Ok(())
+}
+
+#[test]
 fn qat_trains_with_fp16_tf32_and_factorizer() -> TestResult {
     let ctx = test_cuda_context()?;
     let features = FeatureSet::HalfKaHmMerged.spec().with_ft_factorize();

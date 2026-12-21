@@ -9,9 +9,17 @@ fn fanin_per_feature_is_accepted_only_for_the_ft() {
     let parse = |args: &[&str]| {
         Cli::try_parse_from(std::iter::once("nnue-train").chain(args.iter().copied())).unwrap()
     };
+    let simple = parse(&["simple", "--init-ft-bias", "const:0.1"]);
+    assert!(simple.validate_init_specs().is_err());
     let cli = parse(&["layerstack", "--init-ft", "uniform:fanin-per-feature"]);
     assert_eq!(cli.validate_init_specs(), Ok(()));
-    for flag in ["--init-l1", "--init-l1-shared", "--init-l2", "--init-l3"] {
+    for flag in [
+        "--init-ft-bias",
+        "--init-l1",
+        "--init-l1-shared",
+        "--init-l2",
+        "--init-l3",
+    ] {
         let cli = parse(&["layerstack", flag, "uniform:fanin-per-feature"]);
         assert_eq!(
             cli.validate_init_specs().unwrap_err(),
