@@ -933,9 +933,18 @@ pub(crate) fn run_training(
     }
     let mut feature_set = apply_threat_square_factorize(cli, layerstack, feature_set)?;
     if cli.king_region_factorize || cli.king_relative_factorize {
-        validate_king_region_trainer(feature_set, layerstack.ft_out, layerstack.psqt)?;
+        validate_king_region_trainer(
+            feature_set,
+            layerstack.ft_out,
+            layerstack.psqt,
+            cli.king_relative_factorize,
+        )?;
         if !cli.precision_steps.is_empty() {
-            return Err("--king-region-factorize cannot be combined with --precision-steps".into());
+            return Err(format!(
+                "{} cannot be combined with --precision-steps",
+                king_factor_flag(cli.king_relative_factorize)
+            )
+            .into());
         }
         feature_set = if cli.king_relative_factorize {
             feature_set.with_king_relative_factorize()
@@ -2208,11 +2217,20 @@ pub(crate) fn validate_threat_square_trainer(
     Ok(())
 }
 
+fn king_factor_flag(relative: bool) -> &'static str {
+    if relative {
+        "--king-relative-factorize"
+    } else {
+        "--king-region-factorize"
+    }
+}
+
 #[cfg(any(feature = "gpu", test))]
 pub(crate) fn validate_king_region_trainer(
     spec: FeatureSetSpec,
     ft_out: usize,
     psqt: bool,
+    relative: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if !cfg!(feature = "native")
         || spec.feature_set() != shogi_features::FeatureSet::HalfKaHmMerged
@@ -2222,7 +2240,7 @@ pub(crate) fn validate_king_region_trainer(
         || !ft_out.is_multiple_of(4)
         || psqt
     {
-        return Err("--king-region-factorize requires native LayerStack, HalfKA_hm-merged, FT factorization, compact Threat rows, FT width divisible by 4, and PSQT disabled".into());
+        return Err(format!("{} requires native LayerStack, HalfKA_hm-merged, FT factorization, compact Threat rows, FT width divisible by 4, and PSQT disabled", king_factor_flag(relative)).into());
     }
     Ok(())
 }
@@ -2369,9 +2387,11 @@ pub(crate) fn reject_simple_unsupported_flags(cli: &Cli) -> Result<(), Box<dyn s
         );
     }
     if cli.king_region_factorize || cli.king_relative_factorize {
-        return Err(
-            "--king-region-factorize is only supported with the layerstack subcommand".into(),
-        );
+        return Err(format!(
+            "{} is only supported with the layerstack subcommand",
+            king_factor_flag(cli.king_relative_factorize)
+        )
+        .into());
     }
     if cli.threat_square_factorize {
         return Err(
@@ -4047,11 +4067,14 @@ mod shared_cli_tests {
             .with_threat_profile(ThreatProfile::StepAttacker)
             .with_ft_factorize();
         let compact = plain.with_threat_width(64);
-        assert!(validate_king_region_trainer(plain, 128, false).is_err());
-        assert!(validate_king_region_trainer(compact, 128, true).is_err());
-        assert!(validate_king_region_trainer(compact.without_ft_factorize(), 128, false).is_err());
+        assert!(validate_king_region_trainer(plain, 128, false, false).is_err());
+        assert!(validate_king_region_trainer(compact, 128, true, false).is_err());
+        assert!(
+            validate_king_region_trainer(compact.without_ft_factorize(), 128, false, false)
+                .is_err()
+        );
         assert_eq!(
-            validate_king_region_trainer(compact.with_threat_square_factorize(), 128, false)
+            validate_king_region_trainer(compact.with_threat_square_factorize(), 128, false, false)
                 .is_ok(),
             cfg!(feature = "native"),
         );

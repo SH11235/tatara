@@ -2755,6 +2755,7 @@ impl GpuTrainer {
                 feature_set,
                 ft_out,
                 psqt_init.is_some(),
+                feature_set.king_relative_factorize(),
             )?;
         }
         #[cfg(feature = "native")]
