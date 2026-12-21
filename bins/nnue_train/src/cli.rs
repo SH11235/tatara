@@ -1984,6 +1984,11 @@ fn layerstack_head_name(head: LayerStackHead) -> &'static str {
 /// LayerStack アーキ固有の引数。
 #[derive(Args, Debug)]
 pub(crate) struct LayerstackArgs {
+    /// Ranger slow weights for newly initialized layers (default zero). Fast copies
+    /// FP32 master weights. Loaded layers and resumed slow weights are preserved.
+    #[arg(long, value_parser = ["zero", "fast"])]
+    pub(crate) lookahead_init: Option<String>,
+
     /// Dense head architecture. Required for new training.
     /// With --resume or --eval-only, the saved head is used and any explicit choice must match it.
     #[arg(long, value_enum)]

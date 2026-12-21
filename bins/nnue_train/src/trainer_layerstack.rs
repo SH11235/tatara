@@ -3255,6 +3255,40 @@ impl GpuTrainer {
         Ok(trainer)
     }
 
+    pub(crate) fn initialize_lookahead_from_master(
+        &mut self,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if self.forward_only || !self.optimizer.uses_lookahead() {
+            return Ok(());
+        }
+        let copy = |master: &DeviceBuffer<f32>,
+                    slow: &mut DeviceBuffer<f32>|
+         -> Result<(), Box<dyn std::error::Error>> {
+            slow.copy_from_host(&self.stream, &master.to_host_vec(&self.stream)?)?;
+            Ok(())
+        };
+        copy(&self.ft_w, &mut self.ft_w_slow)?;
+        copy(&self.ft_b, &mut self.ft_b_slow)?;
+        copy(&self.l1_w, &mut self.l1_w_slow)?;
+        copy(&self.l1_b, &mut self.l1_b_slow)?;
+        copy(&self.l1_shared_weight, &mut self.l1_shared_weight_slow)?;
+        copy(&self.l1_shared_bias, &mut self.l1_shared_bias_slow)?;
+        copy(&self.l2_w, &mut self.l2_w_slow)?;
+        copy(&self.l2_b, &mut self.l2_b_slow)?;
+        copy(&self.l3_w, &mut self.l3_w_slow)?;
+        copy(&self.l3_b, &mut self.l3_b_slow)?;
+        if let Some(shared) = &mut self.stack_shared_delta {
+            for layer in [&mut shared.l2, &mut shared.l3] {
+                copy(&layer.w, &mut layer.w_slow)?;
+                copy(&layer.b, &mut layer.b_slow)?;
+            }
+        }
+        if let Some(psqt) = &mut self.psqt {
+            copy(&psqt.w, &mut psqt.w_slow)?;
+        }
+        Ok(())
+    }
+
     /// Apply the existing L1 shared-delta parameterization to L2 and L3.
     ///
     /// Shared terms start at zero, so enabling this keeps the initial forward
@@ -8184,6 +8218,73 @@ trainer_backend_impl! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn lookahead_init_controls_first_sync() -> Result<(), Box<dyn std::error::Error>> {
+        use nnue_train::trainer::TrainerBackend;
+        use shogi_features::FeatureSet;
+
+        let ctx = crate::tests::gpu_test_context::test_cuda_context()?;
+        let spec = FeatureSet::HalfKaHmMerged.spec().with_ft_factorize();
+        let batch = BatchData::smoke_dummy(16, spec);
+        let bias = init::LayerInit::uniform_abs(0.01, 42);
+        let init = LayerStackInit {
+            ft_b: bias,
+            l1_b: bias,
+            l1_shared_bias: bias,
+            l2_b: bias,
+            l3_b: bias,
+            ..LayerStackInit::default_uniform()
+        };
+        let psqt = vec![0.001; spec.ft_in() * 2];
+        for fast in [false, true] {
+            let mut trainer = GpuTrainer::new(
+                &ctx,
+                16,
+                128,
+                16,
+                32,
+                LayerStackHead::SplitSkip,
+                2,
+                BucketMode::ProgressKpAbs,
+                PrecisionFlags::default(),
+                spec,
+                OptimizerKind::Ranger,
+                OptimGroupConfig::resolve(0.0, None, None, None, None, None, None),
+                None,
+                Some(&psqt),
+                &init,
+            )?;
+            trainer.enable_stack_shared_delta()?;
+            if fast {
+                trainer.initialize_lookahead_from_master()?;
+            }
+            for group in trainer.raw_ckpt_group_sources() {
+                let (w, _, _, slow) = group.to_host(&trainer.stream)?;
+                if fast {
+                    assert!(slow == w, "{}", group.name);
+                } else {
+                    assert!(slow.iter().all(|&v| v == 0.0), "{}", group.name);
+                }
+            }
+            let initial = trainer.ft_w.to_host_vec(&trainer.stream)?;
+            assert!(initial.iter().any(|&v| v != 0.0));
+            for _ in 0..RANGER_K {
+                trainer.step(&batch.as_ref(), 0.0, 0.0, LossKind::Sigmoid { scale: 1.0 })?;
+            }
+            let actual = trainer.ft_w.to_host_vec(&trainer.stream)?;
+            let scale = if fast { 1.0 } else { RANGER_ALPHA };
+            assert!(
+                actual
+                    .iter()
+                    .zip(initial)
+                    .all(|(&w, start)| w == scale * start),
+                "fast={fast}"
+            );
+        }
+        Ok(())
+    }
 
     #[cfg(feature = "native")]
     #[test]

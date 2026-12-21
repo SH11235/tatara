@@ -102,6 +102,7 @@ const NON_RECIPE_PARAMS: &[&str] = &[
     "init_from",
     "init_ft_only",
     "init_preset",
+    "lookahead_init",
     "trainer_build",
     "trainer_backend",
     "threads",
@@ -260,6 +261,8 @@ pub struct Params {
     /// optimizer に渡した beta1 (`--beta1` か種別の既定値)。記録の無い古い
     /// experiment.json は種別の既定値で学習している。
     pub beta1: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lookahead_init: Option<String>,
     /// bucket mode の canonical 名 (`progresskpabs` 等)。bucket 無しアーキでは未指定。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bucket_mode: Option<String>,
@@ -1368,6 +1371,7 @@ mod tests {
             num_buckets: Some(9),
             optimizer: "ranger".to_string(),
             beta1: 0.99,
+            lookahead_init: None,
             bucket_mode: Some("progresskpabs".to_string()),
             activation: None,
             progress_coeff: Some("progress.bin".to_string()),
