@@ -932,12 +932,25 @@ pub(crate) fn run_training(
         return Err("--king-aux-weight requires a finite nonnegative weight, native HalfKA_hm-merged, trainable FT with at least three columns and no effect buckets".into());
     }
     let mut feature_set = apply_threat_square_factorize(cli, layerstack, feature_set)?;
-    if cli.king_region_factorize {
-        validate_king_region_trainer(feature_set, layerstack.ft_out, layerstack.psqt)?;
+    if cli.king_region_factorize || cli.king_relative_factorize {
+        validate_king_region_trainer(
+            feature_set,
+            layerstack.ft_out,
+            layerstack.psqt,
+            cli.king_relative_factorize,
+        )?;
         if !cli.precision_steps.is_empty() {
-            return Err("--king-region-factorize cannot be combined with --precision-steps".into());
+            return Err(format!(
+                "{} cannot be combined with --precision-steps",
+                king_factor_flag(cli.king_relative_factorize)
+            )
+            .into());
         }
-        feature_set = feature_set.with_king_region_factorize();
+        feature_set = if cli.king_relative_factorize {
+            feature_set.with_king_relative_factorize()
+        } else {
+            feature_set.with_king_region_factorize()
+        };
     }
 
     validate_ft_row_lr_mults(cli, layerstack, feature_set)?;
@@ -2156,7 +2169,7 @@ pub(crate) fn per_group_optim_overridden(cli: &Cli) -> bool {
 }
 
 #[cfg(any(feature = "gpu", test))]
-pub(crate) fn ft_row_lr_flags(cli: &Cli) -> [(&'static str, Option<f32>); 4] {
+pub(crate) fn ft_row_lr_flags(cli: &Cli) -> [(&'static str, Option<f32>); 6] {
     [
         ("--ft-piece-lr-mult", cli.ft_piece_lr_mult),
         ("--threat-lr-mult", cli.threat_lr_mult),
@@ -2167,6 +2180,14 @@ pub(crate) fn ft_row_lr_flags(cli: &Cli) -> [(&'static str, Option<f32>); 4] {
         (
             "--threat-square-virtual-lr-mult",
             cli.threat_square_virtual_lr_mult,
+        ),
+        (
+            "--king-relative-virtual-lr-mult",
+            cli.king_relative_virtual_lr_mult,
+        ),
+        (
+            "--king-region-virtual-lr-mult",
+            cli.king_region_virtual_lr_mult,
         ),
     ]
 }
@@ -2205,10 +2226,20 @@ pub(crate) fn validate_threat_square_trainer(
 }
 
 #[cfg(any(feature = "gpu", test))]
+fn king_factor_flag(relative: bool) -> &'static str {
+    if relative {
+        "--king-relative-factorize"
+    } else {
+        "--king-region-factorize"
+    }
+}
+
+#[cfg(any(feature = "gpu", test))]
 pub(crate) fn validate_king_region_trainer(
     spec: FeatureSetSpec,
     ft_out: usize,
     psqt: bool,
+    relative: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if !cfg!(feature = "native")
         || spec.feature_set() != shogi_features::FeatureSet::HalfKaHmMerged
@@ -2218,7 +2249,7 @@ pub(crate) fn validate_king_region_trainer(
         || !ft_out.is_multiple_of(4)
         || psqt
     {
-        return Err("--king-region-factorize requires native LayerStack, HalfKA_hm-merged, FT factorization, compact Threat rows, FT width divisible by 4, and PSQT disabled".into());
+        return Err(format!("{} requires native LayerStack, HalfKA_hm-merged, FT factorization, compact Threat rows, FT width divisible by 4, and PSQT disabled", king_factor_flag(relative)).into());
     }
     Ok(())
 }
@@ -2319,6 +2350,10 @@ fn resolve_layerstack_optim_groups(cli: &Cli) -> OptimGroupConfig {
     .with_l1_lr_mult(cli.l1_lr_mult)
     .with_l1_shared_weight_decay(cli.l1_shared_weight_decay)
     .with_ft_row_lr_mults(cli.ft_piece_lr_mult, cli.threat_lr_mult)
+    .with_king_virtual_lr_mult(
+        cli.king_relative_virtual_lr_mult
+            .or(cli.king_region_virtual_lr_mult),
+    )
     .with_threat_virtual_lr_mults(
         cli.threat_pair_virtual_lr_mult,
         cli.threat_square_virtual_lr_mult,
@@ -2364,10 +2399,12 @@ pub(crate) fn reject_simple_unsupported_flags(cli: &Cli) -> Result<(), Box<dyn s
                 .into(),
         );
     }
-    if cli.king_region_factorize {
-        return Err(
-            "--king-region-factorize is only supported with the layerstack subcommand".into(),
-        );
+    if cli.king_region_factorize || cli.king_relative_factorize {
+        return Err(format!(
+            "{} is only supported with the layerstack subcommand",
+            king_factor_flag(cli.king_relative_factorize)
+        )
+        .into());
     }
     if cli.threat_square_factorize {
         return Err(
@@ -2864,6 +2901,13 @@ fn build_experiment_params(
         threat_defended: matches!(&cli.arch, ArchCommand::LayerStack(args) if args.threat_defended),
         king_region_factorize: cli.king_region_factorize.then_some(true),
         king_aux_weight: (cli.king_aux_weight > 0.0).then_some(cli.king_aux_weight),
+        king_relative_factorize: cli.king_relative_factorize.then_some(true),
+        king_relative_virtual_lr_mult: cli
+            .king_relative_factorize
+            .then_some(cli.king_relative_virtual_lr_mult.unwrap_or(1.0)),
+        king_region_virtual_lr_mult: cli
+            .king_region_factorize
+            .then_some(cli.king_region_virtual_lr_mult.unwrap_or(1.0)),
         threat_square_factorize: cli.threat_square_factorize.then_some(true),
         threat_square_virtual_lr_mult: cli.threat_square_factorize.then(|| {
             cli.threat_square_virtual_lr_mult
@@ -4042,11 +4086,14 @@ mod shared_cli_tests {
             .with_threat_profile(ThreatProfile::StepAttacker)
             .with_ft_factorize();
         let compact = plain.with_threat_width(64);
-        assert!(validate_king_region_trainer(plain, 128, false).is_err());
-        assert!(validate_king_region_trainer(compact, 128, true).is_err());
-        assert!(validate_king_region_trainer(compact.without_ft_factorize(), 128, false).is_err());
+        assert!(validate_king_region_trainer(plain, 128, false, false).is_err());
+        assert!(validate_king_region_trainer(compact, 128, true, false).is_err());
+        assert!(
+            validate_king_region_trainer(compact.without_ft_factorize(), 128, false, false)
+                .is_err()
+        );
         assert_eq!(
-            validate_king_region_trainer(compact.with_threat_square_factorize(), 128, false)
+            validate_king_region_trainer(compact.with_threat_square_factorize(), 128, false, false)
                 .is_ok(),
             cfg!(feature = "native"),
         );
@@ -4111,6 +4158,41 @@ mod shared_cli_tests {
             "--threat-square-virtual-lr-mult=-1",
         ]);
         assert!(error(&negative, threat).contains("must be finite and >= 0"));
+    }
+
+    #[test]
+    fn king_virtual_lr_requires_the_corresponding_factorizer() {
+        for (flag, factorizer) in [
+            (
+                "--king-relative-virtual-lr-mult",
+                "--king-relative-factorize",
+            ),
+            ("--king-region-virtual-lr-mult", "--king-region-factorize"),
+        ] {
+            let cli = Cli::try_parse_from(["nnue-trainer", factorizer, "layerstack", flag, "0.5"])
+                .unwrap();
+            assert!(crate::cli::validate_king_factor_flags(&cli).is_ok());
+            let missing = Cli::try_parse_from(["nnue-trainer", "build-info", flag, "0.5"]).unwrap();
+            assert!(
+                crate::dispatch(&missing, None)
+                    .unwrap_err()
+                    .to_string()
+                    .contains(factorizer)
+            );
+        }
+        let conflicting = Cli::try_parse_from([
+            "nnue-trainer",
+            "--king-relative-factorize",
+            "layerstack",
+            "--king-region-factorize",
+        ])
+        .unwrap();
+        assert!(
+            crate::dispatch(&conflicting, None)
+                .unwrap_err()
+                .to_string()
+                .contains("mutually exclusive")
+        );
     }
 
     #[test]

@@ -133,6 +133,20 @@ pub fn recipe_fingerprint(params: &Params, data_name: &str) -> u64 {
     if default_beta1 == Some(params.beta1) {
         recipe.remove("beta1");
     }
+    for (key, value) in [
+        (
+            "king_relative_virtual_lr_mult",
+            params.king_relative_virtual_lr_mult,
+        ),
+        (
+            "king_region_virtual_lr_mult",
+            params.king_region_virtual_lr_mult,
+        ),
+    ] {
+        if value == Some(1.0) {
+            recipe.remove(key);
+        }
+    }
     // Checkpoints without the flag must have the same fingerprint as an explicit false.
     if !params.threat_defended {
         recipe.remove("threat_defended");
@@ -362,6 +376,13 @@ pub struct Params {
     /// Weight of the training-only king targets.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub king_aux_weight: Option<f32>,
+    /// Share piece rows by offset from each perspective king.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub king_relative_factorize: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub king_relative_virtual_lr_mult: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub king_region_virtual_lr_mult: Option<f32>,
     /// Effective learning-rate multiplier of the Threat square rows (with the factorization only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub threat_square_virtual_lr_mult: Option<f32>,
@@ -1416,8 +1437,11 @@ mod tests {
             threat_square_factorize: None,
             king_region_factorize: None,
             king_aux_weight: None,
+            king_relative_factorize: None,
             threat_defended: false,
             threat_square_virtual_lr_mult: None,
+            king_relative_virtual_lr_mult: None,
+            king_region_virtual_lr_mult: None,
             threat_pair_virtual_lr_mult: None,
             norm_loss_factor: None,
             qa: 127,

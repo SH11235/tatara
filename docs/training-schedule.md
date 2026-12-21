@@ -196,6 +196,9 @@ Learning rates of the virtual Threat rows:
   threat-pair rows.
 - `--threat-square-virtual-lr-mult` (default 0.15) multiplies the FT rate times
   `--threat-lr-mult` for the square rows.
+- `--king-relative-virtual-lr-mult` and `--king-region-virtual-lr-mult` (default 1.0)
+  multiply the FT rate for the shared rows of the corresponding king factorizer.
+  Training resumed from a raw checkpoint requires the same multiplier.
 
 The hierarchical factorizer of the nnue-pytorch trainer that these rows follow has
 no pair row and gives its from / to / relative rows the Threat rate times 0.15,

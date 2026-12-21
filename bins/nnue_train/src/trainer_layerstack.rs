@@ -1387,7 +1387,13 @@ impl GpuTrainer {
                 (real_n, virtual_piece_end, 0, ft_out, step.lr),
                 (virtual_piece_end, pair_end, 0, width, pair_lr),
                 (pair_end, square_end, 0, width, square_lr),
-                (square_end, train_n, 0, ft_out, step.lr),
+                (
+                    square_end,
+                    train_n,
+                    0,
+                    ft_out,
+                    step.lr * self.optim_groups.king_virtual_lr_mult,
+                ),
                 (0, real_piece_end, packed_output, ft_out, piece_lr),
                 (real_piece_end, real_n, packed_output, width, threat_lr),
             ]
@@ -2755,6 +2761,7 @@ impl GpuTrainer {
                 feature_set,
                 ft_out,
                 psqt_init.is_some(),
+                feature_set.king_relative_factorize(),
             )?;
         }
         #[cfg(feature = "native")]
@@ -4025,6 +4032,7 @@ impl GpuTrainer {
                 lr_total_steps: self.lr_total_steps,
                 adam_bias_correction: self.adam_bias_correction,
                 fv_scale: None,
+                king_virtual_lr_mult: self.optim_groups.king_virtual_lr_mult,
             },
             &self.raw_ckpt_group_sources(),
         )
@@ -4071,6 +4079,13 @@ impl GpuTrainer {
             &expected_groups,
         )?;
 
+        let requested_king_lr = self.optim_groups.king_virtual_lr_mult;
+        if !self.forward_only && header.king_virtual_lr_mult != requested_king_lr {
+            return Err(format!(
+                "king virtual learning-rate multiplier differs from the checkpoint (requested {requested_king_lr}, saved {})",
+                header.king_virtual_lr_mult
+            ).into());
+        }
         if !transfer_radam_momentum && !self.forward_only {
             header.validate_adam_bias_correction(self.adam_bias_correction)?;
         }
@@ -8289,6 +8304,17 @@ mod tests {
     #[cfg(feature = "native")]
     #[test]
     fn king_aux_gradient_reaches_packed_ft_optimizer() -> Result<(), Box<dyn std::error::Error>> {
+        check_packed_king_aux_gradient(false)
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn king_aux_gradient_reaches_relative_piece_rows() -> Result<(), Box<dyn std::error::Error>> {
+        check_packed_king_aux_gradient(true)
+    }
+
+    #[cfg(feature = "native")]
+    fn check_packed_king_aux_gradient(relative: bool) -> Result<(), Box<dyn std::error::Error>> {
         use nnue_train::dataloader::Batch;
         use shogi_features::{FeatureSet, ThreatProfile};
         use shogi_format::{
@@ -8303,6 +8329,11 @@ mod tests {
             .with_threat_width(32)
             .with_ft_factorize()
             .with_threat_square_factorize();
+        let spec = if relative {
+            spec.with_king_relative_factorize()
+        } else {
+            spec
+        };
         #[cfg(feature = "king-features")]
         let spec = spec.with_pinned_pieces();
         let mut board = ShogiBoard {
@@ -8349,7 +8380,8 @@ mod tests {
             },
             spec,
             OptimizerKind::Ranger,
-            OptimGroupConfig::resolve(0.0, None, None, None, None, None, None),
+            OptimGroupConfig::resolve(0.0, None, None, None, None, None, None)
+                .with_king_virtual_lr_mult(relative.then_some(0.0)),
             Some(0.0001),
             None,
             &LayerStackInit::default_uniform(),
@@ -8419,6 +8451,21 @@ mod tests {
         let square_offset = trainer.threat_square_base() + square as usize * threat_width + 2;
         assert!((weight_gradient[square_offset] - contributors as f32 * delta).abs() < 1.0e-8);
         assert!(weights[square_offset] > 0.0);
+
+        if relative {
+            let rows = &batch.stm_indices[..batch.nnz[0] as usize];
+            let partner = rows
+                .iter()
+                .find_map(|&row| spec.king_region_factor_partner(row as usize))
+                .expect("board piece with a relative row");
+            let contributors = rows
+                .iter()
+                .filter(|&&row| spec.king_region_factor_partner(row as usize) == Some(partner))
+                .count();
+            let offset = trainer.king_region_base() + partner * width + 2;
+            assert!((weight_gradient[offset] - contributors as f32 * delta).abs() < 1.0e-8);
+            assert_eq!(weights[offset], 0.0);
+        }
         Ok(())
     }
 

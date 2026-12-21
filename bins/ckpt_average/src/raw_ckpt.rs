@@ -293,7 +293,12 @@ fn training_feature_spec(id: &CkptIdentity, ft_out: usize) -> io::Result<Feature
                         && spec.threat_profile().is_some()
                         && ft_out.is_multiple_of(4)
                 })
-                .map(FeatureSetSpec::with_king_region_factorize);
+                .flat_map(|s| {
+                    [
+                        s.with_king_region_factorize(),
+                        s.with_king_relative_factorize(),
+                    ]
+                });
             modes.chain(region_modes).find(|spec| {
                 let max_active = spec.max_active() as u64;
                 id.train_ft_in == spec.train_ft_in() as u64
@@ -894,6 +899,11 @@ pub(crate) mod tests {
             fv_scale: None,
             net_id: "net",
             recipe_fingerprint: None,
+            king_virtual_lr_mult: if spec.king_region_factorize() {
+                0.5
+            } else {
+                1.0
+            },
         };
         let mut file = std::io::BufWriter::new(File::create(path).unwrap());
         write_raw_ckpt_header(&mut file, &arch, &meta, lengths.len() as u64).unwrap();
@@ -976,6 +986,7 @@ pub(crate) mod tests {
                 run_id: "",
                 net_id: "",
                 recipe_fingerprint: None,
+                king_virtual_lr_mult: 1.0,
                 superbatch: index + 1,
                 step_count: 1,
                 lr_horizon: None,
@@ -1109,15 +1120,22 @@ pub(crate) mod tests {
             .with_threat_width(2)
             .with_ft_factorize()
             .with_king_region_factorize();
+        let king_relative = king_regions.with_king_relative_factorize();
         for profile in ThreatProfile::ALL {
-            assert_ne!(
-                king_regions.king_region_factor_rows(),
-                plain
-                    .with_threat_profile(profile)
-                    .with_ft_factorize()
-                    .with_threat_square_factorize()
-                    .threat_square_factor_rows(),
-            );
+            let spec = king_regions.with_threat_profile(profile);
+            let square = spec.with_threat_square_factorize();
+            let relative = spec.with_king_relative_factorize();
+            let row_counts = [
+                0,
+                square.threat_square_factor_rows(),
+                spec.king_region_factor_rows(),
+                square.king_region_factor_rows() + square.threat_square_factor_rows(),
+                relative.king_region_factor_rows(),
+                relative.king_region_factor_rows() + square.threat_square_factor_rows(),
+            ];
+            for (index, count) in row_counts.iter().enumerate() {
+                assert!(!row_counts[..index].contains(count));
+            }
         }
         let effect = plain.with_effect_bucket_config(EffectBucketConfig::KINGFIXED_2X2);
         for (name, spec, version, optimizer, shared_delta, psqt) in [
@@ -1135,6 +1153,14 @@ pub(crate) mod tests {
             ("compact-sgd", compact, 14, Sgd, false, false),
             ("compact-radam", compact, 15, RAdam, false, false),
             ("compact-shared", compact, 15, RAdam, true, false),
+            (
+                "king-relative-and-threat",
+                king_relative.with_threat_square_factorize(),
+                15,
+                RAdam,
+                false,
+                false,
+            ),
             ("king-region", king_regions, 15, RAdam, false, false),
             (
                 "king-region-and-threat",
@@ -1262,11 +1288,17 @@ pub(crate) mod tests {
             assert_eq!(
                 weights.ft_w[0],
                 expected
-                    * (usize::from(spec.ft_factorize()) + usize::from(spec.king_region_factorize()))
+                    * (usize::from(spec.ft_factorize())
+                        + usize::from(spec.king_region_factor_partner(0).is_some()))
                         as f32,
                 "{name}"
             );
-            if spec.king_region_factorize() {
+            if spec.king_relative_factorize() {
+                let row = (0..spec.base_ft_in())
+                    .find(|&r| spec.king_region_factor_partner(r) == Some(0))
+                    .unwrap();
+                assert_eq!(weights.ft_w[row * FT_OUT], expected, "{name}");
+            } else if spec.king_region_factorize() {
                 assert_eq!(
                     weights.ft_w[6 * spec.piece_inputs() * FT_OUT],
                     expected,

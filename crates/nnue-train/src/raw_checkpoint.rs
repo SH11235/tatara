@@ -91,15 +91,19 @@ pub const RAW_CKPT_MAGIC: [u8; 4] = *b"RNRC";
 ///   warmup presence flag. If set, the u64 warmup steps follow. Earlier formats
 ///   imply an FT scale of 127.
 ///
-/// The trainer resume format accepts versions 1..=19. Version 1 is interpreted as
+/// - `20`: the version 19 envelope followed by the f32 learning-rate multiplier
+///   for the king virtual rows. Earlier formats imply a multiplier of 1.0.
+///
+/// The trainer resume format accepts versions 1..=20. Version 1 is interpreted as
 /// `halfka-hm-merged`; versions 1..=3 predate the arch-kind header and are
-/// interpreted as `layerstack`. Versions above 19 are rejected. The producer
+/// interpreted as `layerstack`. Versions above 20 are rejected. The producer
 /// run id is absent (`None`) for versions 1 and 2; the LR horizon is absent
 /// (`None`) for versions 1..=4; the factorizer flag is absent (false) for
 /// versions 1..=5; the feature hash is absent for versions 1..=6; `fv_scale`
 /// is absent (`None`) for versions 1..=8; the producer net id and recipe
 /// fingerprint are absent (`None`) for versions 1..=10.
-pub const RAW_CKPT_VERSION: u32 = 19;
+pub const RAW_CKPT_VERSION: u32 = 20;
+const KING_VIRTUAL_LR_CKPT_VERSION: u32 = 20;
 const FT_QA_CKPT_VERSION: u32 = 19;
 const QAT_WARMUP_CKPT_VERSION: u32 = 18;
 const ADAM_BIAS_CKPT_VERSION: u32 = 17;
@@ -203,6 +207,7 @@ pub struct RawCkptMeta<'a> {
     pub net_id: &'a str,
     /// この checkpoint を書き出す run のレシピの指紋。実験ログが無ければ `None`。
     pub recipe_fingerprint: Option<u64>,
+    pub king_virtual_lr_mult: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -239,6 +244,7 @@ pub struct RawCkptReader<R> {
     qat_warmup_steps: Option<u64>,
     lr_total_steps: Option<u64>,
     adam_bias_correction: bool,
+    king_virtual_lr_mult: f32,
 }
 
 impl<R: Read> RawCkptReader<R> {
@@ -251,6 +257,7 @@ impl<R: Read> RawCkptReader<R> {
             qat_warmup_steps: None,
             lr_total_steps: None,
             adam_bias_correction: false,
+            king_virtual_lr_mult: 1.0,
         };
         let magic = reader.array::<4>("magic")?;
         if magic != RAW_CKPT_MAGIC {
@@ -292,7 +299,7 @@ impl<R: Read> RawCkptReader<R> {
                     _ => return Err(invalid("invalid Adam bias correction flag".into())),
                 };
             }
-            if version == FT_QA_CKPT_VERSION {
+            if version >= FT_QA_CKPT_VERSION {
                 reader.ft_qa = match u16::from_le_bytes(reader.array("FT scale")?) {
                     127 => FtQa::Qa127,
                     255 => FtQa::Qa255,
@@ -306,11 +313,25 @@ impl<R: Read> RawCkptReader<R> {
             } else if version == QAT_WARMUP_CKPT_VERSION {
                 reader.qat_warmup_steps = Some(reader.u64("QAT warmup steps")?);
             }
+            if version >= KING_VIRTUAL_LR_CKPT_VERSION {
+                let mult =
+                    f32::from_le_bytes(reader.array("king virtual learning-rate multiplier")?);
+                if !mult.is_finite() || mult < 0.0 {
+                    return Err(invalid(
+                        "invalid king virtual learning-rate multiplier".into(),
+                    ));
+                }
+                reader.king_virtual_lr_mult = mult;
+            }
             layout
         } else {
             version
         };
         Ok(reader)
+    }
+
+    pub fn king_virtual_lr_mult(&self) -> f32 {
+        self.king_virtual_lr_mult
     }
 
     pub fn ft_qa(&self) -> FtQa {
@@ -535,11 +556,22 @@ pub fn write_raw_ckpt_header<W: Write>(
     if meta.lr_total_steps == Some(0) {
         return Err(invalid("LR total steps must be positive".into()));
     }
-    if arch.ft_qa != FtQa::Qa127 {
+    let king_lr = meta.king_virtual_lr_mult;
+    if !king_lr.is_finite() || king_lr < 0.0 {
+        return Err(invalid(
+            "invalid king virtual learning-rate multiplier".into(),
+        ));
+    }
+    if arch.ft_qa != FtQa::Qa127 || king_lr != 1.0 {
         if arch.arch_kind != ArchKind::LayerStack {
             return Err(invalid("FT scale 255 requires LayerStack".into()));
         }
-        w.write_all(&FT_QA_CKPT_VERSION.to_le_bytes())?;
+        let envelope = if king_lr == 1.0 {
+            FT_QA_CKPT_VERSION
+        } else {
+            KING_VIRTUAL_LR_CKPT_VERSION
+        };
+        w.write_all(&envelope.to_le_bytes())?;
         w.write_all(&version.to_le_bytes())?;
         w.write_all(&meta.lr_total_steps.unwrap_or(0).to_le_bytes())?;
         w.write_all(&[u8::from(meta.adam_bias_correction)])?;
@@ -547,6 +579,9 @@ pub fn write_raw_ckpt_header<W: Write>(
         w.write_all(&[u8::from(meta.qat_warmup_steps.is_some())])?;
         if let Some(warmup) = meta.qat_warmup_steps {
             w.write_all(&warmup.to_le_bytes())?;
+        }
+        if king_lr != 1.0 {
+            w.write_all(&king_lr.to_le_bytes())?;
         }
     } else if let Some(warmup) = meta.qat_warmup_steps {
         w.write_all(&QAT_WARMUP_CKPT_VERSION.to_le_bytes())?;

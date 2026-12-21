@@ -162,6 +162,9 @@ threat-pair 仮想行が共有される。`--threat-square-factorize` は、実�
 - `--threat-pair-virtual-lr-mult`（既定 1.0）は threat-pair 行の FT の学習率に掛ける。
 - `--threat-square-virtual-lr-mult`（既定 0.15）は升の行の、FT の学習率 ×
   `--threat-lr-mult` に掛ける。
+- `--king-relative-virtual-lr-mult` と `--king-region-virtual-lr-mult`（既定 1.0）は、
+  対応する玉の因子分解の共有行に対する FT 学習率の倍率。
+  raw checkpoint からの学習再開には同じ倍率が必要。
 
 この行の元にした nnue-pytorch の学習器の階層の因子分解には組の行が無く、
 利く側・利かれる側・相対位置の行は Threat の学習率 × 0.15 で学習する。これに当たるのは
@@ -350,3 +353,7 @@ cycle run では `wdl_cycle_delta` と `wdl_cycle_warmup_pct` も記録され、
 `--king-aux-weight` は既定値 0。正の値で各視点の FT の先頭 3 列（バイアス加算後、活性化前）を固定読み出しとし、玉を外した盤で相手の利きがある隣接升の数 / 8、逃げられる隣接升の数 / 8、敵陣の盤上駒と持ち駒の宣言点 / 54 を予測する。6 出力の二乗誤差の平均に指定係数を掛け、訓練時だけ勾配を加える。表示する損失は主目的のみ。追加の推論パラメータはない。
 
 native LayerStack の HalfKA_hm-merged、利きバケットなし、FT 更新あり、FT 幅 3 以上が必要。`--all-optim`、`--ft-fp16-out`、`--king-features pins` と併用できる。学習を再開する際は同じ重みを指定する。
+
+### 玉相対の駒共有行
+
+`--king-relative-factorize` は各視点の玉を原点に、盤上駒の種類・所属と筋差・段差を共有行の添字にする。持ち駒は対象外。利用条件は `--king-region-factorize` と同じで、両者は排他。各視点で相手の玉も盤上駒として扱う。第三の駒の特徴に両玉の位置を同時に入れることはできない。再開時も同じ指定を使う。

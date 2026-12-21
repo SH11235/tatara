@@ -5572,6 +5572,20 @@ fn layerstack_threat_square_factors_train_and_export_equivalently()
 #[test]
 fn layerstack_king_region_factors_train_with_threat_squares_and_qat()
 -> Result<(), Box<dyn std::error::Error>> {
+    check_layerstack_king_factors_with_threat_squares_and_qat(false)
+}
+
+#[cfg(feature = "native")]
+#[test]
+fn layerstack_king_relative_factors_train_with_threat_squares_and_qat()
+-> Result<(), Box<dyn std::error::Error>> {
+    check_layerstack_king_factors_with_threat_squares_and_qat(true)
+}
+
+#[cfg(feature = "native")]
+fn check_layerstack_king_factors_with_threat_squares_and_qat(
+    relative: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     use nnue_format::{LayerStackHead, layerstack_weights::FtQa};
 
     let context = test_cuda_context_reserving_gib(4)?;
@@ -5579,13 +5593,18 @@ fn layerstack_king_region_factors_train_with_threat_squares_and_qat()
         .spec()
         .with_threat_profile(ThreatProfile::StepAttacker)
         .with_threat_width(64);
-    let spec = plain
-        .with_ft_factorize()
-        .with_threat_square_factorize()
-        .with_king_region_factorize();
+    let factorized = plain.with_ft_factorize().with_threat_square_factorize();
+    let spec = if relative {
+        factorized.with_king_relative_factorize()
+    } else {
+        factorized.with_king_region_factorize()
+    };
     let options = LayerStackTestOptions {
         feature_set: spec,
         norm_loss_factor: Some(1.0e-4),
+        optim_groups: LayerStackTestOptions::standard()
+            .optim_groups
+            .with_king_virtual_lr_mult(Some(0.5)),
         ..LayerStackTestOptions::standard()
     };
     let init = LayerStackInit {
@@ -5626,8 +5645,12 @@ fn layerstack_king_region_factors_train_with_threat_squares_and_qat()
     let (_, groups) = trainer.raw_checkpoint_state_to_host()?;
     let ft_w = &groups.iter().find(|(name, _)| *name == "ft_w").unwrap().1.0;
     let region_base = ft_w.len() - spec.king_region_factor_rows() * options.ft_out;
-    for band in ft_w[region_base..].chunks_exact(spec.piece_inputs() * options.ft_out) {
-        assert!(band.iter().any(|&w| w != 0.0));
+    let rows = &ft_w[region_base..];
+    assert!(rows.iter().any(|&w| w != 0.0));
+    if !relative {
+        for band in rows.chunks_exact(spec.piece_inputs() * options.ft_out) {
+            assert!(band.iter().any(|&w| w != 0.0));
+        }
     }
     let export = trainer.to_layerstack_weights()?;
     let mut reference = create_layerstack_trainer_with_options(
@@ -5646,6 +5669,11 @@ fn layerstack_king_region_factors_train_with_threat_squares_and_qat()
         trainer.ft_forward_state_to_host_for_test()?.0,
         reference.ft_forward_state_to_host_for_test()?.0,
     );
+    let trained = trainer.validate(&batch.as_ref(), 0.0, SMOKE_LOSS_WRM)?.loss;
+    let folded = reference
+        .validate(&batch.as_ref(), 0.0, SMOKE_LOSS_WRM)?
+        .loss;
+    assert_eq!(trained.to_bits(), folded.to_bits());
     Ok(())
 }
 

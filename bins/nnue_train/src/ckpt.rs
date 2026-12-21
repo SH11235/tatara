@@ -34,11 +34,12 @@ use crate::trainer_common::MomentBuf;
 // layout (全 little-endian):
 //
 //   magic        b"RNRC"             (4 bytes)
-//   version      u32 (11..=19)             (4 bytes)
+//   version      u32 (1..=20)              (4 bytes)
 //   v16 envelope u32 layout (11..=15) + u64 LR total steps; remainder uses layout
 //   v17 envelope u32 layout + u64 LR total steps (0 = absent) + u8 Adam bias correction
 //   v18 envelope v17 fields + u64 QAT warmup steps
 //   v19 envelope v17 fields + u16 FT scale + u8 warmup flag + optional u64 QAT warmup steps
+//   v20 envelope v19 fields + f32 king virtual learning-rate multiplier
 //   fs_name_len  u32                 (4 bytes、feature set canonical 名の長さ)
 //   fs_name      UTF-8 [fs_name_len]  (feature set canonical 名、例 "halfka-hm-merged")
 //   ft_in        u64                 (学習側 FT 入力次元、feature set 依存)
@@ -340,6 +341,7 @@ pub(crate) struct RawCkptHeader {
     pub(crate) adam_bias_correction: bool,
     /// Simple の実効 evaluation scale。version 1..=8 または未記録なら `None`。
     pub(crate) fv_scale: Option<i32>,
+    pub(crate) king_virtual_lr_mult: f32,
     /// producer run の net id (version 11+ かつ記録ありなら `Some`)。
     pub(crate) producer_net_id: Option<String>,
     /// producer run のレシピの指紋 (version 11+ かつ記録ありなら `Some`)。
@@ -416,7 +418,9 @@ pub(crate) fn read_raw_ckpt_header<R: std::io::Read>(
                 let plain = want
                     .without_ft_factorize()
                     .with_ft_factorize_mode(want.ft_factorize_mode());
-                Some(if want.king_region_factorize() {
+                Some(if want.king_relative_factorize() {
+                    plain.with_king_relative_factorize()
+                } else if want.king_region_factorize() {
                     plain.with_king_region_factorize()
                 } else {
                     plain
@@ -615,6 +619,7 @@ pub(crate) fn read_raw_ckpt_header<R: std::io::Read>(
         #[cfg(any(feature = "gpu", test))]
         adam_bias_correction: reader.adam_bias_correction(),
         fv_scale,
+        king_virtual_lr_mult: reader.king_virtual_lr_mult(),
         producer_net_id,
         producer_recipe_fingerprint,
     })

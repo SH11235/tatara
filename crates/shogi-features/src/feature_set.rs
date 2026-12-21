@@ -124,6 +124,7 @@ impl FeatureSet {
                 effect_bucket_config: None,
                 threat_square_factorize: false,
                 king_region_factorize: false,
+                king_relative: false,
             },
             FeatureSet::HalfKaSplit => FeatureSetSpec {
                 feature_set: self,
@@ -144,6 +145,7 @@ impl FeatureSet {
                 effect_bucket_config: None,
                 threat_square_factorize: false,
                 king_region_factorize: false,
+                king_relative: false,
             },
             FeatureSet::HalfKaMerged => FeatureSetSpec {
                 feature_set: self,
@@ -164,6 +166,7 @@ impl FeatureSet {
                 effect_bucket_config: None,
                 threat_square_factorize: false,
                 king_region_factorize: false,
+                king_relative: false,
             },
             FeatureSet::HalfKaHmSplit => FeatureSetSpec {
                 feature_set: self,
@@ -184,6 +187,7 @@ impl FeatureSet {
                 effect_bucket_config: None,
                 threat_square_factorize: false,
                 king_region_factorize: false,
+                king_relative: false,
             },
             FeatureSet::HalfKaHmMerged => FeatureSetSpec {
                 feature_set: self,
@@ -204,6 +208,7 @@ impl FeatureSet {
                 effect_bucket_config: None,
                 threat_square_factorize: false,
                 king_region_factorize: false,
+                king_relative: false,
             },
         }
     }
@@ -330,6 +335,7 @@ pub struct FeatureSetSpec {
     /// FT factorizer and a Threat profile; the exported artifact is unchanged.
     threat_square_factorize: bool,
     king_region_factorize: bool,
+    king_relative: bool,
 }
 
 /// FT factorizer の仮想行と実特徴の対応。
@@ -542,6 +548,7 @@ impl FeatureSetSpec {
             ft_factorize_mode: FtFactorizeMode::Base,
             threat_square_factorize: false,
             king_region_factorize: false,
+            king_relative: false,
             ..self
         }
     }
@@ -584,8 +591,21 @@ impl FeatureSetSpec {
         assert!(self.ft_factorize && self.feature_set == FeatureSet::HalfKaHmMerged);
         Self {
             king_region_factorize: true,
+            king_relative: false,
             ..self
         }
+    }
+
+    /// 各視点で玉から同じ相対位置にある盤上駒の行を共有する。
+    pub fn with_king_relative_factorize(self) -> Self {
+        Self {
+            king_relative: true,
+            ..self.with_king_region_factorize()
+        }
+    }
+
+    pub const fn king_relative_factorize(&self) -> bool {
+        self.king_relative
     }
 
     pub const fn king_region_factorize(&self) -> bool {
@@ -593,7 +613,9 @@ impl FeatureSetSpec {
     }
 
     pub const fn king_region_factor_rows(&self) -> usize {
-        if self.king_region_factorize {
+        if self.king_relative {
+            (PIECE_INPUTS_MERGED - FE_HAND_END) / 81 * 13 * 17
+        } else if self.king_region_factorize {
             2 * self.piece_inputs
         } else {
             0
@@ -604,6 +626,14 @@ impl FeatureSetSpec {
     pub fn king_region_factor_partner(&self, real_row: usize) -> Option<usize> {
         if !self.king_region_factorize || real_row >= self.base_ft_in() {
             return None;
+        }
+        if self.king_relative {
+            // Half-mirror 後の玉は 0..=4 筋。駒との筋差は -4..=8、段差は -8..=8。
+            let king = real_row / self.piece_inputs;
+            let piece = (real_row % self.piece_inputs).checked_sub(FE_HAND_END)?;
+            let file = piece % 81 / 9 + 4 - king / 9;
+            let rank = piece % 9 + 8 - king % 9;
+            return Some((piece / 81 * 13 + file) * 17 + rank);
         }
         let rank = (real_row / self.piece_inputs) % 9;
         (rank < 6).then(|| (rank / 3) * self.piece_inputs + real_row % self.piece_inputs)
@@ -1277,6 +1307,28 @@ fn king_bonapiece(king_sq: Square, perspective: Color, is_friend: bool) -> BonaP
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relative_rows_are_translation_invariant() {
+        let spec = FeatureSet::HalfKaHmMerged
+            .spec()
+            .with_ft_factorize()
+            .with_king_relative_factorize();
+        let row = |k: usize, p: usize| {
+            spec.king_region_factor_partner(k * spec.piece_inputs + FE_HAND_END + p)
+        };
+        assert_eq!(row(0, 10), row(10, 20));
+        assert_ne!(row(0, 10), row(10, 0));
+        assert_ne!(row(0, 10), row(0, 91));
+        assert_eq!(spec.king_region_factor_partner(1), None);
+        let mut seen = vec![false; spec.king_region_factor_rows()];
+        for i in 0..spec.base_ft_in() {
+            if let Some(r) = spec.king_region_factor_partner(i) {
+                seen[r] = true;
+            }
+        }
+        assert!(seen.into_iter().all(|v| v));
+    }
 
     #[test]
     fn spec_dimensions_match_design_table() {

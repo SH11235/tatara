@@ -210,7 +210,7 @@ fn read_exact_or_invalid_maps_eof_to_invalid_data() {
 #[test]
 fn raw_ckpt_constants_are_stable() {
     assert_eq!(&RAW_CKPT_MAGIC, b"RNRC");
-    assert_eq!(RAW_CKPT_VERSION, 19);
+    assert_eq!(RAW_CKPT_VERSION, 20);
 }
 
 #[test]
@@ -231,6 +231,7 @@ fn raw_ckpt_marks_sgd_without_changing_adam_layout() {
         fv_scale: None,
         net_id: "",
         recipe_fingerprint: None,
+        king_virtual_lr_mult: 1.0,
     };
     let write = |optimizer| {
         let mut bytes = Vec::new();
@@ -280,6 +281,7 @@ fn qat_mode_header_roundtrip_and_legacy_default() {
             fv_scale: None,
             net_id: "",
             recipe_fingerprint: None,
+            king_virtual_lr_mult: 1.0,
         },
         10,
     )
@@ -319,6 +321,7 @@ fn qat_mode_header_roundtrip_and_legacy_default() {
             fv_scale: Some(14),
             net_id: "",
             recipe_fingerprint: None,
+            king_virtual_lr_mult: 1.0,
         },
         8,
     )
@@ -479,6 +482,7 @@ fn write_raw_ckpt_header<W: std::io::Write>(
             fv_scale: None,
             net_id: "",
             recipe_fingerprint: None,
+            king_virtual_lr_mult: 1.0,
         },
         num_groups,
     )
@@ -505,6 +509,7 @@ fn write_raw_ckpt_header_with_fv_scale(
             fv_scale,
             net_id: "",
             recipe_fingerprint: None,
+            king_virtual_lr_mult: 1.0,
         },
         8,
     )
@@ -1084,6 +1089,7 @@ fn raw_ckpt_v11_producer_identity_round_trips() {
                 fv_scale: None,
                 net_id,
                 recipe_fingerprint,
+                king_virtual_lr_mult: 1.0,
             },
             10,
         )
@@ -1140,6 +1146,7 @@ fn partial_threat_checkpoint_identity_and_full_width_bytes() {
         fv_scale: None,
         net_id: "",
         recipe_fingerprint: None,
+        king_virtual_lr_mult: 1.0,
     };
     let write = |arch, optimizer| {
         let mut bytes = Vec::new();
@@ -1300,6 +1307,7 @@ fn packed_ft_optimizer_payload_roundtrips_and_transfers_momentum()
                 fv_scale: None,
                 net_id: "",
                 recipe_fingerprint: None,
+                king_virtual_lr_mult: 1.0,
             },
             1,
         )?;
@@ -1485,11 +1493,28 @@ fn forward_only_resume_skips_optimizer_step_schedule_check() {
         fv_scale: None,
         net_id: "",
         recipe_fingerprint: None,
+        king_virtual_lr_mult: 1.0,
     };
     let mut bytes = Vec::new();
     crate::ckpt::write_raw_ckpt_header(&mut bytes, &arch, &meta, 0).unwrap();
     let header = read_raw_ckpt_header(&mut Cursor::new(&bytes), &arch).unwrap();
     assert_eq!(header.lr_total_steps, Some(500));
+    assert_eq!(header.king_virtual_lr_mult, 1.0);
+
+    bytes.clear();
+    crate::ckpt::write_raw_ckpt_header(
+        &mut bytes,
+        &arch,
+        &RawCkptMeta {
+            king_virtual_lr_mult: 0.5,
+            ..meta
+        },
+        0,
+    )
+    .unwrap();
+    let header = read_raw_ckpt_header(&mut Cursor::new(&bytes), &arch).unwrap();
+    assert_eq!(header.lr_total_steps, Some(500));
+    assert_eq!(header.king_virtual_lr_mult, 0.5);
 
     let parse = |mode: &[&str]| {
         let cli = crate::Cli::try_parse_from(
@@ -1562,6 +1587,7 @@ fn optimizer_step_schedule_checkpoint_envelope_preserves_layout_and_counter() {
             fv_scale: None,
             net_id: "",
             recipe_fingerprint: None,
+            king_virtual_lr_mult: 1.0,
         };
         let mut bytes = Vec::new();
         crate::ckpt::write_raw_ckpt_header(&mut bytes, &arch, &meta, 0).unwrap();
@@ -1612,6 +1638,7 @@ fn adam_bias_checkpoint_roundtrip_and_resume_reject_mismatches() {
                 fv_scale: None,
                 net_id: "",
                 recipe_fingerprint: None,
+                king_virtual_lr_mult: 1.0,
             };
             let mut bytes = Vec::new();
             crate::ckpt::write_raw_ckpt_header(&mut bytes, &arch, &meta, 0).unwrap();
@@ -1670,6 +1697,7 @@ fn qat_warmup_header_roundtrip_and_legacy_default() {
                     fv_scale: None,
                     net_id: "",
                     recipe_fingerprint: None,
+                    king_virtual_lr_mult: 1.0,
                 };
                 let mut bytes = Vec::new();
                 nnue_train::raw_checkpoint::write_raw_ckpt_header(&mut bytes, &arch, &meta, 10)
