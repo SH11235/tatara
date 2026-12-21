@@ -8184,9 +8184,13 @@ mod tests {
         board.board[Square::new(6, 4).index()] = Piece::new(Color::Black, PieceType::Rook);
         board.board[Square::new(6, 3).index()] = Piece::new(Color::White, PieceType::Gold);
         board.black_hand.set_rook(1);
-        let mut batch = Batch::with_capacity(1, spec);
-        assert!(batch.push_decoded(&board)?);
-        let batch = BatchData::from_batch_ref(&batch, &[0]);
+        let positions = 16;
+        let mut batch = Batch::with_capacity(positions, spec);
+        for _ in 0..positions {
+            assert!(batch.push_decoded(&board)?);
+        }
+        let buckets = [0; 16];
+        let batch = BatchData::from_batch_ref(&batch, &buckets);
         #[cfg(feature = "king-features")]
         assert!(
             batch
@@ -8198,7 +8202,7 @@ mod tests {
         let width = 128;
         let mut trainer = GpuTrainer::new(
             &ctx,
-            1,
+            positions,
             width,
             16,
             64,

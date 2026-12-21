@@ -79,8 +79,13 @@ fn dispatch(
         if !matches!(cli.arch, cli::ArchCommand::LayerStack(_)) {
             return Err("--king-aux-weight requires LayerStack".into());
         }
-        if cli.data.is_empty() {
-            return Err("--king-aux-weight requires training data (--data)".into());
+        if cli.data.is_empty()
+            || cli.eval_only
+            || cli.rescore_input.is_some()
+            || cli.threat_ablate.is_some()
+            || cli.threat_norm_dump
+        {
+            return Err("--king-aux-weight requires training with --data".into());
         }
     }
     // 診断 flag (--eval-only / --threat-ablate / --threat-norm-dump) は学習データを
