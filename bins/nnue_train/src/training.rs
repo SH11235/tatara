@@ -1262,7 +1262,7 @@ pub(crate) fn run_training(
         }
     })?;
     trainer.wdl_ignore_draws = cli.wdl_ignore_draws;
-    trainer.king_aux_weight = cli.king_aux_weight;
+    trainer.configure_king_aux(cli.king_aux_weight, cli.king_aux_stats)?;
     #[cfg(feature = "native")]
     if !cli.precision_steps.is_empty() {
         trainer.configure_precision_diagnostic(

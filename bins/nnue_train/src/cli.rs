@@ -1083,6 +1083,9 @@ pub(crate) struct Cli {
     /// Weight of the training-only king safety and declaration point regression.
     #[arg(long, global = true, default_value_t = 0.0)]
     pub(crate) king_aux_weight: f32,
+    /// Sample the auxiliary-to-main FT gradient norm ratios once per superbatch.
+    #[arg(long, global = true)]
+    pub(crate) king_aux_stats: bool,
     /// Share piece FT rows by signed offsets from the perspective king.
     #[arg(long, global = true)]
     pub(crate) king_relative_factorize: bool,
