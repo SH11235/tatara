@@ -8,6 +8,7 @@ use cuda_native_runtime as native;
 
 use crate::{Error, Result};
 
+const CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE: i32 = 38;
 const CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR: i32 = 39;
 const CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT: i32 = 16;
 const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: i32 = 75;
@@ -67,6 +68,13 @@ impl CudaContext {
 
     pub fn device_name(&self) -> Result<String> {
         Ok(self.inner.device_name()?)
+    }
+
+    pub fn l2_cache_bytes(&self) -> Result<usize> {
+        Ok(self
+            .inner
+            .device_attribute(CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE)?
+            .max(0) as usize)
     }
 
     pub fn compute_capability(&self) -> Result<(i32, i32)> {
