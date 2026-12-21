@@ -20,6 +20,7 @@ use shogi_features::FeatureSetSpec;
 pub enum Dist {
     /// 全要素 0。
     Zeroed,
+    Constant(f32),
     /// `[-h, +h]` の一様分布 (`h` は [`Scale`] が決める半値幅)。
     Uniform,
     /// 平均 0・標準偏差 `s` の正規分布 (`s` は [`Scale`] が決める)。
@@ -197,6 +198,7 @@ pub fn sample(shape: WeightShape, init: &LayerInit) -> Vec<f32> {
 fn append_samples(block: &mut Vec<f32>, block_len: usize, init: &LayerInit, mag: f32) {
     let mut rng = XorShift::new(init.seed);
     match init.dist {
+        Dist::Constant(value) => block.resize(block.len() + block_len, value),
         Dist::Uniform => {
             for _ in 0..block_len {
                 block.push(rng.next_signed_unit() * mag);
@@ -348,6 +350,11 @@ impl LayerStackInit {
         }
     }
 
+    pub fn apply_ft_bias_override(&mut self, ov: LayerInitOverride, init_seed: Option<u64>) {
+        self.ft_b.seed = init_seed.map_or(0x106, |seed| group_seed(seed, 0x106));
+        ov.apply(&mut self.ft_b);
+    }
+
     /// CLI override (重み側のみ) を該当 group に適用する。`per_bucket_repeat` と
     /// `seed` は保ち、`dist` / `scale` だけ差し替える。
     pub fn apply_weight_override(&mut self, layer: WeightLayer, ov: LayerInitOverride) {
@@ -445,7 +452,7 @@ impl LayerInitOverride {
 /// `--init-<layer>` の SPEC 文字列を解析する。
 ///
 /// 文法:
-/// - `zero`
+/// - `zero` / `const:<value>`
 /// - `uniform:abs:<value>` / `normal:abs:<value>`
 /// - `uniform:fanin` / `uniform:fanin:<gain>` / `uniform:fanin:<gain>:<effective>`
 /// - `uniform:fanin-per-feature` / `uniform:fanin-per-feature:<gain>` (FT 専用)
@@ -457,7 +464,7 @@ pub fn parse_layer_init_spec(spec: &str) -> Result<LayerInitOverride, String> {
     let parts: Vec<&str> = spec.split(':').collect();
     let bad = |msg: &str| {
         format!(
-            "invalid init spec '{spec}': {msg} (expected 'zero', '<uniform|normal>:abs:<value>', \
+            "invalid init spec '{spec}': {msg} (expected 'zero', 'const:<value>', '<uniform|normal>:abs:<value>', \
              '<uniform|normal>:fanin[:<gain>[:<effective>]]', or \
              '<uniform|normal>:fanin-per-feature[:<gain>]')"
         )
@@ -469,6 +476,19 @@ pub fn parse_layer_init_spec(spec: &str) -> Result<LayerInitOverride, String> {
             }
             return Ok(LayerInitOverride {
                 dist: Dist::Zeroed,
+                scale: Scale::Abs(0.0),
+            });
+        }
+        "const" => {
+            let Some(value) = parts
+                .get(1)
+                .and_then(|v| v.parse::<f32>().ok())
+                .filter(|v| parts.len() == 2 && v.is_finite())
+            else {
+                return Err(bad("'const' requires one finite value"));
+            };
+            return Ok(LayerInitOverride {
+                dist: Dist::Constant(value),
                 scale: Scale::Abs(0.0),
             });
         }

@@ -1205,12 +1205,7 @@ pub(crate) fn run_training(
     // ため、optimizer state と backward workspace を確保しない forward-only trainer
     // で構築する (同一 batch size でも device memory が学習構成より大幅に小さく、
     // 12GB 級 GPU で大 batch が通る)。
-    let construct = if is_forward_only(cli) {
-        GpuTrainer::new_forward_only
-    } else {
-        GpuTrainer::new
-    };
-    let mut trainer = construct(
+    let mut trainer = GpuTrainer::new_with_options(
         &ctx,
         cli.batch_size,
         layerstack.ft_out,
@@ -1232,6 +1227,8 @@ pub(crate) fn run_training(
         norm_loss_factor,
         psqt_init_vec.as_deref(),
         &init_spec,
+        is_forward_only(cli),
+        initial_ft_qat(cli),
     )
     .map_err(|e| {
         if gpu_runtime::is_out_of_memory(e.as_ref()) {
@@ -2624,6 +2621,7 @@ pub(crate) fn init_summary_for_log(cli: &Cli) -> Option<String> {
     }
     let overridden: Vec<&str> = [
         ("ft", cli.init_ft.is_some()),
+        ("ft_bias", cli.init_ft_bias.is_some()),
         ("l1", cli.init_l1.is_some()),
         ("l1_shared_weight", cli.init_l1_shared.is_some()),
         ("l2", cli.init_l2.is_some()),
@@ -2638,6 +2636,16 @@ pub(crate) fn init_summary_for_log(cli: &Cli) -> Option<String> {
     Some(format!("overrides: {}", overridden.join(",")))
 }
 
+#[cfg(feature = "gpu")]
+fn initial_ft_qat(cli: &Cli) -> Option<nnue_format::layerstack_weights::FtQa> {
+    (cli.ft_weight_qat
+        && cli.ft_weight_qat_start_sb.unwrap_or(1) == 1
+        && cli.init_from.is_none()
+        && cli.resume.is_none()
+        && !is_forward_only(cli))
+    .then(|| cli.ft_qa())
+}
+
 /// LayerStack の weight 初期化 spec を CLI から組み立てる (既定値 + per-layer override)。
 #[cfg(feature = "gpu")]
 pub(crate) fn build_layerstack_init_spec(cli: &Cli) -> LayerStackInit {
@@ -2645,6 +2653,9 @@ pub(crate) fn build_layerstack_init_spec(cli: &Cli) -> LayerStackInit {
         LayerStackInit::uniform_with_seed(cli.init_seed.filter(|_| cli.resume.is_none()));
     if let Some(ov) = cli.init_ft {
         spec.apply_weight_override(WeightLayer::Ft, ov);
+    }
+    if let Some(ov) = cli.init_ft_bias {
+        spec.apply_ft_bias_override(ov, cli.init_seed.filter(|_| cli.resume.is_none()));
     }
     if let Some(ov) = cli.init_l1 {
         spec.apply_weight_override(WeightLayer::L1, ov);
@@ -4510,6 +4521,77 @@ mod tests {
     }
 
     #[test]
+    fn ft_bias_initialisation_and_seed() {
+        use nnue_train::init::{LayerInit, WeightShape, sample};
+        let default = parse(&[]);
+        assert!(default.init_ft_bias.is_none());
+        assert_eq!(
+            build_layerstack_init_spec(&default).ft_b,
+            LayerInit::zeroed()
+        );
+        let values = |args: &[&str]| {
+            sample(
+                WeightShape::flat(64, 100),
+                &build_layerstack_init_spec(&parse(args)).ft_b,
+            )
+        };
+        assert_eq!(values(&["--init-ft-bias", "const:0.1"]), vec![0.1; 64]);
+        let uniform = |seed| values(&["--init-ft-bias", "uniform:abs:0.2", "--init-seed", seed]);
+        let v = uniform("42");
+        assert!(v.iter().all(|x| x.abs() <= 0.2));
+        assert!(v.iter().any(|&x| x != v[0]));
+        assert_eq!(v, uniform("42"));
+        assert_ne!(v, uniform("43"));
+        for bad in ["const", "const:NaN", "const:inf", "const:1:2"] {
+            assert!(
+                Cli::try_parse_from(["nnue-train", "--init-ft-bias", bad, "layerstack"]).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn initial_ft_qat_checks_only_fresh_first_superbatch() {
+        use nnue_train::init::{WeightShape, sample, sample_ft};
+        let features = FeatureSet::HalfKaHmMerged
+            .spec()
+            .with_threat_profile(ThreatProfile::Full)
+            .with_ft_factorize();
+        let check = |args: &[&str]| {
+            let cli = parse(args);
+            let Some(qa) = initial_ft_qat(&cli) else {
+                return Ok(());
+            };
+            let spec = build_layerstack_init_spec(&cli);
+            let w = sample_ft(features, 2, &spec.ft_w, spec.threat_seed);
+            let b = sample(WeightShape::flat(2, features.ft_in()), &spec.ft_b);
+            validate_initial_ft_qat(qa, &w[..features.ft_weight_len(2)], &b)
+        };
+        let qat = "--ft-weight-qat";
+        let start = "--ft-weight-qat-start-sb";
+        let err = check(&[qat, "--ft-qa", "255"]).unwrap_err();
+        assert!(err.contains("--init-ft-bias") && err.contains(start));
+        assert!(check(&[qat, start, "1"]).is_err());
+        assert!(check(&[qat, "--init-ft-bias", "const:0.001"]).is_err());
+        assert!(check(&[qat, "--init-ft-bias", "const:0.1"]).is_ok());
+        assert!(check(&[qat, "--init-ft", "uniform:abs:0.01"]).is_ok());
+        assert!(check(&[qat, start, "2"]).is_ok());
+        assert!(check(&[]).is_ok());
+        for flag in ["--resume", "--init-from"] {
+            let args = [qat, flag, "weights", "--init-ft-bias", "const:0.1"];
+            assert!(initial_ft_qat(&parse(&args)).is_none());
+            assert_eq!(init_summary_for_log(&parse(&args)), None);
+        }
+        for qa in [
+            nnue_format::layerstack_weights::FtQa::Qa127,
+            nnue_format::layerstack_weights::FtQa::Qa255,
+        ] {
+            let tie = 0.5 / qa.scale() as f32;
+            assert!(validate_initial_ft_qat(qa, &[-tie], &[tie]).is_err());
+            assert!(validate_initial_ft_qat(qa, &[tie.next_up()], &[0.0]).is_ok());
+        }
+    }
+
+    #[test]
     fn default_run_logs_no_init_summary() {
         assert_eq!(init_summary_for_log(&parse(&[])), None);
     }
@@ -4666,6 +4748,11 @@ mod tests {
             explicit_default.recipe_fingerprint()
         );
         assert_ne!(disabled.recipe_fingerprint(), fine.recipe_fingerprint());
+
+        assert!(json["params"].get("init_preset").is_none());
+        let bias = build(&["--init-ft-bias", "const:0.1"]);
+        assert_eq!(read(&bias)["params"]["init_preset"], "overrides: ft_bias");
+        assert_eq!(disabled.recipe_fingerprint(), bias.recipe_fingerprint());
 
         assert!(!parse(&[]).ft_weight_qat);
         assert!(json["params"].get("ft_weight_qat").is_none());

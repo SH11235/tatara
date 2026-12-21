@@ -1268,12 +1268,11 @@ pub(crate) struct Cli {
     /// `[-0.01, 0.01]` uniform. Every other weight defaults to `[-0.01, 0.01]`
     /// uniform in both architectures.
     ///
-    /// Grammar: `zero`, `<uniform|normal>:abs:<value>`, or
+    /// Grammar: `zero`, `const:<value>`, `<uniform|normal>:abs:<value>`, or
     /// `<uniform|normal>:fanin[:<gain>[:<effective>]]` where the magnitude is
     /// `sqrt(gain / effective_or_fan_in)` (half-width for uniform, std for
     /// normal). Examples: `uniform:fanin`, `normal:fanin:2:32`
-    /// (`sqrt(2/32) = 0.25`), `uniform:abs:0.01`. Applies to the weight only;
-    /// the bias keeps the default.
+    /// (`sqrt(2/32) = 0.25`), `uniform:abs:0.01`. Applies to the weight only.
     ///
     /// `<uniform|normal>:fanin-per-feature[:<gain>]` (this option only) scales the
     /// piece rows by `sqrt(gain / piece rows)` and the threat rows by
@@ -1281,6 +1280,12 @@ pub(crate) struct Cli {
     /// count. Without threat features it equals `fanin`.
     #[arg(long, global = true, value_name = "SPEC", value_parser = nnue_train::init::parse_layer_init_spec)]
     pub(crate) init_ft: Option<nnue_train::init::LayerInitOverride>,
+
+    /// Initialise the LayerStack FT bias (default: zero). Use `const:0.1` for
+    /// a positive bias or `uniform:abs:0.1` for a uniform draw in [-0.1, 0.1].
+    /// Same grammar as `--init-ft`, except `fanin-per-feature`.
+    #[arg(long, global = true, value_name = "SPEC", value_parser = nnue_train::init::parse_layer_init_spec)]
+    pub(crate) init_ft_bias: Option<nnue_train::init::LayerInitOverride>,
 
     /// Override the L1 weight initialiser. Same grammar as `--init-ft`, except `fanin-per-feature`.
     #[arg(long, global = true, value_name = "SPEC", value_parser = nnue_train::init::parse_layer_init_spec)]
@@ -1350,7 +1355,11 @@ pub(crate) struct Cli {
 
 impl Cli {
     pub(crate) fn validate_init_specs(&self) -> Result<(), String> {
+        if self.init_ft_bias.is_some() && !matches!(self.arch, ArchCommand::LayerStack(_)) {
+            return Err("--init-ft-bias requires the layerstack subcommand".into());
+        }
         for (flag, spec) in [
+            ("--init-ft-bias", self.init_ft_bias),
             ("--init-l1", self.init_l1),
             ("--init-l1-shared", self.init_l1_shared),
             ("--init-l2", self.init_l2),

@@ -174,8 +174,9 @@ Without threat features it equals `uniform:fanin`. At scale 127, the half-width
 `sqrt(1 / fan_in)` is below half a step (0.5/127) once the FT has more than
 254² = 64,516 input rows (for example `halfka-hm-merged`), so every FT weight
 and bias rounds to zero from the first step; the FT output is then zero and the
-pairwise product passes no gradient. To train from scratch, start the rounding
-later with `--ft-weight-qat-start-sb N`: superbatches before `N` use the unrounded
+pairwise product passes no gradient. LayerStack rejects this all-zero start.
+To round from the first superbatch, set a positive FT bias with `--init-ft-bias const:0.1`
+(default `zero`, or use `uniform:abs:0.1` for [−0.1, 0.1]). Alternatively, delay rounding with `--ft-weight-qat-start-sb N`: superbatches before `N` use the unrounded
 weights, and the rounding turns on before the first step of superbatch `N`
 (also when resuming at or after `N`). `--eval-only` rejects this option.
 

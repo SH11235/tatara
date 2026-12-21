@@ -148,8 +148,9 @@ Threat 特徴を足すと、`uniform:fanin` の fan_in は駒と Threat の行�
 `sqrt(1 / Threat の行数)` で初期化する。Threat が無い特徴量では `uniform:fanin` と同じになる。
 倍率 127 で FT の入力行が 254² = 64,516 を
 超える特徴量 (例: `halfka-hm-merged`) では半値幅 `sqrt(1 / fan_in)` が半刻み (0.5/127)
-より小さく、1 step 目から丸めると FT の重みと bias がすべて 0 になる。FT の出力が 0 になり、pairwise の積から勾配が流れない。0 から学習するときは
-`--ft-weight-qat-start-sb N` で丸めの開始を遅らせる。`N` より前の superbatch は丸めない
+より小さく、1 step 目から丸めると FT の重みと bias がすべて 0 になる。FT の出力が 0 になり、pairwise の積から勾配が流れないため、LayerStack は学習開始前にエラーを返す。
+最初から丸める場合は `--init-ft-bias const:0.1` で正の bias を与える（既定は `zero`、`uniform:abs:0.1` なら [−0.1, 0.1] の一様分布）。
+丸めを後から有効にする場合は `--ft-weight-qat-start-sb N` で丸めの開始を遅らせる。`N` より前の superbatch は丸めない
 重みで学習し、superbatch `N` の最初の step の前 (`N` 以降から再開したときも同じ) に丸めを
 有効にする。`--eval-only` とは併用できない。
 
