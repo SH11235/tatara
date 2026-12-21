@@ -8170,6 +8170,7 @@ mod tests {
             .spec()
             .with_threat_profile(ThreatProfile::Full)
             .with_threat_width(32)
+            .with_ft_factorize()
             .with_threat_square_factorize();
         #[cfg(feature = "king-features")]
         let spec = spec.with_pinned_pieces();
@@ -8180,10 +8181,19 @@ mod tests {
         };
         board.board[board.black_king_sq.index()] = Piece::new(Color::Black, PieceType::King);
         board.board[board.white_king_sq.index()] = Piece::new(Color::White, PieceType::King);
+        board.board[Square::new(6, 4).index()] = Piece::new(Color::Black, PieceType::Rook);
+        board.board[Square::new(6, 3).index()] = Piece::new(Color::White, PieceType::Gold);
         board.black_hand.set_rook(1);
         let mut batch = Batch::with_capacity(1, spec);
         assert!(batch.push_decoded(&board)?);
         let batch = BatchData::from_batch_ref(&batch, &[0]);
+        #[cfg(feature = "king-features")]
+        assert!(
+            batch
+                .nstm_indices
+                .iter()
+                .any(|&row| { row >= (spec.ft_in() - 162) as i32 })
+        );
 
         let width = 128;
         let mut trainer = GpuTrainer::new(
