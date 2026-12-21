@@ -8169,9 +8169,10 @@ mod tests {
         let spec = FeatureSet::HalfKaHmMerged
             .spec()
             .with_threat_profile(ThreatProfile::Full)
-            .with_pinned_pieces()
             .with_threat_width(32)
             .with_threat_square_factorize();
+        #[cfg(feature = "king-features")]
+        let spec = spec.with_pinned_pieces();
         let mut board = ShogiBoard {
             black_king_sq: Square::new(4, 8),
             white_king_sq: Square::new(6, 0),
