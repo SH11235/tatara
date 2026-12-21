@@ -2458,3 +2458,21 @@ mod tests {
         assert_eq!(parse(&["--test-positions", "10000"]), Some(10000));
     }
 }
+
+pub(crate) fn validate_king_factor_flags(cli: &Cli) -> Result<(), &'static str> {
+    if cli.king_relative_factorize && cli.king_region_factorize {
+        return Err("--king-relative-factorize and --king-region-factorize are mutually exclusive");
+    }
+    if cli.king_relative_virtual_lr_mult.is_some() && !cli.king_relative_factorize {
+        return Err("--king-relative-virtual-lr-mult requires --king-relative-factorize");
+    }
+    if cli.king_region_virtual_lr_mult.is_some() && !cli.king_region_factorize {
+        return Err("--king-region-virtual-lr-mult requires --king-region-factorize");
+    }
+    if (cli.king_relative_factorize || cli.king_region_factorize)
+        && !matches!(cli.arch, ArchCommand::LayerStack(_))
+    {
+        return Err("king factorization requires the layerstack subcommand");
+    }
+    Ok(())
+}
