@@ -1387,7 +1387,13 @@ impl GpuTrainer {
                 (real_n, virtual_piece_end, 0, ft_out, step.lr),
                 (virtual_piece_end, pair_end, 0, width, pair_lr),
                 (pair_end, square_end, 0, width, square_lr),
-                (square_end, train_n, 0, ft_out, step.lr),
+                (
+                    square_end,
+                    train_n,
+                    0,
+                    ft_out,
+                    step.lr * self.optim_groups.king_virtual_lr_mult,
+                ),
                 (0, real_piece_end, packed_output, ft_out, piece_lr),
                 (real_piece_end, real_n, packed_output, width, threat_lr),
             ]
@@ -4026,6 +4032,7 @@ impl GpuTrainer {
                 lr_total_steps: self.lr_total_steps,
                 adam_bias_correction: self.adam_bias_correction,
                 fv_scale: None,
+                king_virtual_lr_mult: self.optim_groups.king_virtual_lr_mult,
             },
             &self.raw_ckpt_group_sources(),
         )
@@ -4072,6 +4079,13 @@ impl GpuTrainer {
             &expected_groups,
         )?;
 
+        let requested_king_lr = self.optim_groups.king_virtual_lr_mult;
+        if !self.forward_only && header.king_virtual_lr_mult != requested_king_lr {
+            return Err(format!(
+                "king virtual learning-rate multiplier differs from the checkpoint (requested {requested_king_lr}, saved {})",
+                header.king_virtual_lr_mult
+            ).into());
+        }
         if !transfer_radam_momentum && !self.forward_only {
             header.validate_adam_bias_correction(self.adam_bias_correction)?;
         }
@@ -8366,7 +8380,8 @@ mod tests {
             },
             spec,
             OptimizerKind::Ranger,
-            OptimGroupConfig::resolve(0.0, None, None, None, None, None, None),
+            OptimGroupConfig::resolve(0.0, None, None, None, None, None, None)
+                .with_king_virtual_lr_mult(relative.then_some(0.0)),
             Some(0.0001),
             None,
             &LayerStackInit::default_uniform(),
@@ -8449,7 +8464,7 @@ mod tests {
                 .count();
             let offset = trainer.king_region_base() + partner * width + 2;
             assert!((weight_gradient[offset] - contributors as f32 * delta).abs() < 1.0e-8);
-            assert!(weights[offset] > 0.0);
+            assert_eq!(weights[offset], 0.0);
         }
         Ok(())
     }

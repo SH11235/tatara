@@ -3007,6 +3007,7 @@ impl SimpleGpuTrainer {
                 run_id: producer.run_id,
                 net_id: producer.net_id,
                 recipe_fingerprint: producer.recipe_fingerprint,
+                king_virtual_lr_mult: 1.0,
                 superbatch,
                 step_count: self.step_count,
                 lr_horizon,

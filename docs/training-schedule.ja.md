@@ -162,6 +162,9 @@ threat-pair 仮想行が共有される。`--threat-square-factorize` は、実�
 - `--threat-pair-virtual-lr-mult`（既定 1.0）は threat-pair 行の FT の学習率に掛ける。
 - `--threat-square-virtual-lr-mult`（既定 0.15）は升の行の、FT の学習率 ×
   `--threat-lr-mult` に掛ける。
+- `--king-relative-virtual-lr-mult` と `--king-region-virtual-lr-mult`（既定 1.0）は、
+  対応する玉の因子分解の共有行に対する FT 学習率の倍率。
+  raw checkpoint からの学習再開には同じ倍率が必要。
 
 この行の元にした nnue-pytorch の学習器の階層の因子分解には組の行が無く、
 利く側・利かれる側・相対位置の行は Threat の学習率 × 0.15 で学習する。これに当たるのは

@@ -899,6 +899,7 @@ pub(crate) mod tests {
             fv_scale: None,
             net_id: "net",
             recipe_fingerprint: None,
+            king_virtual_lr_mult: 1.0,
         };
         let mut file = std::io::BufWriter::new(File::create(path).unwrap());
         write_raw_ckpt_header(&mut file, &arch, &meta, lengths.len() as u64).unwrap();
@@ -981,6 +982,7 @@ pub(crate) mod tests {
                 run_id: "",
                 net_id: "",
                 recipe_fingerprint: None,
+                king_virtual_lr_mult: 1.0,
                 superbatch: index + 1,
                 step_count: 1,
                 lr_horizon: None,

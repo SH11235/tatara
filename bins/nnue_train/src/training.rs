@@ -2169,7 +2169,7 @@ pub(crate) fn per_group_optim_overridden(cli: &Cli) -> bool {
 }
 
 #[cfg(any(feature = "gpu", test))]
-pub(crate) fn ft_row_lr_flags(cli: &Cli) -> [(&'static str, Option<f32>); 4] {
+pub(crate) fn ft_row_lr_flags(cli: &Cli) -> [(&'static str, Option<f32>); 6] {
     [
         ("--ft-piece-lr-mult", cli.ft_piece_lr_mult),
         ("--threat-lr-mult", cli.threat_lr_mult),
@@ -2180,6 +2180,14 @@ pub(crate) fn ft_row_lr_flags(cli: &Cli) -> [(&'static str, Option<f32>); 4] {
         (
             "--threat-square-virtual-lr-mult",
             cli.threat_square_virtual_lr_mult,
+        ),
+        (
+            "--king-relative-virtual-lr-mult",
+            cli.king_relative_virtual_lr_mult,
+        ),
+        (
+            "--king-region-virtual-lr-mult",
+            cli.king_region_virtual_lr_mult,
         ),
     ]
 }
@@ -2342,6 +2350,10 @@ fn resolve_layerstack_optim_groups(cli: &Cli) -> OptimGroupConfig {
     .with_l1_lr_mult(cli.l1_lr_mult)
     .with_l1_shared_weight_decay(cli.l1_shared_weight_decay)
     .with_ft_row_lr_mults(cli.ft_piece_lr_mult, cli.threat_lr_mult)
+    .with_king_virtual_lr_mult(
+        cli.king_relative_virtual_lr_mult
+            .or(cli.king_region_virtual_lr_mult),
+    )
     .with_threat_virtual_lr_mults(
         cli.threat_pair_virtual_lr_mult,
         cli.threat_square_virtual_lr_mult,
@@ -2890,6 +2902,12 @@ fn build_experiment_params(
         king_region_factorize: cli.king_region_factorize.then_some(true),
         king_aux_weight: (cli.king_aux_weight > 0.0).then_some(cli.king_aux_weight),
         king_relative_factorize: cli.king_relative_factorize.then_some(true),
+        king_relative_virtual_lr_mult: cli
+            .king_relative_factorize
+            .then_some(cli.king_relative_virtual_lr_mult.unwrap_or(1.0)),
+        king_region_virtual_lr_mult: cli
+            .king_region_factorize
+            .then_some(cli.king_region_virtual_lr_mult.unwrap_or(1.0)),
         threat_square_factorize: cli.threat_square_factorize.then_some(true),
         threat_square_virtual_lr_mult: cli.threat_square_factorize.then(|| {
             cli.threat_square_virtual_lr_mult

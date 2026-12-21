@@ -5602,6 +5602,9 @@ fn check_layerstack_king_factors_with_threat_squares_and_qat(
     let options = LayerStackTestOptions {
         feature_set: spec,
         norm_loss_factor: Some(1.0e-4),
+        optim_groups: LayerStackTestOptions::standard()
+            .optim_groups
+            .with_king_virtual_lr_mult(Some(0.5)),
         ..LayerStackTestOptions::standard()
     };
     let init = LayerStackInit {

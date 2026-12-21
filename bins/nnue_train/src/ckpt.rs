@@ -340,6 +340,7 @@ pub(crate) struct RawCkptHeader {
     pub(crate) adam_bias_correction: bool,
     /// Simple の実効 evaluation scale。version 1..=8 または未記録なら `None`。
     pub(crate) fv_scale: Option<i32>,
+    pub(crate) king_virtual_lr_mult: f32,
     /// producer run の net id (version 11+ かつ記録ありなら `Some`)。
     pub(crate) producer_net_id: Option<String>,
     /// producer run のレシピの指紋 (version 11+ かつ記録ありなら `Some`)。
@@ -617,6 +618,7 @@ pub(crate) fn read_raw_ckpt_header<R: std::io::Read>(
         #[cfg(any(feature = "gpu", test))]
         adam_bias_correction: reader.adam_bias_correction(),
         fv_scale,
+        king_virtual_lr_mult: reader.king_virtual_lr_mult(),
         producer_net_id,
         producer_recipe_fingerprint,
     })

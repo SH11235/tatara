@@ -25,6 +25,7 @@ pub(crate) const DEFAULT_THREAT_SQUARE_VIRTUAL_LR_MULT: f32 = 0.15;
 pub(crate) struct OptimGroupConfig {
     pub(crate) ft: OptimGroupParams,
     pub(crate) ft_piece_lr_mult: f32,
+    pub(crate) king_virtual_lr_mult: f32,
     pub(crate) threat_lr_mult: f32,
     pub(crate) threat_pair_virtual_lr_mult: f32,
     pub(crate) threat_square_virtual_lr_mult: f32,
@@ -51,6 +52,7 @@ impl OptimGroupConfig {
         OptimGroupConfig {
             ft: group(ft_weight_decay, ft_lr_mult),
             ft_piece_lr_mult: 1.0,
+            king_virtual_lr_mult: 1.0,
             threat_lr_mult: 1.0,
             threat_pair_virtual_lr_mult: 1.0,
             threat_square_virtual_lr_mult: DEFAULT_THREAT_SQUARE_VIRTUAL_LR_MULT,
@@ -82,6 +84,11 @@ impl OptimGroupConfig {
         (ft_lr * self.ft_piece_lr_mult, ft_lr * self.threat_lr_mult)
     }
 
+    pub(crate) fn with_king_virtual_lr_mult(mut self, multiplier: Option<f32>) -> Self {
+        self.king_virtual_lr_mult = multiplier.unwrap_or(1.0);
+        self
+    }
+
     pub(crate) fn with_threat_virtual_lr_mults(
         mut self,
         pair: Option<f32>,
@@ -109,6 +116,7 @@ impl OptimGroupConfig {
             && (feature_set.threat_factorize_pair_count() == 0
                 || self.threat_pair_virtual_lr_mult == 1.0)
             && !feature_set.threat_square_factorize()
+            && self.king_virtual_lr_mult == 1.0
         {
             Some(mult)
         } else {
