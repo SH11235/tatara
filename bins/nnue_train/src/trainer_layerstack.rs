@@ -8290,6 +8290,17 @@ mod tests {
     #[cfg(feature = "native")]
     #[test]
     fn king_aux_gradient_reaches_packed_ft_optimizer() -> Result<(), Box<dyn std::error::Error>> {
+        check_packed_king_aux_gradient(false)
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn king_aux_gradient_reaches_relative_piece_rows() -> Result<(), Box<dyn std::error::Error>> {
+        check_packed_king_aux_gradient(true)
+    }
+
+    #[cfg(feature = "native")]
+    fn check_packed_king_aux_gradient(relative: bool) -> Result<(), Box<dyn std::error::Error>> {
         use nnue_train::dataloader::Batch;
         use shogi_features::{FeatureSet, ThreatProfile};
         use shogi_format::{
@@ -8304,6 +8315,11 @@ mod tests {
             .with_threat_width(32)
             .with_ft_factorize()
             .with_threat_square_factorize();
+        let spec = if relative {
+            spec.with_king_relative_factorize()
+        } else {
+            spec
+        };
         #[cfg(feature = "king-features")]
         let spec = spec.with_pinned_pieces();
         let mut board = ShogiBoard {
@@ -8420,6 +8436,21 @@ mod tests {
         let square_offset = trainer.threat_square_base() + square as usize * threat_width + 2;
         assert!((weight_gradient[square_offset] - contributors as f32 * delta).abs() < 1.0e-8);
         assert!(weights[square_offset] > 0.0);
+
+        if relative {
+            let rows = &batch.stm_indices[..batch.nnz[0] as usize];
+            let partner = rows
+                .iter()
+                .find_map(|&row| spec.king_region_factor_partner(row as usize))
+                .expect("board piece with a relative row");
+            let contributors = rows
+                .iter()
+                .filter(|&&row| spec.king_region_factor_partner(row as usize) == Some(partner))
+                .count();
+            let offset = trainer.king_region_base() + partner * width + 2;
+            assert!((weight_gradient[offset] - contributors as f32 * delta).abs() < 1.0e-8);
+            assert!(weights[offset] > 0.0);
+        }
         Ok(())
     }
 

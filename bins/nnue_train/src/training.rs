@@ -2217,6 +2217,7 @@ pub(crate) fn validate_threat_square_trainer(
     Ok(())
 }
 
+#[cfg(any(feature = "gpu", test))]
 fn king_factor_flag(relative: bool) -> &'static str {
     if relative {
         "--king-relative-factorize"
