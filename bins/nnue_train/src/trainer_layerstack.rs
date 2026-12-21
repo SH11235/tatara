@@ -210,9 +210,10 @@ impl PartialGather {
             "row" => Ok(Self::Row),
             "tile" => Ok(Self::Tile),
             "auto" => {
-                // When 128 columns × 2 bytes × batch exceed L2, grouping reads by
-                // column tile limits eviction of gradients shared across feature rows.
-                const L2_BUDGET_PERCENT: usize = 100;
+                // When 128 columns × 2 bytes × batch take more than half of L2, grouping reads by
+                // column tile limits eviction of gradients shared across feature rows. A 6 MiB L2
+                // already favors the tile at 4 MiB, so filling L2 completely is not the boundary.
+                const L2_BUDGET_PERCENT: usize = 50;
                 const TILE_MIN_COMBINED_WIDTH: usize = 5120;
                 let budget = l2_bytes.saturating_mul(L2_BUDGET_PERCENT) / 100;
                 let cache_limited =
