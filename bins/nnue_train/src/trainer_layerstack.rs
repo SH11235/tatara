@@ -7112,6 +7112,7 @@ impl GpuTrainer {
 
         #[cfg(feature = "native")]
         if self.king_aux_weight > 0.0 {
+            let ft_bias = self.ft_b_qat.as_ref().unwrap_or(&self.ft_b);
             macro_rules! add_king_gradient {
                 ($indices:expr, $output:expr, $gradient:expr, $scale:expr) => {
                     // SAFETY: both output buffers have b rows of ft_out columns.
@@ -8153,6 +8154,95 @@ trainer_backend_impl! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn king_aux_gradient_reaches_packed_ft_optimizer() -> Result<(), Box<dyn std::error::Error>> {
+        use nnue_train::dataloader::Batch;
+        use shogi_features::{FeatureSet, ThreatProfile};
+        use shogi_format::{
+            ShogiBoard,
+            types::{Color, Piece, PieceType, Square},
+        };
+
+        let ctx = crate::tests::gpu_test_context::test_cuda_context()?;
+        let spec = FeatureSet::HalfKaHmMerged
+            .spec()
+            .with_threat_profile(ThreatProfile::Full)
+            .with_pinned_pieces()
+            .with_threat_width(32)
+            .with_threat_square_factorize();
+        let mut board = ShogiBoard {
+            black_king_sq: Square::new(4, 8),
+            white_king_sq: Square::new(6, 0),
+            ..ShogiBoard::default()
+        };
+        board.board[board.black_king_sq.index()] = Piece::new(Color::Black, PieceType::King);
+        board.board[board.white_king_sq.index()] = Piece::new(Color::White, PieceType::King);
+        board.black_hand.set_rook(1);
+        let mut batch = Batch::with_capacity(1, spec);
+        assert!(batch.push_decoded(&board)?);
+        let batch = BatchData::from_batch_ref(&batch, &[0]);
+
+        let width = 128;
+        let mut trainer = GpuTrainer::new(
+            &ctx,
+            1,
+            width,
+            16,
+            64,
+            LayerStackHead::DenseConcat,
+            2,
+            BucketMode::ProgressKpAbs,
+            PrecisionFlags {
+                ft_fp16: true,
+                ft_fp16_out: true,
+                fp16_opt_state: true,
+                tf32: true,
+                ..PrecisionFlags::default()
+            },
+            spec,
+            OptimizerKind::Ranger,
+            OptimGroupConfig::resolve(0.0, None, None, None, None, None, None),
+            Some(0.0001),
+            None,
+            &LayerStackInit::default_uniform(),
+        )?;
+        trainer.king_aux_weight = 0.001;
+        trainer.ft_qa = FtQa::Qa255;
+        memset_zero(&trainer.stream, &trainer.ft_w)?;
+        memset_zero(&trainer.stream, &trainer.ft_b)?;
+        trainer.enable_ft_weight_qat()?;
+        trainer.sync_ft_forward_weights()?;
+        assert!(trainer.ws.compact_inputs.is_some());
+        assert!(trainer.ft_fused_optimizer_applies(1));
+
+        trainer.step(&batch, 0.01, 0.0, LossKind::Sigmoid { scale: 1.0 / 600.0 })?;
+
+        // Zero FT activations block the main gradient at the pairwise activation.
+        // The kings each have five exits and only Black holds a five-point rook.
+        let bias_gradient = trainer.ft_b_grad.to_host_vec(&trainer.stream)?;
+        let weight_gradient = trainer.ft_w_grad.to_host_vec(&trainer.stream)?;
+        let weights = trainer.ft_w.to_host_vec(&trainer.stream)?;
+        let derivative = |target: f32| -target * 0.001 / 3.0;
+        let bias_reference = [0.0, 2.0 * derivative(5.0 / 8.0), derivative(5.0 / 54.0)];
+        for (actual, expected) in bias_gradient.iter().zip(bias_reference) {
+            assert!((actual - expected).abs() < 1.0e-8, "{actual} != {expected}");
+        }
+        let scale = FT_DFT_FP16_BASE_SCALE;
+        for &(indices, points) in &[(batch.stm_indices, 5.0), (batch.nstm_indices, 0.0)] {
+            let offset = indices[0] as usize * width;
+            for (column, target) in [0.0, 5.0 / 8.0, points / 54.0].into_iter().enumerate() {
+                let expected = ((derivative(target) * scale) as f16) as f32 / scale;
+                let actual = weight_gradient[offset + column];
+                assert!((actual - expected).abs() < 1.0e-8, "{actual} != {expected}");
+                if expected < 0.0 {
+                    assert!(weights[offset + column] > 0.0);
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[cfg(feature = "native")]
     #[test]
