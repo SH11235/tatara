@@ -1084,13 +1084,13 @@ pub(crate) struct Cli {
     #[arg(long, global = true, default_value_t = 0.0)]
     pub(crate) king_aux_weight: f32,
     /// Share piece FT rows by signed offsets from the perspective king.
-    #[arg(long, global = true, conflicts_with = "king_region_factorize")]
+    #[arg(long, global = true)]
     pub(crate) king_relative_factorize: bool,
     /// Multiply the FT learning rate for the shared king-relative piece rows. Defaults to 1.0.
-    #[arg(long, global = true, requires = "king_relative_factorize")]
+    #[arg(long, global = true)]
     pub(crate) king_relative_virtual_lr_mult: Option<f32>,
     /// Multiply the FT learning rate for the shared king-region piece rows. Defaults to 1.0.
-    #[arg(long, global = true, requires = "king_region_factorize")]
+    #[arg(long, global = true)]
     pub(crate) king_region_virtual_lr_mult: Option<f32>,
     /// Multiply the FT learning rate for the shared Threat square rows of
     /// --threat-square-factorize, on top of --threat-lr-mult. Defaults to 0.15.

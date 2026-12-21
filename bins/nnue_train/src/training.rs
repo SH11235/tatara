@@ -932,6 +932,11 @@ pub(crate) fn run_training(
         return Err("--king-aux-weight requires a finite nonnegative weight, native HalfKA_hm-merged, trainable FT with at least three columns and no effect buckets".into());
     }
     let mut feature_set = apply_threat_square_factorize(cli, layerstack, feature_set)?;
+    if cli.king_relative_factorize && cli.king_region_factorize {
+        return Err(
+            "--king-relative-factorize and --king-region-factorize are mutually exclusive".into(),
+        );
+    }
     if cli.king_region_factorize || cli.king_relative_factorize {
         validate_king_region_trainer(
             feature_set,
@@ -2313,6 +2318,14 @@ fn validate_ft_row_lr_mults(
     }
     if cli.threat_square_virtual_lr_mult.is_some() && !feature_set.threat_square_factorize() {
         return Err("--threat-square-virtual-lr-mult requires --threat-square-factorize".into());
+    }
+    if cli.king_relative_virtual_lr_mult.is_some() && !feature_set.king_relative_factorize() {
+        return Err("--king-relative-virtual-lr-mult requires --king-relative-factorize".into());
+    }
+    if cli.king_region_virtual_lr_mult.is_some()
+        && (!feature_set.king_region_factorize() || feature_set.king_relative_factorize())
+    {
+        return Err("--king-region-virtual-lr-mult requires --king-region-factorize".into());
     }
     let groups = resolve_layerstack_optim_groups(cli);
     if groups.uniform_ft_lr_mult(feature_set).is_some() {
@@ -4158,6 +4171,45 @@ mod shared_cli_tests {
             "--threat-square-virtual-lr-mult=-1",
         ]);
         assert!(error(&negative, threat).contains("must be finite and >= 0"));
+    }
+
+    #[test]
+    fn king_virtual_lr_requires_the_corresponding_factorizer() {
+        let base = FeatureSet::HalfKaHmMerged
+            .spec()
+            .with_ft_factorize()
+            .with_threat_profile(shogi_features::ThreatProfile::Full)
+            .with_threat_width(64);
+        for (flag, factorizer, spec, other_spec) in [
+            (
+                "--king-relative-virtual-lr-mult",
+                "--king-relative-factorize",
+                base.with_king_relative_factorize(),
+                base.with_king_region_factorize(),
+            ),
+            (
+                "--king-region-virtual-lr-mult",
+                "--king-region-factorize",
+                base.with_king_region_factorize(),
+                base.with_king_relative_factorize(),
+            ),
+        ] {
+            let cli = Cli::try_parse_from(["nnue-trainer", factorizer, "layerstack", flag, "0.5"])
+                .unwrap();
+            let ArchCommand::LayerStack(args) = &cli.arch else {
+                unreachable!()
+            };
+            assert!(
+                validate_ft_row_lr_mults(&cli, args, other_spec)
+                    .unwrap_err()
+                    .to_string()
+                    .contains(factorizer)
+            );
+            assert_eq!(
+                validate_ft_row_lr_mults(&cli, args, spec).is_ok(),
+                cfg!(feature = "native")
+            );
+        }
     }
 
     #[test]
