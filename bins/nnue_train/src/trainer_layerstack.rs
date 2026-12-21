@@ -8236,12 +8236,14 @@ mod tests {
 
         // Zero FT activations block the main gradient at the pairwise activation.
         // The kings each have five exits and only Black holds a five-point rook.
-        let bias_gradient = trainer.ft_b_grad.to_host_vec(&trainer.stream)?;
+        let bias_momentum = trainer.ft_b_m.to_host_vec(&trainer.stream)?;
         let weight_gradient = trainer.ft_w_grad.to_host_vec(&trainer.stream)?;
         let weights = trainer.ft_w.to_host_vec(&trainer.stream)?;
         let derivative = |target: f32| -target * 0.001 / 3.0;
         let bias_reference = [0.0, 2.0 * derivative(5.0 / 8.0), derivative(5.0 / 54.0)];
-        for (actual, expected) in bias_gradient.iter().zip(bias_reference) {
+        // The bias optimizer clears the gradient after recording the first moment.
+        for (momentum, expected) in bias_momentum.iter().zip(bias_reference) {
+            let actual = momentum / (1.0 - trainer.beta1());
             assert!((actual - expected).abs() < 1.0e-8, "{actual} != {expected}");
         }
         let scale = FT_DFT_FP16_BASE_SCALE;
