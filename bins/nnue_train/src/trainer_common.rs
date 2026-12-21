@@ -419,6 +419,7 @@ macro_rules! trainer_backend_impl {
         weights: $weights:ident,
         $(begin_superbatch: $begin_superbatch:ident,)?
         $(finish_superbatch: $finish_superbatch:ident,)?
+        $(king_aux_metrics: $king_aux_metrics:ident,)?
         step_error: $step_error:literal,
         validate_error: $validate_error:literal,
         flush_error: $flush_error:literal,
@@ -517,6 +518,12 @@ macro_rules! trainer_backend_impl {
             $(
                 fn finish_superbatch(&mut self) -> std::io::Result<()> {
                     self.$finish_superbatch()
+                }
+            )?
+
+            $(
+                fn take_king_aux_metrics(&mut self) -> std::io::Result<Option<nnue_train::experiment::KingAuxMetrics>> {
+                    self.$king_aux_metrics().map_err(|err| std::io::Error::other(err.to_string()))
                 }
             )?
 

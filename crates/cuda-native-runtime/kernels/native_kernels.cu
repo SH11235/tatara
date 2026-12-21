@@ -5472,25 +5472,51 @@ extern "C" __global__ void ft_king_aux_gradient(
     const void* output, unsigned long long, const float* bias, unsigned long long,
     void* gradient, unsigned long long, float* bias_gradient, unsigned long long,
     unsigned long long* clamps, unsigned long long,
-    unsigned batch, unsigned stride, unsigned width, float weight, float gradient_scale
+    unsigned batch, unsigned stride, unsigned width, float weight, float gradient_scale,
+    double* errors, float* sample
 ) {
     unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= batch) return;
     float target[3];
-    if (!king_targets::compute(rows + partial_ft_row_offset(i, stride), counts[i], target)) return;
+    const bool valid = i < batch &&
+        king_targets::compute(rows + partial_ft_row_offset(i, stride), counts[i], target);
     const bool half = gradient_scale > 0.0F;
     for (int j = 0; j < 3; ++j) {
-        auto k = partial_ft_row_offset(i, width) + j;
-        float prediction = half ? __half2float(static_cast<const __half*>(output)[k])
-                                : static_cast<const float*>(output)[k];
-        float delta = (prediction + bias[j] - target[j]) * (weight / (3.0F * batch));
-        if (half) {
-            auto* scaled = static_cast<__half*>(gradient) + k;
-            *scaled = __float2half_rn(native_clamp_half(
-                __half2float(*scaled) + delta * gradient_scale, clamps));
-        } else {
-            static_cast<float*>(gradient)[k] += delta;
+        float residual = 0.0F;
+        float delta = 0.0F;
+        float main = 0.0F;
+        if (valid) {
+            auto k = partial_ft_row_offset(i, width) + j;
+            float prediction = half ? __half2float(static_cast<const __half*>(output)[k])
+                                    : static_cast<const float*>(output)[k];
+            residual = prediction + bias[j] - target[j];
+            delta = residual * (weight / (3.0F * batch));
+            if (half) {
+                auto* scaled = static_cast<__half*>(gradient) + k;
+                float previous = __half2float(*scaled);
+                main = previous / gradient_scale;
+                *scaled = __float2half_rn(native_clamp_half(previous + delta * gradient_scale, clamps));
+            } else {
+                auto* cell = static_cast<float*>(gradient) + k;
+                main = *cell;
+                *cell += delta;
+            }
+            atomicAdd(bias_gradient + j, delta);
+        } else if (sample && i < batch) {
+            auto k = partial_ft_row_offset(i, width) + j;
+            main = half ? __half2float(static_cast<const __half*>(gradient)[k]) / gradient_scale
+                        : static_cast<const float*>(gradient)[k];
         }
-        atomicAdd(bias_gradient + j, delta);
+        if (sample && i < batch) {
+            size_t k = partial_ft_row_offset(i, 6) + 2 * j;
+            sample[k] = main;
+            sample[k + 1] = delta;
+        }
+        double squared = double(residual) * residual;
+        for (int offset = 16; offset > 0; offset /= 2) {
+            squared += __shfl_down_sync(0xffffffff, squared, offset);
+        }
+        if ((threadIdx.x & 31) == 0 && errors) atomicAdd(errors + j, squared);
     }
+    unsigned count = __popc(__ballot_sync(0xffffffff, valid));
+    if ((threadIdx.x & 31) == 0 && errors) atomicAdd(errors + 3, double(count));
 }

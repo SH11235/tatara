@@ -8,12 +8,8 @@
 //!
 //! - `nnue-lab` ExperimentJsonV1 の互換 superset。必須フィールド (`id` / `name`
 //!   / `date` / `params.{lr,batch_size,superbatches}` / `history[]`) は常に
-//!   schema どおりの型で出力する。本リポ固有の値は `params` / `data` /
-//!   `results` (いずれも `nnue-lab` 側で passthrough) に置く。例外は schema v2 の
-//!   held-out validation メトリクスで、`history[]` 要素 (passthrough 非対象) にも
-//!   `test_loss` / `test_accuracy` を足す。これは `nnue-lab` の history schema
-//!   拡張を要する coupled change で、未拡張の `nnue-lab` では両キーが取り込み時に
-//!   削除される。
+//!   schema どおりの型で出力する。補助回帰を有効にした run は
+//!   `history[].king_aux` に回帰誤差と任意の勾配比を記録する。
 //! - 1 run = 1 ファイル。crash 耐性は incremental write で得る:
 //!   superbatch ごとに temp file + rename で全体を atomic に書き直すため、
 //!   中断時も最後の書き込みが `status: "running"` の妥当な JSON として残る。
@@ -33,8 +29,7 @@ use serde::Serialize;
 /// version 2 は held-out validation メトリクスを optional フィールドとして含む:
 /// `HistoryEntry::test_loss` / `test_accuracy`、`Results::best_test_loss`
 /// (+ superbatch)、`Params::test_data` / `test_positions`。いずれも `--test-data`
-/// 未指定の run では出力されない。`history[]` 要素への追加分は `nnue-lab` 側の
-/// history schema 拡張が要る。
+/// 未指定の run では出力されない。
 pub const SCHEMA_VERSION: u32 = 2;
 
 // `results.fv_scale` はアーキと loss により異なるため、呼び出し側が実際に export
@@ -535,11 +530,29 @@ pub struct Results {
     pub failure_reason: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct KingAuxMetrics {
+    pub attacked_squares_mse: f64,
+    pub escape_squares_mse: f64,
+    pub declaration_points_mse: f64,
+    pub mse: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gradient: Option<KingAuxGradientRatios>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct KingAuxGradientRatios {
+    pub ft_weight_ratio: Option<f64>,
+    pub ft_bias_ratio: Option<f64>,
+}
+
 /// superbatch 1 点分の training loss と、有効時の held-out validation メトリクス。
 #[derive(Debug, Clone, Serialize)]
 pub struct HistoryEntry {
     pub superbatch: usize,
     pub loss: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub king_aux: Option<KingAuxMetrics>,
     /// held-out 検証データ上の平均 loss。`--test-data` 指定時のみ `Some`。
     /// 非有限値 (発散) は JSON 数値に表せないため `None` として記録する。
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -749,9 +762,10 @@ impl ExperimentLogger {
         mean_loss: f64,
         sb_positions: u64,
         elapsed_seconds: f64,
-        test_loss: Option<f64>,
-        test_accuracy: Option<f64>,
+        test_metrics: (Option<f64>, Option<f64>),
+        king_aux: Option<KingAuxMetrics>,
     ) {
+        let (test_loss, test_accuracy) = test_metrics;
         if !mean_loss.is_finite() {
             self.mark_failed(
                 format!("non-finite training loss at superbatch {superbatch}: {mean_loss}"),
@@ -767,6 +781,7 @@ impl ExperimentLogger {
         self.doc.history.push(HistoryEntry {
             superbatch,
             loss: mean_loss,
+            king_aux,
             test_loss,
             test_accuracy,
         });
@@ -1570,9 +1585,9 @@ mod tests {
     #[test]
     fn record_superbatch_updates_history_and_aggregates() {
         let mut logger = ExperimentLogger::new(PathBuf::from("/tmp/unused.json"), sample_doc());
-        logger.record_superbatch(1, 0.04, 1_000_000, 10.0, None, None);
-        logger.record_superbatch(2, 0.03, 1_000_000, 20.0, None, None);
-        logger.record_superbatch(3, 0.035, 1_000_000, 30.0, None, None);
+        logger.record_superbatch(1, 0.04, 1_000_000, 10.0, (None, None), None);
+        logger.record_superbatch(2, 0.03, 1_000_000, 20.0, (None, None), None);
+        logger.record_superbatch(3, 0.035, 1_000_000, 30.0, (None, None), None);
 
         assert_eq!(logger.doc.history.len(), 3);
         assert_eq!(logger.doc.results.best_loss, Some(0.03));
@@ -1588,8 +1603,8 @@ mod tests {
     fn non_finite_loss_records_failure_without_a_history_point() {
         for loss in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             let mut logger = ExperimentLogger::new(PathBuf::from("unused.json"), sample_doc());
-            logger.record_superbatch(1, 0.04, 1_000, 1.0, None, None);
-            logger.record_superbatch(2, loss, 1_000, 2.0, None, None);
+            logger.record_superbatch(1, 0.04, 1_000, 1.0, (None, None), None);
+            logger.record_superbatch(2, loss, 1_000, 2.0, (None, None), None);
             logger.mark_finished(3.0);
             let value = serde_json::to_value(&logger.doc).unwrap();
             assert_eq!(value["status"], "running");
@@ -1612,10 +1627,10 @@ mod tests {
     #[test]
     fn record_superbatch_tracks_validation_metrics() {
         let mut logger = ExperimentLogger::new(PathBuf::from("/tmp/unused.json"), sample_doc());
-        logger.record_superbatch(1, 0.04, 1_000, 1.0, Some(0.05), Some(0.81));
-        logger.record_superbatch(2, 0.03, 1_000, 2.0, Some(0.042), Some(0.84));
+        logger.record_superbatch(1, 0.04, 1_000, 1.0, (Some(0.05), Some(0.81)), None);
+        logger.record_superbatch(2, 0.03, 1_000, 2.0, (Some(0.042), Some(0.84)), None);
         // 非有限な test_loss は None に落ち、history にも best_test_loss にも入らない。
-        logger.record_superbatch(3, 0.02, 1_000, 3.0, Some(f64::INFINITY), Some(0.9));
+        logger.record_superbatch(3, 0.02, 1_000, 3.0, (Some(f64::INFINITY), Some(0.9)), None);
 
         assert_eq!(logger.doc.history[0].test_loss, Some(0.05));
         assert_eq!(logger.doc.history[0].test_accuracy, Some(0.81));
@@ -1629,7 +1644,7 @@ mod tests {
     fn validation_metrics_omitted_when_never_recorded() {
         // `--test-data` 無し相当: test_loss / test_accuracy を渡さない run。
         let mut logger = ExperimentLogger::new(PathBuf::from("/tmp/unused.json"), sample_doc());
-        logger.record_superbatch(1, 0.04, 1_000, 1.0, None, None);
+        logger.record_superbatch(1, 0.04, 1_000, 1.0, (None, None), None);
         let v = serde_json::to_value(&logger.doc).expect("serialise");
         assert!(v["history"][0].get("test_loss").is_none());
         assert!(v["history"][0].get("test_accuracy").is_none());
@@ -1639,7 +1654,7 @@ mod tests {
     #[test]
     fn mark_interrupted_keeps_running_status() {
         let mut logger = ExperimentLogger::new(PathBuf::from("/tmp/unused.json"), sample_doc());
-        logger.record_superbatch(1, 0.04, 1_000, 1.0, None, None);
+        logger.record_superbatch(1, 0.04, 1_000, 1.0, (None, None), None);
         logger.mark_interrupted();
         // error 中断は status を "running" のまま、interrupted フラグで表す。
         assert_eq!(logger.doc.status, "running");
@@ -1651,7 +1666,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("nnue-exp-test-{}", std::process::id()));
         let path = dir.join("experiments").join("rshogi-test.json");
         let mut logger = ExperimentLogger::new(path.clone(), sample_doc());
-        logger.record_superbatch(1, 0.04, 1_000_000, 10.0, Some(0.05), Some(0.8));
+        logger.record_superbatch(1, 0.04, 1_000_000, 10.0, (Some(0.05), Some(0.8)), None);
         logger.note_checkpoint("rshogi-20.bin");
         logger.note_checkpoint("rshogi-20.ckpt");
         logger.mark_finished(12.0);

@@ -338,6 +338,10 @@ pub trait TrainerBackend {
         Ok(())
     }
 
+    fn take_king_aux_metrics(&mut self) -> io::Result<Option<crate::experiment::KingAuxMetrics>> {
+        Ok(None)
+    }
+
     /// Apply any optimizer maintenance scheduled at the superbatch boundary.
     fn finish_superbatch(&mut self) -> io::Result<()> {
         Ok(())
@@ -1427,6 +1431,7 @@ where
         // (同期 readback の default 実装は `0.0` を返すので no-op)。
         sb_loss += backend.flush_pending_loss()?;
 
+        let king_aux = backend.take_king_aux_metrics()?;
         let sb_secs = sb_start.elapsed().as_secs_f64().max(1e-9);
         let mean_loss = if sb_positions == 0 {
             f64::NAN
@@ -1509,8 +1514,29 @@ where
             None => String::new(),
         };
 
+        let king_aux_str = king_aux.map_or_else(String::new, |metrics| {
+            let mut line = format!(
+                " | king_aux_mse {:.6} (attacks {:.6}, escapes {:.6}, declaration {:.6})",
+                metrics.mse,
+                metrics.attacked_squares_mse,
+                metrics.escape_squares_mse,
+                metrics.declaration_points_mse,
+            );
+            if let Some(gradient) = metrics.gradient {
+                let ratio = |value: Option<f64>| {
+                    value.map_or_else(|| "n/a".to_string(), |v| format!("{v:.4e}"))
+                };
+                line.push_str(&format!(
+                    " | king_aux_grad_ratio ft_weight {} ft_bias {}",
+                    ratio(gradient.ft_weight_ratio),
+                    ratio(gradient.ft_bias_ratio),
+                ));
+            }
+            line
+        });
+
         println!(
-            "[train] superbatch {}/{} | loss {:.6} | {:.0} pos/s | lr {:.4e} | wdl {:.3} | sb {:.1}s | ETA {}{}",
+            "[train] superbatch {}/{} | loss {:.6} | {:.0} pos/s | lr {:.4e} | wdl {:.3} | sb {:.1}s | ETA {}{}{}",
             sb,
             effective_target,
             mean_loss,
@@ -1520,6 +1546,7 @@ where
             sb_secs,
             format_hms(eta_secs),
             val_str,
+            king_aux_str,
         );
 
         for (source, count) in teacher_counts.iter().enumerate() {
@@ -1707,8 +1734,11 @@ where
                 mean_loss,
                 sb_positions,
                 run_start.elapsed().as_secs_f64(),
-                validation.map(|r| r.mean_loss),
-                validation.map(|r| r.accuracy),
+                (
+                    validation.map(|r| r.mean_loss),
+                    validation.map(|r| r.accuracy),
+                ),
+                king_aux,
             );
             if saved {
                 log.note_checkpoint(format!("{}-{}.bin", cfg.net_id, sb));

@@ -76,6 +76,9 @@ fn dispatch(
     layerstack_head: Option<nnue_format::LayerStackHead>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     cli::validate_king_factor_flags(cli)?;
+    if cli.king_aux_stats && (!cli.king_aux_weight.is_finite() || cli.king_aux_weight <= 0.0) {
+        return Err("--king-aux-stats requires a positive --king-aux-weight".into());
+    }
     if cli.king_aux_weight != 0.0 {
         if !matches!(cli.arch, cli::ArchCommand::LayerStack(_)) {
             return Err("--king-aux-weight requires LayerStack".into());

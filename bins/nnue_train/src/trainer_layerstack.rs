@@ -1862,7 +1862,13 @@ pub(crate) struct GpuTrainer {
     #[cfg(feature = "native")]
     qat_workspace: Option<qat_impl::QatWorkspace>,
     pub(crate) wdl_ignore_draws: bool,
-    pub(crate) king_aux_weight: f32,
+    king_aux_weight: f32,
+    #[cfg(feature = "native")]
+    king_aux_errors: Option<DeviceBuffer<f64>>,
+    #[cfg(feature = "native")]
+    king_aux_sample: Option<DeviceBuffer<f32>>,
+    #[cfg(feature = "native")]
+    king_aux_ratios: Option<nnue_train::experiment::KingAuxGradientRatios>,
     stream: std::sync::Arc<CudaStream>,
     module: std::sync::Arc<CudaModule>,
     device_occupancy: DeviceOccupancy,
@@ -3028,6 +3034,12 @@ impl GpuTrainer {
             qat_workspace: None,
             wdl_ignore_draws: false,
             king_aux_weight: 0.0,
+            #[cfg(feature = "native")]
+            king_aux_errors: None,
+            #[cfg(feature = "native")]
+            king_aux_sample: None,
+            #[cfg(feature = "native")]
+            king_aux_ratios: None,
             stream: stream.clone(),
             module,
             device_occupancy,
@@ -4768,6 +4780,154 @@ impl GpuTrainer {
             100.0 * fraction,
         );
         Ok(())
+    }
+
+    pub(crate) fn configure_king_aux(
+        &mut self,
+        weight: f32,
+        stats: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        self.king_aux_weight = weight;
+        #[cfg(feature = "native")]
+        {
+            if weight > 0.0 {
+                self.king_aux_errors = Some(DeviceBuffer::zeroed(&self.stream, 4)?);
+            }
+            if stats {
+                self.king_aux_sample =
+                    Some(DeviceBuffer::zeroed(&self.stream, self.ws.len_batch * 12)?);
+            }
+        }
+        #[cfg(not(feature = "native"))]
+        let _ = stats;
+        Ok(())
+    }
+
+    fn take_king_aux_metrics(
+        &mut self,
+    ) -> Result<Option<nnue_train::experiment::KingAuxMetrics>, Box<dyn std::error::Error>> {
+        #[cfg(feature = "native")]
+        if let Some(errors) = &self.king_aux_errors {
+            let sums = errors.to_host_vec(&self.stream)?;
+            memset_zero(&self.stream, errors)?;
+            let gradient = self.king_aux_ratios.take();
+            if sums[3] > 0.0 {
+                let [
+                    attacked_squares_mse,
+                    escape_squares_mse,
+                    declaration_points_mse,
+                ] = std::array::from_fn(|j| sums[j] / sums[3]);
+                return Ok(Some(nnue_train::experiment::KingAuxMetrics {
+                    attacked_squares_mse,
+                    escape_squares_mse,
+                    declaration_points_mse,
+                    mse: (attacked_squares_mse + escape_squares_mse + declaration_points_mse) / 3.0,
+                    gradient,
+                }));
+            }
+        }
+        Ok(None)
+    }
+
+    #[cfg(feature = "native")]
+    fn measure_king_aux_ratios(
+        &self,
+        b: usize,
+        main_bias: &[f32],
+        sample: &DeviceBuffer<f32>,
+    ) -> Result<nnue_train::experiment::KingAuxGradientRatios, Box<dyn std::error::Error>> {
+        use shogi_features::threat::ThreatSquareFactors;
+
+        let spec = self.feature_set;
+        let counts = self.ws.nnz_dev.to_host_vec(&self.stream)?;
+        let samples = sample.to_host_vec(&self.stream)?;
+        let base = spec.base_ft_in();
+        let real = spec.ft_in();
+        let piece_rows = spec.piece_inputs();
+        let pair_starts = spec.threat_factorize_pair_starts();
+        let squares = ThreatSquareFactors::for_spec(spec);
+        let square_start = real + spec.ft_factorize_virtual_rows();
+        let region_start = square_start + spec.threat_square_factor_rows();
+        let half_width = spec.threat_width(self.ws.ft_out) / 2;
+        let rear_start = self.ws.ft_out / 2;
+        // Packed Threat rows store the first half_width columns of each FT half.
+        let threat_columns: [bool; 3] = std::array::from_fn(|col| {
+            col < half_width || (rear_start..rear_start + half_width).contains(&col)
+        });
+        let mut weights = vec![[0.0_f64; 6]; region_start + spec.king_region_factor_rows()];
+        let mut aux_bias = [0.0_f64; 3];
+
+        for (perspective, indices) in [&self.ws.stm_idx_dev, &self.ws.nstm_idx_dev]
+            .into_iter()
+            .enumerate()
+        {
+            let indices = indices.to_host_vec(&self.stream)?;
+            for (position, &count) in counts[..b].iter().enumerate() {
+                let sample_offset = (perspective * b + position) * 6;
+                let sample = &samples[sample_offset..sample_offset + 6];
+                for (j, sum) in aux_bias.iter_mut().enumerate() {
+                    *sum += f64::from(sample[2 * j + 1]);
+                }
+                let offset = position * self.ws.max_active;
+                for &index in &indices[offset..offset + count as usize] {
+                    let row = index as usize;
+                    let columns = if row < base {
+                        [true; 3]
+                    } else {
+                        threat_columns
+                    };
+                    let mut add = |row: usize| {
+                        for (j, include) in columns.into_iter().enumerate() {
+                            if include {
+                                weights[row][2 * j] += f64::from(sample[2 * j]);
+                                weights[row][2 * j + 1] += f64::from(sample[2 * j + 1]);
+                            }
+                        }
+                    };
+                    add(row);
+                    if row < base {
+                        if spec.ft_factorize() {
+                            add(real + row % piece_rows);
+                        }
+                        if let Some(partner) = spec.king_region_factor_partner(row) {
+                            add(region_start + partner);
+                        }
+                    } else {
+                        let threat = row - base;
+                        if pair_starts.len() > 1 {
+                            let pair = pair_starts.partition_point(|&start| start <= threat) - 1;
+                            add(real + piece_rows + pair);
+                        }
+                        if let Some(partners) = squares
+                            .as_ref()
+                            .and_then(|table| table.partners.get(threat))
+                        {
+                            for &partner in partners.iter().filter(|&&id| id != u32::MAX) {
+                                add(square_start + partner as usize);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let square = |value: f64| value * value;
+        let [main_weight_sq, aux_weight_sq] =
+            weights.iter().fold([0.0, 0.0], |[main, aux], row| {
+                (0..3).fold([main, aux], |[main, aux], j| {
+                    [main + square(row[2 * j]), aux + square(row[2 * j + 1])]
+                })
+            });
+        let main_bias_sq = main_bias[..3].iter().map(|&v| square(f64::from(v))).sum();
+        let aux_bias_sq = aux_bias.into_iter().map(square).sum();
+        let ratio = |aux: f64, main: f64| {
+            let result = (aux / main).sqrt();
+            result.is_finite().then_some(result)
+        };
+        Ok(nnue_train::experiment::KingAuxGradientRatios {
+            ft_weight_ratio: ratio(aux_weight_sq, main_weight_sq),
+            ft_bias_ratio: ratio(aux_bias_sq, main_bias_sq),
+        })
     }
 
     /// Turns on FT weight QAT at the configured superbatch; resuming at or past it turns it on before the first step.
@@ -7192,8 +7352,19 @@ impl GpuTrainer {
         #[cfg(feature = "native")]
         if self.king_aux_weight > 0.0 {
             let ft_bias = self.ft_b_qat.as_ref().unwrap_or(&self.ft_b);
+            let sample = self
+                .king_aux_sample
+                .as_ref()
+                .filter(|_| self.king_aux_ratios.is_none());
+            let main_bias = sample
+                .map(|_| self.ft_b_grad.to_host_vec(&self.stream))
+                .transpose()?;
+            let errors = self
+                .king_aux_errors
+                .as_ref()
+                .map_or(0, DeviceBuffer::cu_deviceptr);
             macro_rules! add_king_gradient {
-                ($indices:expr, $output:expr, $gradient:expr, $scale:expr) => {
+                ($indices:expr, $output:expr, $gradient:expr, $scale:expr, $offset:expr) => {
                     // SAFETY: both output buffers have b rows of ft_out columns.
                     // The scale selects their validated storage type.
                     unsafe {
@@ -7202,7 +7373,8 @@ impl GpuTrainer {
                             config: cfg_1d(b),
                             args: [slice($indices), slice(self.ws.nnz_dev), slice($output), slice(ft_bias),
                                    slice_mut($gradient), slice(self.ft_b_grad), slice(self.fp16_clamp_counter),
-                                   b_u32, self.ws.max_active as u32, ft_out as u32, self.king_aux_weight, $scale]
+                                   b_u32, self.ws.max_active as u32, ft_out as u32, self.king_aux_weight, $scale,
+                                   errors, sample.map_or(0, |buffer| buffer.cu_deviceptr() + $offset)]
                         }
                     }?
                 };
@@ -7212,13 +7384,15 @@ impl GpuTrainer {
                     self.ws.stm_idx_dev,
                     self.ws.ft_stm_out_h.as_ref().expect("FP16 FT outputs"),
                     self.ws.dft_stm_out_h.as_mut().expect("FP16 FT gradients"),
-                    dft_scale
+                    dft_scale,
+                    0
                 );
                 add_king_gradient!(
                     self.ws.nstm_idx_dev,
                     self.ws.ft_nstm_out_h.as_ref().expect("FP16 FT outputs"),
                     self.ws.dft_nstm_out_h.as_mut().expect("FP16 FT gradients"),
-                    dft_scale
+                    dft_scale,
+                    (b * 6 * std::mem::size_of::<f32>()) as u64
                 );
                 self.fp16_clamp_elems_written =
                     self.fp16_clamp_elems_written.saturating_add(6 * b as u64);
@@ -7227,14 +7401,19 @@ impl GpuTrainer {
                     self.ws.stm_idx_dev,
                     self.ws.ft_stm_out,
                     self.ws.dft_stm_out,
-                    0.0_f32
+                    0.0_f32,
+                    0
                 );
                 add_king_gradient!(
                     self.ws.nstm_idx_dev,
                     self.ws.ft_nstm_out,
                     self.ws.dft_nstm_out,
-                    0.0_f32
+                    0.0_f32,
+                    (b * 6 * std::mem::size_of::<f32>()) as u64
                 );
+            }
+            if let (Some(sample), Some(main_bias)) = (sample, main_bias) {
+                self.king_aux_ratios = Some(self.measure_king_aux_ratios(b, &main_bias, sample)?);
             }
         }
         prof_tick!("bwd_ftpost");
@@ -8223,6 +8402,7 @@ trainer_backend_impl! {
     weights: weights_for_export,
     begin_superbatch: begin_ft_qat_superbatch,
     finish_superbatch: finish_clamp_superbatch,
+    king_aux_metrics: take_king_aux_metrics,
     step_error: "GpuTrainer::step failed: {}",
     validate_error: "GpuTrainer::validate failed: {}",
     flush_error: "GpuTrainer::loss_ring.flush_pending_loss failed: {}",
@@ -8386,7 +8566,7 @@ mod tests {
             None,
             &LayerStackInit::default_uniform(),
         )?;
-        trainer.king_aux_weight = 0.001;
+        trainer.configure_king_aux(0.001, true)?;
         trainer.ft_qa = FtQa::Qa255;
         memset_zero(&trainer.stream, &trainer.ft_w)?;
         memset_zero(&trainer.stream, &trainer.ft_b)?;
@@ -8396,6 +8576,20 @@ mod tests {
         assert!(trainer.ft_fused_optimizer_applies(1));
 
         trainer.step(&batch, 0.01, 0.0, LossKind::Sigmoid { scale: 1.0 / 600.0 })?;
+
+        let metrics = trainer
+            .take_king_aux_metrics()?
+            .expect("king auxiliary MSE");
+        assert_eq!(metrics.attacked_squares_mse, 0.0);
+        assert_eq!(metrics.escape_squares_mse, (5.0_f64 / 8.0).powi(2));
+        let declaration = f64::from(5.0_f32 / 54.0).powi(2) / 2.0;
+        assert!((metrics.declaration_points_mse - declaration).abs() < 1e-10);
+        let combined = (metrics.escape_squares_mse + declaration) / 3.0;
+        assert!((metrics.mse - combined).abs() < 1e-10);
+        let ratios = metrics.gradient.expect("gradient sample");
+        assert_eq!(ratios.ft_weight_ratio, None);
+        assert_eq!(ratios.ft_bias_ratio, None);
+        assert!(trainer.take_king_aux_metrics()?.is_none());
 
         // Zero FT activations block the main gradient at the pairwise activation.
         // The kings each have five exits and only Black holds a five-point rook.
@@ -8466,6 +8660,63 @@ mod tests {
             assert!((weight_gradient[offset] - contributors as f32 * delta).abs() < 1.0e-8);
             assert_eq!(weights[offset], 0.0);
         }
+        Ok(())
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn king_aux_ratio_uses_only_ft_columns_present_in_packed_threat_rows()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use shogi_features::{FeatureSet, ThreatProfile};
+
+        let ctx = crate::tests::gpu_test_context::test_cuda_context()?;
+        let spec = FeatureSet::HalfKaHmMerged
+            .spec()
+            .with_threat_profile(ThreatProfile::Full)
+            .with_threat_width(4);
+        let mut trainer = GpuTrainer::new(
+            &ctx,
+            1,
+            128,
+            16,
+            64,
+            LayerStackHead::DenseConcat,
+            2,
+            BucketMode::ProgressKpAbs,
+            PrecisionFlags::default(),
+            spec,
+            OptimizerKind::Ranger,
+            OptimGroupConfig::resolve(0.0, None, None, None, None, None, None),
+            None,
+            None,
+            &LayerStackInit::default_uniform(),
+        )?;
+        let mut counts = vec![0; trainer.ws.nnz_dev.len()];
+        counts[0] = 2;
+        trainer
+            .ws
+            .nnz_dev
+            .copy_from_host(&trainer.stream, &counts)?;
+        let mut indices = vec![-1; trainer.ws.max_active];
+        indices[..2].copy_from_slice(&[0, spec.base_ft_in() as i32]);
+        trainer
+            .ws
+            .stm_idx_dev
+            .copy_from_host(&trainer.stream, &indices)?;
+        trainer
+            .ws
+            .nstm_idx_dev
+            .copy_from_host(&trainer.stream, &indices)?;
+
+        // Each perspective contributes a unit main gradient at column 2
+        // and a unit auxiliary gradient at column 0 to both input rows.
+        let sample = DeviceBuffer::from_host(
+            &trainer.stream,
+            &[0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0],
+        )?;
+        let ratios = trainer.measure_king_aux_ratios(1, &[0.0, 0.0, 2.0], &sample)?;
+        assert_eq!(ratios.ft_weight_ratio, Some(2.0_f64.sqrt()));
+        assert_eq!(ratios.ft_bias_ratio, Some(1.0));
         Ok(())
     }
 
