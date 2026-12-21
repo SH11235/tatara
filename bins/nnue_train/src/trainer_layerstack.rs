@@ -8252,6 +8252,36 @@ mod tests {
                 }
             }
         }
+        let base = spec.base_ft_in();
+        let threat_width = spec.threat_width(width);
+        let stm_threats: Vec<_> = batch.stm_indices[..batch.nnz[0] as usize]
+            .iter()
+            .filter_map(|&row| (row as usize).checked_sub(base))
+            .collect();
+        let tables = shogi_features::threat::ThreatSquareFactors::for_spec(spec).unwrap();
+        let threat = stm_threats
+            .iter()
+            .copied()
+            .find(|&row| row < tables.partners.len())
+            .expect("rook attack on the pinned gold");
+        let delta = ((derivative(5.0 / 54.0) * scale) as f16) as f32 / scale;
+        let packed_offset = base * width + threat * threat_width + 2;
+        assert!((weight_gradient[packed_offset] - delta).abs() < 1.0e-8);
+        assert!(weights[packed_offset] > 0.0);
+
+        let square = tables.partners[threat][0];
+        let contributors = stm_threats
+            .iter()
+            .filter(|&&row| {
+                tables
+                    .partners
+                    .get(row)
+                    .is_some_and(|p| p.contains(&square))
+            })
+            .count();
+        let square_offset = trainer.threat_square_base() + square as usize * threat_width + 2;
+        assert!((weight_gradient[square_offset] - contributors as f32 * delta).abs() < 1.0e-8);
+        assert!(weights[square_offset] > 0.0);
         Ok(())
     }
 

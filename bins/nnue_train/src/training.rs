@@ -2364,9 +2364,6 @@ pub(crate) fn reject_simple_unsupported_flags(cli: &Cli) -> Result<(), Box<dyn s
                 .into(),
         );
     }
-    if cli.king_aux_weight != 0.0 {
-        return Err("--king-aux-weight requires LayerStack".into());
-    }
     if cli.king_region_factorize {
         return Err(
             "--king-region-factorize is only supported with the layerstack subcommand".into(),
