@@ -75,6 +75,19 @@ fn dispatch(
     cli: &Cli,
     layerstack_head: Option<nnue_format::LayerStackHead>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    if cli.king_aux_weight != 0.0 {
+        if !matches!(cli.arch, cli::ArchCommand::LayerStack(_)) {
+            return Err("--king-aux-weight requires LayerStack".into());
+        }
+        if cli.data.is_empty()
+            || cli.eval_only
+            || cli.rescore_input.is_some()
+            || cli.threat_ablate.is_some()
+            || cli.threat_norm_dump
+        {
+            return Err("--king-aux-weight requires training with --data".into());
+        }
+    }
     // 診断 flag (--eval-only / --threat-ablate / --threat-norm-dump) は学習データを
     // 読まない経路 (norm-dump / --test-data 評価) を持つため、--data 不在でも
     // run_training に dispatch する。--data の有無だけで分けると、これらを指定しても

@@ -5464,3 +5464,33 @@ extern "C" __global__ void dense_concat_qat_output(
     const int raw = int(unsigned(l3[row]) + skip);
     output[row] = static_cast<float>(static_cast<double>(raw) / 8128.0);
 }
+
+#include "king_targets.cuh"
+
+extern "C" __global__ void ft_king_aux_gradient(
+    const int* rows, unsigned long long, const int* counts, unsigned long long,
+    const void* output, unsigned long long, const float* bias, unsigned long long,
+    void* gradient, unsigned long long, float* bias_gradient, unsigned long long,
+    unsigned long long* clamps, unsigned long long,
+    unsigned batch, unsigned stride, unsigned width, float weight, float gradient_scale
+) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= batch) return;
+    float target[3];
+    if (!king_targets::compute(rows + partial_ft_row_offset(i, stride), counts[i], target)) return;
+    const bool half = gradient_scale > 0.0F;
+    for (int j = 0; j < 3; ++j) {
+        auto k = partial_ft_row_offset(i, width) + j;
+        float prediction = half ? __half2float(static_cast<const __half*>(output)[k])
+                                : static_cast<const float*>(output)[k];
+        float delta = (prediction + bias[j] - target[j]) * (weight / (3.0F * batch));
+        if (half) {
+            auto* scaled = static_cast<__half*>(gradient) + k;
+            *scaled = __float2half_rn(native_clamp_half(
+                __half2float(*scaled) + delta * gradient_scale, clamps));
+        } else {
+            static_cast<float*>(gradient)[k] += delta;
+        }
+        atomicAdd(bias_gradient + j, delta);
+    }
+}

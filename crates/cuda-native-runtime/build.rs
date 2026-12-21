@@ -15,6 +15,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=NVCC");
     println!("cargo:rerun-if-env-changed=TATARA_CUDA_COMPUTE");
     println!("cargo:rerun-if-changed=kernels/native_kernels.cu");
+    println!("cargo:rerun-if-changed=kernels/king_targets.cuh");
     println!("cargo:rerun-if-changed=kernels/progress_kernels.cu");
 
     if env::var_os("CARGO_FEATURE_NATIVE_CUDA").is_none() {

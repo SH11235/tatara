@@ -1080,6 +1080,9 @@ pub(crate) struct Cli {
     /// with compact Threat rows and HalfKA_hm-merged only.
     #[arg(long, global = true)]
     pub(crate) king_region_factorize: bool,
+    /// Weight of the training-only king safety and declaration point regression.
+    #[arg(long, global = true, default_value_t = 0.0)]
+    pub(crate) king_aux_weight: f32,
     /// Multiply the FT learning rate for the shared Threat square rows of
     /// --threat-square-factorize, on top of --threat-lr-mult. Defaults to 0.15.
     #[arg(long, global = true)]

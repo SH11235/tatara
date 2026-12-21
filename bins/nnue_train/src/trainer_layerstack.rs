@@ -1838,6 +1838,7 @@ pub(crate) struct GpuTrainer {
     #[cfg(feature = "native")]
     qat_workspace: Option<qat_impl::QatWorkspace>,
     pub(crate) wdl_ignore_draws: bool,
+    pub(crate) king_aux_weight: f32,
     stream: std::sync::Arc<CudaStream>,
     module: std::sync::Arc<CudaModule>,
     device_occupancy: DeviceOccupancy,
@@ -2989,6 +2990,7 @@ impl GpuTrainer {
             #[cfg(feature = "native")]
             qat_workspace: None,
             wdl_ignore_draws: false,
+            king_aux_weight: 0.0,
             stream: stream.clone(),
             module,
             device_occupancy,
@@ -7108,6 +7110,54 @@ impl GpuTrainer {
             }?;
         }
 
+        #[cfg(feature = "native")]
+        if self.king_aux_weight > 0.0 {
+            let ft_bias = self.ft_b_qat.as_ref().unwrap_or(&self.ft_b);
+            macro_rules! add_king_gradient {
+                ($indices:expr, $output:expr, $gradient:expr, $scale:expr) => {
+                    // SAFETY: both output buffers have b rows of ft_out columns.
+                    // The scale selects their validated storage type.
+                    unsafe {
+                        cuda_launch! {
+                            kernel: ft_king_aux_gradient, stream: self.stream, module: self.module,
+                            config: cfg_1d(b),
+                            args: [slice($indices), slice(self.ws.nnz_dev), slice($output), slice(ft_bias),
+                                   slice_mut($gradient), slice(self.ft_b_grad), slice(self.fp16_clamp_counter),
+                                   b_u32, self.ws.max_active as u32, ft_out as u32, self.king_aux_weight, $scale]
+                        }
+                    }?
+                };
+            }
+            if self.ft_fp16_out {
+                add_king_gradient!(
+                    self.ws.stm_idx_dev,
+                    self.ws.ft_stm_out_h.as_ref().expect("FP16 FT outputs"),
+                    self.ws.dft_stm_out_h.as_mut().expect("FP16 FT gradients"),
+                    dft_scale
+                );
+                add_king_gradient!(
+                    self.ws.nstm_idx_dev,
+                    self.ws.ft_nstm_out_h.as_ref().expect("FP16 FT outputs"),
+                    self.ws.dft_nstm_out_h.as_mut().expect("FP16 FT gradients"),
+                    dft_scale
+                );
+                self.fp16_clamp_elems_written =
+                    self.fp16_clamp_elems_written.saturating_add(6 * b as u64);
+            } else {
+                add_king_gradient!(
+                    self.ws.stm_idx_dev,
+                    self.ws.ft_stm_out,
+                    self.ws.dft_stm_out,
+                    0.0_f32
+                );
+                add_king_gradient!(
+                    self.ws.nstm_idx_dev,
+                    self.ws.ft_nstm_out,
+                    self.ws.dft_nstm_out,
+                    0.0_f32
+                );
+            }
+        }
         prof_tick!("bwd_ftpost");
 
         // -- Backward 1+2 reverse: sparse_ft_backward × 2 を inverse-index pipeline で実装。
@@ -8104,6 +8154,142 @@ trainer_backend_impl! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn king_aux_gradient_reaches_packed_ft_optimizer() -> Result<(), Box<dyn std::error::Error>> {
+        use nnue_train::dataloader::Batch;
+        use shogi_features::{FeatureSet, ThreatProfile};
+        use shogi_format::{
+            ShogiBoard,
+            types::{Color, Piece, PieceType, Square},
+        };
+
+        let ctx = crate::tests::gpu_test_context::test_cuda_context()?;
+        let spec = FeatureSet::HalfKaHmMerged
+            .spec()
+            .with_threat_profile(ThreatProfile::Full)
+            .with_threat_width(32)
+            .with_ft_factorize()
+            .with_threat_square_factorize();
+        #[cfg(feature = "king-features")]
+        let spec = spec.with_pinned_pieces();
+        let mut board = ShogiBoard {
+            black_king_sq: Square::new(4, 8),
+            white_king_sq: Square::new(6, 0),
+            ..ShogiBoard::default()
+        };
+        board.board[board.black_king_sq.index()] = Piece::new(Color::Black, PieceType::King);
+        board.board[board.white_king_sq.index()] = Piece::new(Color::White, PieceType::King);
+        board.board[Square::new(6, 4).index()] = Piece::new(Color::Black, PieceType::Rook);
+        board.board[Square::new(6, 3).index()] = Piece::new(Color::White, PieceType::Gold);
+        board.black_hand.set_rook(1);
+        let positions = 16;
+        let mut batch = Batch::with_capacity(positions, spec);
+        for _ in 0..positions {
+            assert!(batch.push_decoded(&board)?);
+        }
+        let buckets = [0; 16];
+        let batch = BatchData::from_batch_ref(&batch, &buckets);
+        #[cfg(feature = "king-features")]
+        assert!(
+            batch
+                .nstm_indices
+                .iter()
+                .any(|&row| { row >= (spec.ft_in() - 162) as i32 })
+        );
+
+        let width = 128;
+        let mut trainer = GpuTrainer::new(
+            &ctx,
+            positions,
+            width,
+            16,
+            64,
+            LayerStackHead::DenseConcat,
+            2,
+            BucketMode::ProgressKpAbs,
+            PrecisionFlags {
+                ft_fp16: true,
+                ft_fp16_out: true,
+                fp16_opt_state: true,
+                tf32: true,
+                ..PrecisionFlags::default()
+            },
+            spec,
+            OptimizerKind::Ranger,
+            OptimGroupConfig::resolve(0.0, None, None, None, None, None, None),
+            Some(0.0001),
+            None,
+            &LayerStackInit::default_uniform(),
+        )?;
+        trainer.king_aux_weight = 0.001;
+        trainer.ft_qa = FtQa::Qa255;
+        memset_zero(&trainer.stream, &trainer.ft_w)?;
+        memset_zero(&trainer.stream, &trainer.ft_b)?;
+        trainer.enable_ft_weight_qat()?;
+        trainer.sync_ft_forward_weights()?;
+        assert!(trainer.ws.compact_inputs.is_some());
+        assert!(trainer.ft_fused_optimizer_applies(1));
+
+        trainer.step(&batch, 0.01, 0.0, LossKind::Sigmoid { scale: 1.0 / 600.0 })?;
+
+        // Zero FT activations block the main gradient at the pairwise activation.
+        // The kings each have five exits and only Black holds a five-point rook.
+        let bias_momentum = trainer.ft_b_m.to_host_vec(&trainer.stream)?;
+        let weight_gradient = trainer.ft_w_grad.to_host_vec(&trainer.stream)?;
+        let weights = trainer.ft_w.to_host_vec(&trainer.stream)?;
+        let derivative = |target: f32| -target * 0.001 / 3.0;
+        let bias_reference = [0.0, 2.0 * derivative(5.0 / 8.0), derivative(5.0 / 54.0)];
+        // The bias optimizer clears the gradient after recording the first moment.
+        for (momentum, expected) in bias_momentum.iter().zip(bias_reference) {
+            let actual = momentum / (1.0 - trainer.beta1());
+            assert!((actual - expected).abs() < 1.0e-8, "{actual} != {expected}");
+        }
+        let scale = FT_DFT_FP16_BASE_SCALE;
+        for &(indices, points) in &[(batch.stm_indices, 5.0), (batch.nstm_indices, 0.0)] {
+            let offset = indices[0] as usize * width;
+            for (column, target) in [0.0, 5.0 / 8.0, points / 54.0].into_iter().enumerate() {
+                let expected = ((derivative(target) * scale) as f16) as f32 / scale;
+                let actual = weight_gradient[offset + column];
+                assert!((actual - expected).abs() < 1.0e-8, "{actual} != {expected}");
+                if expected < 0.0 {
+                    assert!(weights[offset + column] > 0.0);
+                }
+            }
+        }
+        let base = spec.base_ft_in();
+        let threat_width = spec.threat_width(width);
+        let stm_threats: Vec<_> = batch.stm_indices[..batch.nnz[0] as usize]
+            .iter()
+            .filter_map(|&row| (row as usize).checked_sub(base))
+            .collect();
+        let tables = shogi_features::threat::ThreatSquareFactors::for_spec(spec).unwrap();
+        let threat = stm_threats
+            .iter()
+            .copied()
+            .find(|&row| row < tables.partners.len())
+            .expect("rook attack on the pinned gold");
+        let delta = ((derivative(5.0 / 54.0) * scale) as f16) as f32 / scale;
+        let packed_offset = base * width + threat * threat_width + 2;
+        assert!((weight_gradient[packed_offset] - delta).abs() < 1.0e-8);
+        assert!(weights[packed_offset] > 0.0);
+
+        let square = tables.partners[threat][0];
+        let contributors = stm_threats
+            .iter()
+            .filter(|&&row| {
+                tables
+                    .partners
+                    .get(row)
+                    .is_some_and(|p| p.contains(&square))
+            })
+            .count();
+        let square_offset = trainer.threat_square_base() + square as usize * threat_width + 2;
+        assert!((weight_gradient[square_offset] - contributors as f32 * delta).abs() < 1.0e-8);
+        assert!(weights[square_offset] > 0.0);
+        Ok(())
+    }
 
     #[cfg(feature = "native")]
     #[test]
