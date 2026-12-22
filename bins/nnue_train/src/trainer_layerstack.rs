@@ -93,7 +93,7 @@ const FT_FUSED_OUT_COMB_F32: u32 = 3 << 4;
 #[cfg(feature = "native")]
 pub(super) const FT_FUSED_ACCUMULATE_NORMS: u32 = 1 << 6;
 #[cfg(feature = "native")]
-pub(super) const FT_FUSED_OUT_PACKED_F16: u32 = 1 << 7;
+pub(super) const FT_FUSED_OUT_PACKED: u32 = 1 << 7;
 #[cfg(feature = "native")]
 const FT_FUSED_QAT: u32 = 1 << 8;
 #[cfg(feature = "native")]
@@ -347,8 +347,15 @@ impl GpuTrainer {
     }
 
     fn partial_fused_output(&self) -> u32 {
+        if self.ft_clamp_due() {
+            // Clamping changes real rows and refreshes the cache from the clamped master.
+            return 0;
+        }
         if self.partial_fold == PartialFold::Fused && self.partial_ft_w_h.is_some() {
-            FT_FUSED_OUT_PACKED_F16 | FT_FUSED_OUT_COMB_F16
+            FT_FUSED_OUT_PACKED | FT_FUSED_OUT_COMB_F16
+        } else if self.partial_fold == PartialFold::Fused && self.partial_ft_virtual_rows.is_some()
+        {
+            FT_FUSED_OUT_PACKED | FT_FUSED_OUT_COMB_F32
         } else if !self.feature_set.ft_factorize() && self.ft_w_fold32.is_some() {
             FT_FUSED_OUT_COMB_F32
         } else {
@@ -1474,7 +1481,8 @@ impl GpuTrainer {
             } else {
                 0
             };
-            let packed_comb = out & FT_FUSED_OUT_PACKED_F16 != 0;
+            let packed_comb = out & FT_FUSED_OUT_PACKED != 0;
+            let output_mode = out & !FT_FUSED_OUT_PACKED;
             let fold_rows = if packed_comb && ft_factorize {
                 self.partial_ft_virtual_rows
                     .as_ref()
@@ -1491,6 +1499,18 @@ impl GpuTrainer {
             } else {
                 bounds
             };
+            let (extra_partners, extra_base) = if packed_comb && starts_at_threat {
+                self.threat_squares
+                    .as_ref()
+                    .map(|t| (&t.partners, pair_end as u64))
+            } else if packed_comb {
+                self.king_regions
+                    .as_ref()
+                    .map(|t| (&t.partners, square_end as u64))
+            } else {
+                None
+            }
+            .unwrap_or((fold_rows, 0));
             // Unused pointer slots (`slow` without lookahead, the norm buffers without norm-loss,
             // the active-row mask without `FT_FUSED_ACTIVE_ROWS`, the forward output when
             // `out == 0`) receive a live buffer the kernel never touches.
@@ -1502,7 +1522,7 @@ impl GpuTrainer {
                     let state_alignment = if flags & FT_FUSED_HALF_STATE != 0 { 8 } else { 16 };
                     debug_assert!($m.cu_deviceptr().is_multiple_of(state_alignment));
                     debug_assert!($v.cu_deviceptr().is_multiple_of(state_alignment));
-                    let output_alignment = if out == FT_FUSED_OUT_COMB_F32 { 16 } else { 8 };
+                    let output_alignment = if output_mode == FT_FUSED_OUT_COMB_F32 { 16 } else { 8 };
                     debug_assert!($forward.cu_deviceptr().is_multiple_of(output_alignment));
                     unsafe {
                         // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
@@ -1520,7 +1540,8 @@ impl GpuTrainer {
                                    slice(self.ft_norms), slice_mut(self.ft_norm_sums),
                                    slice(self.ws.ft_active_rows), active_row_base,
                                    slice_mut($forward),
-                                   slice(fold_rows), fold_bounds, row_width as u32, ft_out as u32,
+                                   slice(fold_rows), slice(extra_partners), extra_base,
+                                   fold_bounds, row_width as u32, ft_out as u32,
                                    piece_inputs, fold_mode, begin as u64, end as u64,
                                    norm_lr, norm_factor, EPS, row_lr, step.step_size, step.denom,
                                    step.weight_decay, step.beta1, self.optimizer.kernel_beta2(BETA2), step.eps,
@@ -1532,11 +1553,11 @@ impl GpuTrainer {
             }
             macro_rules! with_forward {
                 ($m:expr, $v:expr) => {
-                    if packed_comb {
+                    if packed_comb && self.ft_fp16 {
                         let half = self.partial_ft_w_h.as_mut().expect("packed FP16 FT cache");
                         launch!($m, $v, half)
                     } else {
-                        match (out, self.ft_w_h.as_mut(), self.ft_w_fold32.as_mut()) {
+                        match (output_mode, self.ft_w_h.as_mut(), self.ft_w_fold32.as_mut()) {
                             (FT_FUSED_OUT_COMB_F32, _, Some(comb)) => launch!($m, $v, comb),
                             (FT_FUSED_OUT_MIRROR_F16 | FT_FUSED_OUT_COMB_F16, Some(half), _) => {
                                 launch!($m, $v, half)
@@ -2836,27 +2857,24 @@ impl GpuTrainer {
             PartialGather::Row
         };
         #[cfg(feature = "native")]
-        let partial_fold = if !forward_only && width < ft_out && precision.ft_fp16 {
-            let requested = PartialFold::at_start()?;
-            // The fused optimizer folds at most one virtual row into each real row.
-            let mode = if width.is_multiple_of(8)
-                && ft_out.is_multiple_of(4)
-                && !feature_set.threat_square_factorize()
-                && !feature_set.king_region_factorize()
+        let partial_fold =
+            if !forward_only && width < ft_out && (precision.ft_fp16 || feature_set.ft_factorize())
             {
-                requested
+                let requested = PartialFold::at_start()?;
+                let mode = if width.is_multiple_of(8) && ft_out.is_multiple_of(4) {
+                    requested
+                } else {
+                    PartialFold::Separate
+                };
+                let name = match mode {
+                    PartialFold::Fused => "fused",
+                    PartialFold::Separate => "separate",
+                };
+                println!("[threat] partial-width fold: {name}");
+                mode
             } else {
                 PartialFold::Separate
             };
-            let name = match mode {
-                PartialFold::Fused => "fused",
-                PartialFold::Separate => "separate",
-            };
-            println!("[threat] partial-width fold: {name}");
-            mode
-        } else {
-            PartialFold::Separate
-        };
         let compact_h2d = cfg!(feature = "native") && feature_set.threat_profile().is_some();
         let ft_w_n = feature_set.train_ft_weight_len(ft_out);
         #[cfg(not(feature = "native"))]
@@ -4721,6 +4739,11 @@ impl GpuTrainer {
             }?;
         }
         Ok(())
+    }
+
+    fn ft_clamp_due(&self) -> bool {
+        self.ft_weight_clamp_i8_interval
+            .is_some_and(|interval| interval != 0 && self.step_count.is_multiple_of(interval))
     }
 
     fn clamp_ft_weights_i8(&mut self) -> Result<(), Box<dyn std::error::Error>> {
@@ -8399,10 +8422,7 @@ impl GpuTrainer {
         }
         // factorizer: master (`ft_w`) の本 step の全更新 (norm loss / radam /
         // lookahead) が確定した後、次 step の forward が読む comb を再生成する。
-        if self
-            .ft_weight_clamp_i8_interval
-            .is_some_and(|interval| interval != 0 && self.step_count.is_multiple_of(interval))
-        {
+        if self.ft_clamp_due() {
             self.clamp_ft_weights_i8()?;
         } else if !self.freeze_ft {
             if self.partial_threat() {
@@ -8775,6 +8795,100 @@ mod tests {
         let ratios = trainer.measure_king_aux_ratios(1, &[0.0, 0.0, 2.0], &sample)?;
         assert_eq!(ratios.ft_weight_ratio, Some(2.0_f64.sqrt()));
         assert_eq!(ratios.ft_bias_ratio, Some(1.0));
+        Ok(())
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn partial_multi_factor_optimizer_fold_bitwise() -> Result<(), Box<dyn std::error::Error>> {
+        use shogi_features::{FeatureSet, ThreatProfile};
+
+        let ctx = crate::tests::gpu_test_context::test_cuda_context()?;
+        let base = FeatureSet::HalfKaHmMerged
+            .spec()
+            .with_threat_profile(ThreatProfile::CrossSide)
+            .with_threat_width(32)
+            .with_ft_factorize();
+        let squares = base.with_threat_square_factorize();
+        let width = 128;
+        for spec in [
+            squares,
+            base.with_king_region_factorize(),
+            squares.with_king_relative_factorize(),
+        ] {
+            for half in [false, true] {
+                let mut trainer = GpuTrainer::new(
+                    &ctx,
+                    1,
+                    width,
+                    16,
+                    32,
+                    LayerStackHead::SplitSkip,
+                    8,
+                    BucketMode::ProgressKpAbs,
+                    PrecisionFlags {
+                        ft_fp16: half,
+                        ft_fp16_out: half,
+                        fp16_opt_state: half,
+                        tf32: half,
+                        ..PrecisionFlags::default()
+                    },
+                    spec,
+                    OptimizerKind::Ranger,
+                    OptimGroupConfig::resolve(0.0, None, None, None, None, None, None),
+                    None,
+                    None,
+                    &LayerStackInit::default_uniform(),
+                )?;
+                assert!(trainer.ft_fused_optimizer_applies(1));
+                assert_ne!(trainer.partial_fused_output(), 0);
+                let mut data: Vec<_> = (0..spec.train_ft_weight_len(width))
+                    .map(|i| ((i * 7919 % 65537) as f32 - 32768.0) * 0.0000031)
+                    .collect();
+                trainer.ft_w.copy_from_host(&trainer.stream, &data)?;
+                trainer.ft_w_slow.copy_from_host(&trainer.stream, &data)?;
+                data.reverse();
+                for qat in [false, true] {
+                    if qat {
+                        trainer.enable_ft_weight_qat()?;
+                    }
+                    trainer.ft_w_grad.copy_from_host(&trainer.stream, &data)?;
+                    trainer.launch_ft_fused_optimizer(
+                        width,
+                        0.03,
+                        FtFusedStep {
+                            lr: 0.03,
+                            step_size: 1.0,
+                            denom: 0,
+                            weight_decay: 0.0,
+                            eps: EPS,
+                            beta1: 0.0,
+                            lookahead: qat,
+                        },
+                    )?;
+                    macro_rules! compare_cache {
+                        ($cache:expr) => {{
+                            let cache = $cache.as_ref().unwrap();
+                            let fused = cache.to_host_vec(&trainer.stream)?;
+                            trainer.launch_partial_ft_fold()?;
+                            let separate = cache.to_host_vec(&trainer.stream)?;
+                            for (i, (a, b)) in fused.iter().zip(separate).enumerate() {
+                                assert_eq!(
+                                    a.to_bits(),
+                                    b.to_bits(),
+                                    "index {i}, half={half}, qat={qat}"
+                                );
+                            }
+                        }};
+                    }
+                    if half {
+                        compare_cache!(trainer.partial_ft_w_h);
+                    } else {
+                        compare_cache!(trainer.ft_w_fold32);
+                    }
+                }
+            }
+        }
         Ok(())
     }
 

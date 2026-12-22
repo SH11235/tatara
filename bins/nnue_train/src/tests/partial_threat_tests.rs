@@ -841,7 +841,7 @@ where
 {
     use crate::trainer_layerstack::{
         FT_FUSED_ACCUMULATE_NORMS, FT_FUSED_ACTIVE_ROWS, FT_FUSED_LOOKAHEAD, FT_FUSED_NORM_LOSS,
-        FT_FUSED_OUT_COMB_F16, FT_FUSED_OUT_PACKED_F16, ft_fused_launch_config,
+        FT_FUSED_OUT_COMB_F16, FT_FUSED_OUT_PACKED, ft_fused_launch_config,
         partial_ft_virtual_rows,
     };
     use gpu_runtime::LaunchConfig;
@@ -964,7 +964,7 @@ where
                 if begin < real_n {
                     launch_flags |= FT_FUSED_ACTIVE_ROWS;
                     if fold_fused {
-                        launch_flags |= FT_FUSED_OUT_PACKED_F16 | FT_FUSED_OUT_COMB_F16;
+                        launch_flags |= FT_FUSED_OUT_PACKED | FT_FUSED_OUT_COMB_F16;
                     }
                 }
                 // SAFETY: the aligned ranges cover whole packed rows; fold partners are in the
@@ -975,7 +975,8 @@ where
                         config: ft_fused_launch_config(end - begin, row_width)?,
                         args: [slice_mut(*w), slice_mut(*m), slice_mut(*v), slice_mut(*grad),
                                slice_mut(*slow), slice(*norms), slice_mut(*sums), slice(active_rows),
-                               row_base, slice_mut(*comb), slice(virtual_rows), partner_base as u64,
+                               row_base, slice_mut(*comb), slice(virtual_rows),
+                               slice(virtual_rows), 0_u64, partner_base as u64,
                                row_width as u32, rows as u32, (usize::from(factorized) * pieces) as u32,
                                0_u32, begin as u64,
                                end as u64, 0.012_f32, 0.017_f32, 1.0e-8_f32, 0.003_f32,

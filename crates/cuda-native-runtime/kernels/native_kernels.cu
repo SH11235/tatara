@@ -2527,6 +2527,9 @@ extern "C" __global__ __launch_bounds__(FT_FUSED_BLOCK_THREADS, 16) void ft_fuse
     unsigned long long,
     const unsigned int* fold_rows,
     unsigned long long fold_rows_len,
+    const unsigned int* extra_partners,
+    unsigned long long,
+    unsigned long long extra_base,
     unsigned long long ft_bounds,
     unsigned int ft_out,
     unsigned int norm_width,
@@ -2654,6 +2657,23 @@ extern "C" __global__ __launch_bounds__(FT_FUSED_BLOCK_THREADS, 16) void ft_fuse
         float partner4[4] = {};
         if (partner != ~0ULL) {
             ft_forward_load4(weights + partner, partner4);
+            if (extra_base != 0) {
+                // Piece rows share one king factor, Threat rows share three square factors.
+                // Pin and hand rows can lack the entire group.
+                const unsigned count = active_row_base == 0 ? 1U : 3U;
+                const auto* groups = extra_partners + (row - active_row_base) * count;
+                if (groups[0] != ~0U) {
+                    for (unsigned j = 0; j < count; ++j) {
+                        const auto offset = static_cast<unsigned long long>(groups[j]) * ft_out;
+                        float extra4[4];
+                        ft_forward_load4(weights + extra_base + offset + column, extra4);
+                        #pragma unroll
+                        for (unsigned lane = 0; lane < 4; ++lane) {
+                            partner4[lane] = __fadd_rn(partner4[lane], extra4[lane]);
+                        }
+                    }
+                }
+            }
         }
         #pragma unroll
         for (unsigned int lane = 0; lane < 4; ++lane) {
