@@ -5724,3 +5724,73 @@ extern "C" __global__ void ft_king_aux_gradient(
     unsigned count = __popc(__ballot_sync(0xffffffff, valid));
     if ((threadIdx.x & 31) == 0 && errors) atomicAdd(errors + 3, double(count));
 }
+
+// Each positive endpoint publishes its slot. Claiming one slot per negative endpoint
+// preserves multiplicity even when a feature occurs more than once.
+extern "C" __global__ void count_ft_disjoint_rows(
+    const int* indices, unsigned long long, const int* nnz, unsigned long long,
+    const int* lookup, unsigned long long, int* output, unsigned long long,
+    unsigned* counts, unsigned long long, unsigned features, unsigned stride) {
+    __shared__ unsigned slots[512];
+    __shared__ int rows[256];
+    const unsigned lane = threadIdx.x, pos = blockIdx.x, i = pos * stride + lane;
+    const bool valid = lane < stride && int(lane) < nnz[pos];
+    const int f = valid ? indices[i] : -1;
+    rows[lane] = unsigned(f) < features ? f : -1;
+    slots[lane] = slots[lane + 256] = 0;
+    const int row = rows[lane];
+    const int tag = unsigned(row) < features ? lookup[row] : 0;
+    unsigned h = (unsigned(abs(tag)) * 2654435761U) >> 23;
+    __syncthreads();
+    if (tag > 0) {
+        const unsigned entry = (unsigned(tag) << 8) | lane;
+        while (atomicCAS(slots + h, 0U, entry)) h = (h + 1) & 511;
+    }
+    __syncthreads();
+    if (tag < 0) {
+        for (;; h = (h + 1) & 511) {
+            const unsigned entry = atomicAdd(slots + h, 0U);
+            if (!entry) break;
+            if ((entry >> 8) == unsigned(-tag) &&
+                atomicCAS(slots + h, entry, ~0U) == entry) {
+                rows[entry & 255] = int(features) - tag - 1;
+                rows[lane] = -1;
+                break;
+            }
+        }
+    }
+    __syncthreads();
+    if (valid) {
+        output[i] = rows[lane];
+        if (rows[lane] >= 0) atomicAdd(counts + rows[lane], 1U);
+    }
+}
+
+extern "C" __global__ void gather_ft_shared_rows(
+    const __half* gradient, unsigned long long, const unsigned* positions, unsigned long long,
+    const unsigned* offsets, unsigned long long, float* result, unsigned long long,
+    const unsigned* endpoints, unsigned long long, unsigned features, unsigned base,
+    unsigned rows, unsigned width, unsigned pieces, float scale) {
+    const unsigned tile = 2 * blockDim.x;
+    const unsigned boundary = pieces * ((rows + tile - 1) / tile);
+    const bool threat = blockIdx.x >= boundary;
+    const unsigned packed = threat ? width : rows;
+    const unsigned tiles = (packed + tile - 1) / tile;
+    const unsigned block = threat ? blockIdx.x - boundary : blockIdx.x;
+    const unsigned pair = (threat ? pieces : 0) + block / tiles;
+    const unsigned begin = offsets[features + pair], end = offsets[features + pair + 1];
+    const unsigned c = block % tiles * tile + 2 * threadIdx.x;
+    if (begin == end || c >= packed) return;
+    const unsigned col = threat && c >= width / 2 ? rows / 2 + c - width / 2 : c;
+    const float2 sum = partial_ft_gather_fp16_pair_sum<true>(
+        gradient + col, positions, begin, end, rows, scale);
+    // Disjoint endpoints allow non-atomic updates.
+    #pragma unroll
+    for (unsigned j = 0; j < 2; ++j) {
+        const unsigned f = endpoints[2 * pair + j];
+        const auto start = threat ? partial_ft_row_offset(base, rows) + partial_ft_row_offset(f - base, width)
+                                  : partial_ft_row_offset(f, rows);
+        float2* dst = reinterpret_cast<float2*>(result + start + c);
+        *dst = make_float2(dst->x + sum.x, dst->y + sum.y);
+    }
+}

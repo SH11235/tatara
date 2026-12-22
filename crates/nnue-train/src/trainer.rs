@@ -296,6 +296,10 @@ impl<'a> CheckpointProducer<'a> {
 /// `bins/nnue_train::GpuTrainer` が impl する。本 trait を介すことで loop driver
 /// を GPU 非依存に保ち (CPU-only crate に置ける)、mock backend で単体テストできる。
 pub trait TrainerBackend {
+    fn prepare_ft_pairs(&mut self, _batch: &Batch) -> io::Result<Option<usize>> {
+        Ok(None)
+    }
+
     /// Number of optimizer steps already applied, including steps restored by resume.
     fn completed_steps(&self) -> u64;
 
@@ -1361,6 +1365,15 @@ where
                 *total += count;
             }
 
+            if prev_pending.is_none()
+                && let Some(count) = backend.prepare_ft_pairs(&batch)?
+                && let Some(log) = experiment.as_mut()
+            {
+                log.record_ft_pairs(count);
+                if count != 0 {
+                    log.write()?;
+                }
+            }
             let loss = backend.train_step(&batch, &buckets, lr, wdl, cfg.loss)?;
             // 直前 batch を recycle: その H2D は今 `train_step` 呼出内の event sync で
             // 完了済 (lag-1 pipeline)。very first batch は prev_pending=None で no-op。
@@ -2973,6 +2986,7 @@ pub(crate) mod tests {
             ft_in: 73_305,
             ft_factorize: None,
             stack_shared_delta: None,
+            ft_pair_rows: None,
             l0: 1536,
             l1: 16,
             l2: 32,

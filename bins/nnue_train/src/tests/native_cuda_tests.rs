@@ -493,6 +493,7 @@ fn every_simple_native_kernel_is_exported() {
 fn every_layerstack_native_kernel_is_exported() {
     let launch_sources = [
         include_str!("../trainer_layerstack.rs"),
+        include_str!("../trainer_layerstack_pairs.rs"),
         include_str!("../trainer_layerstack_qat.rs"),
         include_str!("../ft_factorize_host.rs"),
         include_str!("../trainer_common.rs"),
@@ -501,7 +502,7 @@ fn every_layerstack_native_kernel_is_exported() {
     for source in launch_sources {
         required.extend(cuda_launch_symbols(source));
     }
-    assert_eq!(required.len(), 137, "LayerStack kernel inventory changed");
+    assert_eq!(required.len(), 139, "LayerStack kernel inventory changed");
     assert!(required.contains("clamp_piece_ft_weights"));
     assert!(required.contains("clamp_threat_ft_weights"));
     assert!(required.contains("partial_ft_fold_king_regions"));
@@ -513,7 +514,7 @@ fn every_layerstack_native_kernel_is_exported() {
 #[test]
 fn every_production_cuda_launch_is_exported() {
     let required = production_cuda_launch_symbols();
-    assert_eq!(required.len(), 155, "production kernel inventory changed");
+    assert_eq!(required.len(), 157, "production kernel inventory changed");
     assert_native_exports(&required);
 }
 

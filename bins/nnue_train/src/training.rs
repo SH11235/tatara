@@ -931,6 +931,20 @@ pub(crate) fn run_training(
     {
         return Err("--king-aux-weight requires a finite nonnegative weight, native HalfKA_hm-merged, trainable FT with at least three columns and no effect buckets".into());
     }
+    if layerstack.ft_pair_rows != 0 {
+        let rows = layerstack.ft_out;
+        let width = feature_set.threat_width(rows);
+        if !cfg!(feature = "native")
+            || cli.freeze_ft
+            || !(layerstack.ft_fp16_out || cli.all_optim)
+            || width >= rows
+            || !rows.is_multiple_of(4)
+            || !width.is_multiple_of(4)
+            || feature_set.max_active() > 256
+        {
+            return Err("--ft-pair-rows requires native LayerStack training with unfrozen FT, partial-width Threat, --ft-fp16-out or --all-optim, widths divisible by four and at most 256 active features".into());
+        }
+    }
     let mut feature_set = apply_threat_square_factorize(cli, layerstack, feature_set)?;
     if cli.king_region_factorize || cli.king_relative_factorize {
         validate_king_region_trainer(
@@ -1273,6 +1287,10 @@ pub(crate) fn run_training(
         )?;
     }
     trainer.set_freeze_ft(cli.freeze_ft);
+    #[cfg(feature = "native")]
+    {
+        trainer.ft_pair_limit = layerstack.ft_pair_rows;
+    }
     if layerstack.l1_shared_from_buckets {
         trainer.enable_l1_shared_from_buckets()?;
     }
@@ -2799,6 +2817,7 @@ struct ExperimentTrainerParams {
     feature_set: FeatureSetSpec,
     threat_width: Option<usize>,
     stack_shared_delta: Option<bool>,
+    ft_pair_rows: Option<usize>,
     l0: usize,
     l1: usize,
     l2: usize,
@@ -2845,6 +2864,7 @@ fn build_experiment_params(
         threat_width: trainer.threat_width,
         ft_factorize: trainer.feature_set.ft_factorize().then_some(true),
         stack_shared_delta: trainer.stack_shared_delta,
+        ft_pair_rows: trainer.ft_pair_rows,
         l0: trainer.l0,
         l1: trainer.l1,
         l2: trainer.l2,
@@ -3049,6 +3069,7 @@ pub(crate) fn build_experiment_logger(
             threat_width: (feature_set.threat_width(layerstack.ft_out) != layerstack.ft_out)
                 .then_some(feature_set.threat_width(layerstack.ft_out)),
             stack_shared_delta: layerstack.stack_shared_delta.then_some(true),
+            ft_pair_rows: Some(layerstack.ft_pair_rows),
             l0: layerstack.ft_out,
             l1: layerstack.l1,
             l2: layerstack.l2,
@@ -3192,6 +3213,7 @@ pub(crate) fn build_experiment_logger_simple(
             feature_set: id.feature_set,
             threat_width: None,
             stack_shared_delta: None,
+            ft_pair_rows: None,
             l0: id.ft_out,
             l1: id.l1_out,
             l2: id.l2_out,

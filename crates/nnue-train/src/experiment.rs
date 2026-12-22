@@ -128,6 +128,9 @@ pub fn recipe_fingerprint(params: &Params, data_name: &str) -> u64 {
     if default_beta1 == Some(params.beta1) {
         recipe.remove("beta1");
     }
+    if params.ft_pair_rows == Some(0) {
+        recipe.remove("ft_pair_rows");
+    }
     for (key, value) in [
         (
             "king_relative_virtual_lr_mult",
@@ -259,6 +262,8 @@ pub struct Params {
     /// has a shared term in the base architecture and is therefore not represented here.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stack_shared_delta: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ft_pair_rows: Option<usize>,
     /// FT 出力次元 (per-perspective)。入力次元ではない点に注意。
     pub l0: usize,
     pub l1: usize,
@@ -499,6 +504,8 @@ pub struct DataInfo {
 /// run 全体の集約結果。
 #[derive(Debug, Clone, Serialize)]
 pub struct Results {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effective_ft_pair_rows: Option<usize>,
     /// In-check exclusions after reader sampling per teacher, including prefetch and rereads.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skipped_in_check: Option<Vec<u64>>,
@@ -663,6 +670,7 @@ impl ExperimentDoc {
             data,
             results: Results {
                 skipped_in_check: None,
+                effective_ft_pair_rows: None,
                 skipped_by_mask: None,
                 training_time_seconds: 0,
                 fv_scale,
@@ -697,6 +705,9 @@ pub struct ExperimentLogger {
 }
 
 impl ExperimentLogger {
+    pub fn record_ft_pairs(&mut self, count: usize) {
+        self.doc.results.effective_ft_pair_rows = Some(count);
+    }
     pub fn record_skipped_by_mask(&mut self, counts: Vec<u64>) {
         self.doc.results.skipped_by_mask = Some(counts);
     }
@@ -1401,6 +1412,7 @@ mod tests {
             ft_in: 73_305,
             ft_factorize: None,
             stack_shared_delta: None,
+            ft_pair_rows: None,
             l0: 1536,
             l1: 16,
             l2: 32,
@@ -1569,6 +1581,23 @@ mod tests {
         assert_eq!(format_utc_iso(0), "1970-01-01T00:00:00Z");
         assert_eq!(format_utc_iso(1_700_000_000), "2023-11-14T22:13:20Z");
         assert_eq!(format_utc_compact(1_700_000_000), "20231114t221320z");
+    }
+
+    #[test]
+    fn ft_pair_rows_record_limit_and_effective_count() {
+        let mut doc = sample_doc();
+        let original = recipe_fingerprint(&doc.params, "teacher.psv");
+        doc.params.ft_pair_rows = Some(0);
+        assert_eq!(recipe_fingerprint(&doc.params, "teacher.psv"), original);
+        doc.params.ft_pair_rows = Some(1000);
+        let mut logger = ExperimentLogger::new(PathBuf::new(), doc);
+        let recipe = logger.recipe_fingerprint();
+        assert_ne!(recipe, original);
+        logger.record_ft_pairs(900);
+        let json = serde_json::to_value(&logger.doc).unwrap();
+        assert_eq!(json["params"]["ft_pair_rows"], 1000);
+        assert_eq!(json["results"]["effective_ft_pair_rows"], 900);
+        assert_eq!(logger.recipe_fingerprint(), recipe);
     }
 
     #[test]
