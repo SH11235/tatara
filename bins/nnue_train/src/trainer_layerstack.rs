@@ -103,6 +103,8 @@ const FT_FUSED_QAT: u32 = 1 << 8;
 const FT_FUSED_THREAT: u32 = 1 << 9;
 #[cfg(feature = "native")]
 const FT_FUSED_QA_255: u32 = 1 << 10;
+#[cfg(feature = "native")]
+const FT_FUSED_I8_CLAMP: u32 = 1 << 11;
 /// A few row visits per column keep enough blocks in flight for memory parallelism.
 #[cfg(feature = "native")]
 const FT_FUSED_ELEMENTS_PER_THREAD: usize = 4;
@@ -193,6 +195,7 @@ pub(crate) enum PartialForward {
     Narrow,
     Wide,
     ColumnTile,
+    ColumnTileI8,
 }
 
 #[cfg(feature = "native")]
@@ -260,6 +263,11 @@ impl PartialFp16Forward<'_> {
         // SAFETY: the selected vector width divides both packed half-widths.
         unsafe {
             match mode {
+                PartialForward::ColumnTileI8 => cuda_launch! {
+                    kernel: partial_ft_forward_column_tile_i8, stream: self.stream, module: self.module, config: ft_column_config(batch, ft_column_tiles(self.rows, 8)),
+                    args: [slice(self.weights), slice(self.indices), slice(self.counts), slice(self.output),
+                           slice(self.shape), batch_order, slice(self.order)]
+                },
                 PartialForward::ColumnTile => cuda_launch! {
                     kernel: partial_ft_forward_column_tile, stream: self.stream, module: self.module, config: ft_column_config(batch, ft_column_tiles(self.rows, 8)),
                     args: [slice(self.weights), slice(self.indices), slice(self.counts), slice(self.output),
@@ -1632,6 +1640,9 @@ impl GpuTrainer {
             let starts_at_threat = begin == real_piece_end && begin < real_n;
             if out != 0 && self.ft_b_qat.is_some() {
                 launch_flags |= FT_FUSED_QAT;
+                if self.partial_forward == PartialForward::ColumnTileI8 {
+                    launch_flags |= FT_FUSED_I8_CLAMP;
+                }
                 if self.ft_qa == FtQa::Qa255 {
                     launch_flags |= FT_FUSED_QA_255;
                 }
@@ -1694,7 +1705,7 @@ impl GpuTrainer {
                         // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
                         // stream の完了を待つ同期点まで生存する device allocation。`[begin, end)` は
                         // train 形状の `ft_w` / moment / grad / slow の範囲内で、forward output は
-                        // `out != 0` のとき `end` 以上の長さを持つ (comb は real 行、mirror は train 行)。
+                        // `out != 0` のとき `end` 要素分の容量を持つ (comb は real 行、mirror は train 行)。
                         // norm 系 buffer は `ft_out` 要素。cudaMalloc base pointers と 4 要素境界で
                         // float4 / 4 x f16 が整列し、ft_out % 4 == 0 で vector は行を跨がない。
                         cuda_launch! {
@@ -2148,7 +2159,10 @@ pub(crate) struct GpuTrainer {
     ft_b_qat: Option<DeviceBuffer<f32>>,
     threat_pair_starts: DeviceBuffer<u32>,
     #[cfg(feature = "native")]
+    // Integer mode packs two signed bytes per storage word after the QAT transition.
     partial_ft_w_h: Option<DeviceBuffer<f16>>,
+    #[cfg(feature = "native")]
+    ft_i8_clamp: bool,
     partial_ft_shape: DeviceBuffer<u32>,
     #[cfg(feature = "native")]
     partial_forward: PartialForward,
@@ -3378,6 +3392,8 @@ impl GpuTrainer {
                 None
             },
             threat_pair_starts: DeviceBuffer::from_host(&stream, &threat_pair_starts_host)?,
+            #[cfg(feature = "native")]
+            ft_i8_clamp: false,
             #[cfg(feature = "native")]
             partial_forward,
             #[cfg(feature = "native")]
@@ -5243,6 +5259,24 @@ impl GpuTrainer {
         })
     }
 
+    #[cfg(feature = "native")]
+    pub(crate) fn configure_ft_i8(
+        &mut self,
+        clamp: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if clamp {
+            if self.partial_forward != PartialForward::ColumnTile
+                || self.partial_ft_w_h.is_none()
+                || self.ft_qa != FtQa::Qa255
+                || self.feature_set.max_active() > 257
+            {
+                return Err("--ft-i8-clamp requires scale 255, partial-width Threat with FP16 weights and output, column tiles and at most 257 active features".into());
+            }
+            self.ft_i8_clamp = true;
+        }
+        Ok(())
+    }
+
     /// Turns on FT weight QAT at the configured superbatch; resuming at or past it turns it on before the first step.
     fn begin_ft_qat_superbatch(&mut self, sb: usize) -> std::io::Result<()> {
         let Some(start) = self.ft_weight_qat_start_sb else {
@@ -5268,12 +5302,16 @@ impl GpuTrainer {
 
     fn weights_for_export(&self) -> Result<LayerStackWeights, Box<dyn std::error::Error>> {
         let mut weights = self.to_layerstack_weights()?;
-        if self.ft_weight_clamp_i8 {
+        #[cfg(feature = "native")]
+        let clamp_copy = self.partial_forward == PartialForward::ColumnTileI8;
+        #[cfg(not(feature = "native"))]
+        let clamp_copy = false;
+        if self.ft_weight_clamp_i8 || clamp_copy {
             let moved = weights.clamp_piece_ft_i8()?;
             println!("[train] piece FT export clamp moved={moved}");
             weights.verify_piece_ft_i8_range()?;
         }
-        if self.threat_weight_clamp_i8 {
+        if self.threat_weight_clamp_i8 || clamp_copy {
             let moved = weights.clamp_threat_ft_i8()?;
             println!("[train] Threat FT export clamp moved={moved}");
             weights.verify_threat_ft_i8_range()?;
@@ -5287,6 +5325,18 @@ impl GpuTrainer {
     pub(crate) fn enable_ft_weight_qat(&mut self) -> Result<(), Box<dyn std::error::Error>> {
         if !self.ft_fp16 && self.ft_w_fold32.is_none() {
             self.ft_w_fold32 = Some(DeviceBuffer::zeroed(&self.stream, self.ft_w.len())?);
+        }
+        #[cfg(feature = "native")]
+        if self.ft_i8_clamp && self.partial_forward != PartialForward::ColumnTileI8 {
+            self.partial_ft_w_h.take();
+            self.partial_ft_w_h = Some(DeviceBuffer::zeroed(
+                &self.stream,
+                self.feature_set.ft_weight_len(self.ws.ft_out) / 2,
+            )?);
+            self.partial_forward = PartialForward::ColumnTileI8;
+            println!(
+                "[train] FT forward clamps merged weights to ±127 at scale 255 and sums in integer precision"
+            );
         }
         self.ft_b_qat = Some(DeviceBuffer::zeroed(&self.stream, self.ft_b.len())?);
         Ok(())
@@ -5315,6 +5365,10 @@ impl GpuTrainer {
     }
 
     fn ft_weight_qat_mode(&self) -> u32 {
+        #[cfg(feature = "native")]
+        if self.partial_forward == PartialForward::ColumnTileI8 {
+            return 3;
+        }
         if self.ft_b_qat.is_none() {
             0
         } else if self.ft_qa == FtQa::Qa255 {
@@ -9454,6 +9508,256 @@ mod tests {
         let ratios = trainer.measure_king_aux_ratios(1, &[0.0, 0.0, 2.0], &sample)?;
         assert_eq!(ratios.ft_weight_ratio, Some(2.0_f64.sqrt()));
         assert_eq!(ratios.ft_bias_ratio, Some(1.0));
+        Ok(())
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn ft_i8_dense_qat_resume() -> Result<(), Box<dyn std::error::Error>> {
+        // A step that clamps refreshes the forward copy itself; the others rely on the fused write.
+        for clamp_interval in [1, 100] {
+            check_ft_i8_dense_qat_resume(clamp_interval)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "native")]
+    fn check_ft_i8_dense_qat_resume(clamp_interval: u64) -> Result<(), Box<dyn std::error::Error>> {
+        let ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(4)?;
+        let spec = shogi_features::FeatureSet::HalfKaHmMerged
+            .spec()
+            .with_threat_profile(shogi_features::ThreatProfile::StepAttacker)
+            .with_threat_width(64)
+            .with_ft_factorize()
+            .with_threat_square_factorize();
+        let create = || -> Result<GpuTrainer, Box<dyn std::error::Error>> {
+            let mut t = GpuTrainer::new(
+                &ctx,
+                64,
+                128,
+                16,
+                64,
+                LayerStackHead::DenseConcat,
+                16,
+                BucketMode::Spec("ownking:2/3/7+oppking:2/3/7".parse().unwrap()),
+                PrecisionFlags {
+                    tf32: true,
+                    ft_fp16: true,
+                    ft_fp16_out: true,
+                    fp16_opt_state: true,
+                    ft_state_host: false,
+                },
+                spec,
+                OptimizerKind::Ranger,
+                OptimGroupConfig::resolve(0.0, None, None, None, None, None, None),
+                Some(1e-4),
+                None,
+                &LayerStackInit::default_uniform(),
+            )?;
+            t.ft_qa = FtQa::Qa255;
+            t.ft_weight_clamp_i8_interval = Some(clamp_interval);
+            t.configure_qat(Some(crate::qat::QatMode::Dense))?;
+            t.ft_weight_clamp_i8 = true;
+            t.threat_weight_clamp_i8 = true;
+            t.configure_ft_i8(true)?;
+            t.ft_weight_qat_start_sb = Some(2);
+            Ok(t)
+        };
+        let mut batch = BatchData::smoke_dummy(64, spec);
+        batch.score.fill(500.0);
+        batch.nnz.fill(4);
+        let base = spec.base_ft_in() as i32;
+        for side in [&mut batch.stm_indices, &mut batch.nstm_indices] {
+            side.fill(-1);
+            for row in side.chunks_exact_mut(spec.max_active()) {
+                row[..4].copy_from_slice(&[0, 1, base, base + 1]);
+            }
+        }
+        let run = |t: &mut GpuTrainer| -> Result<(), Box<dyn std::error::Error>> {
+            assert!(
+                t.step(
+                    &batch.as_ref(),
+                    1e-3,
+                    0.0,
+                    LossKind::Sigmoid { scale: 1.0 / 600.0 }
+                )?
+                .is_finite()
+            );
+            Ok(())
+        };
+        let mut trainer = create()?;
+        trainer.sync_ft_forward_weights()?;
+        trainer.begin_ft_qat_superbatch(1)?;
+        assert_eq!(trainer.partial_forward, PartialForward::ColumnTile);
+        trainer.begin_ft_qat_superbatch(2)?;
+        assert_eq!(trainer.partial_forward, PartialForward::ColumnTileI8);
+        run(&mut trainer)?;
+        let validate = |t: &mut GpuTrainer| -> Result<_, Box<dyn std::error::Error>> {
+            let out = t.validate(
+                &batch.as_ref(),
+                0.0,
+                LossKind::Sigmoid { scale: 1.0 / 600.0 },
+            )?;
+            assert!(out.loss.is_finite());
+            Ok(out
+                .net_output
+                .into_iter()
+                .map(f32::to_bits)
+                .collect::<Vec<_>>())
+        };
+        let expected = validate(&mut trainer)?;
+        assert_eq!(expected.len(), 64);
+        let path = std::env::temp_dir().join(format!("tatara-ft-i8-{}.ckpt", std::process::id()));
+        trainer.save_raw_checkpoint(
+            &path,
+            2,
+            &nnue_train::trainer::CheckpointProducer::run_id_only("ft-i8"),
+            None,
+        )?;
+        run(&mut trainer)?;
+        let (step, groups) = trainer.raw_checkpoint_state_to_host()?;
+        drop(trainer);
+        let mut resumed = create()?;
+        resumed.load_raw_checkpoint(&path, false)?;
+        std::fs::remove_file(path)?;
+        resumed.sync_ft_forward_weights()?;
+        resumed.begin_ft_qat_superbatch(3)?;
+        assert_eq!(resumed.partial_forward, PartialForward::ColumnTileI8);
+        assert_eq!(resumed.step_count, 1);
+        assert_eq!(validate(&mut resumed)?, expected);
+        run(&mut resumed)?;
+        let (actual_step, actual) = resumed.raw_checkpoint_state_to_host()?;
+        assert_eq!(step, actual_step);
+        assert_eq!(groups.len(), actual.len());
+        for ((name, (w, m, v, slow)), (other, (a, b, c, d))) in groups.into_iter().zip(actual) {
+            assert_eq!(name, other);
+            for (expected, got) in [(w, a), (m, b), (v, c), (slow, d)] {
+                assert!(
+                    expected
+                        .iter()
+                        .map(|x| x.to_bits())
+                        .eq(got.iter().map(|x| x.to_bits())),
+                    "{name}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn ft_i8_refresh_and_export() -> Result<(), Box<dyn std::error::Error>> {
+        use shogi_features::{FeatureSet, ThreatProfile};
+
+        let ctx = crate::tests::gpu_test_context::test_cuda_context()?;
+        let spec = FeatureSet::HalfKaHmMerged
+            .spec()
+            .with_threat_profile(ThreatProfile::CrossSide)
+            .with_threat_width(32)
+            .with_ft_factorize()
+            .with_threat_square_factorize();
+        let width = 128;
+        let mut trainer = GpuTrainer::new(
+            &ctx,
+            1,
+            width,
+            16,
+            32,
+            LayerStackHead::SplitSkip,
+            8,
+            BucketMode::ProgressKpAbs,
+            PrecisionFlags {
+                ft_fp16: true,
+                ft_fp16_out: true,
+                fp16_opt_state: true,
+                tf32: true,
+                ..PrecisionFlags::default()
+            },
+            spec,
+            OptimizerKind::Ranger,
+            OptimGroupConfig::resolve(0.0, None, None, None, None, None, None),
+            None,
+            None,
+            &LayerStackInit::default_uniform(),
+        )?;
+        assert!(trainer.ft_fused_optimizer_applies(1));
+        assert_ne!(trainer.partial_fused_output(), 0);
+
+        trainer.ft_qa = FtQa::Qa255;
+        trainer.configure_ft_i8(true)?;
+        trainer.ft_weight_qat_start_sb = Some(10);
+        let mut data = vec![0.0_f32; spec.train_ft_weight_len(width)];
+        let boundary = trainer.ft_threat_start();
+        data[0] = 1.0;
+        data[1] = -0.5;
+        data[2] = 0.5 / 255.0;
+        data[3] = 1.5 / 255.0;
+        data[boundary] = -2.0;
+        data[boundary + 1] = 127.0 / 255.0;
+        data[spec.ft_weight_len(width) + 4] = 0.25;
+        trainer.ft_w.copy_from_host(&trainer.stream, &data)?;
+        trainer.begin_ft_qat_superbatch(9)?;
+        trainer.sync_ft_forward_weights()?;
+        assert_eq!(trainer.partial_forward, PartialForward::ColumnTile);
+        trainer.begin_ft_qat_superbatch(10)?;
+        assert_eq!(trainer.partial_forward, PartialForward::ColumnTileI8);
+        let read = |t: &GpuTrainer| -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+            Ok(t.partial_ft_w_h
+                .as_ref()
+                .unwrap()
+                .to_host_vec(&t.stream)?
+                .into_iter()
+                .flat_map(|w| w.to_bits().to_le_bytes())
+                .collect())
+        };
+        let bytes = read(&trainer)?;
+        assert_eq!(bytes.len(), spec.ft_weight_len(width));
+        assert_eq!(&bytes[..5], &[127, 129, 0, 2, 64]);
+        assert_eq!(&bytes[boundary..boundary + 2], &[129, 127]);
+        let exported = trainer.weights_for_export()?;
+        let mut net = Vec::new();
+        exported.save_quantised(&mut net, None)?;
+        let saved = LayerStackWeights::load_quantised(
+            &mut net.as_slice(),
+            spec.without_ft_factorize(),
+            width,
+            16,
+            32,
+            8,
+        )?;
+        assert_eq!(saved.ft_qa, FtQa::Qa255);
+        assert_eq!(saved.ft_w.len(), bytes.len());
+        for (&w, &byte) in saved.ft_w.iter().zip(&bytes) {
+            assert_eq!(w, f32::from(byte as i8) / 255.0);
+        }
+        assert_eq!(trainer.ft_w.to_host_vec(&trainer.stream)?, data);
+        data.fill(0.0);
+        data[1] = -12.0;
+        data[boundary + 2] = 4.0;
+        trainer.ft_w_grad.copy_from_host(&trainer.stream, &data)?;
+        trainer.launch_ft_fused_optimizer(
+            width,
+            0.03,
+            FtFusedStep {
+                lr: 0.03,
+                step_size: 1.0,
+                denom: 0,
+                weight_decay: 0.0,
+                eps: EPS,
+                beta1: 0.0,
+                lookahead: false,
+            },
+        )?;
+        let fused = read(&trainer)?;
+        assert_ne!(fused[1], bytes[1]);
+        assert_ne!(fused[boundary + 2], bytes[boundary + 2]);
+        trainer.sync_ft_forward_weights()?;
+        assert_eq!(fused, read(&trainer)?);
+        trainer.ft_weight_clamp_i8 = true;
+        trainer.threat_weight_clamp_i8 = true;
+        memset_zero(&trainer.stream, trainer.partial_ft_w_h.as_ref().unwrap())?;
+        trainer.clamp_ft_weights_i8()?;
+        assert_eq!(fused, read(&trainer)?);
         Ok(())
     }
 

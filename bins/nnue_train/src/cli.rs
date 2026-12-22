@@ -1031,6 +1031,11 @@ pub(crate) struct Cli {
     /// Use export-quantized FT weights and bias in the training forward pass.
     #[arg(long, global = true)]
     pub(crate) ft_weight_qat: bool,
+    /// Clamp merged forward weights to ±127 and sum as integers with --ft-weight-qat at scale 255.
+    /// Clips the export copy too. Leaves the FP32 master intact. Requires native LayerStack,
+    /// partial-width Threat, --ft-fp16 and --ft-fp16-out.
+    #[arg(long, global = true)]
+    pub(crate) ft_i8_clamp: bool,
     /// First superbatch (1-indexed) trained with --ft-weight-qat; earlier superbatches use unquantized FT weights.
     /// Delaying FT quantization can help when small initial weights round to zero at scale 127.
     /// With --rescore-qat-forward, the threshold is compared with the saved superbatch.

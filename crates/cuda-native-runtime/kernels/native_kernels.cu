@@ -684,6 +684,11 @@ __device__ __forceinline__ unsigned long long ft_fold_partner_index(
         (ft_in + base_virtual_rows) * ft_out, threat_pair_starts, threat_pair_starts_len);
 }
 
+__device__ __forceinline__ signed char ft_i8_clamp(float value) {
+    const float q = rintf(value * 255.0F);
+    return isnan(q) ? 0 : static_cast<signed char>(fminf(127.0F, fmaxf(-127.0F, q)));
+}
+
 __device__ __forceinline__ float ft_qat_value(float value, bool threat, bool qa_255) {
     const float qa = qa_255 ? 255.0F : 127.0F;
     const float lower = threat ? -127.0F : -32768.0F;
@@ -2717,6 +2722,11 @@ extern "C" __global__ __launch_bounds__(FT_FUSED_BLOCK_THREADS, 16) void ft_fuse
             if (partner != ~0ULL) {
                 w4[lane] = __fadd_rn(w4[lane], partner4[lane]);
             }
+        }
+        if ((flags & 2048U) != 0) {
+            *reinterpret_cast<char4*>(static_cast<signed char*>(forward_output) + i) =
+                make_char4(ft_i8_clamp(w4[0]), ft_i8_clamp(w4[1]), ft_i8_clamp(w4[2]), ft_i8_clamp(w4[3]));
+            continue;
         }
         if ((flags & 256U) != 0) {
             #pragma unroll
@@ -4935,7 +4945,8 @@ extern "C" __global__ void partial_ft_fold_to_fp16(
     for (unsigned col = threadIdx.x; col < row_width; col += blockDim.x) {
         float value = weight[start + col];
         if (factorized) value = __fadd_rn(value, weight[virtual_start + col]);
-        comb[start + col] = __float2half_rn(qat ? ft_qat_value(value, threat, qat == 2) : value);
+        if (qat == 3) reinterpret_cast<signed char*>(comb)[start + col] = ft_i8_clamp(value);
+        else comb[start + col] = __float2half_rn(qat ? ft_qat_value(value, threat, qat == 2) : value);
     }
 }
 
@@ -4998,7 +5009,8 @@ extern "C" __global__ void partial_ft_fold_squares_to_fp16(
                   feature - base, width, col)
             : weight[virtual_start + col];
         const float value = __fadd_rn(weight[start + col], shared);
-        comb[start + col] = __float2half_rn(qat ? ft_qat_value(value, threat, qat == 2) : value);
+        if (qat == 3) reinterpret_cast<signed char*>(comb)[start + col] = ft_i8_clamp(value);
+        else comb[start + col] = __float2half_rn(qat ? ft_qat_value(value, threat, qat == 2) : value);
     }
 }
 
@@ -5017,6 +5029,10 @@ extern "C" __global__ void partial_ft_fold_king_regions(
     const auto global = real_end + partial_ft_row_offset(feature % piece_inputs, rows) + col;
     const auto region = region_base + partial_ft_row_offset(group, rows) + col;
     float value = __fadd_rn(weight[i], __fadd_rn(weight[global], weight[region]));
+    if (qat == 3) {
+        static_cast<signed char*>(comb)[i] = ft_i8_clamp(value);
+        return;
+    }
     if (qat) value = ft_qat_value(value, false, qat == 2);
     if (half) static_cast<__half*>(comb)[i] = __float2half_rn(value);
     else static_cast<float*>(comb)[i] = value;
@@ -5076,6 +5092,7 @@ __device__ __forceinline__ void native_partial_ft_forward_columns(
     const auto threat_start = partial_ft_row_offset(base, rows) + half_col
         + (second_half ? width / 2 : 0);
     float sums[Lanes] = {};
+    unsigned packed[4] = {}, bias = 0;
     for (int n = 0; n < count; ++n) {
         const unsigned f = static_cast<unsigned>(features[n]);
         unsigned long long offset;
@@ -5086,7 +5103,17 @@ __device__ __forceinline__ void native_partial_ft_forward_columns(
         } else {
             continue;
         }
-        if constexpr (Lanes == 8) {
+        if constexpr (sizeof(Weight) == 1) {
+            // Bias each byte by 128. At most 257 terms fit without a carry between halves.
+            const auto bytes = *reinterpret_cast<const uint2*>(weight + offset);
+            const unsigned words[] = {bytes.x ^ 0x80808080U, bytes.y ^ 0x80808080U};
+            #pragma unroll
+            for (unsigned j = 0; j < 2; ++j) {
+                packed[2*j] += words[j] & 0x00ff00ffU;
+                packed[2*j+1] += (words[j] >> 8) & 0x00ff00ffU;
+            }
+            bias += 128;
+        } else if constexpr (Lanes == 8) {
             ft_forward_accumulate8(weight + offset, sums);
         } else if constexpr (Lanes == 4) {
             float values[4];
@@ -5098,6 +5125,14 @@ __device__ __forceinline__ void native_partial_ft_forward_columns(
             if constexpr (sizeof(Weight) == sizeof(__half)) value = __half2float(weight[offset]);
             else value = weight[offset];
             sums[0] += value;
+        }
+    }
+    if constexpr (sizeof(Weight) == 1) {
+        #pragma unroll
+        for (unsigned j = 0; j < 8; ++j) {
+            const unsigned pair = packed[(j / 4) * 2 + j % 2];
+            const int sum = static_cast<int>((pair >> ((j & 2) * 8)) & 0xffffU) - static_cast<int>(bias);
+            sums[j] = __fdiv_rn(static_cast<float>(sum), 255.0F);
         }
     }
     auto destination = out + partial_ft_row_offset(b, rows) + col;
@@ -5169,6 +5204,14 @@ extern "C" __global__ void partial_ft_forward_fp16_weights_out_wide(
 
 extern "C" __global__ void partial_ft_forward_column_tile(
     const __half* weight, unsigned long long, const int* indices, unsigned long long,
+    const int* nnz, unsigned long long, __half* out, unsigned long long,
+    const unsigned* shape, unsigned long long, unsigned long long batch_order,
+    const int* order, unsigned long long) {
+    native_partial_ft_forward<true, true>(weight, indices, nnz, out, shape, batch_order, order);
+}
+
+extern "C" __global__ void partial_ft_forward_column_tile_i8(
+    const signed char* weight, unsigned long long, const int* indices, unsigned long long,
     const int* nnz, unsigned long long, __half* out, unsigned long long,
     const unsigned* shape, unsigned long long, unsigned long long batch_order,
     const int* order, unsigned long long) {
