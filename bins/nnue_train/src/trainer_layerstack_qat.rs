@@ -17,6 +17,8 @@ const QAT_DENSE_WIDE_GROUP: usize = 8;
 pub(super) struct QatWorkspace {
     weights: Vec<DeviceBuffer<f32>>,
     raw: Vec<DeviceBuffer<i32>>,
+    pub(super) l1_inputs: DeviceBuffer<i8>,
+    l1_weights: DeviceBuffer<i8>,
 }
 
 #[cfg(feature = "native")]
@@ -38,7 +40,7 @@ fn qat_dense_threads(batch: usize, inputs: usize, outputs: usize) -> Result<usiz
 
 impl GpuTrainer {
     #[cfg(feature = "native")]
-    fn qat_workspace(&self) -> &QatWorkspace {
+    pub(super) fn qat_workspace(&self) -> &QatWorkspace {
         self.qat_workspace
             .as_ref()
             .expect("dense QAT workspace is prepared")
@@ -65,7 +67,9 @@ impl GpuTrainer {
                     cuda_launch! {
                         kernel: qat_l1_activation, stream: self.stream, module: self.module,
                         config: cfg_1d(batch * (self.ws.l1_out - 1)),
-                        args: [slice(raw[0]), slice_mut(self.ws.l2_input), batch as u32, self.ws.l1_out as u32]
+                        args: [slice(raw[0]), slice(self.ws.l1_total), slice_mut(self.ws.l1_main),
+                            slice_mut(self.ws.l2_pre), slice_mut(self.ws.l2_input),
+                            batch as u32, self.ws.l1_out as u32, L1_SQR_SCALE]
                     }
                 }?,
                 2 => {
@@ -198,6 +202,8 @@ impl GpuTrainer {
             .map(|n| DeviceBuffer::zeroed(&self.stream, n))
             .collect::<Result<_, _>>()?;
             self.qat_workspace = Some(QatWorkspace {
+                l1_inputs: DeviceBuffer::zeroed(&self.stream, self.ws.combined_sorted.len())?,
+                l1_weights: DeviceBuffer::zeroed(&self.stream, self.l1_w.len())?,
                 weights: scratch_weights,
                 raw,
             });
@@ -219,6 +225,7 @@ impl GpuTrainer {
                     kernel: qat_weight, stream: self.stream, module: self.module,
                     config: cfg_1d(weight.len()),
                     args: [slice(weight), slice(shared), slice_mut(scratch_weights[i]),
+                        slice_mut(self.qat_workspace().l1_weights),
                         self.ws.ft_out as u32, self.ws.l1_out as u32, (i < 2) as u32, (i % 2 == 1) as u32]
                 }
             }?;
@@ -282,9 +289,7 @@ impl GpuTrainer {
         Ok(())
     }
 
-    /// Dense QAT layer 1 with `qat_dense_wide_sorted`, reading `combined_sorted` and the bucket
-    /// permutation the L1 bucket sort of the same forward built. Writes `output` / `raw` in the
-    /// original row order like `qat_dense_wide`.
+    /// The STE consumes both outputs in original row order despite the bucket-sorted inputs.
     #[cfg(feature = "native")]
     pub(super) fn qat_dense_l1_sorted(
         &self,
@@ -293,10 +298,11 @@ impl GpuTrainer {
         raw: &DeviceBuffer<i32>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let padded_b = padded_sort_batch(batch, self.num_buckets);
-        let weights = &self.qat_workspace().weights;
+        let workspace = self.qat_workspace();
+        let weights = &workspace.weights;
         let (inputs, outputs) = (self.ws.ft_out, self.ws.l1_out);
         debug_assert!(padded_b.is_multiple_of(16));
-        // SAFETY: `combined_sorted` holds `padded_b * ft_out` floats, the sorted bucket and
+        // SAFETY: the i8 buffers match the padded FT and bucket-major L1 shapes, the sorted bucket and
         // permutation arrays `padded_b` entries, and `output` / `raw` `batch * l1_out` entries;
         // every non-padding permutation entry is a row below `batch`.
         unsafe {
@@ -307,7 +313,8 @@ impl GpuTrainer {
                     block_dim: (256, 1, 1),
                     shared_mem_bytes: 0,
                 },
-                args: [slice(self.ws.combined_sorted), slice(self.l1_w), slice(weights[1]),
+                args: [slice(workspace.l1_inputs), slice(workspace.l1_weights),
+                    slice(weights[1]),
                     slice(weights[3]), slice(self.ws.bucket_idx_sorted_dev),
                     slice(self.ws.bucket_perm_dev), slice(output), slice(raw),
                     inputs as u32, outputs as u32, 1u32]
