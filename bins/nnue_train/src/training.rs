@@ -70,7 +70,7 @@ fn resolve_teacher_shuffle(cli: &Cli) -> (usize, bool) {
     );
     if resolved == 0 && (cli.no_teacher_shuffle || cli.teacher_shuffle_seed != 0) {
         eprintln!(
-            "[train] warning: --no-teacher-shuffle / --teacher-shuffle-seed have no effect \
+            "[train] warning: --no-teacher-shuffle / --teacher-shuffle-seed have no effect on input order \
              without --teacher-shuffle-buffer-mib > 0"
         );
     }
@@ -707,6 +707,33 @@ pub(crate) fn validate_rescore_qat_forward(cli: &crate::cli::Cli) -> Result<(), 
     Ok(())
 }
 
+pub(crate) fn validate_ft_sampling(cli: &crate::cli::Cli) -> Result<(), String> {
+    if !(0.05..=1.0).contains(&cli.ft_grad_keep) {
+        return Err("--ft-grad-keep must be between 0.05 and 1".into());
+    }
+    if cli.ft_grad_keep == 1.0 {
+        return Ok(());
+    }
+    if !cfg!(feature = "native")
+        || !matches!(cli.arch, crate::cli::ArchCommand::LayerStack(_))
+        || cli.eval_only
+        || cli.rescore_input.is_some()
+        || cli.threat_ablate.is_some()
+        || cli.threat_norm_dump
+        || cli.data.is_empty()
+    {
+        return Err("--ft-grad-keep requires native LayerStack training with --data".into());
+    }
+    if cli.freeze_ft {
+        return Err("--ft-grad-keep conflicts with --freeze-ft".into());
+    }
+    if matches!(&cli.arch, crate::cli::ArchCommand::LayerStack(args) if matches!(args.ft_pair_rows, crate::cli::FtPairRows::Limit(1..)))
+    {
+        return Err("--ft-grad-keep conflicts with --ft-pair-rows".into());
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_ft_weight_clamp(cli: &crate::cli::Cli) -> Result<(), String> {
     let flag = if cli.threat_weight_clamp_i8 {
         "--threat-weight-clamp-i8"
@@ -948,7 +975,7 @@ pub(crate) fn run_training(
         rows,
         feature_set.threat_width(rows),
         feature_set.max_active(),
-    );
+    ) && cli.ft_grad_keep == 1.0;
     if matches!(layerstack.ft_pair_rows, FtPairRows::Limit(1..)) && !pairs_supported {
         return Err("--ft-pair-rows requires native LayerStack training with unfrozen FT, partial-width Threat, --ft-fp16-out or --all-optim, widths divisible by four and at most 256 active features".into());
     }
@@ -1562,6 +1589,9 @@ pub(crate) fn run_training(
         monitor_fp16_clamps: cli.monitor_fp16_clamps,
         monitor_active_features: cli.monitor_active_features,
     };
+
+    #[cfg(feature = "native")]
+    trainer.configure_ft_sampling(cli.ft_grad_keep, cli.teacher_shuffle_seed)?;
 
     // forward 用 FT weight (`--ft-fp16` の mirror / factorizer の comb) を学習
     // 開始時の `ft_w` (init / --init-from / --resume いずれか) と一度同期する。
@@ -2922,6 +2952,7 @@ fn build_experiment_params(
         weight_decay: finite_or_zero(cli.weight_decay),
         ft_weight_decay: trainer.optim_groups.map(|groups| groups.ft.weight_decay),
         ft_weight_clamp_i8: cli.ft_weight_clamp_i8.then_some(true),
+        ft_grad_keep: (cli.ft_grad_keep < 1.0).then_some(cli.ft_grad_keep),
         ft_weight_qat: cli.ft_weight_qat.then_some(true),
         ft_i8_clamp: cli.ft_i8_clamp.then_some(true),
         ft_qa: cli
@@ -4895,6 +4926,46 @@ mod tests {
     }
 
     #[test]
+    fn ft_sampling_validation() {
+        let parse = |arch| {
+            Cli::try_parse_from([
+                "nnue-trainer",
+                arch,
+                "--data",
+                "teacher.psv",
+                "--ft-grad-keep",
+                "0.5",
+            ])
+            .unwrap()
+        };
+        assert!(validate_ft_sampling(&parse("simple")).is_err());
+        let mut cli = parse("layerstack");
+        for ratio in [0.05, 0.5] {
+            cli.ft_grad_keep = ratio;
+            assert_eq!(validate_ft_sampling(&cli).is_ok(), cfg!(feature = "native"));
+        }
+        let set_pairs = |cli: &mut Cli, rows| {
+            let crate::cli::ArchCommand::LayerStack(args) = &mut cli.arch else {
+                unreachable!()
+            };
+            args.ft_pair_rows = rows;
+        };
+        assert_eq!(validate_ft_sampling(&cli).is_ok(), cfg!(feature = "native"));
+        set_pairs(&mut cli, FtPairRows::Limit(1000));
+        assert!(validate_ft_sampling(&cli).is_err());
+        set_pairs(&mut cli, FtPairRows::Limit(0));
+        cli.freeze_ft = true;
+        assert!(validate_ft_sampling(&cli).is_err());
+        cli.ft_grad_keep = 1.0;
+        assert!(validate_ft_sampling(&cli).is_ok());
+        cli.freeze_ft = false;
+        for ratio in [0.0, 0.049, 1.01, f32::NAN, f32::INFINITY] {
+            cli.ft_grad_keep = ratio;
+            assert!(validate_ft_sampling(&cli).is_err());
+        }
+    }
+
+    #[test]
     fn ft_weight_options_are_recorded_in_experiment_json_and_recipe() {
         let dir =
             std::env::temp_dir().join(format!("tatara-ft-clamp-params-{}", std::process::id()));
@@ -4945,6 +5016,14 @@ mod tests {
         };
         let disabled = build(&[]);
         let json = read(&disabled);
+        assert!(json["params"].get("ft_grad_keep").is_none());
+        assert_eq!(
+            disabled.recipe_fingerprint(),
+            build(&["--ft-grad-keep", "1"]).recipe_fingerprint()
+        );
+        let sampled = build(&["--ft-grad-keep", "0.5"]);
+        assert_eq!(read(&sampled)["params"]["ft_grad_keep"], 0.5);
+        assert_ne!(disabled.recipe_fingerprint(), sampled.recipe_fingerprint());
         assert_eq!(json["params"]["beta1"].as_f64().unwrap() as f32, 0.99_f32);
         assert!(json["params"].get("lookahead_init").is_none());
         for mode in ["zero", "fast"] {

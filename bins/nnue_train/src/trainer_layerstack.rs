@@ -535,7 +535,7 @@ impl GpuTrainer {
                 kernel: mark_active_feature_rows,
                 stream: self.stream, module: self.module, config: cfg_1d(b * max_active),
                 args: [slice(self.ws.stm_idx_dev), slice(self.ws.nstm_idx_dev),
-                       slice(self.ws.nnz_dev), slice(self.ws.ft_active_rows),
+                       slice(self.gather_counts()), slice(self.ws.ft_active_rows),
                        b as u32, max_active as u32, self.ws.ft_in as u32]
             }
         }?;
@@ -2116,6 +2116,8 @@ impl<'a> StepContext<'a> {
 
 pub(crate) struct GpuTrainer {
     #[cfg(feature = "native")]
+    sampling: Option<sampling::Sampling>,
+    #[cfg(feature = "native")]
     ft_gradient_tiles_supported: bool,
     pub(crate) qat_mode: crate::qat::QatMode,
     #[cfg(feature = "native")]
@@ -3398,6 +3400,8 @@ impl GpuTrainer {
             partial_forward,
             #[cfg(feature = "native")]
             partial_gather,
+            #[cfg(feature = "native")]
+            sampling: None,
             #[cfg(feature = "native")]
             cache_tile,
             #[cfg(feature = "native")]
@@ -7893,6 +7897,10 @@ impl GpuTrainer {
         // written here nor read there (they take a zero gradient); every other consumer needs
         // the full overwrite.
         #[cfg(feature = "native")]
+        if let Some(sampling) = &self.sampling {
+            sampling.draw(self, b)?;
+        }
+        #[cfg(feature = "native")]
         let active_rows_only = self.ft_fused_optimizer_applies(self.step_count + 1);
         #[cfg(not(feature = "native"))]
         let active_rows_only = false;
@@ -7904,7 +7912,8 @@ impl GpuTrainer {
             }
         }
         #[cfg(feature = "native")]
-        let tiled = self.ft_gradient_tiles_supported
+        let tiled = self.sampling.is_none()
+            && self.ft_gradient_tiles_supported
             && ft_gradient_tiles_dispatch(
                 self.feature_set,
                 b,
@@ -7936,6 +7945,10 @@ impl GpuTrainer {
             // A: feat_counts ← 0
             memset_zero(&self.stream, &self.ws.feat_counts)?;
             memset_zero(&self.stream, &self.ws.feat_write_ctr)?;
+            #[cfg(feature = "native")]
+            let counts = self.gather_counts();
+            #[cfg(not(feature = "native"))]
+            let counts = &self.ws.nnz_dev;
             prof_tick!("phA_reset");
             #[cfg(feature = "native")]
             let paired = self.pair_rows.as_ref();
@@ -7945,7 +7958,7 @@ impl GpuTrainer {
                     &self.stream,
                     &self.module,
                     idx_dev,
-                    &self.ws.nnz_dev,
+                    counts,
                     &self.ws.feat_counts,
                     b,
                 )?;
@@ -7965,7 +7978,7 @@ impl GpuTrainer {
                         config: cfg_1d(b * max_active),
                         args: [
                             slice(idx_dev),
-                            slice(self.ws.nnz_dev),
+                            slice(counts),
                             slice(self.ws.feat_counts),
                             b_u32, max_active as u32, ft_in as u32
                         ]
@@ -8046,7 +8059,7 @@ impl GpuTrainer {
                     config: cfg_1d(b * max_active),
                     args: [
                         slice(idx_dev),
-                        slice(self.ws.nnz_dev),
+                        slice(counts),
                         slice(offsets),
                         slice(self.ws.feat_write_ctr),
                         slice(positions),
@@ -8076,16 +8089,29 @@ impl GpuTrainer {
                         .expect("FP16 gradients allocated");
                     // SAFETY: both indices address the same batch. The row grid owns aligned
                     // column pairs in the real block and the mask covers both perspectives.
-                    unsafe {
-                        cuda_launch! {
-                            kernel: partial_ft_gather_fp16_pairs_active_interleaved,
-                            stream: self.stream, module: self.module, config: config,
-                            args: [slice(stm_grad), slice(stm.positions), slice(stm.offsets),
-                                   slice(nstm_grad), slice(positions), slice(offsets),
-                                   slice(self.ft_w_grad), slice(self.partial_ft_shape), dft_inv_scale,
-                                   slice(self.ws.ft_active_rows)]
-                        }
-                    }?;
+                    if let Some(sampling) = &self.sampling {
+                        unsafe {
+                            cuda_launch! {
+                                kernel: ft_sampled_gather_interleaved,
+                                stream: self.stream, module: self.module, config: config,
+                                args: [slice(stm_grad), slice(stm.positions), slice(stm.offsets),
+                                       slice(nstm_grad), slice(positions), slice(offsets),
+                                       slice(self.ft_w_grad), slice(self.partial_ft_shape), dft_inv_scale,
+                                       slice(self.ws.ft_active_rows), slice(sampling.factors)]
+                            }
+                        }?;
+                    } else {
+                        unsafe {
+                            cuda_launch! {
+                                kernel: partial_ft_gather_fp16_pairs_active_interleaved,
+                                stream: self.stream, module: self.module, config: config,
+                                args: [slice(stm_grad), slice(stm.positions), slice(stm.offsets),
+                                       slice(nstm_grad), slice(positions), slice(offsets),
+                                       slice(self.ft_w_grad), slice(self.partial_ft_shape), dft_inv_scale,
+                                       slice(self.ws.ft_active_rows)]
+                            }
+                        }?;
+                    }
                     prof_tick!("phD_interleaved");
                 }
                 continue;
@@ -8095,6 +8121,16 @@ impl GpuTrainer {
             // 1 回目 (stm) は overwrite、2 回目 (nstm) は stm の結果に加算。
             // overwrite kernel が全 cell (`active_rows_only` 時は active 行の全 cell) を
             // 書き切るため grad_w の host 事前 memset は不要。nstm 側が足す行は必ず active。
+            #[cfg(feature = "native")]
+            if let Some(sampling) = &self.sampling {
+                sampling.gather(self, iter_idx, dft_inv_scale, active_rows_only)?;
+                if iter_idx == 0 {
+                    prof_tick!("phD_stm");
+                } else {
+                    prof_tick!("phD_nstm");
+                }
+                continue;
+            }
             let d_config = ft_gather_launch_config(ft_in, ft_out, self.ft_fp16_out);
             // iter 0 = stm (dft_stm_out / overwrite)、iter 1 = nstm (dft_nstm_out / add)。
             // `ft_fp16_out` 時は dft が f16 なので f16 入力版の gather kernel を使う。
@@ -8936,6 +8972,153 @@ trainer_backend_impl! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn ft_sampling_dense_qat_resume() -> Result<(), Box<dyn std::error::Error>> {
+        let ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(4)?;
+        let spec = shogi_features::FeatureSet::HalfKaHmMerged
+            .spec()
+            .with_threat_profile(shogi_features::ThreatProfile::StepAttacker)
+            .with_threat_width(64)
+            .with_ft_factorize()
+            .with_threat_square_factorize();
+        let create = || -> Result<GpuTrainer, Box<dyn std::error::Error>> {
+            let mut t = GpuTrainer::new(
+                &ctx,
+                64,
+                128,
+                16,
+                64,
+                LayerStackHead::DenseConcat,
+                16,
+                BucketMode::Spec("ownking:2/3/7+oppking:2/3/7".parse().unwrap()),
+                PrecisionFlags {
+                    tf32: true,
+                    ft_fp16: true,
+                    ft_fp16_out: true,
+                    fp16_opt_state: true,
+                    ft_state_host: false,
+                },
+                spec,
+                OptimizerKind::Ranger,
+                OptimGroupConfig::resolve(0.0, None, None, None, None, None, None),
+                Some(1e-4),
+                None,
+                &LayerStackInit::default_uniform(),
+            )?;
+            t.ft_qa = FtQa::Qa255;
+            t.ft_weight_clamp_i8_interval = Some(1);
+            t.threat_weight_clamp_i8 = true;
+            t.configure_qat(Some(crate::qat::QatMode::Dense))?;
+            t.enable_ft_weight_qat()?;
+            t.configure_ft_sampling(0.5, 91)?;
+            Ok(t)
+        };
+        let mut batch = BatchData::smoke_dummy(64, spec);
+        batch.score.fill(500.0);
+        let run = |t: &mut GpuTrainer| -> Result<_, Box<dyn std::error::Error>> {
+            assert!(
+                t.step(
+                    &batch.as_ref(),
+                    1e-3,
+                    0.0,
+                    LossKind::Sigmoid { scale: 1.0 / 600.0 }
+                )?
+                .is_finite()
+            );
+            Ok(t.gather_counts().to_host_vec(&t.stream)?)
+        };
+        let mut trainer = create()?;
+        trainer.sync_ft_forward_weights()?;
+        let first = run(&mut trainer)?;
+        let path =
+            std::env::temp_dir().join(format!("tatara-ft-sampling-{}.ckpt", std::process::id()));
+        trainer.save_raw_checkpoint(
+            &path,
+            1,
+            &nnue_train::trainer::CheckpointProducer::run_id_only("sampling"),
+            None,
+        )?;
+        let next = run(&mut trainer)?;
+        assert_ne!(first, next);
+        drop(trainer);
+        let mut resumed = create()?;
+        resumed.load_raw_checkpoint(&path, false)?;
+        std::fs::remove_file(path)?;
+        resumed.sync_ft_forward_weights()?;
+        assert_eq!(resumed.step_count, 1);
+        assert_eq!(run(&mut resumed)?, next);
+        Ok(())
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn ft_sampling_identity_mask_and_bias() -> Result<(), Box<dyn std::error::Error>> {
+        let ctx = crate::tests::gpu_test_context::test_cuda_context()?;
+        let mut trainer = shared_l1_trainer(&ctx, false, 16, LayerStackHead::SplitSkip)?;
+        trainer.set_skip_optimizer_for_test(true);
+        let mut batch = BatchData::smoke_dummy(64, trainer.feature_set);
+        batch.score.fill(300.0);
+        batch.nnz.fill(1);
+        for i in 0..64 {
+            batch.stm_indices[i * trainer.ws.max_active] = i as i32;
+            batch.nstm_indices[i * trainer.ws.max_active] = i as i32 + 64;
+        }
+        let loss = LossKind::Sigmoid { scale: 1.0 / 600.0 };
+        let run = |trainer: &mut GpuTrainer| -> Result<_, Box<dyn std::error::Error>> {
+            trainer.step(&batch.as_ref(), 0.01, 0.0, loss)?;
+            Ok(trainer.ft_w_grad.to_host_vec(&trainer.stream)?[..128 * 128].to_vec())
+        };
+        let full = run(&mut trainer)?;
+        assert!(full.iter().any(|&x| x != 0.0));
+        trainer.configure_ft_sampling(1.0, 7)?;
+        assert!(trainer.sampling.is_none());
+        assert_eq!(
+            full.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            run(&mut trainer)?
+                .into_iter()
+                .map(f32::to_bits)
+                .collect::<Vec<_>>()
+        );
+        trainer.configure_ft_sampling(0.5, 7)?;
+        let sampled = run(&mut trainer)?;
+        let active = trainer.ws.ft_active_rows.to_host_vec(&trainer.stream)?;
+        let counts = trainer.gather_counts().to_host_vec(&trainer.stream)?;
+        let (a, b) = trainer.ft_output_grads_to_host_for_test(64)?;
+        let bias = trainer.ft_b_grad.to_host_vec(&trainer.stream)?;
+        let positions = trainer.ws.feat_positions.to_host_vec(&trainer.stream)?;
+        let offsets = trainer.ws.feat_offsets.to_host_vec(&trainer.stream)?;
+        let factors = trainer
+            .sampling
+            .as_ref()
+            .unwrap()
+            .factors
+            .to_host_vec(&trainer.stream)?;
+        assert!(counts.contains(&0) && counts.contains(&1));
+        assert!(factors.iter().any(|&f| f > 1.0));
+        for i in 0..64 {
+            assert_eq!(active[i], counts[i] as u32);
+            assert_eq!(active[i + 64], active[i]);
+            assert_eq!(offsets[i + 65] - offsets[i + 64], active[i]);
+            if active[i] != 0 {
+                assert_eq!(positions[offsets[i + 64] as usize], i as u32);
+                for j in [i, i + 64] {
+                    for k in j * 128..(j + 1) * 128 {
+                        let expected = full[k] * factors[i];
+                        assert!((sampled[k] - expected).abs() <= expected.abs() * 1e-5);
+                    }
+                }
+            }
+        }
+        for c in 0..128 {
+            let expected = (0..64)
+                .map(|i| (a[i * 128 + c] + b[i * 128 + c]) as f64)
+                .sum::<f64>();
+            assert!((bias[c] as f64 - expected).abs() < 1e-6);
+        }
+        Ok(())
+    }
 
     #[cfg(feature = "native")]
     #[test]
@@ -10699,3 +10882,6 @@ mod tests {
         assert_eq!(uniform_optim_group_layout(true), expected_psqt);
     }
 }
+
+#[cfg(feature = "native")]
+mod sampling;

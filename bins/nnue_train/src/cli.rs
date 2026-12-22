@@ -1028,6 +1028,11 @@ pub(crate) struct Cli {
     /// Clamp merged LayerStack piece FT weights to ±127 divided by the FT scale.
     #[arg(long, global = true)]
     pub(crate) ft_weight_clamp_i8: bool,
+    /// Target fraction of positions for native LayerStack FT weight gradients (0.05 to 1).
+    /// Samples by gradient norm and divides each kept contribution by its probability.
+    /// Uses the teacher shuffle seed. A value of 1 disables sampling.
+    #[arg(long, global = true, default_value_t = 1.0)]
+    pub(crate) ft_grad_keep: f32,
     /// Use export-quantized FT weights and bias in the training forward pass.
     #[arg(long, global = true)]
     pub(crate) ft_weight_qat: bool,
@@ -1173,7 +1178,7 @@ pub(crate) struct Cli {
     #[arg(long, global = true)]
     pub(crate) no_teacher_shuffle: bool,
     /// Base seed for deterministic per-epoch, per-window teacher-data shuffle.
-    /// Takes effect only when --teacher-shuffle-buffer-mib is greater than 0.
+    /// Also seeds FT gradient sampling, including when teacher shuffling is disabled.
     #[arg(long, default_value_t = 0, global = true)]
     pub(crate) teacher_shuffle_seed: u64,
 

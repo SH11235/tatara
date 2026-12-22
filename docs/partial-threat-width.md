@@ -29,6 +29,32 @@ For FT output width L and Threat width T, compact Threat column j maps to FT col
 
 The training matrix is packed as `[piece real × L, Threat real × T, piece virtual × L, Threat virtual × T]`. Virtual rows exist only with the FT factorizer; the Threat virtual block holds the threat-pair rows followed, with `--threat-square-factorize`, by the Threat square rows (see [Training schedules](training-schedule.md#threat-square-factors---threat-square-factorize)). With `--king-region-factorize`, the full-width king-region piece rows follow the Threat virtual block. Optimizer moments and lookahead weights use the same packed layout. Forward reads a packed cache with factorizer contributions folded once after each optimizer step and after checkpoint loading. FP16 weight mode rounds the folded weight to FP16 before caching; the compact cache stores those rounded values as FP32. FP16 outputs and optimizer states are supported. Native forward groups positions by king bucket and loads four columns together when both widths are divisible by eight. The native fused optimizer updates the packed piece and Threat blocks with their respective row widths when the Threat width is divisible by eight and the FT width is divisible by four. Other widths and the cuda-oxide backend use separate optimizer kernels. FT norm reduction partitions rows across the GPU; fused updates accumulate the norms for the following step. Gradient gathering keeps the packed layout. FT precision sampling with `--precision-steps` requires full width.
 
+## Faster training with changed updates
+
+Two options make training faster and also change what the network learns. Both
+are off by default. Compare playing strength before adopting them for a recipe.
+
+- `--ft-grad-keep R` (0.05 to 1) computes FT weight gradients from a random
+  subset of each batch, about the fraction R of its positions. Positions with
+  larger gradients are kept more often, and each kept contribution is divided
+  by its probability, so the expected gradient is unchanged while its variance
+  grows. FT bias gradients still use every position. Start with 0.5. Smaller
+  values add much more variance. Values below 1 require native LayerStack
+  training, turn `--ft-pair-rows auto` off, and cannot be combined with
+  `--freeze-ft` or a positive `--ft-pair-rows`. The default of 1 keeps every
+  position.
+- `--ft-i8-clamp` makes the FT forward pass read an int8 copy of the merged
+  weights, clipped to ±127. The exported weights are clipped the same way. Both
+  start together with FT weight QAT, so nothing changes before
+  `--ft-weight-qat-start-sb`. It requires native LayerStack training,
+  `--ft-weight-qat`, `--ft-qa 255`, partial-width Threat, `--ft-fp16` and
+  `--ft-fp16-out` (the last two are included in `--all-optim`). Both widths
+  must be divisible by 16, with at most 257 active features per perspective
+  and automatic forward selection.
+
+The gain depends on the GPU and is hidden when reading the training data is the
+bottleneck. Use the same values when resuming a run.
+
 ## Sharing FT gradient sums
 
 Usually you can leave both LayerStack speed settings at their defaults.
