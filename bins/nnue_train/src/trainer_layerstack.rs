@@ -1966,6 +1966,7 @@ struct StepContext<'a> {
     /// forward / backward で同一値を使うため step 頭で一度だけ算出する
     /// ([`GpuTrainer::l1_bucket_segments`])。non-tf32 経路では参照されない。
     bucket_segments: [(u32, u32); MAX_SUPPORTED_NUM_BUCKETS],
+    shared_from_buckets: bool,
 }
 
 pub(crate) struct StepOptions<'a> {
@@ -2006,6 +2007,11 @@ struct SharedDenseLayerState {
     folded_b: DeviceBuffer<f32>,
 }
 
+struct EffectiveL1 {
+    w: DeviceBuffer<f32>,
+    b: DeviceBuffer<f32>,
+}
+
 struct StackSharedDelta {
     l2: SharedDenseLayerState,
     l3: SharedDenseLayerState,
@@ -2034,6 +2040,25 @@ impl<'a> StepContext<'a> {
         let l2_in = trainer.ws.l2_in();
         // L2 (per-bucket dense) 層の出力次元 (`--l2` 由来)。L2 / L3 kernel の launch arg。
         let l2_out = trainer.ws.l2_out;
+        let bucket_segments = if trainer.tf32 {
+            trainer.l1_bucket_segments(batch)
+        } else {
+            [(0, 0); MAX_SUPPORTED_NUM_BUCKETS]
+        };
+        // Invalid real rows contribute to the shared gradient but have no bucket slab.
+        let shared_from_buckets = trainer.l1_effective_params.is_some()
+            && if trainer.tf32 {
+                bucket_segments[..trainer.num_buckets]
+                    .iter()
+                    .map(|&(_, n)| n as usize)
+                    .sum::<usize>()
+                    == b
+            } else {
+                batch
+                    .bucket_idx
+                    .iter()
+                    .all(|&g| (g as usize) < trainer.num_buckets)
+            };
         Ok(Self {
             lr: options.lr,
             wdl_lambda: options.wdl_lambda,
@@ -2055,11 +2080,8 @@ impl<'a> StepContext<'a> {
             // とき `n_out_tiles == 1` で out-tile 軸は長さ 1 に縮退する。
             n_out_tiles: l1_out.div_ceil(16),
             padded_b: padded_sort_batch(b, trainer.num_buckets),
-            bucket_segments: if trainer.tf32 {
-                trainer.l1_bucket_segments(batch)
-            } else {
-                [(0, 0); MAX_SUPPORTED_NUM_BUCKETS]
-            },
+            bucket_segments,
+            shared_from_buckets,
         })
     }
 }
@@ -2156,6 +2178,7 @@ pub(crate) struct GpuTrainer {
     l1_shared_weight_v: DeviceBuffer<f32>,
     l1_shared_weight_slow: DeviceBuffer<f32>,
     l1_shared_weight_grad: DeviceBuffer<f32>,
+    l1_effective_params: Option<EffectiveL1>,
     l1_shared_bias: DeviceBuffer<f32>,
     l1_shared_bias_m: DeviceBuffer<f32>,
     l1_shared_bias_v: DeviceBuffer<f32>,
@@ -3397,6 +3420,7 @@ impl GpuTrainer {
                 &stream,
                 opt_len(l1_shared_weight_n),
             )?,
+            l1_effective_params: None,
             l1_shared_weight_grad: DeviceBuffer::<f32>::zeroed(
                 &stream,
                 opt_len(l1_shared_weight_n),
@@ -3723,6 +3747,17 @@ impl GpuTrainer {
         fold(&self.l2_b, &f.l2.b, &mut f.l2.folded_b, self.ws.l2_out)?;
         fold(&self.l3_w, &f.l3.w, &mut f.l3.folded_w, self.ws.l3_in())?;
         fold(&self.l3_b, &f.l3.b, &mut f.l3.folded_b, 1)?;
+        Ok(())
+    }
+
+    pub(crate) fn enable_l1_shared_from_buckets(
+        &mut self,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let compose = self.tf32 || !l1_input_gradient_fused(self.ws.l1_out);
+        self.l1_effective_params = Some(EffectiveL1 {
+            w: DeviceBuffer::zeroed(&self.stream, if compose { self.l1_w.len() } else { 0 })?,
+            b: DeviceBuffer::zeroed(&self.stream, if compose { self.l1_b.len() } else { 0 })?,
+        });
         Ok(())
     }
 
@@ -5808,6 +5843,7 @@ impl GpuTrainer {
             n_out_tiles,
             padded_b: _,
             bucket_segments,
+            shared_from_buckets,
             ..
         } = *context;
         let prof_t0 = &mut *context.prof_t0;
@@ -6176,18 +6212,40 @@ impl GpuTrainer {
         // TF32 keeps the per-bucket cuBLAS path: even at L1 width 16 the tensor-core GEMMs were
         // faster (RTX 3080 Ti) or equal (RTX 5090) to this FP32-FMA kernel despite its fewer launches.
         let fused_l1 = !dense_qat && !self.tf32;
+        let compose = shared_from_buckets
+            && !dense_qat
+            && (self.tf32 || (!validate && !self.freeze_ft && !l1_input_gradient_fused(l1_out)));
+        if compose {
+            let effective = self.l1_effective_params.as_mut().unwrap();
+            // SAFETY: outputs match the bucket slabs, and shared weights are input-major.
+            unsafe {
+                cuda_launch! {
+                    kernel: l1_compose_buckets, stream: self.stream, module: self.module,
+                    config: cfg_1d(self.l1_w.len()),
+                    args: [slice(self.l1_w), slice(self.l1_b), slice(self.l1_shared_weight),
+                        slice(self.l1_shared_bias), slice_mut(effective.w), slice_mut(effective.b),
+                        ft_out as u32, l1_out as u32, self.num_buckets as u32]
+                }
+            }?;
+        }
         if fused_l1 {
             self.launch_l1_fwd_with_shared_sorted(padded_b, n_out_tiles)?;
             prof_tick!("fwd_L1");
         } else if !dense_qat {
             // cuBLAS only overwrites valid bucket segments; invalid buckets need a zero bucket term.
-            memset_zero(&self.stream, &self.ws.l1_bucket_sorted)?;
+            let (w, bias, mut sorted) = if shared_from_buckets {
+                let effective = self.l1_effective_params.as_ref().unwrap();
+                (&effective.w, &effective.b, &mut self.ws.l1_total_sorted)
+            } else {
+                memset_zero(&self.stream, &self.ws.l1_bucket_sorted)?;
+                (&self.l1_w, &self.l1_b, &mut self.ws.l1_bucket_sorted)
+            };
             // bucket g の real row `[row0, row0 + count)` は 16-align 済で combined_sorted 上に
             // 連続する (segment は host で device と同一手順に算出、GPU 同期なし)。
             let segs = bucket_segments;
             let combined_base = self.ws.combined_sorted.cu_deviceptr() as *const f32;
-            let l1w_base = self.l1_w.cu_deviceptr() as *const f32;
-            let out_base = self.ws.l1_bucket_sorted.cu_deviceptr() as *mut f32;
+            let l1w_base = w.cu_deviceptr() as *const f32;
+            let out_base = sorted.cu_deviceptr() as *mut f32;
             for (g, &(row0, m)) in segs.iter().enumerate().take(self.num_buckets) {
                 if m == 0 {
                     continue;
@@ -6221,9 +6279,9 @@ impl GpuTrainer {
                     module: self.module,
                     config: cfg_1d(padded_b * l1_out),
                     args: [
-                        slice(self.l1_b),
+                        slice(bias),
                         slice(self.ws.bucket_idx_sorted_dev),
-                        slice_mut(self.ws.l1_bucket_sorted),
+                        slice_mut(sorted),
                         padded_b as u32, l1_out as u32, self.num_buckets as u32
                     ]
                 }
@@ -6231,53 +6289,55 @@ impl GpuTrainer {
 
             prof_tick!("fwd_L1");
 
-            // SAFETY: sorted activations/output span padded_b rows; weights have ft_out * l1_out
-            // cells. cuBLAS is bound to the same stream as the producers and consumers.
-            unsafe {
-                self.cublas.sgemm_fwd_rowmajor(
-                    padded_b as i32, // m = sorted batch
-                    l1_out as i32,   // n = out_dim
-                    ft_out as i32,   // k = in_dim
-                    self.ws.combined_sorted.cu_deviceptr() as *const f32,
-                    self.l1_shared_weight.cu_deviceptr() as *const f32,
-                    self.ws.l1_shared_out.cu_deviceptr() as *mut f32,
-                )?;
+            if !shared_from_buckets {
+                // SAFETY: sorted activations/output span padded_b rows; weights have ft_out * l1_out
+                // cells. cuBLAS is bound to the same stream as the producers and consumers.
+                unsafe {
+                    self.cublas.sgemm_fwd_rowmajor(
+                        padded_b as i32, // m = sorted batch
+                        l1_out as i32,   // n = out_dim
+                        ft_out as i32,   // k = in_dim
+                        self.ws.combined_sorted.cu_deviceptr() as *const f32,
+                        self.l1_shared_weight.cu_deviceptr() as *const f32,
+                        self.ws.l1_shared_out.cu_deviceptr() as *mut f32,
+                    )?;
+                }
+                unsafe {
+                    // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                    // stream の完了を待つ同期点まで生存する device allocation。
+                    cuda_launch! {
+                        kernel: bias_add_per_row,
+                        stream: self.stream,
+                        module: self.module,
+                        config: cfg_1d(padded_b * l1_out),
+                        args: [
+                            slice(self.l1_shared_bias),
+                            slice_mut(self.ws.l1_shared_out),
+                            padded_b as u32, l1_out as u32
+                        ]
+                    }
+                }?;
+
+                prof_tick!("fwd_l1_shared");
+
+                // Preserve (bucket product + bucket bias) + (shared product + shared bias).
+                unsafe {
+                    // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                    // stream の完了を待つ同期点まで生存する device allocation。
+                    cuda_launch! {
+                        kernel: elementwise_add,
+                        stream: self.stream,
+                        module: self.module,
+                        config: cfg_1d(padded_b * l1_out),
+                        args: [
+                            slice(self.ws.l1_bucket_sorted),
+                            slice(self.ws.l1_shared_out),
+                            slice_mut(self.ws.l1_total_sorted),
+                            (padded_b * l1_out) as u32
+                        ]
+                    }
+                }?;
             }
-            unsafe {
-                // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
-                // stream の完了を待つ同期点まで生存する device allocation。
-                cuda_launch! {
-                    kernel: bias_add_per_row,
-                    stream: self.stream,
-                    module: self.module,
-                    config: cfg_1d(padded_b * l1_out),
-                    args: [
-                        slice(self.l1_shared_bias),
-                        slice_mut(self.ws.l1_shared_out),
-                        padded_b as u32, l1_out as u32
-                    ]
-                }
-            }?;
-
-            prof_tick!("fwd_l1_shared");
-
-            // Preserve (bucket product + bucket bias) + (shared product + shared bias).
-            unsafe {
-                // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
-                // stream の完了を待つ同期点まで生存する device allocation。
-                cuda_launch! {
-                    kernel: elementwise_add,
-                    stream: self.stream,
-                    module: self.module,
-                    config: cfg_1d(padded_b * l1_out),
-                    args: [
-                        slice(self.ws.l1_bucket_sorted),
-                        slice(self.ws.l1_shared_out),
-                        slice_mut(self.ws.l1_total_sorted),
-                        (padded_b * l1_out) as u32
-                    ]
-                }
-            }?;
             // Only real rows scatter the completed sum back to original order.
             unsafe {
                 // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
@@ -6670,6 +6730,7 @@ impl GpuTrainer {
             n_out_tiles,
             padded_b,
             bucket_segments,
+            shared_from_buckets,
             ..
         } = *context;
         let prof_t0 = &mut *context.prof_t0;
@@ -6705,8 +6766,10 @@ impl GpuTrainer {
         memset_zero(&self.stream, &self.ft_b_grad)?;
         memset_zero(&self.stream, &self.l1_w_grad)?;
         memset_zero(&self.stream, &self.l1_b_grad)?;
-        memset_zero(&self.stream, &self.l1_shared_weight_grad)?;
-        memset_zero(&self.stream, &self.l1_shared_bias_grad)?;
+        if !shared_from_buckets {
+            memset_zero(&self.stream, &self.l1_shared_weight_grad)?;
+            memset_zero(&self.stream, &self.l1_shared_bias_grad)?;
+        }
         memset_zero(&self.stream, &self.l2_w_grad)?;
         memset_zero(&self.stream, &self.l2_b_grad)?;
         memset_zero(&self.stream, &self.l3_w_grad)?;
@@ -7186,6 +7249,9 @@ impl GpuTrainer {
         debug_assert!(b.is_multiple_of(16) && ft_out.is_multiple_of(16));
         if self.freeze_ft || l1_input_gradient_fused(self.ws.l1_out) {
             // `ft_post_grad_from_l1*` recomputes this product per FT column.
+        } else if shared_from_buckets {
+            // FT activation kernels add both buffers, even after a batch with invalid buckets.
+            memset_zero(&self.stream, &self.ws.dcombined_from_l1_shared)?;
         } else if self.tf32 {
             // C[b, ft_out] = dl1_total[b, l1_out] @ l1_shared_weight[ft_out, l1_out]^T (reduce 軸 l1_out)。
             // SAFETY: dl1_total / l1_shared_weight / dcombined_from_l1_shared は cudaMalloc 由来、長さは arch
@@ -7243,43 +7309,44 @@ impl GpuTrainer {
                 ]
             }
         }?;
-        // SAFETY: sorted inputs and gradients span padded_b rows; padding inputs are finite and
-        // padding gradients are zero. cuBLAS uses the same stream as their producers.
-        unsafe {
-            self.cublas.sgemm_xt_y_rowmajor(
-                ft_out as i32,   // m = in_dim
-                l1_out as i32,   // n = out_dim
-                padded_b as i32, // k = sorted batch
-                self.ws.combined_sorted.cu_deviceptr() as *const f32,
-                self.ws.dl1_total_sorted.cu_deviceptr() as *const f32,
-                self.l1_shared_weight_grad.cu_deviceptr() as *mut f32,
-            )?;
-        }
-        // L1 shared bias backward。cuda-oxide 版は 256 要素固定 shared array + 先頭 out_dim thread の
-        // 初期化 / flush で block_dim.x (256) >= out_dim (= l1_out) を前提にする。native CUDA C++
-        // 版は batch * out_dim を 1D launch し `i % out_dim` へ直接 global atomicAdd するため
-        // block 幅には依存しない。共有 launch site なので厳しい方 (cuda-oxide の shared array 容量)
-        // に合わせて l1_out <= 256 を検査する。起動時 CLI も l1_out <= 256 を保証する。
-        debug_assert!(
-            l1_out <= 256,
-            "bias_grad_l1_shared requires block_dim.x >= output_dimension"
-        );
-        unsafe {
-            // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
-            // stream の完了を待つ同期点まで生存する device allocation。
-            cuda_launch! {
-                kernel: bias_grad_l1_shared,
-                stream: self.stream,
-                module: self.module,
-                config: cfg_1d(b * l1_out),
-                args: [
-                    slice(self.ws.dl1_total),
-                    slice(self.l1_shared_bias_grad),
-                    b_u32, l1_out as u32
-                ]
+        if !shared_from_buckets {
+            // SAFETY: sorted inputs and gradients span padded_b rows; padding inputs are finite and
+            // padding gradients are zero. cuBLAS uses the same stream as their producers.
+            unsafe {
+                self.cublas.sgemm_xt_y_rowmajor(
+                    ft_out as i32,   // m = in_dim
+                    l1_out as i32,   // n = out_dim
+                    padded_b as i32, // k = sorted batch
+                    self.ws.combined_sorted.cu_deviceptr() as *const f32,
+                    self.ws.dl1_total_sorted.cu_deviceptr() as *const f32,
+                    self.l1_shared_weight_grad.cu_deviceptr() as *mut f32,
+                )?;
             }
-        }?;
-
+            // L1 shared bias backward。cuda-oxide 版は 256 要素固定 shared array + 先頭 out_dim thread の
+            // 初期化 / flush で block_dim.x (256) >= out_dim (= l1_out) を前提にする。native CUDA C++
+            // 版は batch * out_dim を 1D launch し `i % out_dim` へ直接 global atomicAdd するため
+            // block 幅には依存しない。共有 launch site なので厳しい方 (cuda-oxide の shared array 容量)
+            // に合わせて l1_out <= 256 を検査する。起動時 CLI も l1_out <= 256 を保証する。
+            debug_assert!(
+                l1_out <= 256,
+                "bias_grad_l1_shared requires block_dim.x >= output_dimension"
+            );
+            unsafe {
+                // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                // stream の完了を待つ同期点まで生存する device allocation。
+                cuda_launch! {
+                    kernel: bias_grad_l1_shared,
+                    stream: self.stream,
+                    module: self.module,
+                    config: cfg_1d(b * l1_out),
+                    args: [
+                        slice(self.ws.dl1_total),
+                        slice(self.l1_shared_bias_grad),
+                        b_u32, l1_out as u32
+                    ]
+                }
+            }?;
+        }
         prof_tick!("bwd_l1_shared");
 
         // -- Backward 4 reverse: L1 per-bucket dense grad (weight → input、sorted layout)。
@@ -7348,6 +7415,16 @@ impl GpuTrainer {
             }?;
         }
         prof_tick!("bwd_L1_wB");
+        // Dense QAT already folds the shared weights into the temporary bucket slabs.
+        let input_weights = if shared_from_buckets
+            && !self.qat_active()
+            && !l1_input_gradient_fused(l1_out)
+            && !self.freeze_ft
+        {
+            &self.l1_effective_params.as_ref().unwrap().w
+        } else {
+            &self.l1_w
+        };
         // L1 input backward: `dx[b][i] = Σ_o dl1_total_sorted[b][o] * w[bucket][o][i]`。
         // `self.tf32` で per-bucket cuBLAS Sgemm (matmul のみ、beta=0) と手書き tiled kernel を
         // 分岐する。手書き kernel は sorted dx を別 buffer に出さず bucket_perm で original order
@@ -7357,9 +7434,13 @@ impl GpuTrainer {
         if self.freeze_ft || l1_input_gradient_fused(self.ws.l1_out) {
             // `ft_post_grad_from_l1*` recomputes this product per FT column.
         } else if self.tf32 {
+            if self.l1_effective_params.is_some() && !shared_from_buckets {
+                // Invalid rows have inverse-permutation destinations but no GEMM to overwrite stale dx.
+                memset_zero(&self.stream, &self.ws.dcombined_from_l1_sorted)?;
+            }
             let segs = bucket_segments;
             let dl1_base = self.ws.dl1_total_sorted.cu_deviceptr() as *const f32;
-            let l1w_base = self.l1_w.cu_deviceptr() as *const f32;
+            let l1w_base = input_weights.cu_deviceptr() as *const f32;
             let dx_base = self.ws.dcombined_from_l1_sorted.cu_deviceptr() as *mut f32;
             for (g, &(row0, m)) in segs.iter().enumerate().take(self.num_buckets) {
                 if m == 0 {
@@ -7416,7 +7497,7 @@ impl GpuTrainer {
                     },
                     args: [
                         slice(self.ws.dl1_total_sorted),
-                        slice(self.l1_w),
+                        slice(input_weights),
                         slice(self.ws.bucket_idx_sorted_dev),
                         slice(self.ws.bucket_perm_dev),
                         slice_mut(self.ws.dcombined_from_l1),
@@ -7455,6 +7536,19 @@ impl GpuTrainer {
             }
         }?;
 
+        if shared_from_buckets {
+            // SAFETY: one thread per input-major shared weight reads the corresponding
+            // output-major cell in every slab. The first l1_out threads also own the biases.
+            unsafe {
+                cuda_launch! {
+                    kernel: l1_reduce_bucket_grads, stream: self.stream, module: self.module,
+                    config: cfg_1d(ft_out * l1_out),
+                    args: [slice(self.l1_w_grad), slice(self.l1_b_grad),
+                        slice_mut(self.l1_shared_weight_grad), slice_mut(self.l1_shared_bias_grad),
+                        ft_out as u32, l1_out as u32, self.num_buckets as u32]
+                }
+            }?;
+        }
         prof_tick!("bwd_L1");
         if self.freeze_ft {
             return Ok(());
@@ -8631,6 +8725,275 @@ trainer_backend_impl! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn l1_shared_from_buckets_fp32() -> Result<(), Box<dyn std::error::Error>> {
+        check_l1_shared_from_buckets(false, false, 16, LayerStackHead::SplitSkip, false)?;
+        check_l1_shared_from_buckets(false, false, 64, LayerStackHead::SplitSkip, false)
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn l1_shared_from_buckets_tf32() -> Result<(), Box<dyn std::error::Error>> {
+        check_l1_shared_from_buckets(true, false, 16, LayerStackHead::SplitSkip, false)?;
+        check_l1_shared_from_buckets(true, false, 64, LayerStackHead::SplitSkip, false)
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn l1_shared_from_buckets_dense_qat() -> Result<(), Box<dyn std::error::Error>> {
+        check_l1_shared_from_buckets(true, true, 16, LayerStackHead::SplitSkip, false)
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn l1_shared_from_buckets_dense_concat() -> Result<(), Box<dyn std::error::Error>> {
+        check_l1_shared_from_buckets(true, false, 16, LayerStackHead::DenseConcat, false)
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn l1_shared_from_buckets_freeze_ft() -> Result<(), Box<dyn std::error::Error>> {
+        check_l1_shared_from_buckets(true, false, 64, LayerStackHead::SplitSkip, true)
+    }
+
+    #[cfg(feature = "native")]
+    fn shared_l1_trainer(
+        ctx: &std::sync::Arc<CudaContext>,
+        tf32: bool,
+        outputs: usize,
+        head: LayerStackHead,
+    ) -> Result<GpuTrainer, Box<dyn std::error::Error>> {
+        let init = LayerStackInit {
+            ft_b: init::LayerInit::uniform_abs(0.45, 13),
+            l1_b: init::LayerInit::uniform_abs(0.15, 17),
+            l1_shared_bias: init::LayerInit::uniform_abs(0.05, 19),
+            l2_b: init::LayerInit::uniform_abs(0.1, 23),
+            ..LayerStackInit::default_uniform()
+        };
+
+        GpuTrainer::new(
+            ctx,
+            64,
+            128,
+            outputs,
+            32,
+            head,
+            4,
+            BucketMode::ProgressKpAbs,
+            PrecisionFlags {
+                tf32,
+                ..PrecisionFlags::default()
+            },
+            shogi_features::FeatureSet::HalfKaHmMerged.spec(),
+            OptimizerKind::RAdam,
+            OptimGroupConfig::resolve(0.0, None, None, None, None, None, None),
+            None,
+            None,
+            &init,
+        )
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn l1_shared_from_buckets_tf32_valid_invalid_valid() -> Result<(), Box<dyn std::error::Error>> {
+        let ctx = crate::tests::gpu_test_context::test_cuda_context()?;
+        let mut trainer = shared_l1_trainer(&ctx, true, 64, LayerStackHead::SplitSkip)?;
+        trainer.enable_l1_shared_from_buckets()?;
+        let mut batch =
+            BatchData::smoke_dummy(64, shogi_features::FeatureSet::HalfKaHmMerged.spec());
+        batch.score.fill(300.0);
+        let loss = LossKind::Sigmoid { scale: 1.0 / 600.0 };
+        let tail = 48 * trainer.ws.ft_out..64 * trainer.ws.ft_out;
+        for invalid in [false, true, false] {
+            batch.bucket_idx.fill(0);
+            if invalid {
+                batch.bucket_idx[48..56].fill(-1);
+                batch.bucket_idx[56..].fill(4);
+            }
+            trainer.step(&batch.as_ref(), 0.01, 0.0, loss)?;
+            let sorted = trainer
+                .ws
+                .dcombined_from_l1_sorted
+                .to_host_vec(&trainer.stream)?;
+            let dx = trainer.ws.dcombined_from_l1.to_host_vec(&trainer.stream)?;
+            let shared = trainer
+                .ws
+                .dcombined_from_l1_shared
+                .to_host_vec(&trainer.stream)?;
+            for values in [&sorted, &dx] {
+                for row in values[tail.clone()].chunks_exact(trainer.ws.ft_out) {
+                    assert!(row.iter().all(|x| x.is_finite()));
+                    assert_eq!(row.iter().all(|&x| x == 0.0), invalid);
+                }
+            }
+            assert_eq!(
+                shared[..48 * trainer.ws.ft_out].iter().any(|&x| x != 0.0),
+                invalid
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "native")]
+    fn check_l1_shared_from_buckets(
+        tf32: bool,
+        qat: bool,
+        outputs: usize,
+        head: LayerStackHead,
+        freeze_ft: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use shogi_features::FeatureSet;
+        let ctx = crate::tests::gpu_test_context::test_cuda_context()?;
+        let spec = FeatureSet::HalfKaHmMerged.spec();
+        let inputs = 128;
+        let mut batch = BatchData::smoke_dummy(64, spec);
+        batch.score.fill(300.0);
+        let make = || shared_l1_trainer(&ctx, tf32, outputs, head);
+        let mut reference = make()?;
+        let mut reduced = make()?;
+        reference.set_freeze_ft(freeze_ft);
+        reduced.set_freeze_ft(freeze_ft);
+        reduced.enable_l1_shared_from_buckets()?;
+        if qat {
+            for t in [&mut reference, &mut reduced] {
+                t.configure_qat(Some(crate::qat::QatMode::Dense))?;
+            }
+        }
+        let loss = LossKind::Sigmoid { scale: 1.0 / 600.0 };
+        if !qat {
+            batch.bucket_idx[0] = 4;
+            batch.bucket_idx[1] = -1;
+            reference.validate(&batch.as_ref(), 0.0, loss)?;
+            reduced.validate(&batch.as_ref(), 0.0, loss)?;
+            let expected = reference.ws.l1_total.to_host_vec(&reference.stream)?;
+            let actual = reduced.ws.l1_total.to_host_vec(&reduced.stream)?;
+            assert_eq!(&expected[..2 * outputs], &actual[..2 * outputs]);
+        }
+        for step in 0..3 {
+            for (row, bucket) in batch.bucket_idx.iter_mut().enumerate() {
+                *bucket = ((row % 3 + step) % 4) as i32;
+            }
+            // The optimizer clears gradients in place.
+            for t in [&mut reference, &mut reduced] {
+                t.skip_optimizer_for_test = true;
+                t.step(&batch.as_ref(), 0.01, 0.0, loss)?;
+                t.skip_optimizer_for_test = false;
+            }
+            let compare = |name: &str,
+                           a: Vec<f32>,
+                           b: Vec<f32>,
+                           relative: f32,
+                           absolute: f32|
+             -> Result<(), Box<dyn std::error::Error>> {
+                assert_eq!(a.len(), b.len());
+                let peak = a.iter().map(|x| x.abs()).fold(0.0_f32, f32::max);
+                assert!(peak > 0.0, "{name} is zero");
+                for (i, (&x, &y)) in a.iter().zip(&b).enumerate() {
+                    assert!(
+                        (x - y).abs() <= absolute + relative * peak,
+                        "{name}[{i}] width={outputs} step={step}: {x} vs {y}, peak={peak}"
+                    );
+                }
+                Ok(())
+            };
+            // TF32 rounds the composed weight once, whereas separate products round both operands independently.
+            let tol = if tf32 { 0.003 } else { 1e-5 };
+            compare(
+                "total",
+                reference.ws.l1_total.to_host_vec(&reference.stream)?,
+                reduced.ws.l1_total.to_host_vec(&reduced.stream)?,
+                tol,
+                1e-7,
+            )?;
+            compare(
+                "dw",
+                reference
+                    .l1_shared_weight_grad
+                    .to_host_vec(&reference.stream)?,
+                reduced.l1_shared_weight_grad.to_host_vec(&reduced.stream)?,
+                tol,
+                1e-10,
+            )?;
+            compare(
+                "db",
+                reference
+                    .l1_shared_bias_grad
+                    .to_host_vec(&reference.stream)?,
+                reduced.l1_shared_bias_grad.to_host_vec(&reduced.stream)?,
+                tol,
+                1e-10,
+            )?;
+            if !freeze_ft && !l1_input_gradient_fused(outputs) {
+                let total_input_grad =
+                    |t: &GpuTrainer| -> Result<Vec<f32>, Box<dyn std::error::Error>> {
+                        let mut dx = t.ws.dcombined_from_l1.to_host_vec(&t.stream)?;
+                        for (x, shared) in dx
+                            .iter_mut()
+                            .zip(t.ws.dcombined_from_l1_shared.to_host_vec(&t.stream)?)
+                        {
+                            *x += shared;
+                        }
+                        Ok(dx)
+                    };
+                compare(
+                    "dx",
+                    total_input_grad(&reference)?,
+                    total_input_grad(&reduced)?,
+                    tol,
+                    1e-10,
+                )?;
+            }
+            let dw = reduced.l1_w_grad.to_host_vec(&reduced.stream)?;
+            let db = reduced.l1_b_grad.to_host_vec(&reduced.stream)?;
+            let shared_w = reduced.l1_shared_weight_grad.to_host_vec(&reduced.stream)?;
+            let shared_b = reduced.l1_shared_bias_grad.to_host_vec(&reduced.stream)?;
+            for o in 0..outputs {
+                assert_eq!(
+                    shared_b[o],
+                    (0..4).map(|g| db[g * outputs + o]).sum::<f32>()
+                );
+                for i in 0..inputs {
+                    assert_eq!(
+                        shared_w[i * outputs + o],
+                        (0..4)
+                            .map(|g| dw[(g * outputs + o) * inputs + i])
+                            .sum::<f32>()
+                    );
+                }
+            }
+            for t in [&mut reference, &mut reduced] {
+                t.step(&batch.as_ref(), 0.01, 0.0, loss)?;
+            }
+            for (name, a, b) in [
+                ("bucket weight", &reference.l1_w, &reduced.l1_w),
+                ("bucket bias", &reference.l1_b, &reduced.l1_b),
+                (
+                    "shared weight",
+                    &reference.l1_shared_weight,
+                    &reduced.l1_shared_weight,
+                ),
+                (
+                    "shared bias",
+                    &reference.l1_shared_bias,
+                    &reduced.l1_shared_bias,
+                ),
+                ("FT bias", &reference.ft_b, &reduced.ft_b),
+                ("L2 weight", &reference.l2_w, &reduced.l2_w),
+                ("L3 weight", &reference.l3_w, &reduced.l3_w),
+            ] {
+                compare(
+                    name,
+                    a.to_host_vec(&reference.stream)?,
+                    b.to_host_vec(&reduced.stream)?,
+                    1e-5,
+                    1e-7,
+                )?;
+            }
+        }
+        Ok(())
+    }
 
     #[cfg(feature = "native")]
     #[test]

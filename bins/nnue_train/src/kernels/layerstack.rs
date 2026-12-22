@@ -864,6 +864,70 @@ pub fn dense_mm_bwd_weight(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+#[kernel]
+pub fn l1_compose_buckets(
+    w: &[f32],
+    b: &[f32],
+    shared_w: &[f32],
+    shared_b: &[f32],
+    mut effective_w: DisjointSlice<f32>,
+    mut effective_b: DisjointSlice<f32>,
+    inputs: u32,
+    outputs: u32,
+    buckets: u32,
+) {
+    let tid = thread::index_1d();
+    let i = tid.get();
+    let inputs = inputs as usize;
+    let outputs = outputs as usize;
+    if i >= outputs * buckets as usize * inputs {
+        return;
+    }
+    if let Some(out) = effective_w.get_mut(tid) {
+        *out = w[i] + shared_w[(i % inputs) * outputs + i / inputs % outputs];
+    }
+    if let Some(out) = effective_b.get_mut(thread::index_1d()) {
+        *out = b[i] + shared_b[i % outputs];
+    }
+}
+
+#[kernel]
+pub fn l1_reduce_bucket_grads(
+    dw: &[f32],
+    db: &[f32],
+    mut shared_dw: DisjointSlice<f32>,
+    mut shared_db: DisjointSlice<f32>,
+    inputs: u32,
+    outputs: u32,
+    buckets: u32,
+) {
+    let tid = thread::index_1d();
+    let i = tid.get();
+    let inputs = inputs as usize;
+    let outputs = outputs as usize;
+    if i >= outputs * inputs {
+        return;
+    }
+    let offset = (i % outputs) * inputs + i / outputs;
+    let mut weight = 0.0_f32;
+    let mut bias = 0.0_f32;
+    let mut g = 0_usize;
+    while g < buckets as usize {
+        weight += dw[g * outputs * inputs + offset];
+        if i < outputs {
+            bias += db[g * outputs + i];
+        }
+        g += 1;
+    }
+    if let Some(out) = shared_dw.get_mut(tid) {
+        *out = weight;
+    }
+    if let Some(out) = shared_db.get_mut(thread::index_1d()) {
+        *out = bias;
+    }
+}
+
 /// Per-bucket dense parameter と全 bucket 共通 parameter を forward 用 buffer へ畳み込む。
 ///
 /// `folded[bucket][i] = bucketed[bucket][i] + shared[i]`。weight / bias のどちらにも
