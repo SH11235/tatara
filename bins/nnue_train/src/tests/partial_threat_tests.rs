@@ -454,24 +454,28 @@ fn check_partial_threat_active_gather_bits(
             ],
             &[],
             &[],
-            &[8],
+            &[8, 1, 4, 3, 8, 0, 2, 7, 6, 4, 1, 3, 5],
             &[10, 1, 7, 2, 4],
             &[],
             &[],
-            &[2, 4, 5, 1, 7, 8, 4, 0],
+            &[
+                2, 4, 5, 1, 7, 8, 4, 0, 3, 1, 9, 2, 10, 3, 6, 5, 1, 8, 2, 3, 1, 7, 8, 2, 5,
+            ],
         ],
         [
             &[],
             &[3],
             &[],
-            &[5, 5, 3, 0, 10, 7, 0],
+            &[5, 5, 3, 0, 10, 7, 0, 8, 1, 9, 10, 2, 5, 3, 4, 7, 8],
             &[],
             &[],
             &[
                 9, 1, 8, 6, 5, 4, 1, 3, 7, 0, 10, 4, 8, 3, 6, 7, 2, 10, 5, 9, 0, 2, 1, 8, 6, 10, 4,
                 3, 2,
             ],
-            &[4],
+            &[
+                4, 9, 6, 5, 2, 1, 8, 3, 0, 10, 4, 8, 3, 6, 7, 2, 10, 5, 9, 0, 2, 1, 8, 6,
+            ],
         ],
     ];
     let stale = f32::from_bits(0x7fc0_0001);
@@ -506,6 +510,7 @@ fn check_partial_threat_active_gather_bits(
         let actual = DeviceBuffer::from_host(&stream, &vec![stale; real_len + virtual_len])?;
         let scalar_config = cfg_1d(real_len);
         let pairs_config = partial_ft_gather_row_config(base, threats, rows, width)?;
+        let mut stm = None;
         for (perspective, lists) in lists.iter().enumerate() {
             let mut offsets = vec![0_u32];
             let mut positions = Vec::new();
@@ -562,6 +567,35 @@ fn check_partial_threat_active_gather_bits(
                         args: [slice(float), slice(positions), slice(offsets), slice(actual), slice(shape), add, scale, slice(mask)]
                     }?;
                     stream.synchronize()?;
+                }
+            }
+            if paired && variant == PartialGather::Row {
+                if let Some((stm_grad, sp, so)) = &stm {
+                    let combined =
+                        DeviceBuffer::from_host(&stream, &vec![stale; real_len + virtual_len])?;
+                    // SAFETY: the two indices and the aligned row grid match the row launches.
+                    unsafe {
+                        cuda_launch! {
+                            kernel: partial_ft_gather_fp16_pairs_active_interleaved,
+                            stream: stream, module: module, config: pairs_config,
+                            args: [slice(stm_grad), slice(sp), slice(so), slice(half), slice(positions),
+                                   slice(offsets), slice(combined), slice(shape), scale, slice(mask)]
+                        }
+                    }?;
+                    for (k, (x, y)) in combined
+                        .to_host_vec(&stream)?
+                        .iter()
+                        .zip(actual.to_host_vec(&stream)?)
+                        .enumerate()
+                    {
+                        assert_eq!(
+                            x.to_bits(),
+                            y.to_bits(),
+                            "interleaved {rows}/{width}, element {k}"
+                        );
+                    }
+                } else {
+                    stm = Some((half, positions, offsets));
                 }
             }
             let reference = reference.to_host_vec(&stream)?;
