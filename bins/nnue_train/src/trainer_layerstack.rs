@@ -16,6 +16,9 @@ fn ft_gradient_tiles_supported(l2_bytes: usize, fallback_name: &str) -> bool {
     }
     l2_bytes < LARGE_L2_BYTES
 }
+#[cfg(feature = "native")]
+#[path = "trainer_layerstack_pairs.rs"]
+mod pair_rows;
 #[path = "trainer_layerstack_qat.rs"]
 mod qat_impl;
 
@@ -2157,6 +2160,10 @@ pub(crate) struct GpuTrainer {
     #[cfg(feature = "native")]
     stm_index: Option<StmInverseIndex>,
     #[cfg(feature = "native")]
+    pub(crate) ft_pair_limit: usize,
+    #[cfg(feature = "native")]
+    pair_rows: Option<pair_rows::PairRows>,
+    #[cfg(feature = "native")]
     partial_fold: PartialFold,
     #[cfg(feature = "native")]
     partial_ft_virtual_rows: Option<DeviceBuffer<u32>>,
@@ -2501,14 +2508,14 @@ pub(crate) struct GpuWorkspace {
     dft_stm_out_h: Option<DeviceBuffer<f16>>,  // b × ft_out
     dft_nstm_out_h: Option<DeviceBuffer<f16>>, // b × ft_out
 
-    // -- inverse-index sparse_ft_backward scratch (sized by feature set) --
-    feat_counts: DeviceBuffer<u32>, // ft_in: per-feature histogram (atomic build)
+    // The scan includes pair rows, but the optimizer mask addresses only real features.
+    feat_counts: DeviceBuffer<u32>,
     #[cfg(feature = "native")]
     ft_tile_masks: DeviceBuffer<u32>,
-    feat_offsets: DeviceBuffer<u32>, // ft_in + 1: exclusive prefix sum (multi-block scan)
-    feat_block_sums: DeviceBuffer<u32>, // ceil(ft_in/1024): scan level 1 per-block total
-    feat_block_offsets: DeviceBuffer<u32>, // ceil(ft_in/1024)+1: scan level 2 (block totals)
-    feat_write_ctr: DeviceBuffer<u32>, // ft_in: scatter atomic counter
+    feat_offsets: DeviceBuffer<u32>,
+    feat_block_sums: DeviceBuffer<u32>,
+    feat_block_offsets: DeviceBuffer<u32>,
+    feat_write_ctr: DeviceBuffer<u32>,
     feat_positions: DeviceBuffer<u32>, // up to batch * max_active, grouped by feature
     #[cfg(feature = "native")]
     ft_active_rows: DeviceBuffer<u32>, // ft_in: 1 when either perspective uses the feature
@@ -3387,6 +3394,10 @@ impl GpuTrainer {
             } else {
                 None
             },
+            #[cfg(feature = "native")]
+            ft_pair_limit: 0,
+            #[cfg(feature = "native")]
+            pair_rows: None,
             #[cfg(feature = "native")]
             partial_fold,
             #[cfg(feature = "native")]
@@ -7760,6 +7771,45 @@ impl GpuTrainer {
         }
         prof_tick!("bwd_ftpost");
 
+        self.gather_ft_gradients(b, dft_inv_scale, profile_step, prof_t0)?;
+        prof_tick!("bwd_ftbwd");
+
+        #[cfg(feature = "native")]
+        if self
+            .precision_diagnostic
+            .as_ref()
+            .is_some_and(|d| d.steps.contains(&(self.step_count + 1)))
+        {
+            self.precision_snapshot(false)?;
+        }
+
+        Ok(())
+    }
+
+    fn gather_ft_gradients(
+        &mut self,
+        b: usize,
+        dft_inv_scale: f32,
+        profile_step: bool,
+        prof_t0: &mut std::time::Instant,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let b_u32 = b as u32;
+        let ft_out = self.ws.ft_out;
+        macro_rules! prof_tick {
+            ($label:expr) => {
+                if profile_step {
+                    self.stream.synchronize()?;
+                    let now = std::time::Instant::now();
+                    eprintln!(
+                        "[step-profile] {:<10} {:8.3} ms",
+                        $label,
+                        now.duration_since(*prof_t0).as_secs_f64() * 1000.0
+                    );
+                    *prof_t0 = now;
+                }
+            };
+        }
+
         // -- Backward 1+2 reverse: sparse_ft_backward × 2 を inverse-index pipeline で実装。
         // 各 (b, ri) thread が直接 38 atomic add する素朴版は atomic contention で memory
         // bandwidth が飽和するため、phase A (count) → B (prefix sum) → C (scatter) →
@@ -7821,26 +7871,45 @@ impl GpuTrainer {
             memset_zero(&self.stream, &self.ws.feat_counts)?;
             memset_zero(&self.stream, &self.ws.feat_write_ctr)?;
             prof_tick!("phA_reset");
-            // A: build_feature_counts
-            unsafe {
-                // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
-                // stream の完了を待つ同期点まで生存する device allocation。
-                cuda_launch! {
-                    kernel: build_feature_counts,
-                    stream: self.stream, module: self.module,
-                    config: cfg_1d(b * max_active),
-                    args: [
-                        slice(idx_dev),
-                        slice(self.ws.nnz_dev),
-                        slice(self.ws.feat_counts),
-                        b_u32, max_active as u32, ft_in as u32
-                    ]
-                }
-            }?;
+            #[cfg(feature = "native")]
+            let paired = self.pair_rows.as_ref();
+            #[cfg(feature = "native")]
+            let idx_dev = if let Some(plan) = paired {
+                plan.count(
+                    &self.stream,
+                    &self.module,
+                    idx_dev,
+                    &self.ws.nnz_dev,
+                    &self.ws.feat_counts,
+                    b,
+                )?;
+                &plan.indices
+            } else {
+                idx_dev
+            };
+            let index_rows = self.ws.feat_counts.len();
+            if index_rows == ft_in {
+                // A: build_feature_counts
+                unsafe {
+                    // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                    // stream の完了を待つ同期点まで生存する device allocation。
+                    cuda_launch! {
+                        kernel: build_feature_counts,
+                        stream: self.stream, module: self.module,
+                        config: cfg_1d(b * max_active),
+                        args: [
+                            slice(idx_dev),
+                            slice(self.ws.nnz_dev),
+                            slice(self.ws.feat_counts),
+                            b_u32, max_active as u32, ft_in as u32
+                        ]
+                    }
+                }?;
+            }
             prof_tick!("phA_count");
             // B: feat_counts の exclusive prefix sum (multi-block scan で全 SM を使う)。
             // 単一 block scan は 1 SM 律速 (ft_in ≈ 73K-138K で大半 idle) のため 3 段に分割。
-            let prefix_blocks = ft_in.div_ceil(1024) as u32;
+            let prefix_blocks = index_rows.div_ceil(1024) as u32;
             // level 1: 各 block が連続 1024 要素を block-local scan、block 総和を emit。
             unsafe {
                 // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
@@ -7857,7 +7926,7 @@ impl GpuTrainer {
                         slice(self.ws.feat_counts),
                         slice(offsets),
                         slice(self.ws.feat_block_sums),
-                        ft_in as u32
+                        index_rows as u32
                     ]
                 }
             }?;
@@ -7895,7 +7964,7 @@ impl GpuTrainer {
                     args: [
                         slice(offsets),
                         slice(self.ws.feat_block_offsets),
-                        ft_in as u32,
+                        index_rows as u32,
                         prefix_blocks
                     ]
                 }
@@ -7915,7 +7984,7 @@ impl GpuTrainer {
                         slice(offsets),
                         slice(self.ws.feat_write_ctr),
                         slice(positions),
-                        b_u32, max_active as u32, ft_in as u32
+                        b_u32, max_active as u32, index_rows as u32
                     ]
                 }
             }?;
@@ -7965,6 +8034,22 @@ impl GpuTrainer {
             // `ft_fp16_out` 時は dft が f16 なので f16 入力版の gather kernel を使う。
             if self.partial_threat() {
                 self.launch_partial_ft_gather(iter_idx, dft_inv_scale, active_rows_only)?;
+                #[cfg(feature = "native")]
+                if let Some(plan) = paired {
+                    let gradient = if iter_idx == 0 {
+                        &self.ws.dft_stm_out_h
+                    } else {
+                        &self.ws.dft_nstm_out_h
+                    };
+                    plan.gather(
+                        &self.stream,
+                        &self.module,
+                        gradient.as_ref().expect("FP16 gradients allocated"),
+                        (&self.ws.feat_positions, &self.ws.feat_offsets),
+                        &self.ft_w_grad,
+                        dft_inv_scale,
+                    )?;
+                }
             } else if iter_idx == 0 {
                 if active_rows_only {
                     #[cfg(feature = "native")]
@@ -8112,17 +8197,6 @@ impl GpuTrainer {
                 )?;
             }
         }
-        prof_tick!("bwd_ftbwd");
-
-        #[cfg(feature = "native")]
-        if self
-            .precision_diagnostic
-            .as_ref()
-            .is_some_and(|d| d.steps.contains(&(self.step_count + 1)))
-        {
-            self.precision_snapshot(false)?;
-        }
-
         Ok(())
     }
 
@@ -8782,6 +8856,7 @@ trainer_backend_impl! {
     feature_set: feature_set,
     batch: bucketed,
     weights: weights_for_export,
+    prepare_pairs: select_ft_pairs,
     begin_superbatch: begin_ft_qat_superbatch,
     finish_superbatch: finish_clamp_superbatch,
     king_aux_metrics: take_king_aux_metrics,
@@ -8945,7 +9020,6 @@ mod tests {
             for (row, bucket) in batch.bucket_idx.iter_mut().enumerate() {
                 *bucket = ((row % 3 + step) % 4) as i32;
             }
-            // The optimizer clears gradients in place.
             for t in [&mut reference, &mut reduced] {
                 t.skip_optimizer_for_test = true;
                 t.step(&batch.as_ref(), 0.01, 0.0, loss)?;

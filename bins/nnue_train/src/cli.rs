@@ -2095,6 +2095,13 @@ pub(crate) struct LayerstackArgs {
     #[arg(long)]
     pub(crate) stack_shared_delta: bool,
 
+    /// Maximum disjoint FT gradient pairs (0 disables pairing). Requires native
+    /// training with partial-width Threat and FP16 FT output, widths divisible by four.
+    /// Pairs are selected from the first training batch, including on resume.
+    /// Only the summation order changes, so rounding can differ.
+    #[arg(long, default_value_t = 0, value_name = "N")]
+    pub(crate) ft_pair_rows: usize,
+
     /// Sum bucket gradients for the shared L1 parameters and combine weights
     /// before TF32 products. Rounding can differ, especially with TF32.
     #[arg(long)]

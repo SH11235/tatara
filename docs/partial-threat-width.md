@@ -29,6 +29,28 @@ For FT output width L and Threat width T, compact Threat column j maps to FT col
 
 The training matrix is packed as `[piece real × L, Threat real × T, piece virtual × L, Threat virtual × T]`. Virtual rows exist only with the FT factorizer; the Threat virtual block holds the threat-pair rows followed, with `--threat-square-factorize`, by the Threat square rows (see [Training schedules](training-schedule.md#threat-square-factors---threat-square-factorize)). With `--king-region-factorize`, the full-width king-region piece rows follow the Threat virtual block. Optimizer moments and lookahead weights use the same packed layout. Forward reads a packed cache with factorizer contributions folded once after each optimizer step and after checkpoint loading. FP16 weight mode rounds the folded weight to FP16 before caching; the compact cache stores those rounded values as FP32. FP16 outputs and optimizer states are supported. Native forward groups positions by king bucket and loads four columns together when both widths are divisible by eight. The native fused optimizer updates the packed piece and Threat blocks with their respective row widths when the Threat width is divisible by eight and the FT width is divisible by four. Other widths and the cuda-oxide backend use separate optimizer kernels. FT norm reduction partitions rows across the GPU; fused updates accumulate the norms for the following step. Gradient gathering keeps the packed layout. FT precision sampling with `--precision-steps` requires full width.
 
+## Sharing FT gradient sums
+
+Use `layerstack --ft-pair-rows 1000` to share gradient sums for up to 1,000
+disjoint pairs of features. The default is zero. This requires native CUDA,
+trainable FT weights, FP16 FT output (`--all-optim` or `--ft-fp16` with
+`--ft-fp16-out`), partial-width Threat, both widths divisible by four and at
+most 256 active features per perspective.
+
+The trainer reads the first training batch in place and trains on it normally.
+It counts co-occurrences within each perspective, pooling both perspectives.
+Only features and pairs with at least eight occurrences qualify. Pairs within
+the same section are ranked by count times row width, with feature IDs breaking
+ties. Each feature can join one pair. The pair gather uses the row layout even
+when the real rows use the tile layout. On GPUs that default to the interleaved
+gather, enabling pairs switches the real rows to the row layout.
+
+Resume selects pairs again from the first batch delivered after restore.
+The table changes only gradient summation order, so rounding and subsequent
+training can differ. Checkpoints and exports contain no pair table.
+`experiment.json` records the limit in `params.ft_pair_rows` and the number
+selected in `results.effective_ft_pair_rows`.
+
 ## Quantized export
 
 The LayerStack version remains `0x7AF32F21`. All integers are little endian. The header writer is `LayerStackWeights::write_quantised_header`:

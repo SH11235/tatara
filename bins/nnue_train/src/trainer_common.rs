@@ -417,6 +417,7 @@ macro_rules! trainer_backend_impl {
         feature_set: $($feature_set:ident).+,
         batch: $batch_kind:ident,
         weights: $weights:ident,
+        $(prepare_pairs: $prepare_pairs:ident,)?
         $(begin_superbatch: $begin_superbatch:ident,)?
         $(finish_superbatch: $finish_superbatch:ident,)?
         $(king_aux_metrics: $king_aux_metrics:ident,)?
@@ -431,6 +432,12 @@ macro_rules! trainer_backend_impl {
                 self.step_count
             }
 
+            $(
+                #[cfg(feature = "native")]
+                fn prepare_ft_pairs(&mut self, batch: &nnue_train::dataloader::Batch) -> std::io::Result<Option<usize>> {
+                    self.$prepare_pairs(batch).map(Some).map_err(|e| std::io::Error::other(e.to_string()))
+                }
+            )?
             fn train_step(
                 &mut self,
                 batch: &nnue_train::dataloader::Batch,
