@@ -197,10 +197,12 @@ cargo test --workspace --exclude gpu-runtime --exclude progress-kpabs-train --ex
 | GPU | **Official: Ampere+ (sm_80+)**. Native CUDA also supports Turing (sm_75); cuda-oxide requires `CUDA_OXIDE_TARGET=sm_75` there | The embedded PTX architecture is bounded by the architectures reported by the installed NVCC |
 
 For the default native backend, the build selects the lowest compute capability
-reported by `nvidia-smi`, so its PTX can be JIT-compiled for every visible GPU.
+reported by `nvidia-smi` and embeds both machine code and PTX for that target.
+The driver can load compatible machine code directly. On other supported GPUs
+it compiles the PTX at load time.
 If the GPUs are newer than the installed toolkit, the target is clamped to the
-highest virtual architecture reported by `nvcc --list-gpu-arch`; the CUDA driver
-then JIT-compiles that PTX for the newer GPU. Set `TATARA_CUDA_COMPUTE` only to
+highest virtual architecture reported by `nvcc --list-gpu-arch`.
+Set `TATARA_CUDA_COMPUTE` only to
 override this selection explicitly.
 
 ## Resolving the CUDA toolkit root

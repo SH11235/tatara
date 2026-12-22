@@ -45,14 +45,14 @@ fn main() {
                 Some(maximum) if detected > maximum => {
                     println!(
                         "cargo:warning=detected CUDA compute capability {detected}, but NVCC \
-                         supports at most {maximum}; compiling PTX for {maximum}"
+                         supports at most {maximum}; compiling CUDA kernels for {maximum}"
                     );
                     maximum.to_string()
                 }
                 Some(_) => detected.to_string(),
                 None => {
                     println!(
-                        "cargo:warning=NVCC GPU architecture detection failed; compiling PTX \
+                        "cargo:warning=NVCC GPU architecture detection failed; compiling CUDA kernels \
                          for fallback compute capability 75"
                     );
                     "75".into()
@@ -60,7 +60,7 @@ fn main() {
             },
             None => {
                 println!(
-                    "cargo:warning=CUDA compute capability detection failed; compiling PTX for \
+                    "cargo:warning=CUDA compute capability detection failed; compiling CUDA kernels for \
                      fallback compute capability 75"
                 );
                 "75".into()
@@ -71,7 +71,7 @@ fn main() {
         !compute.is_empty() && compute.bytes().all(|byte| byte.is_ascii_digit()),
         "TATARA_CUDA_COMPUTE must be a numeric compute capability such as 75 or 120"
     );
-    let codegen = format!("arch=compute_{compute},code=compute_{compute}");
+    let codegen = format!("arch=compute_{compute},code=[sm_{compute},compute_{compute}]");
     let output_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR is set by Cargo"));
     // Keep NVCC's default fmad=true for native throughput. Numerical equivalence tests allow the
     // resulting fused mul-add rounding differences instead of requiring bit equality.
