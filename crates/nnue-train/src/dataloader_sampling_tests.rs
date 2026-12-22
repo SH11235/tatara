@@ -1224,10 +1224,8 @@ fn failed_check_pool_never_reads_another_teacher() {
         worker.input.take();
         worker.handle.take().unwrap().join().unwrap();
         let (input, jobs) = mpsc::channel();
-        let (results, output) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::channel();
         worker.input = Some(input);
-        worker.output = output;
         worker.handle = Some(thread::spawn(move || {
             if fail_on_receive {
                 ready_tx.send(()).unwrap();
@@ -1236,7 +1234,6 @@ fn failed_check_pool_never_reads_another_teacher() {
                 drop(jobs);
                 ready_tx.send(()).unwrap();
             }
-            drop(results);
             panic!("injected check worker failure");
         }));
         ready_rx.recv_timeout(Duration::from_secs(10)).unwrap();
@@ -1248,7 +1245,12 @@ fn failed_check_pool_never_reads_another_teacher() {
         )
         .unwrap();
         let mut first = TeacherFileLoader::new_range(&[&path], 0, 120_000).unwrap();
-        let error = pool.read(&mut first).err().unwrap();
+        let error = loop {
+            match pool.read(&mut first) {
+                Ok(records) => assert!(!records.is_empty()),
+                Err(error) => break error,
+            }
+        };
         assert!(
             error.to_string().contains("injected check worker failure"),
             "{error}"
@@ -1376,4 +1378,93 @@ fn cancellation_interrupts_result_wait_and_remaining_worker_records() {
     done_rx.recv_timeout(Duration::from_secs(10)).unwrap();
     task.join().unwrap();
     assert_eq!(checked.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn checked_blocks_preserve_bytes_and_defer_partial_read_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("positions.psv");
+    let sample = std::fs::read(fixture("sample.psv")).unwrap();
+    let mut full_hand = [0u8; 40];
+    full_hand[1] = 80;
+    let mut bit = 15 + 79;
+    for (count, code, width) in [
+        (18, 0, 3),
+        (4, 1, 5),
+        (4, 5, 5),
+        (4, 3, 5),
+        (4, 7, 5),
+        (2, 15, 7),
+        (2, 31, 7),
+    ] {
+        for _ in 0..count {
+            for shift in 0..width {
+                full_hand[bit / 8] |= ((code >> shift) & 1) << (bit % 8);
+                bit += 1;
+            }
+        }
+    }
+    assert_eq!(bit, 256);
+    let mut bytes = Vec::new();
+    let mut seed = 37u32;
+    for i in 0..5127 {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        let start = (seed as usize % (sample.len() / 40)) * 40;
+        match i {
+            1023 => bytes.extend_from_slice(&full_hand),
+            1024 => bytes.extend_from_slice(&[255; 40]),
+            _ => bytes.extend_from_slice(&sample[start..start + 40]),
+        }
+    }
+    std::fs::write(&path, &bytes).unwrap();
+    let mut reader = TeacherFileLoader::new_range(&[&path], 0, bytes.len() as u64).unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(bytes.len() as u64 - 1)
+        .unwrap();
+    let mut pool = CheckPool::new(3, Arc::new(AtomicBool::new(false))).unwrap();
+    for raw in bytes.chunks_exact(40).take(5126) {
+        if reader.checked_records.is_empty() {
+            reader.checked_records = pool.read(&mut reader).unwrap();
+            assert!(reader.pending_checks.len() < 3);
+        }
+        let (TeacherRecord::Psv(record), checked) = reader.checked_records.pop_front().unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(record.as_bytes(), raw);
+        assert_eq!(
+            checked.unwrap(),
+            shogi_features::threat::is_in_check(&record.decode())
+        );
+    }
+    assert!(reader.checked_records.is_empty());
+    assert_eq!(
+        pool.read(&mut reader).err().unwrap().kind(),
+        io::ErrorKind::UnexpectedEof
+    );
+}
+
+#[test]
+fn checked_hcpe_error_precedes_score_drop_across_blocks() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bad.hcpe");
+    let mut bytes = std::fs::read(fixture("sample.hcpe")).unwrap().repeat(32);
+    bytes[3072 * 38..3073 * 38].fill(255);
+    std::fs::write(&path, &bytes).unwrap();
+    let mut source =
+        PsvEpochReader::new_range(&[&path], 0, bytes.len() as u64, Some(1), None, None).unwrap();
+    source.sampling.skip_in_check = true;
+    source.check_pool = Some(Arc::new(Mutex::new(
+        CheckPool::new(3, Arc::clone(&source.stop)).unwrap(),
+    )));
+    let error = (0..3073).find_map(|_| source.next().err()).unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert!(
+        error.to_string().contains("bad.hcpe: record 3072"),
+        "{error}"
+    );
+    assert_eq!(source.sampling_counts.read.load(Ordering::Relaxed), 3073);
 }
