@@ -62,8 +62,7 @@ not available.
 To check your GPU, run four short training jobs with the same data and settings
 and separate output directories. Run `--ft-pair-rows 0` then
 `--ft-pair-rows 1000`, then repeat in reverse order. Compare pos/s from
-superbatch 2 onward. Specify 1000 if it is consistently faster. On the
-RTX 3080 Ti, a larger limit brings no further gain.
+superbatch 2 onward. Specify 1000 if it is consistently faster.
 
 LayerStack training also sums bucket gradients for shared L1 parameters by
 default. The TF32 path can combine weights before multiplication.

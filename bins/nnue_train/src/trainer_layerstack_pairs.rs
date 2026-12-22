@@ -113,6 +113,16 @@ fn pick(batch: &Batch, rows: usize, limit: usize) -> Vec<[usize; 2]> {
         .collect()
 }
 
+fn skip_if_out_of_memory<T>(result: Result<T>, optional: bool) -> Result<Option<T>> {
+    match result {
+        Err(error) if optional && gpu_runtime::is_out_of_memory(error.as_ref()) => {
+            println!("[ft] training without pairs: not enough GPU memory ({error})");
+            Ok(None)
+        }
+        result => result.map(Some),
+    }
+}
+
 impl super::GpuTrainer {
     pub(super) fn select_ft_pairs(&mut self, batch: &Batch) -> Result<usize> {
         if self.ft_pair_limit == 0 {
@@ -156,13 +166,10 @@ impl super::GpuTrainer {
         let install = allocate().and_then(|(plan, [counts, offsets, sums, starts, next])| {
             Ok((plan, counts?, offsets?, sums?, starts?, next?))
         });
-        let (plan, counts, offsets, sums, starts, next) = match install {
-            Ok(buffers) => buffers,
-            Err(error) if self.ft_pairs_optional => {
-                println!("[ft] training without pairs: buffer setup failed ({error})");
-                return Ok(0);
-            }
-            Err(error) => return Err(error),
+        let Some((plan, counts, offsets, sums, starts, next)) =
+            skip_if_out_of_memory(install, self.ft_pairs_optional)?
+        else {
+            return Ok(0);
         };
         self.ws.feat_counts = counts;
         self.ws.feat_offsets = offsets;
@@ -275,7 +282,7 @@ impl PairRows {
 #[cfg(test)]
 mod tests {
     use super::super::*;
-    use super::{Batch, Result, pick};
+    use super::{Batch, Result, pick, skip_if_out_of_memory};
     use clap::Parser;
     use nnue_train::trainer::TrainerBackend;
     use shogi_features::{FeatureSet, ThreatProfile, threat::ThreatSquareFactors};
@@ -494,6 +501,18 @@ mod tests {
                 }
             }
         }
+        let oversized = || -> Result<_> { Ok(DeviceBuffer::<u32>::zeroed(&t.stream, 1 << 40)?) };
+        assert!(skip_if_out_of_memory(oversized(), true)?.is_none());
+        assert!(skip_if_out_of_memory(oversized(), false).is_err());
+        assert!(skip_if_out_of_memory::<()>(Err("upload failed".into()), true).is_err());
+        assert_eq!(skip_if_out_of_memory(Ok(1), true)?, Some(1));
+        t.cache_tile = true;
+        assert!(t.gathers_tiles_for_cache());
+        t.set_freeze_ft(true);
+        assert!(!t.gathers_tiles_for_cache());
+        t.set_freeze_ft(false);
+        t.cache_tile = false;
+        assert!(!t.gathers_tiles_for_cache());
         for (args, cache_tile, count) in [
             (&[][..], false, 0),
             (&["--ft-pair-rows", "0"], true, 0),
