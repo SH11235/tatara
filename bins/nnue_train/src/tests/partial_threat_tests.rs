@@ -1337,3 +1337,148 @@ fn threat_square_clamp_bounds_the_folded_threat_weights() -> Result<(), Box<dyn 
     }
     Ok(())
 }
+
+#[cfg(feature = "native")]
+#[test]
+fn partial_ft_column_tile_matches_wide_bitwise() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::trainer_layerstack::{PARTIAL_FT_PIECE_LIMITS, PartialForward, PartialFp16Forward};
+
+    let ctx = test_cuda_context()?;
+    let stream = gpu_runtime::create_compute_stream(&ctx)?;
+    let module = load_kernel_module_with_fallback(&ctx, "nnue_train")?;
+    let (batch, stride, base) = (35_usize, 80_usize, 1500_usize);
+    let order = DeviceBuffer::from_host(
+        &stream,
+        &(0..2 * batch)
+            .map(|i| {
+                if i < batch {
+                    batch - 1 - i
+                } else {
+                    batch + (i + 9) % batch
+                }
+            })
+            .map(|i| i as i32)
+            .collect::<Vec<_>>(),
+    )?;
+    let mut counts = vec![0_i32; batch * 3];
+    let mut inputs = [vec![-1_i32; batch * stride], vec![-1_i32; batch * stride]];
+    for b in 1..batch {
+        for (side, input) in inputs.iter_mut().enumerate() {
+            let row = &mut input[b * stride..(b + 1) * stride];
+            if b >= 19 {
+                for (n, f) in row[..40].iter_mut().enumerate() {
+                    *f = (b * 40 + n + side) as i32;
+                }
+                counts[b] = 40;
+                counts[(side + 1) * batch + b] = 40;
+            } else {
+                let t = base as i32;
+                row[..9].copy_from_slice(&[0, t, 1, t, -1, t + 4, i32::MAX, 2, 2]);
+                let end = 9 + side;
+                if side == 1 {
+                    row[9] = 3;
+                }
+                counts[(side + 1) * batch + b] = end as i32;
+                counts[b] = if b == 1 { 10 } else { stride as i32 };
+                for (n, f) in row[10..counts[b] as usize].iter_mut().enumerate() {
+                    *f = t + 1 + ((n + b) % 3) as i32;
+                }
+            }
+        }
+    }
+    let counts = DeviceBuffer::from_host(&stream, &counts)?;
+    for (rows, width) in [
+        (1536_usize, 512_usize),
+        (1552, 528),
+        (1544, 512),
+        (1536, 520),
+        (1536, 130),
+    ] {
+        let shape = DeviceBuffer::from_host(
+            &stream,
+            &[rows as u32, base as u32, 4, width as u32, stride as u32],
+        )?;
+        let mut weights: Vec<f16> = (0..base * rows + 4 * width)
+            .map(|i| (((i * 7 % 251) as f32 - 125.0) / 113.0) as f16)
+            .collect();
+        // Moving the first Threat past the cancelling pair changes the low bit.
+        weights[0] = 32768.0_f16;
+        weights[rows] = -32768.0_f16;
+        weights[2 * rows] = 0.0_f16;
+        weights[base * rows] = f16::from_bits(1);
+        let weights = DeviceBuffer::from_host(&stream, &weights)?;
+        let mode = PartialForward::ColumnTile.for_shape(rows, width);
+        let aligned = rows % 16 == 0 && width % 16 == 0;
+        assert_eq!(mode == PartialForward::ColumnTile, aligned);
+        for (side, input) in inputs.iter().enumerate() {
+            let indices = DeviceBuffer::from_host(&stream, input)?;
+            for flags in [0, PARTIAL_FT_PIECE_LIMITS] {
+                let batch_order = batch as u64 | (((side * batch) as u64) << 32) | flags;
+                let expected =
+                    DeviceBuffer::from_host(&stream, &vec![f16::INFINITY; batch * rows])?;
+                let output =
+                    DeviceBuffer::from_host(&stream, &vec![f16::NEG_INFINITY; batch * rows])?;
+                // SAFETY: both permutations cover the batch and all feature and limit planes match the shape.
+                unsafe {
+                    if aligned {
+                        cuda_launch! {
+                            kernel: partial_ft_forward_fp16_weights_out_wide, stream: stream, module: module,
+                            config: cfg_1d(batch * rows / 8),
+                            args: [slice(weights), slice(indices), slice(counts), slice(expected),
+                                   slice(shape), batch_order, slice(order)]
+                        }?;
+                    } else {
+                        cuda_launch! {
+                            kernel: partial_ft_forward_fp16_weights_out, stream: stream, module: module,
+                            config: cfg_1d(batch * rows),
+                            args: [slice(weights), slice(indices), slice(counts), slice(expected),
+                                   slice(shape), batch_order, slice(order)]
+                        }?;
+                    }
+                    PartialFp16Forward {
+                        stream: &stream,
+                        module: &module,
+                        weights: &weights,
+                        indices: &indices,
+                        counts: &counts,
+                        output: &output,
+                        shape: &shape,
+                        order: &order,
+                        batch_order,
+                        rows,
+                    }
+                    .launch(mode, width)?;
+                }
+                let expected = expected.to_host_vec(&stream)?;
+                let actual = output.to_host_vec(&stream)?;
+                if side == 0 {
+                    assert_eq!(expected[rows].to_bits(), 1);
+                }
+                for (i, (a, e)) in actual.iter().zip(expected).enumerate() {
+                    assert_eq!(
+                        a.to_bits(),
+                        e.to_bits(),
+                        "{mode:?} FT {rows} side {side} flags {flags} index {i}"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "native")]
+#[test]
+fn partial_ft_column_tile_fallback() {
+    use crate::trainer_layerstack::PartialForward::{ColumnTile, Narrow, Wide};
+
+    let max_rows = 256 * usize::from(u16::MAX);
+    assert_eq!(ColumnTile.for_shape(max_rows, 512), ColumnTile);
+    assert_eq!(ColumnTile.for_shape(max_rows + 16, 512), Wide);
+    assert_eq!(Wide.for_shape(1536, 512), Wide);
+    assert_eq!(Narrow.for_shape(1536, 512), Narrow);
+    for (rows, width) in [(1544, 512), (1536, 520), (1536, 130)] {
+        assert_eq!(ColumnTile.for_shape(rows, width), Narrow);
+        assert_eq!(Wide.for_shape(rows, width), Narrow);
+    }
+}
