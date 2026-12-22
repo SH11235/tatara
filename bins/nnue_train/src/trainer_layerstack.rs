@@ -10884,4 +10884,4 @@ mod tests {
 }
 
 #[cfg(feature = "native")]
-mod sampling;
+pub(crate) mod sampling;

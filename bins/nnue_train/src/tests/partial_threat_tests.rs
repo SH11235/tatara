@@ -1588,9 +1588,120 @@ fn ft_i8_column_tile_matches_f64() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// 二分探索を木にまとめた起動が、host で 1 段ずつ進めた二分探索と同じ尺度・同じ抽選になること。
+/// host の和は kernel と同じ順 (512 本の部分和、warp ごとの木、warp 間の木) で足す。
+#[cfg(feature = "native")]
+#[test]
+fn ft_sampling_search_matches_serial_bisection() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::trainer_layerstack::sampling::{SEARCH_PASSES, SEARCH_STATE_LEN, search_config};
+    fn tree(mut x: [f32; 32]) -> f32 {
+        for d in [16, 8, 4, 2, 1] {
+            for l in 0..d {
+                x[l] += x[l + d];
+            }
+        }
+        x[0]
+    }
+    let ctx = test_cuda_context()?;
+    let stream = gpu_runtime::create_compute_stream(&ctx)?;
+    let module = load_kernel_module_with_fallback(&ctx, "nnue_train")?;
+    for (n, ratio, spread) in [
+        (1_usize, 0.5_f32, 1.0_f32),
+        (777, 0.35, 8.0),
+        (16384, 0.75, 20.0),
+        (65536, 0.5, 3.0),
+    ] {
+        let norms: Vec<f32> = (0..n)
+            .map(|i| {
+                let u = (i.wrapping_mul(2_654_435_761) % 65_521) as f32 / 65_521.0;
+                if i % 97 == 5 {
+                    0.0
+                } else {
+                    (spread * (u - 0.5)).exp() * 1e-3
+                }
+            })
+            .collect();
+        let expected_scale = {
+            let (mut lo, mut hi) = (0_u32, 0x7f7f_ffff_u32);
+            for _ in 0..28 {
+                let mid = lo + (hi - lo) / 2;
+                let scale = f32::from_bits(mid);
+                let mut warps = [0.0_f32; 32];
+                for (w, warp) in warps.iter_mut().take(16).enumerate() {
+                    *warp = tree(std::array::from_fn(|l| {
+                        norms
+                            .iter()
+                            .skip(w * 32 + l)
+                            .step_by(512)
+                            .fold(0.0, |sum, &x| sum + (x * scale).clamp(0.05, 1.0))
+                    }));
+                }
+                if tree(warps) < ratio * n as f32 {
+                    lo = mid
+                } else {
+                    hi = mid
+                }
+            }
+            f32::from_bits(hi)
+        };
+        let factors = DeviceBuffer::from_host(&stream, &norms)?;
+        let counts = DeviceBuffer::from_host(&stream, &vec![3_i32; n])?;
+        let selected = DeviceBuffer::<i32>::zeroed(&stream, n)?;
+        let search = DeviceBuffer::<u32>::zeroed(&stream, SEARCH_STATE_LEN)?;
+        // SAFETY: the norm, count and selection buffers cover `n` positions and the state every pass.
+        unsafe {
+            for pass in 0..SEARCH_PASSES {
+                cuda_launch! {kernel:ft_sampling_search,stream:stream,module:module,config:search_config(),
+                args:[slice(factors),slice(search),n as u32,ratio,pass]}?;
+            }
+            cuda_launch! {kernel:ft_sampling_draw,stream:stream,module:module,config:cfg_1d(n),
+            args:[slice(factors),slice(counts),slice(selected),slice(search),n as u32,ratio,7_u64,11_u64,SEARCH_PASSES]}?;
+        }
+        let state = search.to_host_vec(&stream)?;
+        let last = &state[state.len() - state.len() / SEARCH_PASSES as usize..];
+        let (mut lo, mut hi, mut node) = (last[0], last[1], 1);
+        while node < last.len() - 2 {
+            let mid = lo + (hi - lo) / 2;
+            let below = f32::from_bits(last[2 + node]) < ratio * n as f32;
+            if below {
+                lo = mid
+            } else {
+                hi = mid
+            }
+            node = 2 * node + usize::from(below);
+        }
+        assert_eq!(hi, expected_scale.to_bits(), "n={n}");
+        let mix = |mut x: u64| {
+            x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            x ^ (x >> 31)
+        };
+        let key = mix(7 ^ mix(11));
+        let factors = factors.to_host_vec(&stream)?;
+        let selected = selected.to_host_vec(&stream)?;
+        for (i, &norm) in norms.iter().enumerate() {
+            let p = (norm * expected_scale).clamp(0.05, 1.0);
+            let threshold = (p * 16_777_216.0).ceil() as u32;
+            let bits = mix(key
+                .wrapping_add(i as u64)
+                .wrapping_add(0x9e37_79b9_7f4a_7c15));
+            let keep = ((bits >> 40) as u32) < threshold;
+            let factor = if keep {
+                16_777_216.0 / threshold as f32
+            } else {
+                0.0
+            };
+            assert_eq!(factors[i].to_bits(), factor.to_bits(), "n={n} position={i}");
+            assert_eq!(selected[i], if keep { 3 } else { 0 });
+        }
+    }
+    Ok(())
+}
+
 #[cfg(feature = "native")]
 #[test]
 fn ft_sampling_unbiased_zero_and_replay() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::trainer_layerstack::sampling::{SEARCH_PASSES, SEARCH_STATE_LEN, search_config};
     use gpu_runtime::LaunchConfig;
     let ctx = test_cuda_context()?;
     let stream = gpu_runtime::create_compute_stream(&ctx)?;
@@ -1611,23 +1722,23 @@ fn ft_sampling_unbiased_zero_and_replay() -> Result<(), Box<dyn std::error::Erro
     let counts = DeviceBuffer::from_host(&stream, &vec![1_i32; N])?;
     let selected = DeviceBuffer::<i32>::zeroed(&stream, N)?;
     let factors = DeviceBuffer::<f32>::zeroed(&stream, N)?;
+    let search = DeviceBuffer::<u32>::zeroed(&stream, SEARCH_STATE_LEN)?;
     let draw = |step: u64| -> Result<_, Box<dyn std::error::Error>> {
         let config = LaunchConfig {
             grid_dim: ((N / 8) as u32, 1, 1),
             block_dim: (256, 1, 1),
             shared_mem_bytes: 0,
         };
-        let reduce = LaunchConfig {
-            grid_dim: (1, 1, 1),
-            block_dim: (512, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        // SAFETY: both half buffers cover N rows and the single reduction block owns N factors.
+        // SAFETY: both half buffers cover N rows, and the search state holds one record per pass.
         unsafe {
             cuda_launch! {kernel:ft_sampling_norm,stream:stream,module:module,config:config,
             args:[slice(a),slice(b),slice(factors),N as u32,8_u32,1_u32]}?;
-            cuda_launch! {kernel:ft_sampling_draw,stream:stream,module:module,config:reduce,
-            args:[slice(factors),slice(counts),slice(selected),N as u32,0.5_f32,91_u64,step]}?;
+            for pass in 0..SEARCH_PASSES {
+                cuda_launch! {kernel:ft_sampling_search,stream:stream,module:module,config:search_config(),
+                args:[slice(factors),slice(search),N as u32,0.5_f32,pass]}?;
+            }
+            cuda_launch! {kernel:ft_sampling_draw,stream:stream,module:module,config:cfg_1d(N),
+            args:[slice(factors),slice(counts),slice(selected),slice(search),N as u32,0.5_f32,91_u64,step,SEARCH_PASSES]}?;
         }
         Ok(factors.to_host_vec(&stream)?)
     };

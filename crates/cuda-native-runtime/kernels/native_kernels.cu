@@ -89,13 +89,13 @@ extern "C" __global__ void ft_gradient_tiles_sum(
 }
 
 
-// Quantize the effective L1 sum once; shared storage is input-major.
+// Quantize the effective L1 sum once; shared storage is input-major. `pack` also stores the levels.
 extern "C" __global__ void qat_weight(
     const float* w, unsigned long long n,
     const float* shared, unsigned long long,
     float* out, unsigned long long,
-    signed char* l1_bytes, unsigned long long,
-    unsigned int inputs, unsigned int outputs, unsigned int merge, unsigned int bias
+    signed char* bytes, unsigned long long,
+    unsigned int inputs, unsigned int outputs, unsigned int merge, unsigned int bias, unsigned int pack
 ) {
     const unsigned long long i = static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -105,7 +105,33 @@ extern "C" __global__ void qat_weight(
     double q = round(static_cast<double>(value) * scale);
     q = fmin(bias ? 2147483647.0 : 127.0, fmax(bias ? -2147483648.0 : -128.0, q));
     out[i] = static_cast<float>(q / scale);
-    if (merge && !bias) l1_bytes[i] = static_cast<signed char>(q);
+    if (pack) bytes[i] = static_cast<signed char>(q);
+}
+
+// Single-precision forms of the QAT rounding; double throughput on consumer GPUs is 1/64 of float.
+// `round(double(bias) * 8128)` with saturation to int. Below 1024 the product stays under 2^23, so
+// `product - nearest` is exact and `error` holds the rest of the exact product. A tie of the exact
+// value rounds away from zero, and a remainder below one half cannot be carried over it by `error`.
+__device__ __forceinline__ long long qat_bias_level(float bias) {
+    if (fabsf(bias) < 1024.0F) {
+        const float product = __fmul_rn(bias, 8128.0F);
+        const float error = fmaf(bias, 8128.0F, -product);
+        const float nearest = rintf(product);
+        const float remainder = product - nearest;
+        int level = static_cast<int>(nearest);
+        if (remainder == 0.5F && (error > 0.0F || (error == 0.0F && product > 0.0F))) ++level;
+        if (remainder == -0.5F && (error < 0.0F || (error == 0.0F && product < 0.0F))) --level;
+        return level;
+    }
+    return static_cast<long long>(
+        fmin(2147483647.0, fmax(-2147483648.0, round(static_cast<double>(bias) * 8128.0))));
+}
+
+// `float(double(raw) / 8128)`. An int up to 2^24 is exact in float, where rounding the quotient
+// through double first gives the same value as one correctly rounded float division.
+__device__ __forceinline__ float qat_affine_value(int raw) {
+    if (raw >= -(1 << 24) && raw <= (1 << 24)) return static_cast<float>(raw) / 8128.0F;
+    return static_cast<float>(static_cast<double>(raw) / 8128.0);
 }
 
 // Integer MAC avoids flooring an activation just below its lattice point after a floating sum.
@@ -120,7 +146,7 @@ extern "C" __global__ void qat_dense(
     unsigned int batch, unsigned int inputs, unsigned int outputs, unsigned int merge
 ) {
     const unsigned int thread = blockIdx.x * blockDim.x + threadIdx.x;
-    const unsigned int lanes = inputs >= 256 ? 32 : 1;
+    const unsigned int lanes = inputs >= 256 || outputs == 1 ? 32 : 1;
     const unsigned int lane = thread % lanes;
     const unsigned int i = thread / lanes;
     if (i >= batch * outputs) return;
@@ -141,9 +167,9 @@ extern "C" __global__ void qat_dense(
             sum += __shfl_down_sync(0xffffffff, sum, offset);
     }
     if (lane != 0) return;
-    sum += static_cast<long long>(fmin(2147483647.0, fmax(-2147483648.0, round(static_cast<double>(b) * 8128.0))));
+    sum += qat_bias_level(b);
     raw[i] = static_cast<int>(sum);
-    out[i] = static_cast<float>(static_cast<double>(raw[i]) / 8128.0);
+    out[i] = qat_affine_value(raw[i]);
 }
 
 // `qat_dense` for wide inputs: one warp per (row, group of 8 outputs). Each lane quantizes its
@@ -194,9 +220,9 @@ extern "C" __global__ void qat_dense_wide(
         float b = bias[neuron_base + o];
         if (merge) b += shared_bias[first + o];
         const long long sum = static_cast<long long>(sums[o])
-            + static_cast<long long>(fmin(2147483647.0, fmax(-2147483648.0, round(static_cast<double>(b) * 8128.0))));
+            + qat_bias_level(b);
         raw[i] = static_cast<int>(sum);
-        out[i] = static_cast<float>(static_cast<double>(raw[i]) / 8128.0);
+        out[i] = qat_affine_value(raw[i]);
     }
 }
 
@@ -229,6 +255,55 @@ __device__ __forceinline__ int load_qat_bytes(
         if (i < remaining) word |= static_cast<unsigned int>(static_cast<unsigned char>(src[i])) << (8 * i);
     }
     return static_cast<int>(word);
+}
+
+// `qat_dense` for narrow layers with several outputs: a block covers `blockDim.x / outputs` whole
+// rows, quantizes each input once into shared memory and reads the weight levels as bytes. Inputs
+// are activations in [0, 127] and `inputs` is below 256, so the dot product is exact in `int`.
+extern "C" __global__ void qat_dense_tile(
+    const float* x, unsigned long long,
+    const signed char* w, unsigned long long,
+    const float* bias, unsigned long long,
+    const int* bucket, unsigned long long,
+    float* out, unsigned long long,
+    int* raw, unsigned long long,
+    unsigned int batch, unsigned int inputs, unsigned int outputs
+) {
+    constexpr unsigned int MAX_ROWS = 16;
+    constexpr unsigned int MAX_WORDS = 64;
+    __shared__ int x_tile[MAX_ROWS * MAX_WORDS];
+    const unsigned int rows = blockDim.x / outputs;
+    const unsigned int words = (inputs + 3U) / 4U;
+    const unsigned int first = blockIdx.x * rows;
+    for (unsigned int k = threadIdx.x; k < rows * words; k += blockDim.x) {
+        const unsigned int row = first + k / words;
+        const unsigned int j = (k % words) * 4U;
+        unsigned int packed = 0;
+        if (row < batch) {
+#pragma unroll
+            for (unsigned int i = 0; i < 4; ++i) {
+                if (j + i < inputs) {
+                    const int q = __float2int_rn(x[static_cast<unsigned long long>(row) * inputs + j + i] * 127.0F);
+                    packed |= static_cast<unsigned int>(q & 0xff) << (8 * i);
+                }
+            }
+        }
+        x_tile[k] = static_cast<int>(packed);
+    }
+    __syncthreads();
+    const unsigned int local = threadIdx.x / outputs;
+    const unsigned int row = first + local;
+    if (row >= batch) return;
+    const unsigned int neuron = static_cast<unsigned int>(bucket[row]) * outputs + threadIdx.x % outputs;
+    const signed char* weights = w + static_cast<unsigned long long>(neuron) * inputs;
+    int sum = 0;
+    for (unsigned int k = 0; k < words; ++k) {
+        sum = dot_signed_bytes(
+            x_tile[local * words + k], load_qat_bytes(weights + 4U * k, inputs, inputs - 4U * k), sum);
+    }
+    const unsigned long long i = static_cast<unsigned long long>(row) * outputs + threadIdx.x % outputs;
+    raw[i] = static_cast<int>(sum + qat_bias_level(bias[neuron]));
+    out[i] = qat_affine_value(raw[i]);
 }
 
 // `qat_dense_wide` over bucket-sorted rows, writing to `permutation[sorted_row]`. A 16-row tile
@@ -305,9 +380,9 @@ extern "C" __global__ void qat_dense_wide_sorted(
     float b = bias[neuron_base + lane];
     if (merge) b += shared_bias[first + lane];
     const long long sum = static_cast<long long>(total)
-        + static_cast<long long>(fmin(2147483647.0, fmax(-2147483648.0, round(static_cast<double>(b) * 8128.0))));
+        + qat_bias_level(b);
     raw[i] = static_cast<int>(sum);
-    out[i] = static_cast<float>(static_cast<double>(raw[i]) / 8128.0);
+    out[i] = qat_affine_value(raw[i]);
 }
 
 __device__ __forceinline__ int ft_pairwise_qa255_level(float a, float b) {
@@ -386,7 +461,7 @@ extern "C" __global__ void qat_output(
     const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= batch) return;
     const int raw = static_cast<int>(static_cast<long long>(l3[i]) + l1[i * outputs + outputs - 1]);
-    out[i] = static_cast<float>(static_cast<double>(raw) / 8128.0);
+    out[i] = qat_affine_value(raw);
 }
 
 
@@ -1490,8 +1565,9 @@ extern "C" __global__ void sparse_ft_forward_fp16_out(
 // is the stm key of position `i`, entry `batch + i` its nstm key offset by `king_buckets`, so one
 // counting sort over `2 * king_buckets` bins yields both orders back to back. Base features of one
 // king bucket occupy `king_stride` consecutive indices (`piece_inputs`, times the effect bucket
-// count when effect buckets expand the index), so the bucket is the smallest base feature divided
-// by `king_stride`; a position without one goes to the last bucket of its perspective.
+// count when effect buckets expand the index), so the bucket is any base feature of the
+// perspective divided by `king_stride`; a position without one goes to the last bucket of its
+// perspective.
 extern "C" __global__ void ft_king_group_keys(
     const int* stm_indices,
     unsigned long long,
@@ -1516,15 +1592,17 @@ extern "C" __global__ void ft_king_group_keys(
     const unsigned int base_columns = king_stride * king_buckets;
     const unsigned int index_base = position * max_active;
     const int count = nonzero_counts[position];
-    unsigned int smallest = base_columns;
+    unsigned int piece_column = base_columns;
     for (int active = 0; active < count; ++active) {
         const int column = indices[index_base + static_cast<unsigned int>(active)];
-        if (column >= 0 && static_cast<unsigned int>(column) < smallest) {
-            smallest = static_cast<unsigned int>(column);
+        // Every piece column of one perspective lies in the same king bucket.
+        if (column >= 0 && static_cast<unsigned int>(column) < base_columns) {
+            piece_column = static_cast<unsigned int>(column);
+            break;
         }
     }
     const unsigned int group =
-        smallest < base_columns ? smallest / king_stride : king_buckets - 1U;
+        piece_column < base_columns ? piece_column / king_stride : king_buckets - 1U;
     keys[i] = static_cast<int>(perspective * king_buckets + group);
 }
 
@@ -5733,7 +5811,7 @@ extern "C" __global__ void dense_concat_qat_output(
     // 符号付きの overflow (C++ では未定義) を避けて u32 で加減算する。
     const unsigned skip = unsigned(l1[end - 2]) - unsigned(l1[end - 1]);
     const int raw = int(unsigned(l3[row]) + skip);
-    output[row] = static_cast<float>(static_cast<double>(raw) / 8128.0);
+    output[row] = qat_affine_value(raw);
 }
 
 #include "king_targets.cuh"
@@ -5900,40 +5978,78 @@ extern "C" __global__ void ft_sampling_norm(
     else ft_sampling::norm(static_cast<const float*>(stm), static_cast<const float*>(nstm), norms, batch, rows);
 }
 
+// The search bisects the bit pattern of the scale, `LEVELS` halvings per launch: block `n - 1`
+// evaluates node `n` of the binary tree of candidate midpoints. Record `pass` of `state` holds the
+// interval the launch started from and the expected count at each node.
+namespace ft_sampling {
+constexpr unsigned LEVELS = 7;
+constexpr unsigned NODES = 1U << LEVELS;
+constexpr unsigned RECORD = NODES + 2;
+
+// Positive float bit patterns are ordered, including across widely separated exponents.
+__device__ void interval(const unsigned* state, unsigned pass, float target, unsigned& lo, unsigned& hi) {
+    lo = 0;
+    hi = 0x7f7fffff;
+    if (pass == 0) return;
+    const unsigned* record = state + (pass - 1) * RECORD;
+    lo = record[0];
+    hi = record[1];
+    for (unsigned node = 1; node < NODES;) {
+        const unsigned mid = lo + (hi - lo) / 2;
+        const bool below = __uint_as_float(record[2 + node]) < target;
+        if (below) lo = mid; else hi = mid;
+        node = 2 * node + below;
+    }
+}
+}
+
+extern "C" __global__ void ft_sampling_search(
+    const float* norms, unsigned long long, unsigned* state, unsigned long long,
+    unsigned batch, float ratio, unsigned pass) {
+    __shared__ float sums[32];
+    const unsigned node = blockIdx.x + 1;
+    if (node >= ft_sampling::NODES) return;
+    unsigned lo, hi;
+    ft_sampling::interval(state, pass, ratio * batch, lo, hi);
+    unsigned* record = state + pass * ft_sampling::RECORD;
+    const unsigned t = threadIdx.x;
+    if (node == 1 && t == 0) {
+        record[0] = lo;
+        record[1] = hi;
+    }
+    for (int bit = 30 - __clz(node); bit >= 0; --bit) {
+        const unsigned mid = lo + (hi - lo) / 2;
+        if (node >> bit & 1U) lo = mid; else hi = mid;
+    }
+    const float scale = __uint_as_float(lo + (hi - lo) / 2);
+    float sum = 0;
+    for (unsigned i = t; i < batch; i += blockDim.x)
+        sum += ft_sampling::probability(norms[i], scale);
+    sum = ft_sampling::warp_sum(sum);
+    if (t % 32 == 0) sums[t / 32] = sum;
+    __syncthreads();
+    if (t < 32) {
+        sum = ft_sampling::warp_sum(t < blockDim.x / 32 ? sums[t] : 0.f);
+        if (!t) record[2 + node] = __float_as_uint(sum);
+    }
+}
+
 extern "C" __global__ void ft_sampling_draw(
     float* norms, unsigned long long, const int* counts, unsigned long long,
-    int* selected, unsigned long long, unsigned batch, float ratio, unsigned long long seed,
-    unsigned long long step) {
-    // Positive float bit patterns are ordered, including across widely separated exponents.
-    __shared__ float sums[32];
-    __shared__ float total;
-    unsigned lo = 0, hi = 0x7f7fffff;
-    const unsigned t = threadIdx.x;
-    for (int pass = 0; pass < 28; ++pass) {
-        const unsigned mid = lo + (hi - lo) / 2;
-        float sum = 0;
-        for (unsigned i = t; i < batch; i += blockDim.x)
-            sum += ft_sampling::probability(norms[i], __uint_as_float(mid));
-        sum = ft_sampling::warp_sum(sum);
-        if (t % 32 == 0) sums[t / 32] = sum;
-        __syncthreads();
-        if (t < 32) {
-            sum = ft_sampling::warp_sum(t < blockDim.x / 32 ? sums[t] : 0.f);
-            if (!t) total = sum;
-        }
-        __syncthreads();
-        if (total < ratio * batch) lo = mid; else hi = mid;
-    }
+    int* selected, unsigned long long, const unsigned* state, unsigned long long,
+    unsigned batch, float ratio, unsigned long long seed, unsigned long long step, unsigned passes) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= batch) return;
+    unsigned lo, hi;
+    ft_sampling::interval(state, passes, ratio * batch, lo, hi);
     const auto key = ft_sampling::mix(seed ^ ft_sampling::mix(step));
-    for (unsigned i = t; i < batch; i += blockDim.x) {
-        const float p = ft_sampling::probability(norms[i], __uint_as_float(hi));
-        const auto bits = ft_sampling::mix(key + i + 0x9e3779b97f4a7c15ULL);
-        // The draw has 24 bits, so the correction uses the probability it actually realizes.
-        const auto threshold = static_cast<unsigned>(ceilf(p * 0x1p24f));
-        const bool keep = static_cast<unsigned>(bits >> 40) < threshold;
-        selected[i] = keep ? counts[i] : 0;
-        norms[i] = keep ? 0x1p24f / threshold : 0.f;
-    }
+    const float p = ft_sampling::probability(norms[i], __uint_as_float(hi));
+    const auto bits = ft_sampling::mix(key + i + 0x9e3779b97f4a7c15ULL);
+    // The draw has 24 bits, so the correction uses the probability it actually realizes.
+    const auto threshold = static_cast<unsigned>(ceilf(p * 0x1p24f));
+    const bool keep = static_cast<unsigned>(bits >> 40) < threshold;
+    selected[i] = keep ? counts[i] : 0;
+    norms[i] = keep ? 0x1p24f / threshold : 0.f;
 }
 
 extern "C" __global__ void ft_sampled_gather(
