@@ -212,7 +212,7 @@ Other consumers need a reader that supports spec routing.
 Usually you can leave both LayerStack options unset. Training selects FT
 gradient pairs automatically and sums shared L1 gradients from buckets by
 default. See [Sharing FT gradient sums](partial-threat-width.md#sharing-ft-gradient-sums)
-for GPU comparisons, overrides and a short test on your GPU.
+for GPU recommendations, overrides and a short test on your GPU.
 
 ## Key options
 

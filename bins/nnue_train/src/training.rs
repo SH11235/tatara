@@ -1285,16 +1285,18 @@ pub(crate) fn run_training(
         )?;
     }
     trainer.set_freeze_ft(cli.freeze_ft);
-    let (ft_pair_rows, reason) =
-        layerstack
-            .ft_pair_rows
-            .resolve(pairs_supported, is_forward_only(cli), trainer.cache_tile);
+    let (ft_pair_rows, reason) = layerstack.ft_pair_rows.resolve(
+        pairs_supported,
+        is_forward_only(cli),
+        trainer.gathers_tiles_for_cache(),
+    );
     if layerstack.ft_pair_rows == FtPairRows::Auto {
         println!("[train] --ft-pair-rows auto -> {ft_pair_rows} ({reason})");
     }
     #[cfg(feature = "native")]
     {
         trainer.ft_pair_limit = ft_pair_rows;
+        trainer.ft_pairs_optional = layerstack.ft_pair_rows == FtPairRows::Auto;
     }
     if layerstack.use_l1_shared_from_buckets(is_forward_only(cli)) {
         trainer.enable_l1_shared_from_buckets()?;

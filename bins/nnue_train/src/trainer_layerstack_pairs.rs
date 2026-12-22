@@ -135,23 +135,40 @@ impl super::GpuTrainer {
         }
         let stream = &self.stream;
         let n = spec.ft_in() + count;
-        let plan = PairRows::new(
-            stream,
-            pairs,
-            [
-                spec.base_ft_in(),
-                spec.ft_in(),
-                rows,
-                spec.threat_width(rows),
-            ],
-            self.ws.len_batch,
-            spec.max_active(),
-        )?;
-        self.ws.feat_counts = DeviceBuffer::zeroed(stream, n)?;
-        self.ws.feat_offsets = DeviceBuffer::zeroed(stream, n + 1)?;
-        self.ws.feat_block_sums = DeviceBuffer::zeroed(stream, n.div_ceil(1024))?;
-        self.ws.feat_block_offsets = DeviceBuffer::zeroed(stream, n.div_ceil(1024) + 1)?;
-        self.ws.feat_write_ctr = DeviceBuffer::zeroed(stream, n)?;
+        let batch_size = self.ws.len_batch;
+        let allocate = || -> Result<_> {
+            let plan = PairRows::new(
+                stream,
+                pairs,
+                [
+                    spec.base_ft_in(),
+                    spec.ft_in(),
+                    rows,
+                    spec.threat_width(rows),
+                ],
+                batch_size,
+                spec.max_active(),
+            )?;
+            let index = [n, n + 1, n.div_ceil(1024), n.div_ceil(1024) + 1, n]
+                .map(|len| DeviceBuffer::zeroed(stream, len));
+            Ok((plan, index))
+        };
+        let install = allocate().and_then(|(plan, [counts, offsets, sums, starts, next])| {
+            Ok((plan, counts?, offsets?, sums?, starts?, next?))
+        });
+        let (plan, counts, offsets, sums, starts, next) = match install {
+            Ok(buffers) => buffers,
+            Err(error) if self.ft_pairs_optional => {
+                println!("[ft] training without pairs: buffer setup failed ({error})");
+                return Ok(0);
+            }
+            Err(error) => return Err(error),
+        };
+        self.ws.feat_counts = counts;
+        self.ws.feat_offsets = offsets;
+        self.ws.feat_block_sums = sums;
+        self.ws.feat_block_offsets = starts;
+        self.ws.feat_write_ctr = next;
         // Pair sums are added after the per-perspective gathers, so both use the shared index.
         self.stm_index = None;
         self.pair_rows = Some(plan);

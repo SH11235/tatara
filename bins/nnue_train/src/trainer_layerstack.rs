@@ -444,6 +444,12 @@ impl GpuTrainer {
             && !self.ft_fused_optimizer_disabled
     }
 
+    /// Whether training gathers in tiles because of L2 pressure. Tile gather needs the fused
+    /// optimizer, which skips rows without gradients.
+    pub(crate) fn gathers_tiles_for_cache(&self) -> bool {
+        self.cache_tile && self.ft_fused_optimizer_applies(self.step_count + 1)
+    }
+
     fn partial_fused_output(&self) -> u32 {
         if self.ft_clamp_due() {
             // Clamping changes real rows and refreshes the cache from the clamped master.
@@ -2148,11 +2154,15 @@ pub(crate) struct GpuTrainer {
     partial_forward: PartialForward,
     #[cfg(feature = "native")]
     partial_gather: PartialGather,
-    pub(crate) cache_tile: bool,
+    #[cfg(feature = "native")]
+    cache_tile: bool,
     #[cfg(feature = "native")]
     stm_index: Option<StmInverseIndex>,
     #[cfg(feature = "native")]
     pub(crate) ft_pair_limit: usize,
+    /// Continue without pairs when their buffers do not fit in GPU memory.
+    #[cfg(feature = "native")]
+    pub(crate) ft_pairs_optional: bool,
     #[cfg(feature = "native")]
     pair_rows: Option<pair_rows::PairRows>,
     #[cfg(feature = "native")]
@@ -3374,8 +3384,6 @@ impl GpuTrainer {
             partial_gather,
             #[cfg(feature = "native")]
             cache_tile,
-            #[cfg(not(feature = "native"))]
-            cache_tile: false,
             #[cfg(feature = "native")]
             stm_index: if partial_gather == PartialGather::Interleaved
                 && width.is_multiple_of(8)
@@ -3393,6 +3401,8 @@ impl GpuTrainer {
             },
             #[cfg(feature = "native")]
             ft_pair_limit: 0,
+            #[cfg(feature = "native")]
+            ft_pairs_optional: false,
             #[cfg(feature = "native")]
             pair_rows: None,
             #[cfg(feature = "native")]
@@ -3783,6 +3793,11 @@ impl GpuTrainer {
         fold(&self.l3_w, &f.l3.w, &mut f.l3.folded_w, self.ws.l3_in())?;
         fold(&self.l3_b, &f.l3.b, &mut f.l3.folded_b, 1)?;
         Ok(())
+    }
+
+    #[cfg(not(feature = "native"))]
+    pub(crate) fn gathers_tiles_for_cache(&self) -> bool {
+        false
     }
 
     pub(crate) fn enable_l1_shared_from_buckets(
