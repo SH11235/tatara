@@ -3020,6 +3020,7 @@ pub(crate) mod tests {
             weight_decay: 0.0,
             ft_weight_decay: None,
             ft_weight_clamp_i8: None,
+            ft_grad_keep: None,
             ft_weight_qat: None,
             ft_i8_clamp: None,
             ft_weight_qat_start_sb: None,

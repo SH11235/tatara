@@ -5277,16 +5277,29 @@ __device__ __forceinline__ void partial_ft_accumulate_pair(float2& sum, unsigned
     sum.y = __fmaf_rn(__half2float(__ushort_as_half(static_cast<unsigned short>(packed >> 16))), scale, sum.y);
 }
 
-template <bool Prefetch>
+struct FtGradientPair {
+    unsigned packed;
+    float factor;
+};
+
+template <bool Sampled>
+__device__ __forceinline__ FtGradientPair load_ft_pair(
+    const __half* column, unsigned position, unsigned rows, const float* factors
+) {
+    const auto packed = *reinterpret_cast<const unsigned*>(column + partial_ft_row_offset(position, rows));
+    return {packed, Sampled ? factors[position] : 1.f};
+}
+
+template <bool Prefetch, bool Sampled = false>
 __device__ __forceinline__ float2 partial_ft_gather_fp16_pair_sum(
     const __half* column, const unsigned* positions, unsigned p, unsigned end,
-    unsigned rows, float scale, float2 sum = {}
+    unsigned rows, float scale, float2 sum = {}, const float* factors = nullptr
 ) {
     auto load = [&](unsigned position) {
-        return *reinterpret_cast<const unsigned*>(column + partial_ft_row_offset(position, rows));
+        return load_ft_pair<Sampled>(column, position, rows, factors);
     };
-    auto accumulate = [&](unsigned, unsigned packed) {
-        partial_ft_accumulate_pair(sum, packed, scale);
+    auto accumulate = [&](unsigned, FtGradientPair value) {
+        partial_ft_accumulate_pair(sum, value.packed, scale * value.factor);
     };
     if constexpr (Prefetch) {
 #pragma unroll 1
@@ -5298,11 +5311,12 @@ __device__ __forceinline__ float2 partial_ft_gather_fp16_pair_sum(
     return sum;
 }
 
-template <bool Active, bool Interleaved = false>
+template <bool Active, bool Interleaved = false, bool Sampled = false>
 __device__ __forceinline__ void partial_ft_gather_fp16_pairs_impl(
     const __half* gradient, const unsigned* positions, const unsigned* offsets,
     float* result, const unsigned* shape, unsigned add, float scale, const unsigned* active_rows,
-    const __half* nstm = nullptr, const unsigned* np = nullptr, const unsigned* no = nullptr) {
+    const __half* nstm = nullptr, const unsigned* np = nullptr, const unsigned* no = nullptr,
+    const float* factors = nullptr) {
     const unsigned rows = shape[0], base = shape[1], width = shape[3];
     const unsigned tile_width = 2 * blockDim.x;
     const unsigned piece_tiles = (rows + tile_width - 1) / tile_width;
@@ -5329,12 +5343,12 @@ __device__ __forceinline__ void partial_ft_gather_fp16_pairs_impl(
         const unsigned ne = no[f + 1];
         if (i == end && j == ne && !active_rows[f]) return;
         auto load = [&](const __half* input, unsigned position) {
-            return *reinterpret_cast<const unsigned*>(input + partial_ft_row_offset(position, rows) + col);
+            return load_ft_pair<Sampled>(input + col, position, rows, factors);
         };
         // Overlap loads while preserving each perspective's FMA order.
 #pragma unroll 1
         for (; end - i >= 12 && ne - j >= 12; i += 12, j += 12) {
-            unsigned x[12], y[12];
+            FtGradientPair x[12], y[12];
 #pragma unroll
             for (unsigned k = 0; k < 12; ++k) {
                 x[k] = load(gradient, positions[i + k]);
@@ -5342,13 +5356,13 @@ __device__ __forceinline__ void partial_ft_gather_fp16_pairs_impl(
             }
 #pragma unroll
             for (unsigned k = 0; k < 12; ++k) {
-                partial_ft_accumulate_pair(sum, x[k], scale);
-                partial_ft_accumulate_pair(other, y[k], scale);
+                partial_ft_accumulate_pair(sum, x[k].packed, scale * x[k].factor);
+                partial_ft_accumulate_pair(other, y[k].packed, scale * y[k].factor);
             }
         }
-        sum = partial_ft_gather_fp16_pair_sum<true>(gradient + col, positions, i, end, rows, scale, sum);
+        sum = partial_ft_gather_fp16_pair_sum<true, Sampled>(gradient + col, positions, i, end, rows, scale, sum, factors);
         if (no[f] != ne) {
-            other = partial_ft_gather_fp16_pair_sum<true>(nstm + col, np, j, ne, rows, scale, other);
+            other = partial_ft_gather_fp16_pair_sum<true, Sampled>(nstm + col, np, j, ne, rows, scale, other, factors);
             sum.x = __fadd_rn(sum.x, other.x);
             sum.y = __fadd_rn(sum.y, other.y);
         }
@@ -5370,6 +5384,16 @@ extern "C" __global__ void partial_ft_gather_fp16_pairs_active_interleaved(
     float scale, const unsigned* active_rows, unsigned long long) {
     partial_ft_gather_fp16_pairs_impl<true, true>(
         stm, sp, so, result, shape, 0, scale, active_rows, nstm, np, no);
+}
+
+extern "C" __global__ void ft_sampled_gather_interleaved(
+    const __half* stm, unsigned long long, const unsigned* sp, unsigned long long,
+    const unsigned* so, unsigned long long, const __half* nstm, unsigned long long,
+    const unsigned* np, unsigned long long, const unsigned* no, unsigned long long,
+    float* result, unsigned long long, const unsigned* shape, unsigned long long,
+    float scale, const unsigned* active_rows, unsigned long long, const float* factors, unsigned long long) {
+    partial_ft_gather_fp16_pairs_impl<true, true, true>(
+        stm, sp, so, result, shape, 0, scale, active_rows, nstm, np, no, factors);
 }
 
 extern "C" __global__ void partial_ft_gather_fp16_pairs(
@@ -5836,4 +5860,115 @@ extern "C" __global__ void gather_ft_shared_rows(
         float2* dst = reinterpret_cast<float2*>(result + start + c);
         *dst = make_float2(dst->x + sum.x, dst->y + sum.y);
     }
+}
+
+namespace ft_sampling {
+__device__ float warp_sum(float x) {
+    for (int d = 16; d; d /= 2) x += __shfl_down_sync(0xffffffff, x, d);
+    return x;
+}
+
+template<class T>
+__device__ void norm(const T* stm, const T* nstm, float* norms, unsigned batch, unsigned rows) {
+    const unsigned i = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    if (i >= batch) return;
+    float sum = 0;
+    for (unsigned c = threadIdx.x % 32; c < rows; c += 32) {
+        const auto j = partial_ft_row_offset(i, rows) + c;
+        float a = stm[j], b = nstm[j];
+        sum += a * a + b * b;
+    }
+    sum = warp_sum(sum);
+    if (threadIdx.x % 32 == 0) norms[i] = sqrtf(sum);
+}
+
+__device__ unsigned long long mix(unsigned long long x) {
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+
+__device__ float probability(float norm, float scale) {
+    return fminf(1.f, fmaxf(.05f, norm * scale));
+}
+}
+
+extern "C" __global__ void ft_sampling_norm(
+    const void* stm, unsigned long long, const void* nstm, unsigned long long,
+    float* norms, unsigned long long, unsigned batch, unsigned rows, unsigned fp16) {
+    if (fp16) ft_sampling::norm(static_cast<const __half*>(stm), static_cast<const __half*>(nstm), norms, batch, rows);
+    else ft_sampling::norm(static_cast<const float*>(stm), static_cast<const float*>(nstm), norms, batch, rows);
+}
+
+extern "C" __global__ void ft_sampling_draw(
+    float* norms, unsigned long long, const int* counts, unsigned long long,
+    int* selected, unsigned long long, unsigned batch, float ratio, unsigned long long seed,
+    unsigned long long step) {
+    // Positive float bit patterns are ordered, including across widely separated exponents.
+    __shared__ float sums[32];
+    __shared__ float total;
+    unsigned lo = 0, hi = 0x7f7fffff;
+    const unsigned t = threadIdx.x;
+    for (int pass = 0; pass < 28; ++pass) {
+        const unsigned mid = lo + (hi - lo) / 2;
+        float sum = 0;
+        for (unsigned i = t; i < batch; i += blockDim.x)
+            sum += ft_sampling::probability(norms[i], __uint_as_float(mid));
+        sum = ft_sampling::warp_sum(sum);
+        if (t % 32 == 0) sums[t / 32] = sum;
+        __syncthreads();
+        if (t < 32) {
+            sum = ft_sampling::warp_sum(t < blockDim.x / 32 ? sums[t] : 0.f);
+            if (!t) total = sum;
+        }
+        __syncthreads();
+        if (total < ratio * batch) lo = mid; else hi = mid;
+    }
+    const auto key = ft_sampling::mix(seed ^ ft_sampling::mix(step));
+    for (unsigned i = t; i < batch; i += blockDim.x) {
+        const float p = ft_sampling::probability(norms[i], __uint_as_float(hi));
+        const auto bits = ft_sampling::mix(key + i + 0x9e3779b97f4a7c15ULL);
+        // The draw has 24 bits, so the correction uses the probability it actually realizes.
+        const auto threshold = static_cast<unsigned>(ceilf(p * 0x1p24f));
+        const bool keep = static_cast<unsigned>(bits >> 40) < threshold;
+        selected[i] = keep ? counts[i] : 0;
+        norms[i] = keep ? 0x1p24f / threshold : 0.f;
+    }
+}
+
+extern "C" __global__ void ft_sampled_gather(
+    const void* gradient, unsigned long long, const unsigned* positions, unsigned long long,
+    const unsigned* offsets, unsigned long long, float* result, unsigned long long,
+    const unsigned* active, unsigned long long, const float* factors, unsigned long long,
+    unsigned first, unsigned features, unsigned rows, unsigned width, unsigned add,
+    float scale, unsigned masked, unsigned fp16, unsigned tile) {
+    const bool pair = fp16 && !(rows % 4 || width % 4);
+    const unsigned stride = pair ? 2 : 1;
+    const unsigned span = stride * blockDim.x;
+    const unsigned tiles = (width + span - 1) / span;
+    const unsigned feature = tile ? blockIdx.x * blockDim.y + threadIdx.y : blockIdx.x / tiles;
+    const unsigned c = (tile ? blockIdx.y : blockIdx.x % tiles) * span + stride * threadIdx.x;
+    if (feature >= features || c >= width) return;
+    const unsigned f = first + feature;
+    unsigned p = offsets[f], end = offsets[f + 1];
+    if (p == end && (add || (masked && !active[f]))) return;
+    const unsigned col = c >= width / 2 ? c + (rows - width) / 2 : c;
+    float* dst = result + partial_ft_row_offset(first, rows) + partial_ft_row_offset(feature, width) + c;
+    float x = 0, y = 0;
+    if (pair) {
+        const float2 sum = partial_ft_gather_fp16_pair_sum<true, true>(
+            static_cast<const __half*>(gradient) + col, positions, p, end, rows, scale, {}, factors);
+        x = sum.x;
+        y = sum.y;
+        dst[1] = add ? dst[1] + y : y;
+    } else {
+        for (; p < end; ++p) {
+            const unsigned pos = positions[p];
+            const auto j = partial_ft_row_offset(pos, rows) + col;
+            const float g = fp16 ? __half2float(static_cast<const __half*>(gradient)[j])
+                                 : static_cast<const float*>(gradient)[j];
+            x += g * (scale * factors[pos]);
+        }
+    }
+    dst[0] = add ? dst[0] + x : x;
 }

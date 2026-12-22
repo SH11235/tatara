@@ -1587,3 +1587,139 @@ fn ft_i8_column_tile_matches_f64() -> Result<(), Box<dyn std::error::Error>> {
     }
     Ok(())
 }
+
+#[cfg(feature = "native")]
+#[test]
+fn ft_sampling_unbiased_zero_and_replay() -> Result<(), Box<dyn std::error::Error>> {
+    use gpu_runtime::LaunchConfig;
+    let ctx = test_cuda_context()?;
+    let stream = gpu_runtime::create_compute_stream(&ctx)?;
+    let module = load_kernel_module_with_fallback(&ctx, "nnue_train")?;
+    const N: usize = 65536;
+    let mut stm = vec![0.0_f16; N * 8];
+    let mut nstm = stm.clone();
+    for i in 0..N {
+        if i % 4 == 1 || i % 4 == 3 {
+            stm[8 * i] = 33792.0;
+        }
+        if i % 4 >= 2 {
+            nstm[8 * i + 4] = 45056.0;
+        }
+    }
+    let a = DeviceBuffer::from_host(&stream, &stm)?;
+    let b = DeviceBuffer::from_host(&stream, &nstm)?;
+    let counts = DeviceBuffer::from_host(&stream, &vec![1_i32; N])?;
+    let selected = DeviceBuffer::<i32>::zeroed(&stream, N)?;
+    let factors = DeviceBuffer::<f32>::zeroed(&stream, N)?;
+    let draw = |step: u64| -> Result<_, Box<dyn std::error::Error>> {
+        let config = LaunchConfig {
+            grid_dim: ((N / 8) as u32, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let reduce = LaunchConfig {
+            grid_dim: (1, 1, 1),
+            block_dim: (512, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: both half buffers cover N rows and the single reduction block owns N factors.
+        unsafe {
+            cuda_launch! {kernel:ft_sampling_norm,stream:stream,module:module,config:config,
+            args:[slice(a),slice(b),slice(factors),N as u32,8_u32,1_u32]}?;
+            cuda_launch! {kernel:ft_sampling_draw,stream:stream,module:module,config:reduce,
+            args:[slice(factors),slice(counts),slice(selected),N as u32,0.5_f32,91_u64,step]}?;
+        }
+        Ok(factors.to_host_vec(&stream)?)
+    };
+    let weights = draw(0)?;
+    assert_ne!(weights, draw(1)?);
+    assert_eq!(weights, draw(0)?);
+    let flags = selected.to_host_vec(&stream)?;
+    let mut kept = Vec::new();
+    let mut offsets = vec![0_u32];
+    let mut expected = [0.0_f64; 16];
+    for (group, p) in [0.05_f64, 0.4875, 0.65, 0.8125].into_iter().enumerate() {
+        let start = kept.len();
+        for i in (group..N).step_by(4) {
+            assert_eq!(flags[i], i32::from(weights[i] > 0.0));
+            if flags[i] == 1 {
+                assert!((weights[i] as f64 * p - 1.0).abs() < 1e-4);
+                kept.push(i as u32);
+                expected[group * 4] += stm[8 * i] as f64 * weights[i] as f64;
+                expected[group * 4 + 2] += nstm[8 * i + 4] as f64 * weights[i] as f64;
+            }
+        }
+        let n = (N / 4) as f64;
+        assert!(((kept.len() - start) as f64 - n * p).abs() < 6.0 * (n * p * (1.0 - p)).sqrt());
+        offsets.push(kept.len() as u32);
+    }
+    let positions = DeviceBuffer::from_host(&stream, &kept)?;
+    let mut reversed = Vec::new();
+    let mut reversed_offsets = vec![0_u32];
+    for range in offsets.windows(2).rev() {
+        reversed.extend_from_slice(&kept[range[0] as usize..range[1] as usize]);
+        reversed_offsets.push(reversed.len() as u32);
+    }
+    let np = DeviceBuffer::from_host(&stream, &reversed)?;
+    let no = DeviceBuffer::from_host(&stream, &reversed_offsets)?;
+    let offsets = DeviceBuffer::from_host(&stream, &offsets)?;
+    let active = DeviceBuffer::from_host(&stream, &[1_u32; 4])?;
+    let mut result = DeviceBuffer::<f32>::zeroed(&stream, 16)?;
+    for tile in [0_u32, 1] {
+        result.copy_from_host(&stream, &[f32::NAN; 16])?;
+        let config = if tile == 1 {
+            crate::trainer_layerstack::partial_ft_gather_tile_config(4, 4)
+        } else {
+            LaunchConfig {
+                grid_dim: (4, 1, 1),
+                block_dim: (64, 1, 1),
+                shared_mem_bytes: 0,
+            }
+        };
+        for (side, g) in [&a, &b].into_iter().enumerate() {
+            // SAFETY: four disjoint ranges index valid rows with two packed pairs per output.
+            unsafe {
+                cuda_launch! {kernel:ft_sampled_gather,stream:stream,module:module,config:config,
+                args:[slice(g),slice(positions),slice(offsets),slice(result),slice(active),slice(factors),
+                0_u32,4_u32,8_u32,4_u32,side as u32,1.0_f32,1_u32,1_u32,tile]}?;
+            }
+        }
+        for (j, x) in result.to_host_vec(&stream)?.into_iter().enumerate() {
+            let y = expected[j];
+            assert!((x as f64 - y).abs() <= 0.001 * y);
+            let full = match j % 4 {
+                0 => stm[8 * (j / 4)] as f64,
+                2 => nstm[8 * (j / 4) + 4] as f64,
+                _ => 0.0,
+            };
+            let p = [0.05_f64, 0.4875, 0.65, 0.8125][j / 4];
+            let n = (N / 4) as f64;
+            assert!(
+                (x as f64 / n - full).abs() <= full * (6.0 * ((1.0 - p) / (p * n)).sqrt() + 0.001)
+            );
+        }
+    }
+    let shape = DeviceBuffer::from_host(&stream, &[8_u32, 0, 4, 4])?;
+    let row = crate::trainer_layerstack::partial_ft_gather_row_config(0, 4, 8, 4)?;
+    let combined = DeviceBuffer::<f32>::zeroed(&stream, 16)?;
+    // SAFETY: reversing the four feature ranges preserves position bounds and the packed shape.
+    unsafe {
+        cuda_launch! {kernel:ft_sampled_gather,stream:stream,module:module,config:row,
+        args:[slice(a),slice(positions),slice(offsets),slice(result),slice(active),slice(factors),
+        0_u32,4_u32,8_u32,4_u32,0_u32,1.0_f32,1_u32,1_u32,0_u32]}?;
+        cuda_launch! {kernel:ft_sampled_gather,stream:stream,module:module,config:row,
+        args:[slice(b),slice(np),slice(no),slice(result),slice(active),slice(factors),
+        0_u32,4_u32,8_u32,4_u32,1_u32,1.0_f32,1_u32,1_u32,0_u32]}?;
+        cuda_launch! {kernel:ft_sampled_gather_interleaved,stream:stream,module:module,config:row,
+        args:[slice(a),slice(positions),slice(offsets),slice(b),slice(np),slice(no),
+        slice(combined),slice(shape),1.0_f32,slice(active),slice(factors)]}?;
+    }
+    for (actual, expected) in combined
+        .to_host_vec(&stream)?
+        .iter()
+        .zip(result.to_host_vec(&stream)?)
+    {
+        assert_eq!(actual.to_bits(), expected.to_bits());
+    }
+    Ok(())
+}
