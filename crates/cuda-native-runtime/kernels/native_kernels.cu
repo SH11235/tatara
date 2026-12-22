@@ -1550,12 +1550,21 @@ __device__ __forceinline__ void ft_forward_store(__half* destination, float valu
     *destination = __float2half_rn(value);
 }
 
+// Neighbors in king order often read the same weight rows. Aligning their warps
+// on one column tile lets those reads hit in L1.
+template <unsigned Lanes>
+__device__ __forceinline__ bool ft_column_tile(unsigned batch, unsigned rows, unsigned& position, unsigned& col) {
+    position = blockIdx.x * 8 + threadIdx.x / 32;
+    col = (blockIdx.y * 32 + threadIdx.x % 32) * Lanes;
+    return position < batch && col < rows;
+}
+
 // `sparse_ft_forward*` with positions visited in `order[order_base + j] - order_base` order
 // instead of `j`. Each position's sum and output row are the same as the unordered kernels; only
 // which positions run concurrently changes. The base features of one king bucket form a
 // contiguous block of weight rows, so positions running together under this order draw their rows
 // from a few such blocks rather than from the whole table, which gives L2 a chance to reuse them.
-template <typename Weight, typename Output>
+template <bool AllowTiles = false, typename Weight, typename Output>
 __device__ __forceinline__ void native_sparse_ft_forward_ordered(
     const Weight* weight,
     const int* indices,
@@ -1568,15 +1577,17 @@ __device__ __forceinline__ void native_sparse_ft_forward_ordered(
     unsigned int columns,
     unsigned int max_active
 ) {
-    const unsigned int rows_quarter = rows / 4;
-    const unsigned int index = blockIdx.x * blockDim.x + threadIdx.x;
-    const unsigned long long count = static_cast<unsigned long long>(batch) * rows_quarter;
-    if (index >= count) {
-        return;
+    unsigned position, row;
+    if (AllowTiles && gridDim.y > 1) {
+        if (!ft_column_tile<4>(batch, rows, position, row)) return;
+    } else {
+        const unsigned vectors = rows / 4;
+        const unsigned index = blockIdx.x * blockDim.x + threadIdx.x;
+        if (index >= static_cast<unsigned long long>(batch) * vectors) return;
+        position = index / vectors;
+        row = (index % vectors) * 4;
     }
-    const unsigned int batch_index =
-        static_cast<unsigned int>(order[order_base + index / rows_quarter]) - order_base;
-    const unsigned int row = (index % rows_quarter) * 4;
+    const unsigned batch_index = static_cast<unsigned>(order[order_base + position]) - order_base;
     float sums[4] = {0.0F, 0.0F, 0.0F, 0.0F};
     const unsigned int index_base = batch_index * max_active;
     const int row_nonzero_count = nonzero_counts[batch_index];
@@ -1665,7 +1676,7 @@ extern "C" __global__ void sparse_ft_forward_fp16_out_ordered(
     unsigned int columns,
     unsigned int max_active
 ) {
-    native_sparse_ft_forward_ordered(
+    native_sparse_ft_forward_ordered<true>(
         weight, indices, nonzero_counts, order, order_base, output, batch, rows, columns,
         max_active
     );
@@ -5002,7 +5013,7 @@ __device__ __forceinline__ void ft_forward_store8(__half* destination, const flo
     *reinterpret_cast<uint4*>(destination) = make_uint4(pairs[0], pairs[1], pairs[2], pairs[3]);
 }
 
-template <unsigned Lanes, typename Weight, typename Output>
+template <unsigned Lanes, bool ColumnTile = false, typename Weight, typename Output>
 __device__ __forceinline__ void native_partial_ft_forward_columns(
     const Weight* weight, const int* indices, const int* nnz, bool has_piece_limits, Output* out,
     const unsigned* shape, unsigned batch, const int* order, unsigned order_base
@@ -5010,7 +5021,9 @@ __device__ __forceinline__ void native_partial_ft_forward_columns(
     const unsigned rows = shape[0], base = shape[1], threats = shape[2], width = shape[3];
     const unsigned stride = rows / Lanes;
     unsigned position, col;
-    if (partial_ft_row_offset(gridDim.x, blockDim.x) > ~0U) {
+    if constexpr (ColumnTile) {
+        if (!ft_column_tile<Lanes>(batch, rows, position, col)) return;
+    } else if (partial_ft_row_offset(gridDim.x, blockDim.x) > ~0U) {
         const auto index = partial_ft_row_offset(blockIdx.x, blockDim.x) + threadIdx.x;
         if (index >= partial_ft_row_offset(batch, stride)) return;
         position = index / stride;
@@ -5068,7 +5081,7 @@ __device__ __forceinline__ void native_partial_ft_forward_columns(
     }
 }
 
-template <bool Wide = false, typename Weight, typename Output>
+template <bool Wide = false, bool ColumnTile = false, typename Weight, typename Output>
 __device__ __forceinline__ void native_partial_ft_forward(
     const Weight* weight, const int* indices, const int* nnz, Output* out,
     const unsigned* shape, unsigned long long batch_order, const int* order
@@ -5079,7 +5092,7 @@ __device__ __forceinline__ void native_partial_ft_forward(
     const unsigned order_base = static_cast<unsigned>(batch_order >> 32);
     const bool has_piece_limits = (batch_flags & piece_limits_bit) != 0 && order_base != ~0U;
     if constexpr (Wide)
-        native_partial_ft_forward_columns<8>(weight, indices, nnz, has_piece_limits, out, shape, batch, order, order_base);
+        native_partial_ft_forward_columns<8, ColumnTile>(weight, indices, nnz, has_piece_limits, out, shape, batch, order, order_base);
     else if (shape[0] % 8 == 0 && shape[3] % 8 == 0)
         native_partial_ft_forward_columns<4>(weight, indices, nnz, has_piece_limits, out, shape, batch, order, order_base);
     else
@@ -5122,6 +5135,14 @@ extern "C" __global__ void partial_ft_forward_fp16_weights_out_wide(
     const unsigned* shape, unsigned long long, unsigned long long batch_order,
     const int* order, unsigned long long) {
     native_partial_ft_forward<true>(weight, indices, nnz, out, shape, batch_order, order);
+}
+
+extern "C" __global__ void partial_ft_forward_column_tile(
+    const __half* weight, unsigned long long, const int* indices, unsigned long long,
+    const int* nnz, unsigned long long, __half* out, unsigned long long,
+    const unsigned* shape, unsigned long long, unsigned long long batch_order,
+    const int* order, unsigned long long) {
+    native_partial_ft_forward<true, true>(weight, indices, nnz, out, shape, batch_order, order);
 }
 
 __device__ __forceinline__ void partial_ft_gather_impl(

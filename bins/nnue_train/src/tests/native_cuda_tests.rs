@@ -501,7 +501,7 @@ fn every_layerstack_native_kernel_is_exported() {
     for source in launch_sources {
         required.extend(cuda_launch_symbols(source));
     }
-    assert_eq!(required.len(), 133, "LayerStack kernel inventory changed");
+    assert_eq!(required.len(), 134, "LayerStack kernel inventory changed");
     assert!(required.contains("clamp_piece_ft_weights"));
     assert!(required.contains("clamp_threat_ft_weights"));
     assert!(required.contains("partial_ft_fold_king_regions"));
@@ -513,7 +513,7 @@ fn every_layerstack_native_kernel_is_exported() {
 #[test]
 fn every_production_cuda_launch_is_exported() {
     let required = production_cuda_launch_symbols();
-    assert_eq!(required.len(), 151, "production kernel inventory changed");
+    assert_eq!(required.len(), 152, "production kernel inventory changed");
     assert_native_exports(&required);
 }
 
@@ -4671,7 +4671,7 @@ fn full_threat_wide_forward_matches_reference_bits() -> Result<(), Box<dyn std::
     let ctx = test_cuda_context()?;
     let stream = gpu_runtime::create_compute_stream(&ctx)?;
     let module = crate::kernel_module::load_kernel_module_with_fallback(&ctx, "nnue_train")?;
-    let (batch, rows, columns, stride) = (5_u32, 128_u32, 7_u32, 7_u32);
+    let (batch, rows, columns, stride) = (5_u32, 1536_u32, 7_u32, 7_u32);
     let weights = DeviceBuffer::from_host(
         &stream,
         &(0..rows * columns)
@@ -4691,12 +4691,19 @@ fn full_threat_wide_forward_matches_reference_bits() -> Result<(), Box<dyn std::
         let size = (batch * rows + 3) as usize;
         let expected = DeviceBuffer::from_host(&stream, &vec![f16::NEG_INFINITY; size])?;
         let actual = DeviceBuffer::from_host(&stream, &vec![f16::INFINITY; size])?;
+        let tiled = DeviceBuffer::from_host(&stream, &vec![f16::INFINITY; size])?;
         // SAFETY: the order covers every position once, and the FT rows are aligned to 8 halves.
         unsafe {
             cuda_launch! {
                 kernel: sparse_ft_forward_fp16_out_ordered,
                 stream: stream, module: module, config: cfg_1d((batch * rows / 4) as usize),
                 args: [slice(weights), slice(indices), slice(counts), slice(order), slice(expected),
+                       order_base, batch, rows, columns, stride]
+            }?;
+            cuda_launch! {
+                kernel: sparse_ft_forward_fp16_out_ordered,
+                stream: stream, module: module, config: crate::trainer_layerstack::ft_column_config(batch as usize, (rows as usize).div_ceil(128)),
+                args: [slice(weights), slice(indices), slice(counts), slice(order), slice(tiled),
                        order_base, batch, rows, columns, stride]
             }?;
             cuda_launch! {
@@ -4711,6 +4718,7 @@ fn full_threat_wide_forward_matches_reference_bits() -> Result<(), Box<dyn std::
                 .map(|values| values.into_iter().map(f16::to_bits).collect::<Vec<_>>())
         };
         let actual = bits(&actual)?;
+        assert_eq!(bits(&tiled)?, actual);
         let end = (batch * rows) as usize;
         assert_eq!(actual[..end], bits(&expected)?[..end]);
         assert_eq!(

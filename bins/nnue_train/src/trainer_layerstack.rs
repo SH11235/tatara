@@ -186,6 +186,100 @@ pub(super) fn partial_ft_forward_wide_eligible(rows: usize, width: usize) -> boo
 
 #[cfg(feature = "native")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PartialForward {
+    Narrow,
+    Wide,
+    ColumnTile,
+}
+
+#[cfg(feature = "native")]
+fn ft_column_tiles(rows: usize, lanes: usize) -> usize {
+    rows.div_ceil(32 * lanes)
+}
+
+#[cfg(feature = "native")]
+pub(crate) fn ft_column_config(batch: usize, tiles: usize) -> LaunchConfig {
+    LaunchConfig {
+        grid_dim: (batch.div_ceil(8) as u32, tiles as u32, 1),
+        block_dim: (256, 1, 1),
+        shared_mem_bytes: 0,
+    }
+}
+
+#[cfg(feature = "native")]
+impl PartialForward {
+    fn at_start(rows: usize, width: usize) -> Result<Self, Box<dyn std::error::Error>> {
+        let mode = match std::env::var("TATARA_PARTIAL_FORWARD").as_deref() {
+            Err(std::env::VarError::NotPresent) => Self::ColumnTile,
+            Ok("wide") => Self::Wide,
+            Ok("narrow") => Self::Narrow,
+            _ => return Err("TATARA_PARTIAL_FORWARD must be wide or narrow".into()),
+        };
+        Ok(mode.for_shape(rows, width))
+    }
+
+    pub(crate) fn for_shape(self, rows: usize, width: usize) -> Self {
+        if !partial_ft_forward_wide_eligible(rows, width) {
+            Self::Narrow
+        } else if self == Self::ColumnTile && ft_column_tiles(rows, 8) > u16::MAX as usize {
+            Self::Wide
+        } else {
+            self
+        }
+    }
+}
+
+#[cfg(feature = "native")]
+pub(crate) struct PartialFp16Forward<'a> {
+    pub stream: &'a CudaStream,
+    pub module: &'a CudaModule,
+    pub weights: &'a DeviceBuffer<f16>,
+    pub indices: &'a DeviceBuffer<i32>,
+    pub counts: &'a DeviceBuffer<i32>,
+    pub output: &'a DeviceBuffer<f16>,
+    pub shape: &'a DeviceBuffer<u32>,
+    pub order: &'a DeviceBuffer<i32>,
+    pub batch_order: u64,
+    pub rows: usize,
+}
+
+#[cfg(feature = "native")]
+impl PartialFp16Forward<'_> {
+    /// The buffers, permutation and selected layout must match the packed shape.
+    pub(crate) unsafe fn launch(
+        &self,
+        mode: PartialForward,
+        width: usize,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let batch_order = self.batch_order;
+        let batch = (batch_order & (PARTIAL_FT_PIECE_LIMITS - 1)) as usize;
+        let len = batch * self.rows;
+        // SAFETY: the selected vector width divides both packed half-widths.
+        unsafe {
+            match mode {
+                PartialForward::ColumnTile => cuda_launch! {
+                    kernel: partial_ft_forward_column_tile, stream: self.stream, module: self.module, config: ft_column_config(batch, ft_column_tiles(self.rows, 8)),
+                    args: [slice(self.weights), slice(self.indices), slice(self.counts), slice(self.output),
+                           slice(self.shape), batch_order, slice(self.order)]
+                },
+                PartialForward::Wide => cuda_launch! {
+                    kernel: partial_ft_forward_fp16_weights_out_wide, stream: self.stream, module: self.module, config: cfg_partial_ft_1d(len / 8),
+                    args: [slice(self.weights), slice(self.indices), slice(self.counts), slice(self.output),
+                           slice(self.shape), batch_order, slice(self.order)]
+                },
+                PartialForward::Narrow => cuda_launch! {
+                    kernel: partial_ft_forward_fp16_weights_out, stream: self.stream, module: self.module, config: cfg_partial_ft_narrow(batch, self.rows, width),
+                    args: [slice(self.weights), slice(self.indices), slice(self.counts), slice(self.output),
+                           slice(self.shape), batch_order, slice(self.order)]
+                },
+            }?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "native")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PartialGather {
     Row,
     Tile,
@@ -553,7 +647,17 @@ impl GpuTrainer {
         let (b_u32, ft_out_u32) = (b as u32, ft_out as u32);
         let (ft_in, max_active) = (self.ws.ft_in as u32, self.ws.max_active as u32);
         let wide = self.feature_set.threat_profile().is_some() && ft_out.is_multiple_of(8);
-        let config = cfg_1d(b * ft_out / 4);
+        let tiles = ft_column_tiles(ft_out, 4);
+        // A single grid row denotes the linear layout in the ordered kernel.
+        let config = if self.ft_fp16_out
+            && self.feature_set.feature_set() == shogi_features::FeatureSet::HalfKaHmMerged
+            && self.feature_set.threat_profile().is_none()
+            && (2..=u16::MAX as usize).contains(&tiles)
+        {
+            ft_column_config(b, tiles)
+        } else {
+            cfg_1d(b * ft_out / 4)
+        };
         for (perspective, order_base) in [(0, 0_u32), (1, b_u32)] {
             let indices = if perspective == 0 {
                 &self.ws.stm_idx_dev
@@ -1780,6 +1884,15 @@ use crate::ft_factorize_host::{self, FoldComb};
 use crate::*;
 use crate::{arch::*, ckpt::*, kernel_module::*, trainer_common::*};
 
+fn cfg_partial_ft_narrow(batch: usize, rows: usize, width: usize) -> LaunchConfig {
+    let lanes = if cfg!(feature = "native") && rows.is_multiple_of(8) && width.is_multiple_of(8) {
+        4
+    } else {
+        1
+    };
+    cfg_partial_ft_1d(batch * rows / lanes)
+}
+
 fn cfg_partial_ft_1d(elements: usize) -> LaunchConfig {
     let mut config = cfg_1d(1);
     config.grid_dim.0 = u32::try_from(elements.max(1).div_ceil(config.block_dim.0 as usize))
@@ -2006,7 +2119,7 @@ pub(crate) struct GpuTrainer {
     partial_ft_w_h: Option<DeviceBuffer<f16>>,
     partial_ft_shape: DeviceBuffer<u32>,
     #[cfg(feature = "native")]
-    partial_forward_wide: bool,
+    partial_forward: PartialForward,
     #[cfg(feature = "native")]
     partial_gather: PartialGather,
     #[cfg(feature = "native")]
@@ -2874,17 +2987,12 @@ impl GpuTrainer {
             )?;
         }
         #[cfg(feature = "native")]
-        let partial_forward_wide = if precision.ft_fp16_out && width < ft_out {
-            let wide = match std::env::var("TATARA_PARTIAL_FORWARD").as_deref() {
-                Ok("wide") | Err(std::env::VarError::NotPresent) => true,
-                Ok("narrow") => false,
-                _ => return Err("TATARA_PARTIAL_FORWARD must be wide or narrow".into()),
-            } && partial_ft_forward_wide_eligible(ft_out, width);
-            let mode = if wide { "wide" } else { "narrow" };
-            println!("[threat] partial-width forward: {mode}");
-            wide
+        let partial_forward = if precision.ft_fp16_out && width < ft_out {
+            let mode = PartialForward::at_start(ft_out, width)?;
+            println!("[threat] partial-width forward: {mode:?}");
+            mode
         } else {
-            false
+            PartialForward::Narrow
         };
         #[cfg(feature = "native")]
         let l2_bytes = ctx.l2_cache_bytes().unwrap_or_default();
@@ -3226,7 +3334,7 @@ impl GpuTrainer {
             },
             threat_pair_starts: DeviceBuffer::from_host(&stream, &threat_pair_starts_host)?,
             #[cfg(feature = "native")]
-            partial_forward_wide,
+            partial_forward,
             #[cfg(feature = "native")]
             partial_gather,
             #[cfg(feature = "native")]
@@ -4411,20 +4519,7 @@ impl GpuTrainer {
         let forward = self.ft_w_fold32.as_ref().unwrap_or(&self.ft_w);
         #[cfg(feature = "native")]
         self.build_ft_forward_order(batch)?;
-        #[cfg(feature = "native")]
-        let wide = self.partial_forward_wide;
-        #[cfg(not(feature = "native"))]
-        let wide = false;
-        let lanes = if wide {
-            8
-        } else if cfg!(feature = "native")
-            && rows.is_multiple_of(8)
-            && self.feature_set.threat_width(rows).is_multiple_of(8)
-        {
-            4
-        } else {
-            1
-        };
+        let width = self.feature_set.threat_width(rows);
         debug_assert!((batch as u64) < PARTIAL_FT_PIECE_LIMITS);
         let piece_limits = if self.ws.compact_inputs.is_some() {
             PARTIAL_FT_PIECE_LIMITS
@@ -4442,7 +4537,7 @@ impl GpuTrainer {
             #[cfg(not(feature = "native"))]
             let (order, order_base) = (indices, u32::MAX);
             let batch_order = batch as u64 | ((order_base as u64) << 32) | piece_limits;
-            let config = cfg_partial_ft_1d(batch * rows / lanes);
+
             // SAFETY: weights use the packed FT layout; order maps each position
             // exactly once and the output buffer covers all batch columns.
             if self.ft_fp16_out {
@@ -4454,27 +4549,27 @@ impl GpuTrainer {
                 .expect("FP16 output allocated");
                 #[cfg(feature = "native")]
                 if let Some(half) = &self.partial_ft_w_h {
-                    // SAFETY: wide selection ensures both half-widths are aligned to eight FP16 elements.
+                    // SAFETY: the layout is selected from the packed widths and order covers this batch.
                     unsafe {
-                        if wide {
-                            cuda_launch! {
-                                kernel: partial_ft_forward_fp16_weights_out_wide, stream: self.stream, module: self.module, config: config,
-                                args: [slice(half), slice(indices), slice(self.ws.nnz_dev), slice(output),
-                                       slice(self.partial_ft_shape), batch_order, slice(order)]
-                            }
-                        } else {
-                            cuda_launch! {
-                                kernel: partial_ft_forward_fp16_weights_out, stream: self.stream, module: self.module, config: config,
-                                args: [slice(half), slice(indices), slice(self.ws.nnz_dev), slice(output),
-                                       slice(self.partial_ft_shape), batch_order, slice(order)]
-                            }
+                        PartialFp16Forward {
+                            stream: &self.stream,
+                            module: &self.module,
+                            weights: half,
+                            indices,
+                            counts: &self.ws.nnz_dev,
+                            output,
+                            shape: &self.partial_ft_shape,
+                            order,
+                            batch_order,
+                            rows,
                         }
-                    }?;
+                        .launch(self.partial_forward, width)?;
+                    }
                     continue;
                 }
                 unsafe {
                     cuda_launch! {
-                        kernel: partial_ft_forward_fp16_out, stream: self.stream, module: self.module, config: config,
+                        kernel: partial_ft_forward_fp16_out, stream: self.stream, module: self.module, config: cfg_partial_ft_narrow(batch, rows, width),
                         args: [slice(forward), slice(indices), slice(self.ws.nnz_dev), slice(output),
                                slice(self.partial_ft_shape), batch_order, slice(order)]
                     }
@@ -4489,7 +4584,7 @@ impl GpuTrainer {
                 if let Some(half) = &self.partial_ft_w_h {
                     unsafe {
                         cuda_launch! {
-                            kernel: partial_ft_forward_fp16_weights, stream: self.stream, module: self.module, config: config,
+                            kernel: partial_ft_forward_fp16_weights, stream: self.stream, module: self.module, config: cfg_partial_ft_narrow(batch, rows, width),
                             args: [slice(half), slice(indices), slice(self.ws.nnz_dev), slice(output),
                                    slice(self.partial_ft_shape), batch_order, slice(order)]
                         }
@@ -4498,7 +4593,7 @@ impl GpuTrainer {
                 }
                 unsafe {
                     cuda_launch! {
-                        kernel: partial_ft_forward, stream: self.stream, module: self.module, config: config,
+                        kernel: partial_ft_forward, stream: self.stream, module: self.module, config: cfg_partial_ft_narrow(batch, rows, width),
                         args: [slice(forward), slice(indices), slice(self.ws.nnz_dev), slice(output),
                                slice(self.partial_ft_shape), batch_order, slice(order)]
                     }
