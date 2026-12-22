@@ -3,16 +3,6 @@
 //! 40-byte 圧縮局面 + score / move / WDL の教師データ形式を読み込むための
 //! モジュール。PackedSfenValue (40 bytes) から局面を復元し、特徴量計算に
 //! 使用する。
-//!
-//! Huffman 表 (`HUFFMAN_TABLE`) と「成りbit + 先後bit」の bit layout は本 doc
-//! 内 / 関数 doc に直接記述している。駒箱 (hand 駒種外の駒) のフラグ判定にも
-//! 対応 (`decode_hand_piece` 参照)。
-//!
-//! 駒種 Huffman 復号は `HUFFMAN_BOARD_LUT` (盤上、64 entry) /
-//! `HUFFMAN_HAND_LUT` (手駒、32 entry) の `peek_bits` 1 回 → table 1 lookup で
-//! `(piece_idx, code_bits)` を取得する形に集約している。LUT は `HUFFMAN_TABLE`
-//! の prefix code から `const fn` で生成しており、テーブル本体 (LSB-first
-//! pattern + bit 長) を改変すれば LUT も自動で追随する。
 
 use super::types::{BOARD_PIECE_TYPES, Color, Hand, Piece, PieceType, Square};
 
@@ -34,9 +24,6 @@ const HUFFMAN_TABLE: [(u32, u8); 8] = [
     (0x0f, 5), // GOLD:     01111
 ];
 
-/// 駒種インデックス（Huffman テーブル用）。`HUFFMAN_TABLE` の row index と
-/// `HuffmanEntry::piece_idx` の両方で同じ値を使う。
-const HUFFMAN_NONE: u8 = 0;
 const HUFFMAN_PAWN: u8 = 1;
 const HUFFMAN_LANCE: u8 = 2;
 const HUFFMAN_KNIGHT: u8 = 3;
@@ -45,84 +32,55 @@ const HUFFMAN_BISHOP: u8 = 5;
 const HUFFMAN_ROOK: u8 = 6;
 const HUFFMAN_GOLD: u8 = 7;
 
-// =============================================================================
-// Fast-Huffman lookup table
-// =============================================================================
-
-/// 1 駒の Huffman 符号 1 entry。
-///
-/// `code_bits` は符号自体の bit 長 (`HUFFMAN_TABLE` の `len`)。
-/// 成り flag / 先後 flag bit はここには含まない (caller 側で別途読む)。
 #[derive(Clone, Copy)]
-struct HuffmanEntry {
-    piece_idx: u8,
-    code_bits: u8,
+struct Entry {
+    piece: Piece,
+    bits: u8,
+    piecebox: bool,
 }
 
-/// 盤上駒 LUT 引きで peek する bit 数 (= `HUFFMAN_TABLE` 中の最大 `len`)。
-const HUFFMAN_BOARD_PEEK_BITS: u8 = 6;
-/// 手駒 LUT 引きで peek する bit 数 (= board 最大 - 1、bit0 が省略されるため)。
-const HUFFMAN_HAND_PEEK_BITS: u8 = 5;
-
-/// `HUFFMAN_TABLE` の prefix code から `peek` 値 → entry の lookup table を
-/// 生成する。
-///
-/// `hand` が true のときは手駒 encoding (盤上符号から bit0 を省略 =
-/// `pattern >> 1`、bit 長 -1) を使う。`hand=true` では NO_PIECE は手駒符号化に
-/// 出現しないので除外する。
-///
-/// LSB-first 解釈なので「peek 値の下位 `code_bits` bit が `pattern` に一致」
-/// する最初の entry を返す。`HUFFMAN_TABLE` は prefix code (どの符号も他の符号
-/// の prefix でない) なので一致は高々 1 通りに決まる。
-const fn build_huffman_lut<const N: usize>(hand: bool) -> [HuffmanEntry; N] {
-    let mut lut = [HuffmanEntry {
-        piece_idx: HUFFMAN_NONE,
-        code_bits: 0,
+const fn build_lut<const N: usize>(hand: bool) -> [Entry; N] {
+    let mut table = [Entry {
+        piece: Piece::NONE,
+        bits: 1,
+        piecebox: false,
     }; N];
-    let mut v: u32 = 0;
-    while (v as usize) < N {
-        let mut matched = false;
+    let mut v = 0;
+    while v < N {
+        // 手駒は空マスがないため、盤上符号の先頭の 1 が省略される。
+        let code = if hand { (v as u32) * 2 + 1 } else { v as u32 };
         let mut i = 0;
         while i < HUFFMAN_TABLE.len() {
-            if !(hand && i == 0) {
-                let (mut pattern, mut len) = HUFFMAN_TABLE[i];
-                if hand {
-                    pattern >>= 1;
-                    len -= 1;
-                }
-                let mask: u32 = if len >= 32 {
-                    u32::MAX
-                } else {
-                    (1u32 << len) - 1
-                };
-                if (v & mask) == pattern {
-                    lut[v as usize] = HuffmanEntry {
-                        piece_idx: i as u8,
-                        code_bits: len,
+            let (pattern, len) = HUFFMAN_TABLE[i];
+            if code & ((1 << len) - 1) == pattern {
+                if i != 0 {
+                    let has_flag = i as u8 != HUFFMAN_GOLD;
+                    let flag = has_flag && code & (1 << len) != 0;
+                    let color_bit = len + has_flag as u8;
+                    let color = if code & (1 << color_bit) != 0 {
+                        Color::White
+                    } else {
+                        Color::Black
                     };
-                    matched = true;
-                    break;
+                    let pt = huffman_index_to_piece_type(i as u8);
+                    table[v] = Entry {
+                        piece: Piece::new(color, if flag && !hand { pt.promote() } else { pt }),
+                        bits: color_bit + 1 - hand as u8,
+                        piecebox: flag && hand,
+                    };
                 }
+                break;
             }
             i += 1;
         }
-        // `HUFFMAN_TABLE` の prefix code は board (peek 6 bit) / hand (peek 5 bit)
-        // 共に全 peek 値を網羅する設計 (各 v に一意に一致)。網羅性が崩れたら
-        // const-eval 中に落として LUT 生成段階で error にする。
-        if !matched {
-            panic!("HUFFMAN_TABLE prefix code does not cover all peek values");
-        }
+        assert!(i < HUFFMAN_TABLE.len());
         v += 1;
     }
-    lut
+    table
 }
 
-const HUFFMAN_BOARD_LUT: [HuffmanEntry; 1 << HUFFMAN_BOARD_PEEK_BITS] = build_huffman_lut(false);
-const HUFFMAN_HAND_LUT: [HuffmanEntry; 1 << HUFFMAN_HAND_PEEK_BITS] = build_huffman_lut(true);
-
-// =============================================================================
-// ビットストリーム
-// =============================================================================
+const BOARD: [Entry; 256] = build_lut(false);
+const HAND: [Entry; 128] = build_lut(true);
 
 /// LSB-first ビットストリーム
 pub struct BitStream<'a> {
@@ -183,16 +141,7 @@ impl<'a> BitStream<'a> {
 
     /// カーソルを進めずに n bit を先読みする (LSB-first, n ≤ 25)。
     ///
-    /// 4-byte unaligned load + shift / mask の 1 pass。`bit_cursor` が
-    /// `bit_limit` を越えていても panic しない: slice 起点を `data.len()` に
-    /// clamp してから copy するので `&data[i..i]` で i > len になる経路は無く、
-    /// 末尾を越えた byte は 0 で埋まる。0 padding は board LUT では NO_PIECE、
-    /// hand LUT では PAWN code (盤上 PAWN の `01` から bit0 を省いた `0`) に
-    /// 該当するが、`from_packed_sfen` は board を 79 駒固定 / hand を
-    /// `cursor() < 256` で終端制御するため、末尾を越えた peek の戻り値が
-    /// 偶発的に新しい駒として消費されることは無い。
-    /// `n > 25` のときは bit_cursor の byte 内 offset (最大 7) と合わせて 32 bit
-    /// を越えるので debug_assert で落とす。
+    /// 末尾を越えた bit は 0 とする。
     #[inline]
     pub fn peek_bits(&self, n: u8) -> u32 {
         debug_assert!(n <= 25, "peek_bits supports up to 25 bits (32 - 7 = 25)");
@@ -392,19 +341,14 @@ impl ShogiBoard {
             ..Default::default()
         };
 
-        let mut stream = BitStream::new(&psv.sfen().data);
-
-        // 1. 手番 (1 bit)
-        board.side_to_move = if stream.read_bit() {
+        let data = &psv.sfen().data;
+        board.side_to_move = if data[0] & 1 != 0 {
             Color::White
         } else {
             Color::Black
         };
-
-        // 2. 玉の位置 (7 bit × 2)
-        let black_king_idx = stream.read_bits(7) as u8;
-        let white_king_idx = stream.read_bits(7) as u8;
-
+        let black_king_idx = data[0] >> 1;
+        let white_king_idx = data[1] & 127;
         board.black_king_sq = Square(black_king_idx);
         board.white_king_sq = Square(white_king_idx);
 
@@ -416,27 +360,43 @@ impl ShogiBoard {
             board.board[white_king_idx as usize] = Piece::new(Color::White, PieceType::King);
         }
 
-        // 3. 盤上の駒 (Huffman符号)
+        let mut words = data
+            .chunks_exact(4)
+            .map(|w| u32::from_le_bytes(w.try_into().unwrap()) as u64);
+        let mut bits = words.next().unwrap() >> 15;
+        let mut available = 32 - 15;
+        let mut cursor = 15;
         for sq_idx in 0..81u8 {
             // 玉位置はスキップ
             if sq_idx == black_king_idx || sq_idx == white_king_idx {
                 continue;
             }
 
-            let piece = decode_board_piece(&mut stream);
-            board.board[sq_idx as usize] = piece;
+            if available < 8 {
+                // 不完全な符号の残りと盤面末尾の空マスは 0 で補う。
+                bits |= words.next().unwrap_or(0) << available;
+                available += 32;
+            }
+            let entry = BOARD[bits as u8 as usize];
+            board.board[sq_idx as usize] = entry.piece;
+            bits >>= entry.bits;
+            available -= entry.bits;
+            cursor += usize::from(entry.bits);
         }
 
-        // 4. 持ち駒・駒箱 (Huffman符号、256bitまで)
-        while stream.cursor() < 256 {
-            let (piece, is_piecebox) = decode_hand_piece(&mut stream);
-
-            // 駒箱の駒は無視（駒落ち対応）
-            if is_piecebox {
+        while cursor < 256 {
+            if available < 7 {
+                bits |= words.next().unwrap_or(0) << available;
+                available += 32;
+            }
+            let entry = HAND[(bits & 127) as usize];
+            bits >>= entry.bits;
+            available -= entry.bits;
+            cursor += usize::from(entry.bits);
+            if entry.piecebox {
                 continue;
             }
-
-            // 持ち駒に追加
+            let piece = entry.piece;
             let pt = piece.piece_type;
             match piece.color {
                 Color::Black => board.black_hand.add(pt, 1),
@@ -540,7 +500,7 @@ impl ShogiBoard {
 // =============================================================================
 
 /// Huffman 符号インデックスから PieceType に変換
-fn huffman_index_to_piece_type(idx: u8) -> PieceType {
+const fn huffman_index_to_piece_type(idx: u8) -> PieceType {
     match idx {
         HUFFMAN_PAWN => PieceType::Pawn,
         HUFFMAN_LANCE => PieceType::Lance,
@@ -551,66 +511,6 @@ fn huffman_index_to_piece_type(idx: u8) -> PieceType {
         HUFFMAN_GOLD => PieceType::Gold,
         _ => PieceType::None,
     }
-}
-
-/// 盤上の駒をデコード
-///
-/// 形式: Huffman 符号 + 成り bit (金以外) + 先後 bit。
-fn decode_board_piece(stream: &mut BitStream) -> Piece {
-    let entry = HUFFMAN_BOARD_LUT[stream.peek_bits(HUFFMAN_BOARD_PEEK_BITS) as usize];
-    stream.advance(entry.code_bits as usize);
-
-    if entry.piece_idx == HUFFMAN_NONE {
-        return Piece::NONE;
-    }
-
-    let base_pt = huffman_index_to_piece_type(entry.piece_idx);
-
-    // 成りフラグ（金以外）
-    let promoted = if entry.piece_idx != HUFFMAN_GOLD {
-        stream.read_bit()
-    } else {
-        false
-    };
-
-    // 先後フラグ
-    let color = if stream.read_bit() {
-        Color::White
-    } else {
-        Color::Black
-    };
-
-    let pt = if promoted { base_pt.promote() } else { base_pt };
-    Piece::new(color, pt)
-}
-
-/// 手駒をデコード
-///
-/// 形式: Huffman 符号 (bit0 を省略) + 成り bit (金以外、駒箱判定用) + 先後 bit。
-///
-/// 戻り値: (駒, 駒箱フラグ)
-/// - 駒箱フラグが true の場合、その駒は持ち駒ではなく駒箱の駒。
-fn decode_hand_piece(stream: &mut BitStream) -> (Piece, bool) {
-    let entry = HUFFMAN_HAND_LUT[stream.peek_bits(HUFFMAN_HAND_PEEK_BITS) as usize];
-    stream.advance(entry.code_bits as usize);
-
-    let base_pt = huffman_index_to_piece_type(entry.piece_idx);
-
-    // 成りフラグ（金以外）。これが true なら駒箱の駒。
-    let is_piecebox = if entry.piece_idx != HUFFMAN_GOLD {
-        stream.read_bit()
-    } else {
-        false
-    };
-
-    // 先後フラグ
-    let color = if stream.read_bit() {
-        Color::White
-    } else {
-        Color::Black
-    };
-
-    (Piece::new(color, base_pt), is_piecebox)
 }
 
 // =============================================================================
@@ -635,6 +535,18 @@ impl PackedSfenValue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn decode_board_piece(stream: &mut BitStream) -> Piece {
+        let entry = BOARD[stream.peek_bits(8) as usize];
+        stream.advance(entry.bits as usize);
+        entry.piece
+    }
+
+    fn decode_hand_piece(stream: &mut BitStream) -> (Piece, bool) {
+        let entry = HAND[stream.peek_bits(7) as usize];
+        stream.advance(entry.bits as usize);
+        (entry.piece, entry.piecebox)
+    }
 
     #[test]
     fn test_packed_sfen_value_size() {
@@ -1091,32 +1003,64 @@ mod tests {
         let records: &[PackedSfenValue] = unsafe {
             std::slice::from_raw_parts(bytes.as_ptr() as *const PackedSfenValue, bytes.len() / 40)
         };
-        for (i, psv) in records.iter().enumerate() {
-            let fast = ShogiBoard::from_packed_sfen(psv);
-            let slow = legacy_from_packed_sfen(psv);
-            assert_eq!(fast.board, slow.board, "record {i}: board mismatch");
-            // Hand に PartialEq が無いので公開フィールド counts で比較する。
-            assert_eq!(
-                fast.black_hand.counts, slow.black_hand.counts,
-                "record {i}: black_hand"
-            );
-            assert_eq!(
-                fast.white_hand.counts, slow.white_hand.counts,
-                "record {i}: white_hand"
-            );
-            assert_eq!(
-                fast.side_to_move, slow.side_to_move,
-                "record {i}: side_to_move"
-            );
-            assert_eq!(
-                fast.black_king_sq, slow.black_king_sq,
-                "record {i}: black_king_sq"
-            );
-            assert_eq!(
-                fast.white_king_sq, slow.white_king_sq,
-                "record {i}: white_king_sq"
-            );
+        for psv in records {
+            assert_decode_matches_reference(psv);
         }
+    }
+
+    fn assert_decode_matches_reference(psv: &PackedSfenValue) {
+        let fast = psv.decode();
+        let slow = legacy_from_packed_sfen(psv);
+        assert_eq!(fast.board, slow.board);
+        assert_eq!(fast.black_hand.counts, slow.black_hand.counts);
+        assert_eq!(fast.white_hand.counts, slow.white_hand.counts);
+        assert_eq!(fast.side_to_move, slow.side_to_move);
+        assert_eq!(fast.black_king_sq, slow.black_king_sq);
+        assert_eq!(fast.white_king_sq, slow.white_king_sq);
+        assert_eq!(
+            (fast.score, fast.result, fast.ply),
+            (slow.score, slow.result, slow.ply)
+        );
+    }
+
+    #[test]
+    fn arbitrary_packed_sfen_matches_reference() {
+        let mut seed = 0x68b9_2c17_fa32_803du64;
+        let mut psv = PackedSfenValue::default();
+        for _ in 0..8192 {
+            for word in psv.data.chunks_exact_mut(8) {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                word.copy_from_slice(&seed.to_le_bytes());
+            }
+            assert_decode_matches_reference(&psv);
+        }
+        for byte in 0..=255 {
+            psv.data.fill(byte);
+            assert_decode_matches_reference(&psv);
+        }
+    }
+
+    #[test]
+    fn all_non_king_pieces_in_hand_match_reference() {
+        let mut psv = PackedSfenValue::default();
+        psv.data[0] = (44 << 1) | 1;
+        psv.data[1] = 36;
+        let mut cursor = 15 + 79;
+        for (idx, count) in [0, 18, 4, 4, 4, 2, 2, 4].into_iter().enumerate() {
+            let (code, len) = HUFFMAN_TABLE[idx];
+            for _ in 0..count {
+                for bit in 1..len {
+                    psv.data[cursor / 8] |= (((code >> bit) & 1) as u8) << (cursor % 8);
+                    cursor += 1;
+                }
+                cursor += if idx == HUFFMAN_GOLD as usize { 1 } else { 2 };
+            }
+        }
+        assert_eq!(cursor, 256);
+        assert_decode_matches_reference(&psv);
+        assert_eq!(psv.decode().black_hand.pawn(), 18);
     }
 
     fn legacy_from_packed_sfen(psv: &PackedSfenValue) -> ShogiBoard {
