@@ -177,6 +177,10 @@ PSQT は bucket 列を持つため、PSQT 付き net の FT だけを読む場�
 spec routing は対応する reader が必要。
 
 
+## GPU ごとの速度の設定
+
+普段は何も指定しなくてかまいません。LayerStack の学習では、FT の勾配和を共有するかを自動で決め、L1 の共有勾配は既定で各 bucket の勾配から求めます。GPU ごとの目安、手動での指定方法、手元の GPU での比較手順は [FT の勾配和の共有](partial-threat-width.md#sharing-ft-gradient-sums) を参照してください。
+
 ## 主な option
 
 `nnue-train` の CLI 既定値は動作確認 (smoke) 向けに小さい。本番学習で主に

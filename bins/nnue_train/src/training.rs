@@ -931,19 +931,17 @@ pub(crate) fn run_training(
     {
         return Err("--king-aux-weight requires a finite nonnegative weight, native HalfKA_hm-merged, trainable FT with at least three columns and no effect buckets".into());
     }
-    if layerstack.ft_pair_rows != 0 {
-        let rows = layerstack.ft_out;
-        let width = feature_set.threat_width(rows);
-        if !cfg!(feature = "native")
-            || cli.freeze_ft
-            || !(layerstack.ft_fp16_out || cli.all_optim)
-            || width >= rows
-            || !rows.is_multiple_of(4)
-            || !width.is_multiple_of(4)
-            || feature_set.max_active() > 256
-        {
-            return Err("--ft-pair-rows requires native LayerStack training with unfrozen FT, partial-width Threat, --ft-fp16-out or --all-optim, widths divisible by four and at most 256 active features".into());
-        }
+    let rows = layerstack.ft_out;
+    let pairs_supported = FtPairRows::supported(
+        cfg!(feature = "native"),
+        cli.freeze_ft,
+        shared.precision.ft_fp16_out,
+        rows,
+        feature_set.threat_width(rows),
+        feature_set.max_active(),
+    );
+    if matches!(layerstack.ft_pair_rows, FtPairRows::Limit(1..)) && !pairs_supported {
+        return Err("--ft-pair-rows requires native LayerStack training with unfrozen FT, partial-width Threat, --ft-fp16-out or --all-optim, widths divisible by four and at most 256 active features".into());
     }
     let mut feature_set = apply_threat_square_factorize(cli, layerstack, feature_set)?;
     if cli.king_region_factorize || cli.king_relative_factorize {
@@ -1287,11 +1285,20 @@ pub(crate) fn run_training(
         )?;
     }
     trainer.set_freeze_ft(cli.freeze_ft);
+    let (ft_pair_rows, reason) = layerstack.ft_pair_rows.resolve(
+        pairs_supported,
+        is_forward_only(cli),
+        trainer.gathers_tiles_for_cache(),
+    );
+    if layerstack.ft_pair_rows == FtPairRows::Auto {
+        println!("[train] --ft-pair-rows auto -> {ft_pair_rows} ({reason})");
+    }
     #[cfg(feature = "native")]
     {
-        trainer.ft_pair_limit = layerstack.ft_pair_rows;
+        trainer.ft_pair_limit = ft_pair_rows;
+        trainer.ft_pairs_optional = layerstack.ft_pair_rows == FtPairRows::Auto;
     }
-    if layerstack.l1_shared_from_buckets {
+    if layerstack.use_l1_shared_from_buckets(is_forward_only(cli)) {
         trainer.enable_l1_shared_from_buckets()?;
     }
     trainer.ft_qa = cli.ft_qa();
@@ -1727,6 +1734,7 @@ pub(crate) fn run_training(
         cli,
         sampling_params,
         layerstack,
+        ft_pair_rows,
         head,
         trainer.qat_mode,
         trainer.qat_warmup_steps,
@@ -3010,6 +3018,7 @@ pub(crate) fn build_experiment_logger(
     cli: &Cli,
     sampling: SamplingParams,
     layerstack: &LayerstackArgs,
+    ft_pair_rows: usize,
     head: nnue_format::LayerStackHead,
     qat: crate::qat::QatMode,
     qat_warmup_steps: Option<u64>,
@@ -3069,7 +3078,7 @@ pub(crate) fn build_experiment_logger(
             threat_width: (feature_set.threat_width(layerstack.ft_out) != layerstack.ft_out)
                 .then_some(feature_set.threat_width(layerstack.ft_out)),
             stack_shared_delta: layerstack.stack_shared_delta.then_some(true),
-            ft_pair_rows: Some(layerstack.ft_pair_rows),
+            ft_pair_rows: Some(ft_pair_rows),
             l0: layerstack.ft_out,
             l1: layerstack.l1,
             l2: layerstack.l2,
@@ -4818,6 +4827,7 @@ mod tests {
             &cli,
             SamplingParams::default(),
             layerstack,
+            1000,
             nnue_format::LayerStackHead::SplitSkip,
             crate::qat::QatMode::Dense,
             Some(100),
@@ -4842,6 +4852,7 @@ mod tests {
             json["params"]["bucket_mode"],
             serde_json::json!(BucketMode::ProgressKpAbs.canonical_name())
         );
+        assert_eq!(json["params"]["ft_pair_rows"], 1000);
         assert_eq!(json["params"]["qat"], "dense");
         assert_eq!(json["params"]["qat_warmup_steps"], 100);
         assert_eq!(json["params"]["init_seed"], 42);
@@ -4875,6 +4886,7 @@ mod tests {
                 &cli,
                 SamplingParams::default(),
                 layerstack,
+                0,
                 nnue_format::LayerStackHead::SplitSkip,
                 crate::qat::QatMode::Off,
                 None,

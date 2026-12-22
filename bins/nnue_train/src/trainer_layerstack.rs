@@ -303,36 +303,27 @@ impl PartialGather {
         batch.saturating_mul(Self::TILE_COLUMNS * 2)
     }
 
+    fn cache_limited(l2_bytes: usize, batch: usize) -> bool {
+        // A column tile competing with other gradients can cause eviction above half of L2.
+        (1..LARGE_L2_BYTES).contains(&l2_bytes) && Self::tile_bytes(batch) > l2_bytes / 2
+    }
+
     fn select(
         request: &str,
         l2_bytes: usize,
         batch: usize,
         rows: usize,
         width: usize,
-    ) -> Result<Self, &'static str> {
+    ) -> Result<(Self, bool), &'static str> {
+        const TILE_MIN_COMBINED_WIDTH: usize = 5120;
         match request {
-            "row" => Ok(Self::Row),
-            "interleaved" => Ok(Self::Interleaved),
-            "tile" => Ok(Self::Tile),
-            "auto" => {
-                // When 128 columns × 2 bytes × batch take more than half of L2, grouping reads by
-                // column tile limits eviction of gradients shared across feature rows. A 6 MiB L2
-                // already favors the tile at 4 MiB, so filling L2 completely is not the boundary.
-                const L2_BUDGET_PERCENT: usize = 50;
-                const TILE_MIN_COMBINED_WIDTH: usize = 5120;
-                let budget = l2_bytes.saturating_mul(L2_BUDGET_PERCENT) / 100;
-                let cache_limited =
-                    (1..LARGE_L2_BYTES).contains(&l2_bytes) && Self::tile_bytes(batch) > budget;
-                Ok(
-                    if rows + width >= TILE_MIN_COMBINED_WIDTH || cache_limited {
-                        Self::Tile
-                    } else if l2_bytes >= LARGE_L2_BYTES {
-                        Self::Interleaved
-                    } else {
-                        Self::Row
-                    },
-                )
-            }
+            "row" => Ok((Self::Row, false)),
+            "interleaved" => Ok((Self::Interleaved, false)),
+            "tile" => Ok((Self::Tile, false)),
+            "auto" if Self::cache_limited(l2_bytes, batch) => Ok((Self::Tile, true)),
+            "auto" if rows + width >= TILE_MIN_COMBINED_WIDTH => Ok((Self::Tile, false)),
+            "auto" if l2_bytes >= LARGE_L2_BYTES => Ok((Self::Interleaved, false)),
+            "auto" => Ok((Self::Row, false)),
             _ => Err("TATARA_PARTIAL_GATHER must be auto, row, tile, or interleaved"),
         }
     }
@@ -451,6 +442,12 @@ impl GpuTrainer {
                 || (width.is_multiple_of(8) && self.ws.ft_out.is_multiple_of(4)))
             && self.psqt.is_none()
             && !self.ft_fused_optimizer_disabled
+    }
+
+    /// Whether training gathers in tiles because of L2 pressure. Tile gather needs the fused
+    /// optimizer, which skips rows without gradients.
+    pub(crate) fn gathers_tiles_for_cache(&self) -> bool {
+        self.cache_tile && self.ft_fused_optimizer_applies(self.step_count + 1)
     }
 
     fn partial_fused_output(&self) -> u32 {
@@ -2158,9 +2155,14 @@ pub(crate) struct GpuTrainer {
     #[cfg(feature = "native")]
     partial_gather: PartialGather,
     #[cfg(feature = "native")]
+    cache_tile: bool,
+    #[cfg(feature = "native")]
     stm_index: Option<StmInverseIndex>,
     #[cfg(feature = "native")]
     pub(crate) ft_pair_limit: usize,
+    /// Continue without pairs when their buffers do not fit in GPU memory.
+    #[cfg(feature = "native")]
+    pub(crate) ft_pairs_optional: bool,
     #[cfg(feature = "native")]
     pair_rows: Option<pair_rows::PairRows>,
     #[cfg(feature = "native")]
@@ -3039,7 +3041,7 @@ impl GpuTrainer {
         #[cfg(feature = "native")]
         let l2_bytes = ctx.l2_cache_bytes().unwrap_or_default();
         #[cfg(feature = "native")]
-        let partial_gather = if !forward_only
+        let (partial_gather, cache_tile) = if !forward_only
             && precision.ft_fp16_out
             && width < ft_out
             && ft_out.is_multiple_of(4)
@@ -3048,15 +3050,16 @@ impl GpuTrainer {
             let request =
                 std::env::var_os("TATARA_PARTIAL_GATHER").unwrap_or_else(|| "auto".into());
             let request = request.to_str().unwrap_or_default();
-            let mode = PartialGather::select(request, l2_bytes, batch_size, ft_out, width)?;
+            let (mode, cache_tile) =
+                PartialGather::select(request, l2_bytes, batch_size, ft_out, width)?;
             println!(
                 "[threat] partial-width gather: {mode:?} (request={request}, l2_bytes={l2_bytes}, tile_bytes={}, combined_width={})",
                 PartialGather::tile_bytes(batch_size),
                 ft_out + width
             );
-            mode
+            (mode, cache_tile)
         } else {
-            PartialGather::Row
+            (PartialGather::Row, false)
         };
         #[cfg(feature = "native")]
         let partial_fold =
@@ -3380,6 +3383,8 @@ impl GpuTrainer {
             #[cfg(feature = "native")]
             partial_gather,
             #[cfg(feature = "native")]
+            cache_tile,
+            #[cfg(feature = "native")]
             stm_index: if partial_gather == PartialGather::Interleaved
                 && width.is_multiple_of(8)
                 && psqt_init.is_none()
@@ -3396,6 +3401,8 @@ impl GpuTrainer {
             },
             #[cfg(feature = "native")]
             ft_pair_limit: 0,
+            #[cfg(feature = "native")]
+            ft_pairs_optional: false,
             #[cfg(feature = "native")]
             pair_rows: None,
             #[cfg(feature = "native")]
@@ -3786,6 +3793,11 @@ impl GpuTrainer {
         fold(&self.l3_w, &f.l3.w, &mut f.l3.folded_w, self.ws.l3_in())?;
         fold(&self.l3_b, &f.l3.b, &mut f.l3.folded_b, 1)?;
         Ok(())
+    }
+
+    #[cfg(not(feature = "native"))]
+    pub(crate) fn gathers_tiles_for_cache(&self) -> bool {
+        false
     }
 
     pub(crate) fn enable_l1_shared_from_buckets(

@@ -31,25 +31,54 @@ The training matrix is packed as `[piece real × L, Threat real × T, piece virt
 
 ## Sharing FT gradient sums
 
-Use `layerstack --ft-pair-rows 1000` to share gradient sums for up to 1,000
-disjoint pairs of features. The default is zero. This requires native CUDA,
-trainable FT weights, FP16 FT output (`--all-optim` or `--ft-fp16` with
-`--ft-fp16-out`), partial-width Threat, both widths divisible by four and at
-most 256 active features per perspective.
+Usually you can leave both LayerStack speed settings at their defaults.
+`--ft-pair-rows auto` shares gradient sums for up to 1,000 disjoint feature
+pairs only when the trainer automatically chooses tile gather because a column
+tile takes more than half of the GPU's L2 cache (known L2 below 80 MiB).
+The limit is zero otherwise, including when width alone selects tile,
+`TATARA_PARTIAL_GATHER` forces `row`, `interleaved` or `tile`, the Threat width
+is not divisible by eight, or the run only evaluates or rescores positions. The startup log gives the limit and reason.
 
-The trainer reads the first training batch in place and trains on it normally.
-It counts co-occurrences within each perspective, pooling both perspectives.
-Only features and pairs with at least eight occurrences qualify. Pairs within
-the same section are ranked by count times row width, with feature IDs breaking
-ties. Each feature can join one pair. The pair gather uses the row layout even
-when the real rows use the tile layout. On GPUs that default to the interleaved
-gather, enabling pairs switches the real rows to the row layout.
+Pairing requires native CUDA training with trainable FT weights, FP16 FT output
+(`--all-optim` or `--ft-fp16` with `--ft-fp16-out`), partial-width Threat,
+both widths divisible by four and at most 256 active features per perspective.
+Auto disables pairing outside these conditions. Use `--ft-pair-rows 0` to
+disable it or a positive integer to set the limit explicitly.
 
-Resume selects pairs again from the first batch delivered after restore.
-The table changes only gradient summation order, so rounding and subsequent
-training can differ. Checkpoints and exports contain no pair table.
-`experiment.json` records the limit in `params.ft_pair_rows` and the number
-selected in `results.effective_ft_pair_rows`.
+These recommendations are for FT 1536, Threat 512, 16 buckets and batch size 65536.
+
+| GPU | Automatic gather | Recommended `--ft-pair-rows` |
+| --- | --- | --- |
+| RTX 3080 Ti (6 MiB L2) | Tile | `auto` (resolves to 1000) |
+| RTX 5090 (about 96 MiB L2) | Interleaved | `auto` (resolves to 0) |
+| Other GPUs | Depends on L2 size | `auto`, then compare 0 and 1000 with the steps below |
+
+Leave pairing off when the automatic gather is interleaved, because pairing
+switches it to row gather. Tile gather keeps its layout for real rows and uses
+row gather for pairs. Pairing needs about 60 MiB more GPU memory in this
+configuration. With `auto`, training continues without pairs if that memory is
+not available.
+
+To check your GPU, run four short training jobs with the same data and settings
+and separate output directories. Run `--ft-pair-rows 0` then
+`--ft-pair-rows 1000`, then repeat in reverse order. Compare pos/s from
+superbatch 2 onward. Specify 1000 if it is consistently faster.
+
+LayerStack training also sums bucket gradients for shared L1 parameters by
+default. The TF32 path can combine weights before multiplication.
+`--l1-shared-from-buckets` enables this explicitly and
+`--l1-shared-from-buckets=false` disables it. Both speed settings preserve
+the training objective. Floating-point rounding can differ, especially with
+TF32, so subsequent training can diverge.
+
+The trainer selects pairs from the first training batch, including after resume,
+and trains on that batch normally. It pools co-occurrence counts from both
+perspectives, counting within each perspective. Features and pairs need at
+least eight occurrences. Within each section, pairs are ranked by count times
+row width, with feature IDs breaking ties. Each feature can join one pair.
+Checkpoints and exports contain no pair table. `experiment.json` records the
+resolved limit in `params.ft_pair_rows` and the number selected in
+`results.effective_ft_pair_rows`.
 
 ## Quantized export
 

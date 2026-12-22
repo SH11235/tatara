@@ -146,7 +146,9 @@ fn ft_gradient_tiles_device_selection() {
 fn partial_gather_device_selection() {
     use PartialGather::{Interleaved, Row, Tile};
     const MIB: usize = 1024 * 1024;
-    let select = PartialGather::select;
+    let select = |request: &str, l2, batch, rows, width| {
+        PartialGather::select(request, l2, batch, rows, width).map(|(mode, _)| mode)
+    };
     assert_eq!(select("auto", 6 * MIB, 65536, 1536, 512), Ok(Tile));
     assert_eq!(select("auto", 6 * MIB, 16384, 1536, 512), Ok(Tile));
     assert_eq!(select("auto", 6 * MIB, 8192, 1536, 512), Ok(Row));

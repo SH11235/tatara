@@ -113,6 +113,16 @@ fn pick(batch: &Batch, rows: usize, limit: usize) -> Vec<[usize; 2]> {
         .collect()
 }
 
+fn skip_if_out_of_memory<T>(result: Result<T>, optional: bool) -> Result<Option<T>> {
+    match result {
+        Err(error) if optional && gpu_runtime::is_out_of_memory(error.as_ref()) => {
+            println!("[ft] training without pairs: not enough GPU memory ({error})");
+            Ok(None)
+        }
+        result => result.map(Some),
+    }
+}
+
 impl super::GpuTrainer {
     pub(super) fn select_ft_pairs(&mut self, batch: &Batch) -> Result<usize> {
         if self.ft_pair_limit == 0 {
@@ -135,23 +145,37 @@ impl super::GpuTrainer {
         }
         let stream = &self.stream;
         let n = spec.ft_in() + count;
-        let plan = PairRows::new(
-            stream,
-            pairs,
-            [
-                spec.base_ft_in(),
-                spec.ft_in(),
-                rows,
-                spec.threat_width(rows),
-            ],
-            self.ws.len_batch,
-            spec.max_active(),
-        )?;
-        self.ws.feat_counts = DeviceBuffer::zeroed(stream, n)?;
-        self.ws.feat_offsets = DeviceBuffer::zeroed(stream, n + 1)?;
-        self.ws.feat_block_sums = DeviceBuffer::zeroed(stream, n.div_ceil(1024))?;
-        self.ws.feat_block_offsets = DeviceBuffer::zeroed(stream, n.div_ceil(1024) + 1)?;
-        self.ws.feat_write_ctr = DeviceBuffer::zeroed(stream, n)?;
+        let batch_size = self.ws.len_batch;
+        let allocate = || -> Result<_> {
+            let plan = PairRows::new(
+                stream,
+                pairs,
+                [
+                    spec.base_ft_in(),
+                    spec.ft_in(),
+                    rows,
+                    spec.threat_width(rows),
+                ],
+                batch_size,
+                spec.max_active(),
+            )?;
+            let index = [n, n + 1, n.div_ceil(1024), n.div_ceil(1024) + 1, n]
+                .map(|len| DeviceBuffer::zeroed(stream, len));
+            Ok((plan, index))
+        };
+        let install = allocate().and_then(|(plan, [counts, offsets, sums, starts, next])| {
+            Ok((plan, counts?, offsets?, sums?, starts?, next?))
+        });
+        let Some((plan, counts, offsets, sums, starts, next)) =
+            skip_if_out_of_memory(install, self.ft_pairs_optional)?
+        else {
+            return Ok(0);
+        };
+        self.ws.feat_counts = counts;
+        self.ws.feat_offsets = offsets;
+        self.ws.feat_block_sums = sums;
+        self.ws.feat_block_offsets = starts;
+        self.ws.feat_write_ctr = next;
         // Pair sums are added after the per-perspective gathers, so both use the shared index.
         self.stm_index = None;
         self.pair_rows = Some(plan);
@@ -258,7 +282,7 @@ impl PairRows {
 #[cfg(test)]
 mod tests {
     use super::super::*;
-    use super::{Batch, Result, pick};
+    use super::{Batch, Result, pick, skip_if_out_of_memory};
     use clap::Parser;
     use nnue_train::trainer::TrainerBackend;
     use shogi_features::{FeatureSet, ThreatProfile, threat::ThreatSquareFactors};
@@ -322,7 +346,7 @@ mod tests {
         assert_eq!(pick(&batch, 256, 10), expected);
     }
 
-    fn limit(args: &[&str]) -> usize {
+    fn options(args: &[&str]) -> crate::cli::LayerstackArgs {
         let cli = crate::cli::Cli::try_parse_from(
             [
                 "nnue-train",
@@ -337,14 +361,51 @@ mod tests {
         let crate::cli::ArchCommand::LayerStack(options) = cli.arch else {
             unreachable!()
         };
-        options.ft_pair_rows
+        options
     }
 
     #[test]
     fn ft_pair_rows_cli() {
-        assert_eq!(limit(&[]), 0);
-        assert_eq!(limit(&["--ft-pair-rows", "0"]), 0);
-        assert_eq!(limit(&["--ft-pair-rows", "1000"]), 1000);
+        use crate::cli::FtPairRows::{Auto, Limit};
+        assert_eq!(options(&[]).ft_pair_rows, Auto);
+        assert_eq!(options(&["--ft-pair-rows", "auto"]).ft_pair_rows, Auto);
+        assert_eq!(options(&["--ft-pair-rows", "0"]).ft_pair_rows, Limit(0));
+        assert_eq!(
+            options(&["--ft-pair-rows", "1000"]).ft_pair_rows,
+            Limit(1000)
+        );
+    }
+
+    #[test]
+    fn ft_pair_rows_auto() {
+        use crate::cli::FtPairRows::{Auto, Limit};
+        for (request, mib, rows, width, expected) in [
+            ("auto", 6, 1536, 512, 1000),
+            ("auto", 32, 1536, 512, 0),
+            ("auto", 64, 1536, 512, 0),
+            ("auto", 96, 1536, 512, 0),
+            ("auto", 0, 1536, 512, 0),
+            ("auto", 96, 4096, 1024, 0),
+            ("auto", 6, 4096, 1024, 1000),
+            ("row", 6, 1536, 512, 0),
+            ("interleaved", 6, 1536, 512, 0),
+            ("tile", 6, 1536, 512, 0),
+        ] {
+            for batch in [16384, 65536] {
+                let (_, cache_tile) =
+                    PartialGather::select(request, mib << 20, batch, rows, width).unwrap();
+                assert_eq!(
+                    Auto.resolve(true, false, cache_tile).0,
+                    expected,
+                    "{request} {mib} {batch}"
+                );
+                assert_eq!(Auto.resolve(false, false, cache_tile).0, 0);
+                assert_eq!(Auto.resolve(true, true, cache_tile).0, 0);
+                for n in [0, 1000, 5000] {
+                    assert_eq!(Limit(n).resolve(true, false, cache_tile).0, n);
+                }
+            }
+        }
     }
 
     #[test]
@@ -440,13 +501,28 @@ mod tests {
                 }
             }
         }
-        for args in [
-            &[][..],
-            &["--ft-pair-rows", "0"],
-            &["--ft-pair-rows", "1000"],
+        let oversized = || -> Result<_> { Ok(DeviceBuffer::<u32>::zeroed(&t.stream, 1 << 40)?) };
+        assert!(skip_if_out_of_memory(oversized(), true)?.is_none());
+        assert!(skip_if_out_of_memory(oversized(), false).is_err());
+        assert!(skip_if_out_of_memory::<()>(Err("upload failed".into()), true).is_err());
+        assert_eq!(skip_if_out_of_memory(Ok(1), true)?, Some(1));
+        t.cache_tile = true;
+        assert!(t.gathers_tiles_for_cache());
+        t.set_freeze_ft(true);
+        assert!(!t.gathers_tiles_for_cache());
+        t.set_freeze_ft(false);
+        t.cache_tile = false;
+        assert!(!t.gathers_tiles_for_cache());
+        for (args, cache_tile, count) in [
+            (&[][..], false, 0),
+            (&["--ft-pair-rows", "0"], true, 0),
+            (&["--ft-pair-rows", "1000"], false, 2),
+            (&[][..], true, 2),
         ] {
-            t.ft_pair_limit = limit(args);
-            let count = if args.last() == Some(&"1000") { 2 } else { 0 };
+            t.ft_pair_limit = options(args)
+                .ft_pair_rows
+                .resolve(true, false, cache_tile)
+                .0;
             assert_eq!(t.prepare_ft_pairs(&batch)?, Some(count));
             assert_eq!(t.ws.feat_counts.len(), spec.ft_in() + count);
             for layout in [PartialGather::Row, PartialGather::Tile] {

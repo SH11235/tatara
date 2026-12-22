@@ -207,6 +207,13 @@ options with a progress mode and its coefficients. Saved `.bin` files carry an
 `ls_bucket=` token; `--eval-only --init-from <net.bin>` inherits that routing.
 Other consumers need a reader that supports spec routing.
 
+## GPU speed settings
+
+Usually you can leave both LayerStack options unset. Training selects FT
+gradient pairs automatically and sums shared L1 gradients from buckets by
+default. See [Sharing FT gradient sums](partial-threat-width.md#sharing-ft-gradient-sums)
+for GPU recommendations, overrides and a short test on your GPU.
+
 ## Key options
 
 `nnue-train`'s CLI defaults are small, for smoke testing. The ones you mainly

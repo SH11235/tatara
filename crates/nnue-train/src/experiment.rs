@@ -100,6 +100,7 @@ const NON_RECIPE_PARAMS: &[&str] = &[
     "lookahead_init",
     "trainer_build",
     "trainer_backend",
+    "ft_pair_rows",
     "threads",
     "lr_gamma",
     "lr_step",
@@ -127,9 +128,6 @@ pub fn recipe_fingerprint(params: &Params, data_name: &str) -> u64 {
         crate::optimizer::OptimizerKind::parse(&params.optimizer).map(|k| k.default_beta1());
     if default_beta1 == Some(params.beta1) {
         recipe.remove("beta1");
-    }
-    if params.ft_pair_rows == Some(0) {
-        recipe.remove("ft_pair_rows");
     }
     for (key, value) in [
         (
@@ -1592,7 +1590,7 @@ mod tests {
         doc.params.ft_pair_rows = Some(1000);
         let mut logger = ExperimentLogger::new(PathBuf::new(), doc);
         let recipe = logger.recipe_fingerprint();
-        assert_ne!(recipe, original);
+        assert_eq!(recipe, original);
         logger.record_ft_pairs(900);
         let json = serde_json::to_value(&logger.doc).unwrap();
         assert_eq!(json["params"]["ft_pair_rows"], 1000);

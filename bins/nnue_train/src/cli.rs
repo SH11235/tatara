@@ -1993,6 +1993,61 @@ fn layerstack_head_name(head: LayerStackHead) -> &'static str {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FtPairRows {
+    Auto,
+    Limit(usize),
+}
+
+impl std::str::FromStr for FtPairRows {
+    type Err = &'static str;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "auto" => Ok(Self::Auto),
+            _ => s
+                .parse()
+                .map(Self::Limit)
+                .map_err(|_| "expected auto or a nonnegative integer"),
+        }
+    }
+}
+
+#[cfg(any(feature = "gpu", test))]
+impl FtPairRows {
+    pub(crate) fn supported(
+        native: bool,
+        frozen: bool,
+        fp16_out: bool,
+        rows: usize,
+        width: usize,
+        max_active: usize,
+    ) -> bool {
+        native
+            && !frozen
+            && fp16_out
+            && width < rows
+            && rows.is_multiple_of(4)
+            && width.is_multiple_of(4)
+            && max_active <= 256
+    }
+
+    pub(crate) fn resolve(
+        self,
+        supported: bool,
+        forward_only: bool,
+        cache_tile: bool,
+    ) -> (usize, &'static str) {
+        match self {
+            Self::Limit(n) => (n, "explicit limit"),
+            Self::Auto if forward_only => (0, "forward only"),
+            Self::Auto if !supported => (0, "configuration does not support pairing"),
+            Self::Auto if cache_tile => (1000, "tile gather selected for L2 pressure"),
+            Self::Auto => (0, "no automatic tile selection due to L2 pressure"),
+        }
+    }
+}
+
 /// LayerStack アーキ固有の引数。
 #[derive(Args, Debug)]
 pub(crate) struct LayerstackArgs {
@@ -2095,17 +2150,20 @@ pub(crate) struct LayerstackArgs {
     #[arg(long)]
     pub(crate) stack_shared_delta: bool,
 
-    /// Maximum disjoint FT gradient pairs (0 disables pairing). Requires native
-    /// training with partial-width Threat and FP16 FT output, widths divisible by four.
+    /// Maximum disjoint FT gradient pairs (0 disables). Auto uses 1000 only when
+    /// L2 pressure selects tile gather automatically during supported training.
+    /// Positive limits require native, unfrozen FT, partial-width Threat, FP16 FT
+    /// output, widths divisible by four and at most 256 active features.
     /// Pairs are selected from the first training batch, including on resume.
     /// Only the summation order changes, so rounding can differ.
-    #[arg(long, default_value_t = 0, value_name = "N")]
-    pub(crate) ft_pair_rows: usize,
+    #[arg(long, default_value = "auto", value_name = "auto|N")]
+    pub(crate) ft_pair_rows: FtPairRows,
 
-    /// Sum bucket gradients for the shared L1 parameters and combine weights
-    /// before TF32 products. Rounding can differ, especially with TF32.
-    #[arg(long)]
-    pub(crate) l1_shared_from_buckets: bool,
+    /// Sum bucket gradients for shared L1 and combine weights before TF32 products.
+    /// Enabled by default during training. Use --l1-shared-from-buckets=false to
+    /// disable. Rounding can differ, especially with TF32.
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+    pub(crate) l1_shared_from_buckets: Option<bool>,
 
     /// Opt-in flag to use Ampere+ Tensor Cores in TF32 mode. `true` calls cuBLAS
     /// `cublasSetMathMode(handle, CUBLAS_TF32_TENSOR_OP_MATH)`, rounding the
@@ -2225,6 +2283,11 @@ pub(crate) struct LayerstackArgs {
 }
 
 impl LayerstackArgs {
+    #[cfg(any(feature = "gpu", test))]
+    pub(crate) fn use_l1_shared_from_buckets(&self, forward_only: bool) -> bool {
+        self.l1_shared_from_buckets.unwrap_or(!forward_only)
+    }
+
     /// `--num-buckets` if given, otherwise the bucket mode's default: kingrank9
     /// has a fixed bucket layout, the progress modes use [`DEFAULT_NUM_BUCKETS`].
     /// An unknown `--bucket-mode` falls back to the progress default; it is
@@ -2478,6 +2541,54 @@ pub(crate) fn validate_king_factor_flags(cli: &Cli) -> Result<(), &'static str> 
 mod tests {
     use super::Cli;
     use clap::Parser;
+
+    #[test]
+    fn l1_bucket_gradient_defaults() {
+        for (args, training, forward) in [
+            (&[][..], true, false),
+            (&["--l1-shared-from-buckets"], true, true),
+            (&["--l1-shared-from-buckets=false"], false, false),
+        ] {
+            let cli = Cli::try_parse_from(
+                [
+                    "nnue-train",
+                    "layerstack",
+                    "--layerstack-head",
+                    "dense-concat",
+                ]
+                .into_iter()
+                .chain(args.iter().copied()),
+            )
+            .unwrap();
+            let super::ArchCommand::LayerStack(options) = cli.arch else {
+                unreachable!()
+            };
+            assert_eq!(options.use_l1_shared_from_buckets(false), training);
+            assert_eq!(options.use_l1_shared_from_buckets(true), forward);
+        }
+    }
+
+    #[test]
+    fn ft_pair_rows_requirements() {
+        use super::FtPairRows;
+        for (native, frozen, fp16, rows, width, active, expected) in [
+            (true, false, true, 1536, 512, 256, 1000),
+            (false, false, true, 1536, 512, 256, 0),
+            (true, true, true, 1536, 512, 256, 0),
+            (true, false, false, 1536, 512, 256, 0),
+            (true, false, true, 1536, 1536, 256, 0),
+            (true, false, true, 1538, 512, 256, 0),
+            (true, false, true, 1536, 514, 256, 0),
+            (true, false, true, 1536, 512, 257, 0),
+        ] {
+            let supported = FtPairRows::supported(native, frozen, fp16, rows, width, active);
+            assert_eq!(FtPairRows::Auto.resolve(supported, false, true).0, expected);
+            assert_eq!(FtPairRows::Auto.resolve(supported, true, true).0, 0);
+        }
+        for invalid in ["-1", "1.5", "off", ""] {
+            assert!(invalid.parse::<FtPairRows>().is_err());
+        }
+    }
 
     #[test]
     fn test_positions_defaults_to_whole_heldout_source() {
