@@ -322,7 +322,7 @@ mod tests {
         assert_eq!(pick(&batch, 256, 10), expected);
     }
 
-    fn limit(args: &[&str]) -> usize {
+    fn options(args: &[&str]) -> crate::cli::LayerstackArgs {
         let cli = crate::cli::Cli::try_parse_from(
             [
                 "nnue-train",
@@ -337,14 +337,51 @@ mod tests {
         let crate::cli::ArchCommand::LayerStack(options) = cli.arch else {
             unreachable!()
         };
-        options.ft_pair_rows
+        options
     }
 
     #[test]
     fn ft_pair_rows_cli() {
-        assert_eq!(limit(&[]), 0);
-        assert_eq!(limit(&["--ft-pair-rows", "0"]), 0);
-        assert_eq!(limit(&["--ft-pair-rows", "1000"]), 1000);
+        use crate::cli::FtPairRows::{Auto, Limit};
+        assert_eq!(options(&[]).ft_pair_rows, Auto);
+        assert_eq!(options(&["--ft-pair-rows", "auto"]).ft_pair_rows, Auto);
+        assert_eq!(options(&["--ft-pair-rows", "0"]).ft_pair_rows, Limit(0));
+        assert_eq!(
+            options(&["--ft-pair-rows", "1000"]).ft_pair_rows,
+            Limit(1000)
+        );
+    }
+
+    #[test]
+    fn ft_pair_rows_auto() {
+        use crate::cli::FtPairRows::{Auto, Limit};
+        for (request, mib, rows, width, expected) in [
+            ("auto", 6, 1536, 512, 1000),
+            ("auto", 32, 1536, 512, 0),
+            ("auto", 64, 1536, 512, 0),
+            ("auto", 96, 1536, 512, 0),
+            ("auto", 0, 1536, 512, 0),
+            ("auto", 96, 4096, 1024, 0),
+            ("auto", 6, 4096, 1024, 1000),
+            ("row", 6, 1536, 512, 0),
+            ("interleaved", 6, 1536, 512, 0),
+            ("tile", 6, 1536, 512, 0),
+        ] {
+            for batch in [16384, 65536] {
+                let (_, cache_tile) =
+                    PartialGather::select(request, mib << 20, batch, rows, width).unwrap();
+                assert_eq!(
+                    Auto.resolve(true, false, cache_tile).0,
+                    expected,
+                    "{request} {mib} {batch}"
+                );
+                assert_eq!(Auto.resolve(false, false, cache_tile).0, 0);
+                assert_eq!(Auto.resolve(true, true, cache_tile).0, 0);
+                for n in [0, 1000, 5000] {
+                    assert_eq!(Limit(n).resolve(true, false, cache_tile).0, n);
+                }
+            }
+        }
     }
 
     #[test]
@@ -440,13 +477,16 @@ mod tests {
                 }
             }
         }
-        for args in [
-            &[][..],
-            &["--ft-pair-rows", "0"],
-            &["--ft-pair-rows", "1000"],
+        for (args, cache_tile, count) in [
+            (&[][..], false, 0),
+            (&["--ft-pair-rows", "0"], true, 0),
+            (&["--ft-pair-rows", "1000"], false, 2),
+            (&[][..], true, 2),
         ] {
-            t.ft_pair_limit = limit(args);
-            let count = if args.last() == Some(&"1000") { 2 } else { 0 };
+            t.ft_pair_limit = options(args)
+                .ft_pair_rows
+                .resolve(true, false, cache_tile)
+                .0;
             assert_eq!(t.prepare_ft_pairs(&batch)?, Some(count));
             assert_eq!(t.ws.feat_counts.len(), spec.ft_in() + count);
             for layout in [PartialGather::Row, PartialGather::Tile] {
