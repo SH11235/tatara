@@ -131,11 +131,36 @@ fn ft_gradient_tiles_preserve_fallbacks() {
 
 #[test]
 fn ft_gradient_tiles_device_selection() {
-    assert!(!ft_gradient_tiles_supported("NVIDIA GeForce RTX 5090"));
-    assert!(!ft_gradient_tiles_supported(" NVIDIA GeForce RTX 5090 "));
-    assert!(ft_gradient_tiles_supported("NVIDIA GeForce RTX 3080 Ti"));
-    assert!(ft_gradient_tiles_supported("NVIDIA GeForce RTX 5080"));
-    assert!(ft_gradient_tiles_supported("unknown"));
+    const MIB: usize = 1024 * 1024;
+    assert!(ft_gradient_tiles_supported(6 * MIB, ""));
+    assert!(ft_gradient_tiles_supported(64 * MIB, ""));
+    assert!(ft_gradient_tiles_supported(72 * MIB, ""));
+    assert!(!ft_gradient_tiles_supported(88 * MIB, ""));
+    assert!(!ft_gradient_tiles_supported(96 * MIB, ""));
+    assert!(!ft_gradient_tiles_supported(0, " NVIDIA GeForce RTX 5090 "));
+    assert!(ft_gradient_tiles_supported(0, "NVIDIA GeForce RTX 3080 Ti"));
+    assert!(ft_gradient_tiles_supported(0, "unknown"));
+}
+
+#[test]
+fn partial_gather_device_selection() {
+    use PartialGather::{Row, Tile};
+    const MIB: usize = 1024 * 1024;
+    let select = PartialGather::select;
+    assert_eq!(select("auto", 6 * MIB, 65536, 1536, 512), Ok(Tile));
+    assert_eq!(select("auto", 6 * MIB, 16384, 1536, 512), Ok(Tile));
+    assert_eq!(select("auto", 6 * MIB, 8192, 1536, 512), Ok(Row));
+    assert_eq!(select("auto", 32 * MIB, 65536, 1536, 512), Ok(Row));
+    for l2 in [0, 88 * MIB, 96 * MIB] {
+        for batch in [16384, 65536, 524288] {
+            assert_eq!(select("auto", l2, batch, 1536, 512), Ok(Row));
+            assert_eq!(select("auto", l2, batch, 4096, 1020), Ok(Row));
+            assert_eq!(select("auto", l2, batch, 4096, 1024), Ok(Tile));
+        }
+    }
+    assert_eq!(select("row", 6 * MIB, 65536, 1536, 512), Ok(Row));
+    assert_eq!(select("tile", 96 * MIB, 65536, 1536, 512), Ok(Tile));
+    assert!(select("invalid", 0, 65536, 1536, 512).is_err());
 }
 
 #[test]

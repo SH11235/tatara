@@ -4,9 +4,17 @@ use nnue_format::LayerStackHead;
 use nnue_format::layerstack_weights::FtQa;
 use std::path::Path;
 
+/// 実測で経路の向きが分かれた 6 MiB と 96 MiB の間に置く境目。報告値が公称より小さくても
+/// 96 MiB 級の GPU が下に落ちないよう、余裕を持たせる。
 #[cfg(feature = "native")]
-fn ft_gradient_tiles_supported(device_name: &str) -> bool {
-    device_name.trim() != "NVIDIA GeForce RTX 5090"
+const LARGE_L2_BYTES: usize = 80 * 1024 * 1024;
+
+#[cfg(feature = "native")]
+fn ft_gradient_tiles_supported(l2_bytes: usize, fallback_name: &str) -> bool {
+    if l2_bytes == 0 {
+        return fallback_name.trim() != "NVIDIA GeForce RTX 5090";
+    }
+    l2_bytes < LARGE_L2_BYTES
 }
 #[path = "trainer_layerstack_qat.rs"]
 mod qat_impl;
@@ -185,22 +193,40 @@ pub(crate) enum PartialGather {
 
 #[cfg(feature = "native")]
 impl PartialGather {
-    fn at_start(rows: usize, width: usize) -> Result<Self, Box<dyn std::error::Error>> {
-        match std::env::var("TATARA_PARTIAL_GATHER").as_deref() {
-            Ok("row") => Ok(Self::Row),
-            Ok("tile") => Ok(Self::Tile),
-            Ok("auto") | Err(std::env::VarError::NotPresent) => {
-                // On an RTX 5090 the row walk wins up to FT 3072 + Threat 1024 (its column tiles stay in
-                // L2) and the tiled launch wins from FT 4096 + Threat 1408 up; narrow-L2 GPUs favor
-                // the tiled launch earlier.
+    const TILE_COLUMNS: usize = 128;
+
+    fn tile_bytes(batch: usize) -> usize {
+        batch.saturating_mul(Self::TILE_COLUMNS * 2)
+    }
+
+    fn select(
+        request: &str,
+        l2_bytes: usize,
+        batch: usize,
+        rows: usize,
+        width: usize,
+    ) -> Result<Self, &'static str> {
+        match request {
+            "row" => Ok(Self::Row),
+            "tile" => Ok(Self::Tile),
+            "auto" => {
+                // When 128 columns × 2 bytes × batch take more than half of L2, grouping reads by
+                // column tile limits eviction of gradients shared across feature rows. A 6 MiB L2
+                // already favors the tile at 4 MiB, so filling L2 completely is not the boundary.
+                const L2_BUDGET_PERCENT: usize = 50;
                 const TILE_MIN_COMBINED_WIDTH: usize = 5120;
-                Ok(if rows + width >= TILE_MIN_COMBINED_WIDTH {
-                    Self::Tile
-                } else {
-                    Self::Row
-                })
+                let budget = l2_bytes.saturating_mul(L2_BUDGET_PERCENT) / 100;
+                let cache_limited =
+                    (1..LARGE_L2_BYTES).contains(&l2_bytes) && Self::tile_bytes(batch) > budget;
+                Ok(
+                    if rows + width >= TILE_MIN_COMBINED_WIDTH || cache_limited {
+                        Self::Tile
+                    } else {
+                        Self::Row
+                    },
+                )
             }
-            _ => Err("TATARA_PARTIAL_GATHER must be auto, row, or tile".into()),
+            _ => Err("TATARA_PARTIAL_GATHER must be auto, row, or tile"),
         }
     }
 }
@@ -271,7 +297,11 @@ pub(crate) fn partial_ft_gather_row_config(
 #[cfg(feature = "native")]
 pub(crate) fn partial_ft_gather_tile_config(features: usize, width: usize) -> LaunchConfig {
     LaunchConfig {
-        grid_dim: (features.div_ceil(2) as u32, width.div_ceil(128) as u32, 1),
+        grid_dim: (
+            features.div_ceil(2) as u32,
+            width.div_ceil(PartialGather::TILE_COLUMNS) as u32,
+            1,
+        ),
         block_dim: (64, 2, 1),
         shared_mem_bytes: 0,
     }
@@ -2784,14 +2814,23 @@ impl GpuTrainer {
             false
         };
         #[cfg(feature = "native")]
+        let l2_bytes = ctx.l2_cache_bytes().unwrap_or_default();
+        #[cfg(feature = "native")]
         let partial_gather = if !forward_only
             && precision.ft_fp16_out
             && width < ft_out
             && ft_out.is_multiple_of(4)
             && width.is_multiple_of(4)
         {
-            let mode = PartialGather::at_start(ft_out, width)?;
-            println!("[threat] partial-width gather: {mode:?}");
+            let request =
+                std::env::var_os("TATARA_PARTIAL_GATHER").unwrap_or_else(|| "auto".into());
+            let request = request.to_str().unwrap_or_default();
+            let mode = PartialGather::select(request, l2_bytes, batch_size, ft_out, width)?;
+            println!(
+                "[threat] partial-width gather: {mode:?} (request={request}, l2_bytes={l2_bytes}, tile_bytes={}, combined_width={})",
+                PartialGather::tile_bytes(batch_size),
+                ft_out + width
+            );
             mode
         } else {
             PartialGather::Row
@@ -2828,7 +2867,26 @@ impl GpuTrainer {
         let module = load_kernel_module_with_fallback(ctx, "nnue_train")?;
         let device_occupancy = DeviceOccupancy::query(ctx)?;
         #[cfg(feature = "native")]
-        let ft_gradient_tiles_supported = ft_gradient_tiles_supported(&ctx.device_name()?);
+        let ft_gradient_tiles_supported = {
+            let fallback = if l2_bytes == 0 {
+                ctx.device_name()?
+            } else {
+                String::new()
+            };
+            let supported = ft_gradient_tiles_supported(l2_bytes, &fallback);
+            if !forward_only
+                && ft_gradient_tiles_eligible(
+                    feature_set,
+                    batch_size,
+                    ft_out,
+                    precision.ft_fp16_out,
+                )
+            {
+                let mode = if supported { "tile" } else { "scatter" };
+                println!("[ft] full-width gather: {mode} (l2_bytes={l2_bytes})");
+            }
+            supported
+        };
 
         // 各 weight group の element 数 (FT 入力次元は feature set 依存、FT 出力次元は
         // `--ft-out`、L1 出力次元は `--l1`、L2 出力次元は `--l2`、bucket 数は
