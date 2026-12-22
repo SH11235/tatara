@@ -673,11 +673,11 @@ pub(crate) fn cfg_dense_bias_grad(occ: DeviceOccupancy, batch: u32, out_dim: u32
 }
 
 /// `norm_loss_reduce` 用 2D launch。x = group (`BLOCK_DIM` 単位)、y = pos チャンク
-/// (`group_len` を ~1024 要素/thread 目安で最大 64 分割し atomic 部分和を並列化)。FT の
-/// ように group_len が巨大な層で occupancy を稼ぐのが狙いで、小さい group は y=1。
+/// (`group_len` を最大 64 分割し atomic 部分和を並列化)。1 thread は要素を 1 つずつ
+/// 待って読むので、所要時間は group の数でなく 1 thread が読む要素数で決まる。
 pub(crate) fn cfg_norm_loss_reduce(n_groups: usize, group_len: usize) -> LaunchConfig {
     let grid_x = (n_groups as u32).div_ceil(BLOCK_DIM);
-    let chunks = group_len.div_ceil(1024).clamp(1, 64) as u32;
+    let chunks = group_len.div_ceil(32).clamp(1, 64) as u32;
     LaunchConfig {
         grid_dim: (grid_x, chunks, 1),
         block_dim: (BLOCK_DIM, 1, 1),

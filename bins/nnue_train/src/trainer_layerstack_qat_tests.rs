@@ -966,6 +966,87 @@ fn qat_norm_loss_updates_masters_with_diagnostics_and_lookahead() -> TestResult 
     Ok(())
 }
 
+/// bias の量子化と raw の実数化が、f64 で丸めた値と bit 単位で一致することを、丸めの境界の前後・
+/// 飽和・2^24 を超える raw で確かめる。入力を 0 にすると raw は bias の level だけになる。
+#[test]
+fn qat_dense_bias_and_output_match_double_rounding() -> TestResult {
+    let ctx = test_cuda_context()?;
+    let t = trainer(&ctx, 128, true)?;
+    let mut bias = vec![
+        0.0,
+        -0.0,
+        f32::MIN_POSITIVE,
+        1_023.999_9,
+        -1_023.999_9,
+        1024.0,
+        -1024.0,
+        2064.0,
+        2064.5,
+        -2064.5,
+        300_000.0,
+        -300_000.0,
+        f32::MAX,
+        f32::MIN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+        264_208.0,
+        264_208.25,
+        -264_208.0,
+        -264_208.25,
+    ];
+    for k in -4000_i32..4000 {
+        // Half-integer products have an exact float only when k + 1/2 is a multiple of 127 / 2.
+        for level in [
+            k as f64 + 0.5,
+            (k * 1031) as f64 + 0.5,
+            (127 * k) as f64 + 63.5,
+        ] {
+            let b = (level / 8128.0) as f32;
+            bias.extend([b, b.next_up(), b.next_down()]);
+        }
+    }
+    let batch = bias.len();
+    let bucket: Vec<i32> = (0..batch as i32).collect();
+    for outputs in [1_usize, 2] {
+        let wide: Vec<f32> = bias
+            .iter()
+            .flat_map(|&b| std::iter::repeat_n(b, outputs))
+            .collect();
+        let x = DeviceBuffer::<f32>::zeroed(&t.stream, batch * 40)?;
+        let w = DeviceBuffer::<f32>::zeroed(&t.stream, batch * outputs * 40)?;
+        let bias_dev = DeviceBuffer::from_host(&t.stream, &wide)?;
+        let shared = DeviceBuffer::<f32>::zeroed(&t.stream, outputs)?;
+        let bucket_dev = DeviceBuffer::from_host(&t.stream, &bucket)?;
+        let mut out = DeviceBuffer::<f32>::zeroed(&t.stream, batch * outputs)?;
+        let mut raw = DeviceBuffer::<i32>::zeroed(&t.stream, batch * outputs)?;
+        // SAFETY: every bucket owns `outputs` biases and rows of 40 weights; buffers cover the batch.
+        unsafe {
+            cuda_launch! {
+                kernel: qat_dense, stream: t.stream, module: t.module,
+                config: cfg_1d(qat_dense_threads(batch, 40, outputs)?),
+                args: [slice(x), slice(w), slice(bias_dev), slice(shared), slice(bucket_dev),
+                    slice_mut(out), slice_mut(raw), batch as u32, 40_u32, outputs as u32, 0_u32]
+            }
+        }?;
+        let (out, raw) = (out.to_host_vec(&t.stream)?, raw.to_host_vec(&t.stream)?);
+        for (i, &b) in wide.iter().enumerate() {
+            // The kernel's fmax / fmin pair maps NaN to the lower bound.
+            let level = if b.is_nan() {
+                i32::MIN
+            } else {
+                (f64::from(b) * 8128.0).round() as i32
+            };
+            assert_eq!(raw[i], level, "bias={b:e}");
+            assert_eq!(
+                out[i].to_bits(),
+                ((f64::from(level) / 8128.0) as f32).to_bits()
+            );
+        }
+    }
+    Ok(())
+}
+
 /// `qat_dense_wide` が `qat_dense` と raw / 出力の bit 列まで一致することを、行・bucket・
 /// 入出力の位置ごとに異なる格子値と、出力数が 8 の倍数でない寸法・積の極値で確かめる。
 #[test]
@@ -1042,6 +1123,75 @@ fn qat_dense_wide_matches_qat_dense() -> TestResult {
     }
     assert!(qat_dense_threads(1, 131_073, 16).is_err());
     assert!(qat_dense_threads(1, 131_072, 16).is_ok());
+    assert!(qat_dense_threads(1 << 24, 30, 256).is_err());
+    Ok(())
+}
+
+/// `qat_dense_tile` の raw / 出力が `qat_dense` と bit 単位で一致することを、1 block の行数で
+/// 割り切れない batch と、4 の倍数でない入力数を含む寸法で確かめる。
+#[test]
+fn qat_dense_tile_matches_qat_dense() -> TestResult {
+    let ctx = test_cuda_context()?;
+    let t = trainer(&ctx, 128, true)?;
+    let (batch, buckets) = (37_usize, 3_usize);
+    for (inputs, outputs) in [(32, 64), (30, 32), (5, 2), (255, 17), (64, 256)] {
+        let level = |i: usize| match i % 13 {
+            0 => -128,
+            1 => 127,
+            _ => ((i * 53 + 17) % 256) as i32 - 128,
+        };
+        let x: Vec<f32> = (0..batch * inputs)
+            .map(|i| {
+                if i % 11 == 0 {
+                    1.0
+                } else {
+                    ((i * 37 + 5) % 128) as f32 / 127.0
+                }
+            })
+            .collect();
+        let count = buckets * outputs * inputs;
+        let w: Vec<f32> = (0..count).map(|i| level(i) as f32 / 64.0).collect();
+        let bytes: Vec<i8> = (0..count).map(|i| level(i) as i8).collect();
+        let bias: Vec<f32> = (0..buckets * outputs)
+            .map(|i| ((i * 977) % 20001) as f32 / 8128.0 - 1.2)
+            .collect();
+        let bucket: Vec<i32> = (0..batch).map(|r| ((r * 2) % buckets) as i32).collect();
+        let x = DeviceBuffer::from_host(&t.stream, &x)?;
+        let w = DeviceBuffer::from_host(&t.stream, &w)?;
+        let bytes = DeviceBuffer::from_host(&t.stream, &bytes)?;
+        let bias = DeviceBuffer::from_host(&t.stream, &bias)?;
+        let bucket = DeviceBuffer::from_host(&t.stream, &bucket)?;
+        let mut results = Vec::new();
+        for tile in [false, true] {
+            let out = DeviceBuffer::<f32>::zeroed(&t.stream, batch * outputs)?;
+            let raw = DeviceBuffer::<i32>::zeroed(&t.stream, batch * outputs)?;
+            // SAFETY: buffers cover `batch` rows and every bucket index is below `buckets`.
+            unsafe {
+                if tile {
+                    cuda_launch! {
+                        kernel: qat_dense_tile, stream: t.stream, module: t.module,
+                        config: cfg_qat_dense_tile(batch, outputs),
+                        args: [slice(x), slice(bytes), slice(bias), slice(bucket), slice(out), slice(raw),
+                            batch as u32, inputs as u32, outputs as u32]
+                    }
+                } else {
+                    cuda_launch! {
+                        kernel: qat_dense, stream: t.stream, module: t.module,
+                        config: cfg_1d(qat_dense_threads(batch, inputs, outputs)?),
+                        args: [slice(x), slice(w), slice(bias), slice(bias), slice(bucket), slice(out), slice(raw),
+                            batch as u32, inputs as u32, outputs as u32, 0_u32]
+                    }
+                }
+            }?;
+            let bits: Vec<u32> = out
+                .to_host_vec(&t.stream)?
+                .iter()
+                .map(|v| v.to_bits())
+                .collect();
+            results.push((raw.to_host_vec(&t.stream)?, bits));
+        }
+        assert_eq!(results[0], results[1], "inputs={inputs} outputs={outputs}");
+    }
     Ok(())
 }
 
@@ -1066,6 +1216,19 @@ fn qat_l1_bytes_match_merged_weight_rounding() -> TestResult {
         assert_eq!(floats[i].to_bits(), (expected as f32 / 64.0).to_bits());
     }
     t.qat_swap();
+    // The L2 byte copy follows the master on every preparation, including a reused workspace.
+    for shift in [0, 5] {
+        let master: Vec<_> = (0..t.l2_w.len())
+            .map(|i| (((i + shift) % 277) as f32 - 138.5) / 64.0)
+            .collect();
+        t.l2_w = DeviceBuffer::from_host(&t.stream, &master)?;
+        t.qat_prepare()?;
+        let bytes = t.qat_workspace().l2_weights.to_host_vec(&t.stream)?;
+        for (&byte, &w) in bytes.iter().zip(&master) {
+            assert_eq!(byte, quant_weight(w) as i8);
+        }
+        t.qat_swap();
+    }
     Ok(())
 }
 

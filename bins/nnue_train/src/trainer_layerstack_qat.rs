@@ -7,7 +7,8 @@ mod tests;
 /// Layer 1 runs `qat_dense_wide_sorted` over the bucket-sorted rows of its forward. Other wide
 /// layers (`inputs >= QAT_DENSE_WIDE_INPUTS`) run `qat_dense_wide`: one warp per row and group of
 /// `QAT_DENSE_WIDE_GROUP` outputs, so each input row is read once per group instead of once per
-/// output. Narrow layers keep one thread per output.
+/// output. A narrow layer 2 runs `qat_dense_tile`, and the single output of layer 3 one warp of
+/// `qat_dense` per row.
 #[cfg(feature = "native")]
 const QAT_DENSE_WIDE_INPUTS: usize = 256;
 #[cfg(feature = "native")]
@@ -19,6 +20,7 @@ pub(super) struct QatWorkspace {
     raw: Vec<DeviceBuffer<i32>>,
     pub(super) l1_inputs: DeviceBuffer<i8>,
     l1_weights: DeviceBuffer<i8>,
+    l2_weights: DeviceBuffer<i8>,
 }
 
 #[cfg(feature = "native")]
@@ -29,6 +31,9 @@ fn qat_dense_threads(batch: usize, inputs: usize, outputs: usize) -> Result<usiz
     }
     let per_row = if inputs >= QAT_DENSE_WIDE_INPUTS {
         outputs.div_ceil(QAT_DENSE_WIDE_GROUP).checked_mul(32)
+    } else if outputs == 1 {
+        // `qat_dense` splits a single-output row across one warp.
+        Some(32)
     } else {
         Some(outputs)
     };
@@ -36,6 +41,22 @@ fn qat_dense_threads(batch: usize, inputs: usize, outputs: usize) -> Result<usiz
         .and_then(|n| n.checked_mul(batch))
         .filter(|&n| u32::try_from(n).is_ok())
         .ok_or("dense QAT launch exceeds the supported u32 thread count")
+}
+
+#[cfg(feature = "native")]
+fn qat_dense_tile_applies(inputs: usize, outputs: usize) -> bool {
+    inputs < QAT_DENSE_WIDE_INPUTS && (2..=256).contains(&outputs)
+}
+
+/// Whole rows per block, at most the 16 rows of the kernel's shared input tile.
+#[cfg(feature = "native")]
+fn cfg_qat_dense_tile(batch: usize, outputs: usize) -> LaunchConfig {
+    let rows = (256 / outputs).min(16);
+    LaunchConfig {
+        grid_dim: (batch.div_ceil(rows) as u32, 1, 1),
+        block_dim: ((rows * outputs) as u32, 1, 1),
+        shared_mem_bytes: 0,
+    }
 }
 
 impl GpuTrainer {
@@ -204,6 +225,7 @@ impl GpuTrainer {
             self.qat_workspace = Some(QatWorkspace {
                 l1_inputs: DeviceBuffer::zeroed(&self.stream, self.ws.combined_sorted.len())?,
                 l1_weights: DeviceBuffer::zeroed(&self.stream, self.l1_w.len())?,
+                l2_weights: DeviceBuffer::zeroed(&self.stream, self.l2_w.len())?,
                 weights: scratch_weights,
                 raw,
             });
@@ -219,14 +241,20 @@ impl GpuTrainer {
             } else {
                 &self.l1_shared_weight
             };
-            // SAFETY: same-length scratch and weights; shared indices follow L1's input-major layout.
+            let bytes = if i == 4 {
+                &self.qat_workspace().l2_weights
+            } else {
+                &self.qat_workspace().l1_weights
+            };
+            // SAFETY: same-length scratch, weights and (for L1 / L2 weights) byte copies; shared indices follow L1's input-major layout.
             unsafe {
                 cuda_launch! {
                     kernel: qat_weight, stream: self.stream, module: self.module,
                     config: cfg_1d(weight.len()),
                     args: [slice(weight), slice(shared), slice_mut(scratch_weights[i]),
-                        slice_mut(self.qat_workspace().l1_weights),
-                        self.ws.ft_out as u32, self.ws.l1_out as u32, (i < 2) as u32, (i % 2 == 1) as u32]
+                        slice_mut(bytes),
+                        self.ws.ft_out as u32, self.ws.l1_out as u32, (i < 2) as u32, (i % 2 == 1) as u32,
+                        (i == 0 || i == 4) as u32]
                 }
             }?;
         }
@@ -268,6 +296,18 @@ impl GpuTrainer {
             _ => unreachable!(),
         };
         let threads = qat_dense_threads(batch, inputs, outputs)?;
+        if layer == 2 && qat_dense_tile_applies(inputs, outputs) {
+            // SAFETY: the byte copy matches the L2 weight and the outputs cover `batch` rows.
+            unsafe {
+                cuda_launch! {
+                    kernel: qat_dense_tile, stream: self.stream, module: self.module,
+                    config: cfg_qat_dense_tile(batch, outputs),
+                    args: [slice(input), slice(workspace.l2_weights), slice(bias), slice(self.ws.bucket_idx_dev),
+                        slice(output), slice(workspace.raw[1]), batch as u32, inputs as u32, outputs as u32]
+                }
+            }?;
+            return Ok(());
+        }
         // SAFETY: workspace and weight dimensions match the selected layer; batch buckets were validated.
         unsafe {
             if inputs >= QAT_DENSE_WIDE_INPUTS {

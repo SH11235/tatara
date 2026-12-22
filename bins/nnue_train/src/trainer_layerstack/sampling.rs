@@ -5,6 +5,20 @@ pub(super) struct Sampling {
     seed: u64,
     pub(super) factors: DeviceBuffer<f32>,
     counts: DeviceBuffer<i32>,
+    search: DeviceBuffer<u32>,
+}
+
+/// `ft_sampling_search` が 1 回の起動で進める二分探索の段数と、起動の回数。
+const SEARCH_LEVELS: usize = 7;
+pub(crate) const SEARCH_PASSES: u32 = 4;
+pub(crate) const SEARCH_STATE_LEN: usize = SEARCH_PASSES as usize * ((1 << SEARCH_LEVELS) + 2);
+
+pub(crate) fn search_config() -> LaunchConfig {
+    LaunchConfig {
+        grid_dim: ((1 << SEARCH_LEVELS) - 1, 1, 1),
+        block_dim: (512, 1, 1),
+        shared_mem_bytes: 0,
+    }
 }
 
 impl GpuTrainer {
@@ -21,6 +35,7 @@ impl GpuTrainer {
                 seed,
                 factors: DeviceBuffer::zeroed(&self.stream, self.ws.len_batch)?,
                 counts: DeviceBuffer::zeroed(&self.stream, self.ws.len_batch)?,
+                search: DeviceBuffer::zeroed(&self.stream, SEARCH_STATE_LEN)?,
             })
         };
         Ok(())
@@ -64,16 +79,20 @@ impl Sampling {
         } else {
             norm!(ws.dft_stm_out, ws.dft_nstm_out);
         }
-        let config = LaunchConfig {
-            grid_dim: (1, 1, 1),
-            block_dim: (512, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        // SAFETY: the single block reuses the batch-sized norm buffer after the reduction.
+        for pass in 0..SEARCH_PASSES {
+            // SAFETY: each launch reads the records of earlier passes and writes its own record.
+            unsafe {
+                cuda_launch! {
+                    kernel: ft_sampling_search, stream: trainer.stream, module: trainer.module, config: search_config(),
+                    args: [slice(self.factors), slice(self.search), b as u32, self.ratio, pass]
+                }
+            }?;
+        }
+        // SAFETY: each thread replaces the norm of its own position after the search has read it.
         unsafe {
             cuda_launch! {
-                kernel: ft_sampling_draw, stream: trainer.stream, module: trainer.module, config: config,
-                args: [slice(self.factors), slice(ws.nnz_dev), slice(self.counts), b as u32, self.ratio, self.seed, trainer.step_count]
+                kernel: ft_sampling_draw, stream: trainer.stream, module: trainer.module, config: cfg_1d(b),
+                args: [slice(self.factors), slice(ws.nnz_dev), slice(self.counts), slice(self.search), b as u32, self.ratio, self.seed, trainer.step_count, SEARCH_PASSES]
             }
         }?;
         Ok(())

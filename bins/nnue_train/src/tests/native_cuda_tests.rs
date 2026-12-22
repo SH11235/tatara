@@ -503,7 +503,7 @@ fn every_layerstack_native_kernel_is_exported() {
     for source in launch_sources {
         required.extend(cuda_launch_symbols(source));
     }
-    assert_eq!(required.len(), 144, "LayerStack kernel inventory changed");
+    assert_eq!(required.len(), 146, "LayerStack kernel inventory changed");
     assert!(required.contains("clamp_piece_ft_weights"));
     assert!(required.contains("clamp_threat_ft_weights"));
     assert!(required.contains("partial_ft_fold_king_regions"));
@@ -515,7 +515,7 @@ fn every_layerstack_native_kernel_is_exported() {
 #[test]
 fn every_production_cuda_launch_is_exported() {
     let required = production_cuda_launch_symbols();
-    assert_eq!(required.len(), 162, "production kernel inventory changed");
+    assert_eq!(required.len(), 164, "production kernel inventory changed");
     assert_native_exports(&required);
 }
 
@@ -4970,7 +4970,9 @@ fn fused_ft_norm_sums_match_updated_weights() -> Result<(), Box<dyn std::error::
             let (group, (weights, ..)) = &groups[0];
             assert_eq!(*group, "ft_w");
             let rows = weights.len() / options.ft_out;
-            let chunks = rows.div_ceil(1024).clamp(1, 64);
+            let chunks = crate::trainer_common::cfg_norm_loss_reduce(options.ft_out, rows)
+                .grid_dim
+                .1 as usize;
             let mut expected = vec![0.0_f64; options.ft_out];
             let mut reduce_chunks = vec![0.0_f32; options.ft_out * chunks];
             for (index, &w) in weights.iter().enumerate() {
