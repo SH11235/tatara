@@ -282,7 +282,14 @@ impl PartialFp16Forward<'_> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PartialGather {
     Row,
+    Interleaved,
     Tile,
+}
+
+#[cfg(feature = "native")]
+struct StmInverseIndex {
+    offsets: DeviceBuffer<u32>,
+    positions: DeviceBuffer<u32>,
 }
 
 #[cfg(feature = "native")]
@@ -302,6 +309,7 @@ impl PartialGather {
     ) -> Result<Self, &'static str> {
         match request {
             "row" => Ok(Self::Row),
+            "interleaved" => Ok(Self::Interleaved),
             "tile" => Ok(Self::Tile),
             "auto" => {
                 // When 128 columns × 2 bytes × batch take more than half of L2, grouping reads by
@@ -315,12 +323,14 @@ impl PartialGather {
                 Ok(
                     if rows + width >= TILE_MIN_COMBINED_WIDTH || cache_limited {
                         Self::Tile
+                    } else if l2_bytes >= LARGE_L2_BYTES {
+                        Self::Interleaved
                     } else {
                         Self::Row
                     },
                 )
             }
-            _ => Err("TATARA_PARTIAL_GATHER must be auto, row, or tile"),
+            _ => Err("TATARA_PARTIAL_GATHER must be auto, row, tile, or interleaved"),
         }
     }
 }
@@ -2145,6 +2155,8 @@ pub(crate) struct GpuTrainer {
     #[cfg(feature = "native")]
     partial_gather: PartialGather,
     #[cfg(feature = "native")]
+    stm_index: Option<StmInverseIndex>,
+    #[cfg(feature = "native")]
     partial_fold: PartialFold,
     #[cfg(feature = "native")]
     partial_ft_virtual_rows: Option<DeviceBuffer<u32>>,
@@ -3360,6 +3372,21 @@ impl GpuTrainer {
             partial_forward,
             #[cfg(feature = "native")]
             partial_gather,
+            #[cfg(feature = "native")]
+            stm_index: if partial_gather == PartialGather::Interleaved
+                && width.is_multiple_of(8)
+                && psqt_init.is_none()
+            {
+                Some(StmInverseIndex {
+                    offsets: DeviceBuffer::zeroed(&stream, feature_set.ft_in() + 1)?,
+                    positions: DeviceBuffer::zeroed(
+                        &stream,
+                        batch_size.max(1) * feature_set.max_active(),
+                    )?,
+                })
+            } else {
+                None
+            },
             #[cfg(feature = "native")]
             partial_fold,
             #[cfg(feature = "native")]
@@ -7773,6 +7800,8 @@ impl GpuTrainer {
         if tiled {
             memset_zero(&self.stream, &self.ft_w_grad)?;
         }
+        #[cfg(feature = "native")]
+        let interleaved = self.stm_index.as_ref().filter(|_| active_rows_only);
         for (iter_idx, idx_dev) in [&self.ws.stm_idx_dev, &self.ws.nstm_idx_dev]
             .into_iter()
             .enumerate()
@@ -7782,6 +7811,12 @@ impl GpuTrainer {
                 self.launch_ft_gradient_tiles(b, iter_idx)?;
                 continue;
             }
+            let (offsets, positions) = (&self.ws.feat_offsets, &self.ws.feat_positions);
+            #[cfg(feature = "native")]
+            let (offsets, positions) = match (interleaved, iter_idx) {
+                (Some(stm), 0) => (&stm.offsets, &stm.positions),
+                _ => (offsets, positions),
+            };
             // A: feat_counts ← 0
             memset_zero(&self.stream, &self.ws.feat_counts)?;
             memset_zero(&self.stream, &self.ws.feat_write_ctr)?;
@@ -7820,7 +7855,7 @@ impl GpuTrainer {
                     },
                     args: [
                         slice(self.ws.feat_counts),
-                        slice(self.ws.feat_offsets),
+                        slice(offsets),
                         slice(self.ws.feat_block_sums),
                         ft_in as u32
                     ]
@@ -7858,7 +7893,7 @@ impl GpuTrainer {
                         shared_mem_bytes: 0,
                     },
                     args: [
-                        slice(self.ws.feat_offsets),
+                        slice(offsets),
                         slice(self.ws.feat_block_offsets),
                         ft_in as u32,
                         prefix_blocks
@@ -7877,14 +7912,49 @@ impl GpuTrainer {
                     args: [
                         slice(idx_dev),
                         slice(self.ws.nnz_dev),
-                        slice(self.ws.feat_offsets),
+                        slice(offsets),
                         slice(self.ws.feat_write_ctr),
-                        slice(self.ws.feat_positions),
+                        slice(positions),
                         b_u32, max_active as u32, ft_in as u32
                     ]
                 }
             }?;
             prof_tick!("phC_scat");
+            #[cfg(feature = "native")]
+            if let Some(stm) = interleaved {
+                if iter_idx == 1 {
+                    let config = partial_ft_gather_row_config(
+                        self.feature_set.base_ft_in(),
+                        self.feature_set.threat_dims(),
+                        ft_out,
+                        self.feature_set.threat_width(ft_out),
+                    )?;
+                    let stm_grad = self
+                        .ws
+                        .dft_stm_out_h
+                        .as_ref()
+                        .expect("FP16 gradients allocated");
+                    let nstm_grad = self
+                        .ws
+                        .dft_nstm_out_h
+                        .as_ref()
+                        .expect("FP16 gradients allocated");
+                    // SAFETY: both indices address the same batch. The row grid owns aligned
+                    // column pairs in the real block and the mask covers both perspectives.
+                    unsafe {
+                        cuda_launch! {
+                            kernel: partial_ft_gather_fp16_pairs_active_interleaved,
+                            stream: self.stream, module: self.module, config: config,
+                            args: [slice(stm_grad), slice(stm.positions), slice(stm.offsets),
+                                   slice(nstm_grad), slice(positions), slice(offsets),
+                                   slice(self.ft_w_grad), slice(self.partial_ft_shape), dft_inv_scale,
+                                   slice(self.ws.ft_active_rows)]
+                        }
+                    }?;
+                    prof_tick!("phD_interleaved");
+                }
+                continue;
+            }
             // D: gather_and_sum_per_feature。1 thread = 1 feature の 1 列 (native の f16 は
             // 隣接 2 列、`ft_gather_launch_config`)。
             // 1 回目 (stm) は overwrite、2 回目 (nstm) は stm の結果に加算。

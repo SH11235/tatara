@@ -144,17 +144,23 @@ fn ft_gradient_tiles_device_selection() {
 
 #[test]
 fn partial_gather_device_selection() {
-    use PartialGather::{Row, Tile};
+    use PartialGather::{Interleaved, Row, Tile};
     const MIB: usize = 1024 * 1024;
     let select = PartialGather::select;
     assert_eq!(select("auto", 6 * MIB, 65536, 1536, 512), Ok(Tile));
     assert_eq!(select("auto", 6 * MIB, 16384, 1536, 512), Ok(Tile));
     assert_eq!(select("auto", 6 * MIB, 8192, 1536, 512), Ok(Row));
     assert_eq!(select("auto", 32 * MIB, 65536, 1536, 512), Ok(Row));
-    for l2 in [0, 88 * MIB, 96 * MIB] {
+    assert_eq!(
+        select("interleaved", 6 * MIB, 65536, 1536, 512),
+        Ok(Interleaved)
+    );
+    assert_eq!(select("row", 96 * MIB, 65536, 1536, 512), Ok(Row));
+    for l2 in [0, 80 * MIB, 88 * MIB, 96 * MIB] {
+        let expected = if l2 == 0 { Row } else { Interleaved };
         for batch in [16384, 65536, 524288] {
-            assert_eq!(select("auto", l2, batch, 1536, 512), Ok(Row));
-            assert_eq!(select("auto", l2, batch, 4096, 1020), Ok(Row));
+            assert_eq!(select("auto", l2, batch, 1536, 512), Ok(expected));
+            assert_eq!(select("auto", l2, batch, 4096, 1020), Ok(expected));
             assert_eq!(select("auto", l2, batch, 4096, 1024), Ok(Tile));
         }
     }

@@ -5229,18 +5229,21 @@ extern "C" __global__ void partial_ft_gather_fp16(
         sum += __half2float(gradient[partial_ft_row_offset(positions[p], rows) + col]) * scale;
     if (add) result[k] += sum; else result[k] = sum;
 }
+__device__ __forceinline__ void partial_ft_accumulate_pair(float2& sum, unsigned packed, float scale) {
+    sum.x = __fmaf_rn(__half2float(__ushort_as_half(static_cast<unsigned short>(packed))), scale, sum.x);
+    sum.y = __fmaf_rn(__half2float(__ushort_as_half(static_cast<unsigned short>(packed >> 16))), scale, sum.y);
+}
+
 template <bool Prefetch>
 __device__ __forceinline__ float2 partial_ft_gather_fp16_pair_sum(
     const __half* column, const unsigned* positions, unsigned p, unsigned end,
-    unsigned rows, float scale
+    unsigned rows, float scale, float2 sum = {}
 ) {
     auto load = [&](unsigned position) {
         return *reinterpret_cast<const unsigned*>(column + partial_ft_row_offset(position, rows));
     };
-    float lo = 0.0F, hi = 0.0F;
     auto accumulate = [&](unsigned, unsigned packed) {
-        lo = __fmaf_rn(__half2float(__ushort_as_half(static_cast<unsigned short>(packed))), scale, lo);
-        hi = __fmaf_rn(__half2float(__ushort_as_half(static_cast<unsigned short>(packed >> 16))), scale, hi);
+        partial_ft_accumulate_pair(sum, packed, scale);
     };
     if constexpr (Prefetch) {
 #pragma unroll 1
@@ -5249,13 +5252,14 @@ __device__ __forceinline__ float2 partial_ft_gather_fp16_pair_sum(
         for (; end - p >= 4; p += 4) gather_fp16_group<4>(positions, p, load, accumulate);
     }
     for (; p < end; ++p) accumulate(0, load(positions[p]));
-    return make_float2(lo, hi);
+    return sum;
 }
 
-template <bool Active>
+template <bool Active, bool Interleaved = false>
 __device__ __forceinline__ void partial_ft_gather_fp16_pairs_impl(
     const __half* gradient, const unsigned* positions, const unsigned* offsets,
-    float* result, const unsigned* shape, unsigned add, float scale, const unsigned* active_rows) {
+    float* result, const unsigned* shape, unsigned add, float scale, const unsigned* active_rows,
+    const __half* nstm = nullptr, const unsigned* np = nullptr, const unsigned* no = nullptr) {
     const unsigned rows = shape[0], base = shape[1], width = shape[3];
     const unsigned tile_width = 2 * blockDim.x;
     const unsigned piece_tiles = (rows + tile_width - 1) / tile_width;
@@ -5266,7 +5270,7 @@ __device__ __forceinline__ void partial_ft_gather_fp16_pairs_impl(
     const unsigned f = (threat ? base : 0) + block / tiles;
     const unsigned begin = offsets[f], end = offsets[f + 1];
     // STM must zero NSTM-only rows before the add pass.
-    if constexpr (Active) {
+    if constexpr (Active && !Interleaved) {
         if (begin == end && (add || active_rows[f] == 0)) return;
     }
     const unsigned c = (block % tiles) * tile_width + 2 * threadIdx.x;
@@ -5274,13 +5278,55 @@ __device__ __forceinline__ void partial_ft_gather_fp16_pairs_impl(
     const unsigned col = threat && c >= width / 2 ? rows / 2 + c - width / 2 : c;
     const auto start = threat ? partial_ft_row_offset(base, rows) + partial_ft_row_offset(f - base, width)
                               : partial_ft_row_offset(f, rows);
-    float2 sum = partial_ft_gather_fp16_pair_sum<Active>(gradient + col, positions, begin, end, rows, scale);
     float* target = result + start + c;
-    if (add) {
-        sum.x = target[0] + sum.x;
-        sum.y = target[1] + sum.y;
+    float2 sum = {};
+    if constexpr (Interleaved) {
+        float2 other = {};
+        unsigned i = begin, j = no[f];
+        const unsigned ne = no[f + 1];
+        if (i == end && j == ne && !active_rows[f]) return;
+        auto load = [&](const __half* input, unsigned position) {
+            return *reinterpret_cast<const unsigned*>(input + partial_ft_row_offset(position, rows) + col);
+        };
+        // Overlap loads while preserving each perspective's FMA order.
+#pragma unroll 1
+        for (; end - i >= 12 && ne - j >= 12; i += 12, j += 12) {
+            unsigned x[12], y[12];
+#pragma unroll
+            for (unsigned k = 0; k < 12; ++k) {
+                x[k] = load(gradient, positions[i + k]);
+                y[k] = load(nstm, np[j + k]);
+            }
+#pragma unroll
+            for (unsigned k = 0; k < 12; ++k) {
+                partial_ft_accumulate_pair(sum, x[k], scale);
+                partial_ft_accumulate_pair(other, y[k], scale);
+            }
+        }
+        sum = partial_ft_gather_fp16_pair_sum<true>(gradient + col, positions, i, end, rows, scale, sum);
+        if (no[f] != ne) {
+            other = partial_ft_gather_fp16_pair_sum<true>(nstm + col, np, j, ne, rows, scale, other);
+            sum.x = __fadd_rn(sum.x, other.x);
+            sum.y = __fadd_rn(sum.y, other.y);
+        }
+    } else {
+        sum = partial_ft_gather_fp16_pair_sum<Active>(gradient + col, positions, begin, end, rows, scale);
+        if (add) {
+            sum.x = target[0] + sum.x;
+            sum.y = target[1] + sum.y;
+        }
     }
     *reinterpret_cast<float2*>(target) = sum;
+}
+
+extern "C" __global__ void partial_ft_gather_fp16_pairs_active_interleaved(
+    const __half* stm, unsigned long long, const unsigned* sp, unsigned long long,
+    const unsigned* so, unsigned long long, const __half* nstm, unsigned long long,
+    const unsigned* np, unsigned long long, const unsigned* no, unsigned long long,
+    float* result, unsigned long long, const unsigned* shape, unsigned long long,
+    float scale, const unsigned* active_rows, unsigned long long) {
+    partial_ft_gather_fp16_pairs_impl<true, true>(
+        stm, sp, so, result, shape, 0, scale, active_rows, nstm, np, no);
 }
 
 extern "C" __global__ void partial_ft_gather_fp16_pairs(
