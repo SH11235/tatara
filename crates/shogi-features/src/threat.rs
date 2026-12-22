@@ -1,9 +1,8 @@
 //! Threat sparse 特徴量の index 算出。
 //!
 //! Threat 特徴量は「ある駒が別の駒に利いている」関係を
-//! `attacker_class × attacked_class × 盤上関係` で表す sparse 特徴量。利き計算に
-//! Bitboard / movegen は使わず、`board: [Piece; 81]` 上の座標 ray-walk で攻撃先を
-//! 列挙する (slider は 2×u64 の [`Occupied`] で遮蔽を判定して break)。
+//! `attacker_class × attacked_class × 盤上関係` で表す sparse 特徴量。両視点の同時列挙では、
+//! 座標 ray-walk の順序と遮蔽時の飛び先を空盤面から事前計算する。
 //!
 //! index の構成:
 //!
@@ -716,6 +715,75 @@ pub fn normalize_sq(sq: Square, perspective: Color, hm_mirror: bool) -> Square {
     if hm_mirror { sq_n.mirror_file() } else { sq_n }
 }
 
+struct AttackTarget {
+    to: Square,
+    skip: u8,
+    offsets: [[u16; 2]; 2],
+}
+
+struct AttackLists {
+    ranges: [[std::ops::Range<u16>; 81]; NUM_ATTACK_PATTERNS],
+    targets: Vec<AttackTarget>,
+}
+
+static ATTACK_LISTS: LazyLock<AttackLists> = LazyLock::new(|| {
+    let mut targets = Vec::new();
+    let ranges = std::array::from_fn(|pattern| {
+        let class = ALL_CLASSES[pattern % NUM_THREAT_CLASSES];
+        let color = if pattern < NUM_THREAT_CLASSES {
+            Color::Black
+        } else {
+            Color::White
+        };
+        let pt = piece_type_for_walk(class);
+        std::array::from_fn(|sq| {
+            let from = Square(sq as u8);
+            let start = targets.len();
+            // 遮蔽を常に真にすると、各方向の先頭だけが残る。単発の利きも長さ 1 の列になる。
+            let mut first = 0u128;
+            walk_attacks::<false, _, _>(pt, color, from, &mut |to| first |= 1 << to.0, |_| true);
+            walk_attacks::<false, _, _>(
+                pt,
+                color,
+                from,
+                &mut |to| {
+                    let offsets = [Color::Black, Color::White].map(|side| {
+                        let oriented = if side == Color::Black {
+                            color
+                        } else {
+                            color.opponent()
+                        };
+                        let id = attack_pattern_id(class, oriented);
+                        [false, true].map(|hm| {
+                            let a = normalize_sq(from, side, hm);
+                            let b = normalize_sq(to, side, hm);
+                            let offset = FROM_OFFSET_TABLE.get(id, a)
+                                + ATTACK_ORDER_TABLE.get(id, a, b) as usize;
+                            u16::try_from(offset).unwrap()
+                        })
+                    });
+                    targets.push(AttackTarget {
+                        to,
+                        skip: 0,
+                        offsets,
+                    });
+                },
+                |_| false,
+            );
+            let mut skip = 0;
+            for target in targets[start..].iter_mut().rev() {
+                skip += 1;
+                target.skip = skip;
+                if first & (1 << target.to.0) != 0 {
+                    skip = 0;
+                }
+            }
+            u16::try_from(start).unwrap()..u16::try_from(targets.len()).unwrap()
+        })
+    });
+    AttackLists { ranges, targets }
+});
+
 /// 単一 threat edge の index 計算パラメータ (正規化済みマスを渡す)。
 struct ThreatParams {
     attacker_side: usize,
@@ -1004,10 +1072,9 @@ impl ThreatIndexer {
         let stm_hm = is_hm_mirror(stm_king, stm);
         let nstm_hm = is_hm_mirror(nstm_king, nstm);
 
-        let occ = Occupied::from_board(board);
-
         let mut attacks = [0u128; 2];
         if DEFENDED {
+            let occ = Occupied::from_board(board);
             for (sq, piece) in board.board.iter().enumerate().filter(|(_, p)| p.is_some()) {
                 walk_attacks::<true, _, _>(
                     piece.piece_type,
@@ -1019,93 +1086,63 @@ impl ThreatIndexer {
             }
         }
 
-        for sq_raw in 0..81u8 {
-            let from_sq = Square(sq_raw);
-            let attacker = board.piece_on(from_sq);
-            if attacker.is_none() {
+        let lists = &*ATTACK_LISTS;
+        for (sq, attacker) in board.board.iter().enumerate() {
+            let Some(ac) = ThreatClass::from_piece_type(attacker.piece_type) else {
                 continue;
-            }
-            let attacker_color = attacker.color;
-            let Some(attacker_class) = ThreatClass::from_piece_type(attacker.piece_type) else {
-                continue; // King / None
             };
-
-            for_each_attack(
-                attacker.piece_type,
-                attacker_color,
-                from_sq,
-                &occ,
-                |to_sq| {
-                    let target = board.piece_on(to_sq);
-                    if target.is_none() {
-                        return;
-                    }
-                    let Some(attacked_class) = ThreatClass::from_piece_type(target.piece_type)
-                    else {
-                        return; // King / None
-                    };
-                    let edge = RawThreatEdge {
-                        attacker_class,
-                        attacker_color,
-                        from_sq,
-                        attacked_class,
+            let pattern = attack_pattern_id(ac, attacker.color);
+            let range = &lists.ranges[pattern][sq];
+            let mut remaining = &lists.targets[range.start as usize..range.end as usize];
+            while let Some(entry) = remaining.first() {
+                let target = board.piece_on(entry.to);
+                // 玉も射線を遮るが、特徴量の対象には含めない。
+                remaining = &remaining[if target.is_some() {
+                    entry.skip as usize
+                } else {
+                    1
+                }..];
+                let Some(dc) = ThreatClass::from_piece_type(target.piece_type) else {
+                    continue;
+                };
+                if self.profile.drops_canonical_dead()
+                    && is_canonical_dead(&RawThreatEdge {
+                        attacker_class: ac,
+                        attacker_color: attacker.color,
+                        from_sq: Square(sq as u8),
+                        attacked_class: dc,
                         target_color: target.color,
-                        to_sq,
+                        to_sq: entry.to,
+                    })
+                {
+                    continue;
+                }
+                let base = |side| {
+                    lookup_pair_base(
+                        &self.pair_base,
+                        usize::from(attacker.color != side),
+                        ac,
+                        usize::from(target.color != side),
+                        dc,
+                    )
+                };
+                let pair = (base(stm), base(nstm));
+                debug_assert_eq!(pair.0.is_some(), pair.1.is_some());
+                let (Some(s), Some(n)) = pair else {
+                    continue;
+                };
+                let offset =
+                    if DEFENDED && attacks[target.color as usize] & (1u128 << entry.to.0) != 0 {
+                        self.threat_dims
+                    } else {
+                        0
                     };
-                    // canonical-dead drop は raw 座標判定で perspective 非依存なので、
-                    // 両視点を同時に落とし both-or-neither を保つ (下の debug_assert)。
-                    if self.profile.drops_canonical_dead() && is_canonical_dead(&edge) {
-                        return;
-                    }
-                    let stm_idx = self.edge_index(stm, stm_hm, &edge);
-                    let nstm_idx = self.edge_index(nstm, nstm_hm, &edge);
-                    // 除外判定 (`is_excluded`) は side / class 関係に依り perspective
-                    // 反転で不変なので、edge は両視点で同時に active / 同時に excluded。
-                    // 片側だけ Some になるのは side 非対称 profile を将来足した時の
-                    // signal で、その時は本 pair 経路の silent drop を見直す必要がある。
-                    debug_assert_eq!(
-                        stm_idx.is_some(),
-                        nstm_idx.is_some(),
-                        "threat edge active on only one perspective (asymmetric exclusion?)"
-                    );
-                    if let (Some(s), Some(n)) = (stm_idx, nstm_idx) {
-                        let offset = if DEFENDED
-                            && attacks[target.color as usize] & (1u128 << to_sq.0) != 0
-                        {
-                            self.threat_dims
-                        } else {
-                            0
-                        };
-                        f(s + offset, n + offset);
-                    }
-                },
-            );
+                f(
+                    s + entry.offsets[stm as usize][stm_hm as usize] as usize + offset,
+                    n + entry.offsets[nstm as usize][nstm_hm as usize] as usize + offset,
+                );
+            }
         }
-    }
-
-    /// 1 edge を 1 視点から見た threat index を計算する。除外 pair は None。
-    #[inline]
-    fn edge_index(&self, perspective: Color, hm: bool, edge: &RawThreatEdge) -> Option<usize> {
-        let friend = perspective;
-        let attacker_side = usize::from(edge.attacker_color != friend);
-        let attacked_side = usize::from(edge.target_color != friend);
-        let oriented_color = if perspective == Color::Black {
-            edge.attacker_color
-        } else {
-            edge.attacker_color.opponent()
-        };
-        threat_index(
-            &ThreatParams {
-                attacker_side,
-                attacker_class: edge.attacker_class,
-                oriented_color,
-                attacked_side,
-                attacked_class: edge.attacked_class,
-                from_sq_n: normalize_sq(edge.from_sq, perspective, hm),
-                to_sq_n: normalize_sq(edge.to_sq, perspective, hm),
-            },
-            &self.pair_base,
-        )
     }
 }
 
@@ -1279,16 +1316,15 @@ mod tests {
         }
     }
 
-    #[test]
-    fn check_detection_matches_reference_on_random_boards() {
+    fn random_boards() -> impl Iterator<Item = ShogiBoard> {
         let mut seed = 0x8d13_fa42_79b5_c601_u64;
-        let mut random = || {
+        let mut random = move || {
             seed ^= seed << 13;
             seed ^= seed >> 7;
             seed ^= seed << 17;
             seed
         };
-        for sample in 0..50_000 {
+        std::iter::from_fn(move || {
             let mut board = ShogiBoard::default();
             for piece in &mut board.board {
                 let value = random();
@@ -1309,6 +1345,13 @@ mod tests {
                 Square(((u64::from(board.black_king_sq.0) + 1 + random() % 80) % 81) as u8);
             board.board[board.black_king_sq.index()] = Piece::new(Color::Black, PieceType::King);
             board.board[board.white_king_sq.index()] = Piece::new(Color::White, PieceType::King);
+            Some(board)
+        })
+    }
+
+    #[test]
+    fn check_detection_matches_reference_on_random_boards() {
+        for (sample, mut board) in random_boards().take(50_000).enumerate() {
             for side in [Color::Black, Color::White] {
                 board.side_to_move = side;
                 assert_eq!(
@@ -1659,20 +1702,51 @@ mod tests {
         }
     }
 
-    /// FullSymDedup の pair emit は both-or-neither を保つ (dead は raw 判定で両視点
-    /// 同時 drop なので `for_each_active_threat_index_pair` の debug_assert が発火
-    /// しない)。debug build で panic しなければ pass。
+    fn assert_pair_order(board: &ShogiBoard) {
+        for profile in [
+            ThreatProfile::Full,
+            ThreatProfile::SameClass,
+            ThreatProfile::SameClassMajorPawn,
+            ThreatProfile::StepAttacker,
+            ThreatProfile::FullSymDedup,
+            ThreatProfile::CrossSide,
+        ] {
+            let indexer = ThreatIndexer::shared(profile);
+            let black = indexer.active_threat_indices(board, Color::Black);
+            let white = indexer.active_threat_indices(board, Color::White);
+            assert_eq!(black.len(), white.len());
+            for stm in [Color::Black, Color::White] {
+                let mut actual = Vec::new();
+                indexer.for_each_active_threat_index_pair(board, stm, stm.opponent(), |s, n| {
+                    actual.push(if stm == Color::Black { (s, n) } else { (n, s) });
+                });
+                assert!(
+                    actual
+                        .iter()
+                        .copied()
+                        .eq(black.iter().copied().zip(white.iter().copied())),
+                    "{profile:?} {stm:?}"
+                );
+            }
+        }
+    }
+
     #[test]
-    fn full_symdedup_pair_emit_both_or_neither() {
-        let dedup = ThreatIndexer::new(ThreatProfile::FullSymDedup);
-        for board in [startpos_board(), mirrored_king_board()] {
-            let mut count = 0usize;
-            dedup.for_each_active_threat_index_pair(&board, Color::Black, Color::White, |_, _| {
-                count += 1;
-            });
-            // pair emit 数は片視点の active 数と一致する。
-            let per_perspective = dedup.active_threat_indices(&board, Color::Black).len();
-            assert_eq!(count, per_perspective);
+    fn pair_order_matches_single_perspective_walks() {
+        for bytes in include_bytes!("../../shogi-format/tests/data/sample.psv").chunks_exact(40) {
+            let mut record = shogi_format::PackedSfenValue::default();
+            record.as_bytes_mut().copy_from_slice(bytes);
+            assert_pair_order(&record.decode());
+        }
+        for board in random_boards().take(1024) {
+            assert_pair_order(&board);
+        }
+        let mut board = mirrored_king_board();
+        board.black_hand.counts = [18, 4, 4, 4, 4, 2, 2];
+        assert_pair_order(&board);
+        for square in [81, 255] {
+            board.white_king_sq = Square(square);
+            assert_pair_order(&board);
         }
     }
 
