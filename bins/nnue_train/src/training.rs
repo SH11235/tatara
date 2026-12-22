@@ -652,6 +652,15 @@ fn lock_sgd_transfer_destination(
 // clap `requires` is checked before global args are propagated across the subcommand, so the
 // dependency on --ft-weight-qat is checked after parsing.
 pub(crate) fn validate_ft_weight_qat_start(cli: &crate::cli::Cli) -> Result<(), String> {
+    if cli.ft_i8_clamp && !cli.ft_weight_qat {
+        return Err("--ft-i8-clamp requires --ft-weight-qat".into());
+    }
+    if cli.ft_i8_clamp
+        && (!cfg!(feature = "native")
+            || !matches!(cli.arch, crate::cli::ArchCommand::LayerStack(_)))
+    {
+        return Err("--ft-i8-clamp requires native LayerStack".into());
+    }
     if cli.ft_weight_qat_start_sb.is_none() {
         return Ok(());
     }
@@ -1557,6 +1566,8 @@ pub(crate) fn run_training(
     // forward 用 FT weight (`--ft-fp16` の mirror / factorizer の comb) を学習
     // 開始時の `ft_w` (init / --init-from / --resume いずれか) と一度同期する。
     // 以降は optimizer (mirror) または step 末の fold (comb) が維持する。
+    #[cfg(feature = "native")]
+    trainer.configure_ft_i8(cli.ft_i8_clamp)?;
     if cli.ft_weight_qat {
         match cli.ft_weight_qat_start_sb {
             Some(start) => trainer.ft_weight_qat_start_sb = Some(start),
@@ -2912,6 +2923,7 @@ fn build_experiment_params(
         ft_weight_decay: trainer.optim_groups.map(|groups| groups.ft.weight_decay),
         ft_weight_clamp_i8: cli.ft_weight_clamp_i8.then_some(true),
         ft_weight_qat: cli.ft_weight_qat.then_some(true),
+        ft_i8_clamp: cli.ft_i8_clamp.then_some(true),
         ft_qa: cli
             .explicit_ft_qa()
             .filter(|&ft_qa| ft_qa != nnue_format::layerstack_weights::FtQa::Qa127)
@@ -3889,6 +3901,24 @@ mod shared_cli_tests {
         // global init flag を subcommand の前に置く。layerstack は追加必須引数なし。
         argv.push("layerstack");
         Cli::try_parse_from(argv).expect("cli parse")
+    }
+
+    #[test]
+    fn ft_i8_cli_validation() {
+        assert!(validate_ft_weight_qat_start(&parse(&["--ft-i8-clamp"])).is_err());
+        let split = Cli::try_parse_from([
+            "nnue-trainer",
+            "--ft-weight-qat",
+            "layerstack",
+            "--ft-i8-clamp",
+            "--ft-qa",
+            "255",
+        ])
+        .unwrap();
+        assert_eq!(
+            validate_ft_weight_qat_start(&split).is_ok(),
+            cfg!(feature = "native")
+        );
     }
 
     #[test]
@@ -4958,6 +4988,11 @@ mod tests {
         let qat = build(&["--ft-weight-qat"]);
         assert_eq!(read(&qat)["params"]["ft_weight_qat"], true);
         assert_ne!(disabled.recipe_fingerprint(), qat.recipe_fingerprint());
+        assert!(read(&qat)["params"].get("ft_i8_clamp").is_none());
+        let scaled = build(&["--ft-weight-qat", "--ft-qa", "255"]);
+        let packed = build(&["--ft-weight-qat", "--ft-qa", "255", "--ft-i8-clamp"]);
+        assert_eq!(read(&packed)["params"]["ft_i8_clamp"], true);
+        assert_ne!(scaled.recipe_fingerprint(), packed.recipe_fingerprint());
         let delayed = build(&["--ft-weight-qat", "--ft-weight-qat-start-sb", "10"]);
         assert_eq!(read(&delayed)["params"]["ft_weight_qat_start_sb"], 10);
         assert!(read(&qat)["params"].get("ft_weight_qat_start_sb").is_none());

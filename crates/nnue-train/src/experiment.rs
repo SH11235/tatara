@@ -335,6 +335,8 @@ pub struct Params {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ft_weight_qat: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ft_i8_clamp: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ft_weight_qat_start_sb: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ft_qa: Option<u16>,
@@ -1445,6 +1447,7 @@ mod tests {
             ft_weight_decay: None,
             ft_weight_clamp_i8: None,
             ft_weight_qat: None,
+            ft_i8_clamp: None,
             ft_weight_qat_start_sb: None,
             ft_qa: None,
             threat_weight_clamp_i8: None,

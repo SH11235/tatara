@@ -1516,3 +1516,74 @@ fn partial_ft_column_tile_fallback() {
         assert_eq!(Wide.for_shape(rows, width), Narrow);
     }
 }
+
+#[cfg(feature = "native")]
+#[test]
+fn ft_i8_column_tile_matches_f64() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::trainer_layerstack::{PARTIAL_FT_PIECE_LIMITS, PartialForward, PartialFp16Forward};
+    let ctx = test_cuda_context()?;
+    let stream = gpu_runtime::create_compute_stream(&ctx)?;
+    let module = load_kernel_module_with_fallback(&ctx, "nnue_train")?;
+    let rows = 1536;
+    let width = 512;
+    let pattern = [127_i8, -127, 126, -126, 1, -1, 0, 53];
+    let bytes: Vec<_> = (0..rows + width)
+        .map(|i| {
+            let v = pattern[i % 8];
+            if i >= rows && i % 8 >= 2 { -v } else { v }
+        })
+        .collect();
+    let words: Vec<_> = bytes
+        .chunks_exact(2)
+        .map(|x| f16::from_bits(u16::from_le_bytes([x[0] as u8, x[1] as u8])))
+        .collect();
+    let weights = DeviceBuffer::from_host(&stream, &words)?;
+    let mut idx = vec![1_i32; 3 * 257];
+    idx[..40].fill(0);
+    idx[232..257].fill(-1);
+    idx[257..514].fill(0);
+    let indices = DeviceBuffer::from_host(&stream, &idx)?;
+    let counts = DeviceBuffer::from_host(&stream, &[257_i32, 257, 0, 40, 257, 0, 40, 257, 0])?;
+    let shape = DeviceBuffer::from_host(&stream, &[rows as u32, 1, 1, width as u32, 257])?;
+    let order = DeviceBuffer::from_host(&stream, &[2_i32, 0, 1, 4, 5, 3])?;
+    for base in [0_u64, 3] {
+        let output = DeviceBuffer::from_host(&stream, &vec![f16::NAN; 3 * rows])?;
+        // SAFETY: three complete 257-slot rows and permutations for both perspectives.
+        unsafe {
+            PartialFp16Forward {
+                stream: &stream,
+                module: &module,
+                weights: &weights,
+                indices: &indices,
+                counts: &counts,
+                output: &output,
+                shape: &shape,
+                order: &order,
+                batch_order: 3 | PARTIAL_FT_PIECE_LIMITS | (base << 32),
+                rows,
+            }
+            .launch(PartialForward::ColumnTileI8, width)?;
+        }
+        for (i, actual) in output.to_host_vec(&stream)?.into_iter().enumerate() {
+            let c = i % rows;
+            let half_col = c % (rows / 2);
+            let threat = if half_col < width / 2 {
+                f64::from(bytes[rows + (c / (rows / 2)) * (width / 2) + half_col])
+            } else {
+                0.0
+            };
+            let piece = f64::from(bytes[c]);
+            let sum = match i / rows {
+                0 => 40.0 * piece + 192.0 * threat,
+                1 => 257.0 * piece,
+                _ => 0.0,
+            };
+            assert_eq!(
+                actual.to_bits(),
+                ((sum / 255.0) as f16).to_bits(),
+                "element {i}"
+            );
+        }
+    }
+    Ok(())
+}
