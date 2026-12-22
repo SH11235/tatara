@@ -501,7 +501,7 @@ fn every_layerstack_native_kernel_is_exported() {
     for source in launch_sources {
         required.extend(cuda_launch_symbols(source));
     }
-    assert_eq!(required.len(), 131, "LayerStack kernel inventory changed");
+    assert_eq!(required.len(), 133, "LayerStack kernel inventory changed");
     assert!(required.contains("clamp_piece_ft_weights"));
     assert!(required.contains("clamp_threat_ft_weights"));
     assert!(required.contains("partial_ft_fold_king_regions"));
@@ -513,7 +513,7 @@ fn every_layerstack_native_kernel_is_exported() {
 #[test]
 fn every_production_cuda_launch_is_exported() {
     let required = production_cuda_launch_symbols();
-    assert_eq!(required.len(), 149, "production kernel inventory changed");
+    assert_eq!(required.len(), 151, "production kernel inventory changed");
     assert_native_exports(&required);
 }
 
@@ -3925,6 +3925,77 @@ fn assert_ft_bits(actual: &[f32], expected: &[f32]) {
     }
 }
 
+#[cfg(feature = "native")]
+#[test]
+fn fused_ft_norm_and_radam_match_separate_bits() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::kernel_module::load_kernel_module_with_fallback;
+    use crate::trainer_common::cfg_1d;
+    use crate::trainer_layerstack::{FT_FUSED_NORM_LOSS, ft_fused_launch_config};
+    use gpu_runtime::{DeviceBuffer, cuda_launch};
+
+    let ctx = test_cuda_context()?;
+    let stream = gpu_runtime::create_compute_stream(&ctx)?;
+    let module = load_kernel_module_with_fallback(&ctx, "nnue_train")?;
+    let width = 1536_usize;
+    let rows = 17_usize;
+    let n = width * rows;
+    let values = |len, seed| {
+        (0..len)
+            .map(|i: usize| ((i * seed % 997) as f32 + 1.0) / 991.0)
+            .collect::<Vec<_>>()
+    };
+    let initial = values(n, 23_usize);
+    let gradient = values(n, 47);
+    let grad = DeviceBuffer::from_host(&stream, &gradient)?;
+    let norms = DeviceBuffer::from_host(&stream, &values(width, 71))?;
+    let unused = DeviceBuffer::from_host(&stream, &[0_u32])?;
+    let sums = DeviceBuffer::from_host(&stream, &[0_f64])?;
+    let bits = |data: Vec<f32>| data.into_iter().map(f32::to_bits).collect::<Vec<_>>();
+    for flags in [0, FT_FUSED_NORM_LOSS] {
+        let w = DeviceBuffer::from_host(&stream, &initial)?;
+        let m = DeviceBuffer::from_host(&stream, &initial)?;
+        let v = DeviceBuffer::from_host(&stream, &initial)?;
+        let reference = DeviceBuffer::from_host(&stream, &initial)?;
+        let rm = DeviceBuffer::from_host(&stream, &initial)?;
+        let rv = DeviceBuffer::from_host(&stream, &initial)?;
+        // SAFETY: all weight and state buffers span complete aligned rows. Mask, fold,
+        // slow, forward and sum pointers are unused with these flags.
+        unsafe {
+            cuda_launch! {
+                kernel: ft_fused_optimizer_step, stream: stream, module: module,
+                config: ft_fused_launch_config(n, width)?,
+                args: [slice(w), slice(m), slice(v), slice(grad), slice(unused),
+                       slice(norms), slice(sums), slice(unused), 0_u32, slice(unused),
+                       slice(unused), slice(unused), 0_u64, 0_u64, width as u32, width as u32, 0_u32, 0_u32,
+                       0_u64, n as u64, 0.012_f32, 0.017_f32, 1.0e-8_f32,
+                       0.003_f32, 0.9_f32, 1_i32, 0.006_f32, 0.9_f32, 0.999_f32,
+                       1.0e-8_f32, -f32::MAX, f32::MAX, 1.0_f32, 1.0_f32, 0.5_f32, flags]
+            }?;
+            if flags != 0 {
+                cuda_launch! {
+                    kernel: norm_loss_apply, stream: stream, module: module, config: cfg_1d(n),
+                    args: [slice(reference), slice(norms), 0.017_f32, 0.012_f32, 1.0e-8_f32,
+                           width as u32, 1_u32, width as u32, rows as u32]
+                }?;
+            }
+            cuda_launch! {
+                kernel: radam_step, stream: stream, module: module, config: cfg_1d(n),
+                args: [slice(reference), slice(rm), slice(rv), slice(grad),
+                       0.003_f32, 0.9_f32, 1_i32, 0.006_f32, 0.9_f32, 0.999_f32,
+                       1.0e-8_f32, -f32::MAX, f32::MAX, n as u32]
+            }?;
+        }
+        for (actual, expected) in [(&w, &reference), (&m, &rm), (&v, &rv)] {
+            assert_eq!(
+                bits(actual.to_host_vec(&stream)?),
+                bits(expected.to_host_vec(&stream)?)
+            );
+        }
+        assert_eq!(bits(grad.to_host_vec(&stream)?), bits(gradient.clone()));
+    }
+    Ok(())
+}
+
 /// `ft_fused_optimizer_step` と、norm-loss / RAdam / lookahead / fold を別々に launch する経路が
 /// 同じ学習状態 (master・moment・slow・device 上の mirror / comb・勾配 buffer) を作ることを、
 /// lookahead を跨ぐ step 数で確かめる。2 種の batch を交互に流し、batch に出ない FT 行 (fused 経路は
@@ -4345,12 +4416,15 @@ fn ft_post_grad_from_l1_matches_materialized_l1_input_gradient()
         fp16_opt_state: true,
         ft_state_host: false,
     };
-    for (name, precision) in [
-        ("fp32", PrecisionFlags::default()),
-        ("all-optim", all_optim),
+    for (name, precision, l1_out) in [
+        ("fp32-16", PrecisionFlags::default(), 16),
+        ("all-optim-16", all_optim, 16),
+        ("fp32-32", PrecisionFlags::default(), 32),
+        ("all-optim-32", all_optim, 32),
     ] {
         let options = LayerStackTestOptions {
             precision,
+            l1_out,
             num_buckets: 4,
             ..standard
         };

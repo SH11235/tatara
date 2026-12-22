@@ -797,6 +797,34 @@ impl GpuTrainer {
         };
         let rows_per_block = FT_POST_FROM_L1_ROWS_PER_BLOCK as u32;
         let num_buckets = self.num_buckets as u32;
+        macro_rules! launch_post_grad {
+            (fp16, $args:tt) => {{
+                if l1_out == 16 {
+                    cuda_launch! {
+                        kernel: ft_post_grad_from_l1_16_fp16, stream: self.stream, module: self.module, config: config,
+                        args: $args
+                    }
+                } else {
+                    cuda_launch! {
+                        kernel: ft_post_grad_from_l1_fp16, stream: self.stream, module: self.module, config: config,
+                        args: $args
+                    }
+                }
+            }};
+            (fp32, $args:tt) => {{
+                if l1_out == 16 {
+                    cuda_launch! {
+                        kernel: ft_post_grad_from_l1_16, stream: self.stream, module: self.module, config: config,
+                        args: $args
+                    }
+                } else {
+                    cuda_launch! {
+                        kernel: ft_post_grad_from_l1, stream: self.stream, module: self.module, config: config,
+                        args: $args
+                    }
+                }
+            }};
+        }
         for (perspective, offset) in [(0, 0_u32), (1, (ft_out / 2) as u32)] {
             if self.ft_fp16_out {
                 let (output, gradient) = if perspective == 0 {
@@ -810,16 +838,29 @@ impl GpuTrainer {
                     // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
                     // stream の完了を待つ同期点まで生存する device allocation。permutation と
                     // sorted bucket は `padded_b` 要素で、非負の permutation 値は `b` 未満の行。
-                    cuda_launch! {
-                        kernel: ft_post_grad_from_l1_fp16,
-                        stream: self.stream, module: self.module, config: config,
-                        args: [slice(self.ws.dl1_total_sorted), slice(self.ws.bucket_perm_dev),
-                               slice(self.ws.bucket_idx_sorted_dev), slice(self.l1_w),
-                               slice(self.l1_shared_weight), slice(output), slice(ft_bias),
-                               slice(gradient), slice(self.ft_b_grad), slice(self.fp16_clamp_counter),
-                               padded_b as u32, ft_out as u32, l1_out as u32, num_buckets, offset,
-                               rows_per_block, self.ft_post_scale(), dft_scale]
-                    }
+                    launch_post_grad!(
+                        fp16,
+                        [
+                            slice(self.ws.dl1_total_sorted),
+                            slice(self.ws.bucket_perm_dev),
+                            slice(self.ws.bucket_idx_sorted_dev),
+                            slice(self.l1_w),
+                            slice(self.l1_shared_weight),
+                            slice(output),
+                            slice(ft_bias),
+                            slice(gradient),
+                            slice(self.ft_b_grad),
+                            slice(self.fp16_clamp_counter),
+                            padded_b as u32,
+                            ft_out as u32,
+                            l1_out as u32,
+                            num_buckets,
+                            offset,
+                            rows_per_block,
+                            self.ft_post_scale(),
+                            dft_scale
+                        ]
+                    )
                 }?;
             } else {
                 let (output, gradient) = if perspective == 0 {
@@ -829,16 +870,27 @@ impl GpuTrainer {
                 };
                 unsafe {
                     // SAFETY: 同上。
-                    cuda_launch! {
-                        kernel: ft_post_grad_from_l1,
-                        stream: self.stream, module: self.module, config: config,
-                        args: [slice(self.ws.dl1_total_sorted), slice(self.ws.bucket_perm_dev),
-                               slice(self.ws.bucket_idx_sorted_dev), slice(self.l1_w),
-                               slice(self.l1_shared_weight), slice(output), slice(ft_bias),
-                               slice(gradient), slice(self.ft_b_grad),
-                               padded_b as u32, ft_out as u32, l1_out as u32, num_buckets, offset,
-                               rows_per_block, self.ft_post_scale()]
-                    }
+                    launch_post_grad!(
+                        fp32,
+                        [
+                            slice(self.ws.dl1_total_sorted),
+                            slice(self.ws.bucket_perm_dev),
+                            slice(self.ws.bucket_idx_sorted_dev),
+                            slice(self.l1_w),
+                            slice(self.l1_shared_weight),
+                            slice(output),
+                            slice(ft_bias),
+                            slice(gradient),
+                            slice(self.ft_b_grad),
+                            padded_b as u32,
+                            ft_out as u32,
+                            l1_out as u32,
+                            num_buckets,
+                            offset,
+                            rows_per_block,
+                            self.ft_post_scale()
+                        ]
+                    )
                 }?;
             }
         }
@@ -1536,7 +1588,7 @@ impl GpuTrainer {
                             stream: self.stream, module: self.module,
                             config: ft_fused_launch_config(end - begin, row_width)?,
                             args: [slice_mut(self.ft_w), slice_mut($m), slice_mut($v),
-                                   slice_mut(self.ft_w_grad), slice_mut(self.ft_w_slow),
+                                   slice(self.ft_w_grad), slice_mut(self.ft_w_slow),
                                    slice(self.ft_norms), slice_mut(self.ft_norm_sums),
                                    slice(self.ws.ft_active_rows), active_row_base,
                                    slice_mut($forward),

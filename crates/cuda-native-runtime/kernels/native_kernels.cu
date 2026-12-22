@@ -2330,9 +2330,6 @@ extern "C" __global__ void precision_radam_step(
             native_radam_step_fp16<false, false, true>(weights, momentum, velocity, gradient, mirror,
                 learning_rate, step_size, denom, decay, beta1, beta2, epsilon, min_weight, max_weight,
                 1.0F, 1.0F, n, indices, samples, observations, qat);
-            const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
-            // Match the FP32 non-mirror entry point's gradient-clear contract.
-            if (i < n) gradient[i] = 0.0F;
         }
     }
 }
@@ -2512,7 +2509,7 @@ extern "C" __global__ __launch_bounds__(FT_FUSED_BLOCK_THREADS, 16) void ft_fuse
     unsigned long long,
     void* velocity_storage,
     unsigned long long,
-    float* gradient,
+    const float* gradient,
     unsigned long long,
     float* slow_weights,
     unsigned long long,
@@ -2566,6 +2563,18 @@ extern "C" __global__ __launch_bounds__(FT_FUSED_BLOCK_THREADS, 16) void ft_fuse
     // The row base maps each launch's local rows to the active mask and fold partners.
     unsigned long long row = (first - element_begin) / ft_out + active_row_base;
     const unsigned long long row_stride = stride / ft_out;
+    if (first >= element_end) {
+        return;
+    }
+    float norm_scale[4];
+    if ((flags & 2U) != 0) {
+        #pragma unroll
+        for (unsigned int lane = 0; lane < 4; ++lane) {
+            const float correction = 2.0F * norm_factor *
+                (1.0F - 1.0F / (norms[norm_column + lane] + norm_epsilon));
+            norm_scale[lane] = 1.0F - norm_learning_rate * correction;
+        }
+    }
     float thread_sum_squared[4] = {};
     for (unsigned long long i = first; i < element_end; i += stride, row += row_stride) {
         const bool gradient_live = (flags & 8U) == 0 || row >= active_row_count
@@ -2589,8 +2598,7 @@ extern "C" __global__ __launch_bounds__(FT_FUSED_BLOCK_THREADS, 16) void ft_fuse
         for (unsigned int lane = 0; lane < 4; ++lane) {
             float w = w4[lane];
             if ((flags & 2U) != 0) {
-                const float correction = 2.0F * norm_factor * (1.0F - 1.0F / (norms[norm_column + lane] + norm_epsilon));
-                w *= 1.0F - norm_learning_rate * correction;
+                w *= norm_scale[lane];
             }
 
             const float g = g4[lane];
@@ -2637,11 +2645,6 @@ extern "C" __global__ __launch_bounds__(FT_FUSED_BLOCK_THREADS, 16) void ft_fuse
         } else {
             ft_optimizer_store4(static_cast<float*>(momentum_storage) + i, m4);
             ft_optimizer_store4(static_cast<float*>(velocity_storage) + i, v4);
-            // The separate FP32 mirror update retains gradients; other FP32 updates clear them.
-            if (output_mode != 1U && gradient_live) {
-                const float zero[4] = {};
-                ft_optimizer_store4(gradient + i, zero);
-            }
         }
         if ((flags & 4U) != 0) {
             ft_optimizer_store4(slow_weights + i, slow4);
@@ -2709,7 +2712,7 @@ extern "C" __global__ void radam_step(
     unsigned long long,
     float* velocity,
     unsigned long long,
-    float* gradient,
+    const float* gradient,
     unsigned long long,
     float learning_rate,
     float step_size,
@@ -2737,7 +2740,6 @@ extern "C" __global__ void radam_step(
     p -= rate * value;
     p = p < min_weight ? min_weight : (p > max_weight ? max_weight : p);
     weights[i] = p;
-    gradient[i] = 0.0F;
 }
 
 extern "C" __global__ void crelu_fwd(
@@ -3969,7 +3971,7 @@ extern "C" __global__ void ft_post_perspective_grad_fused_fp16(
 constexpr unsigned int kFtPostL1MaxOutputs = 32;
 constexpr unsigned int kFtPostL1MaxRows = 64;
 
-template <typename Activation>
+template <unsigned int MaxOutputs, typename Activation>
 __device__ __forceinline__ void native_ft_post_grad_from_l1(
     const float* l1_output_gradient_sorted,
     const int* permutation,
@@ -3992,7 +3994,7 @@ __device__ __forceinline__ void native_ft_post_grad_from_l1(
 ) {
     // The block's rows, buckets and L1 output gradients are staged in shared memory so the row
     // loop below only waits on the FT activation loads.
-    __shared__ float gradient_tile[kFtPostL1MaxRows][kFtPostL1MaxOutputs];
+    __shared__ float gradient_tile[kFtPostL1MaxRows][MaxOutputs];
     __shared__ int row_tile[kFtPostL1MaxRows];
     __shared__ int bucket_tile[kFtPostL1MaxRows];
     const unsigned int first = blockIdx.y * rows_per_block;
@@ -4014,10 +4016,10 @@ __device__ __forceinline__ void native_ft_post_grad_from_l1(
         return;
     }
     const unsigned int combined_column = combined_offset + column;
-    float shared_w[kFtPostL1MaxOutputs];
-    float bucket_w[kFtPostL1MaxOutputs];
+    float shared_w[MaxOutputs];
+    float bucket_w[MaxOutputs];
 #pragma unroll
-    for (unsigned int o = 0; o < kFtPostL1MaxOutputs; ++o) {
+    for (unsigned int o = 0; o < MaxOutputs; ++o) {
         bucket_w[o] = 0.0F;
         shared_w[o] = o < l1_outputs
             ? shared_weights[static_cast<unsigned long long>(combined_column) * l1_outputs + o]
@@ -4034,7 +4036,7 @@ __device__ __forceinline__ void native_ft_post_grad_from_l1(
         const int bucket = bucket_tile[local_row];
         if (bucket >= 0 && bucket != loaded_bucket) {
 #pragma unroll
-            for (unsigned int o = 0; o < kFtPostL1MaxOutputs; ++o) {
+            for (unsigned int o = 0; o < MaxOutputs; ++o) {
                 bucket_w[o] = o < l1_outputs
                     ? l1_weights[(static_cast<unsigned long long>(bucket) * l1_outputs + o) *
                                      ft_dimension +
@@ -4046,7 +4048,7 @@ __device__ __forceinline__ void native_ft_post_grad_from_l1(
         float from_bucket = 0.0F;
         float from_shared = 0.0F;
 #pragma unroll
-        for (unsigned int o = 0; o < kFtPostL1MaxOutputs; ++o) {
+        for (unsigned int o = 0; o < MaxOutputs; ++o) {
             if (o < l1_outputs) {
                 const float g = gradient_tile[local_row][o];
                 from_bucket = fmaf(g, bucket_w[o], from_bucket);
@@ -4114,7 +4116,7 @@ extern "C" __global__ void ft_post_grad_from_l1(
     unsigned int rows_per_block,
     float scale
 ) {
-    native_ft_post_grad_from_l1(
+    native_ft_post_grad_from_l1<kFtPostL1MaxOutputs>(
         l1_output_gradient_sorted, permutation, bucket_sorted, l1_weights, shared_weights,
         ft_output, bias, ft_gradient, bias_gradient, nullptr, padded_batch, ft_dimension,
         l1_outputs, num_buckets, combined_offset, rows_per_block, scale, 1.0F
@@ -4151,10 +4153,62 @@ extern "C" __global__ void ft_post_grad_from_l1_fp16(
     float scale,
     float gradient_scale
 ) {
-    native_ft_post_grad_from_l1(
+    native_ft_post_grad_from_l1<kFtPostL1MaxOutputs>(
         l1_output_gradient_sorted, permutation, bucket_sorted, l1_weights, shared_weights,
         ft_output, bias, ft_gradient, bias_gradient, clamp_counter, padded_batch, ft_dimension,
         l1_outputs, num_buckets, combined_offset, rows_per_block, scale, gradient_scale
+    );
+}
+
+extern "C" __global__ void ft_post_grad_from_l1_16(
+    const float* l1_output_gradient_sorted, unsigned long long,
+    const int* permutation, unsigned long long,
+    const int* bucket_sorted, unsigned long long,
+    const float* l1_weights, unsigned long long,
+    const float* shared_weights, unsigned long long,
+    const float* ft_output, unsigned long long,
+    const float* bias, unsigned long long,
+    float* ft_gradient, unsigned long long,
+    float* bias_gradient, unsigned long long,
+    unsigned int padded_batch,
+    unsigned int ft_dimension,
+    unsigned int,
+    unsigned int num_buckets,
+    unsigned int combined_offset,
+    unsigned int rows_per_block,
+    float scale
+) {
+    native_ft_post_grad_from_l1<16>(
+        l1_output_gradient_sorted, permutation, bucket_sorted, l1_weights, shared_weights,
+        ft_output, bias, ft_gradient, bias_gradient, nullptr, padded_batch, ft_dimension,
+        16, num_buckets, combined_offset, rows_per_block, scale, 1.0F
+    );
+}
+
+extern "C" __global__ void ft_post_grad_from_l1_16_fp16(
+    const float* l1_output_gradient_sorted, unsigned long long,
+    const int* permutation, unsigned long long,
+    const int* bucket_sorted, unsigned long long,
+    const float* l1_weights, unsigned long long,
+    const float* shared_weights, unsigned long long,
+    const __half* ft_output, unsigned long long,
+    const float* bias, unsigned long long,
+    __half* ft_gradient, unsigned long long,
+    float* bias_gradient, unsigned long long,
+    unsigned long long* clamp_counter, unsigned long long,
+    unsigned int padded_batch,
+    unsigned int ft_dimension,
+    unsigned int,
+    unsigned int num_buckets,
+    unsigned int combined_offset,
+    unsigned int rows_per_block,
+    float scale,
+    float gradient_scale
+) {
+    native_ft_post_grad_from_l1<16>(
+        l1_output_gradient_sorted, permutation, bucket_sorted, l1_weights, shared_weights,
+        ft_output, bias, ft_gradient, bias_gradient, clamp_counter, padded_batch, ft_dimension,
+        16, num_buckets, combined_offset, rows_per_block, scale, gradient_scale
     );
 }
 
