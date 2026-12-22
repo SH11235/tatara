@@ -5359,7 +5359,7 @@ impl GpuTrainer {
                             config: cfg_1d(b * ft_out),
                             args: [slice(stm), slice(nstm), slice(ft_bias),
                                 slice(self.ws.bucket_inverse_perm_dev), slice_mut(self.ws.combined_sorted),
-                                b_u32, ft_out as u32, FT_POST_SCALE]
+                                slice_mut(self.qat_workspace().l1_inputs), b_u32, ft_out as u32, FT_POST_SCALE]
                         }
                     }?;
                 }
@@ -5372,7 +5372,7 @@ impl GpuTrainer {
                             config: cfg_1d(b * ft_out),
                             args: [slice(stm), slice(nstm), slice(ft_bias),
                                 slice(self.ws.bucket_inverse_perm_dev), slice_mut(self.ws.combined_sorted),
-                                b_u32, ft_out as u32, FT_POST_SCALE]
+                                slice_mut(self.qat_workspace().l1_inputs), b_u32, ft_out as u32, FT_POST_SCALE]
                         }
                     }?;
                 }
@@ -5390,7 +5390,7 @@ impl GpuTrainer {
                             config: cfg_1d(b * ft_out),
                             args: [slice(stm), slice(nstm), slice(ft_bias),
                                 slice(self.ws.bucket_inverse_perm_dev), slice_mut(self.ws.combined_sorted),
-                                b_u32, ft_out as u32, FT_POST_SCALE]
+                                slice_mut(self.qat_workspace().l1_inputs), b_u32, ft_out as u32, FT_POST_SCALE]
                         }
                     }?;
                 }
@@ -5403,7 +5403,7 @@ impl GpuTrainer {
                             config: cfg_1d(b * ft_out),
                             args: [slice(stm), slice(nstm), slice(ft_bias),
                                 slice(self.ws.bucket_inverse_perm_dev), slice_mut(self.ws.combined_sorted),
-                                b_u32, ft_out as u32, FT_POST_SCALE]
+                                slice_mut(self.qat_workspace().l1_inputs), b_u32, ft_out as u32, FT_POST_SCALE]
                         }
                     }?;
                 }
@@ -6024,12 +6024,12 @@ impl GpuTrainer {
             }
         }?;
 
-        let fused_qat = cfg!(feature = "native") && self.qat_active();
+        let dense_qat = cfg!(feature = "native") && self.qat_active();
         #[cfg(feature = "native")]
-        if fused_qat {
+        if dense_qat {
             self.launch_ft_post_qat_sorted(b)?;
         }
-        if !fused_qat {
+        if !dense_qat {
             let ft_bias = self.ft_b_qat.as_ref().unwrap_or(&self.ft_b);
             if self.ft_fp16_out {
                 unsafe {
@@ -6075,19 +6075,16 @@ impl GpuTrainer {
         }
         prof_tick!("fwd_ftpost");
 
-        // Dense QAT recomputes the whole of `l1_total` from `combined_sorted` with the integer
-        // kernel below, so the floating L1 / L1-shared products would only be overwritten.
-        let qat_l1 = cfg!(feature = "native") && self.qat_active();
         // FP32 without the integer QAT L1 computes the per-bucket and shared L1 products and their
         // sum in one kernel from `combined_sorted`, writing `l1_total` in the original row order.
         // Backward reads only `l1_total`, so `l1_bucket_sorted` / `l1_shared_out` are not materialized.
         // TF32 keeps the per-bucket cuBLAS path: even at L1 width 16 the tensor-core GEMMs were
         // faster (RTX 3080 Ti) or equal (RTX 5090) to this FP32-FMA kernel despite its fewer launches.
-        let fused_l1 = !qat_l1 && !self.tf32;
+        let fused_l1 = !dense_qat && !self.tf32;
         if fused_l1 {
             self.launch_l1_fwd_with_shared_sorted(padded_b, n_out_tiles)?;
             prof_tick!("fwd_L1");
-        } else if !qat_l1 {
+        } else if !dense_qat {
             // cuBLAS only overwrites valid bucket segments; invalid buckets need a zero bucket term.
             memset_zero(&self.stream, &self.ws.l1_bucket_sorted)?;
             // bucket g の real row `[row0, row0 + count)` は 16-align 済で combined_sorted 上に
@@ -6205,11 +6202,14 @@ impl GpuTrainer {
         }
 
         #[cfg(feature = "native")]
-        if qat_l1 {
+        if dense_qat {
             self.qat_dense_forward(1, b)?;
         }
         if self.ws.head == LayerStackHead::DenseConcat {
             self.dense_concat_activations(b, false)?;
+        } else if dense_qat {
+            #[cfg(feature = "native")]
+            self.qat_activations(1, b)?;
         } else {
             // -- Forward step 7: slice l1_total → l1_main (B × l1_effective) + l1_skip (B × L1_SKIP) --
             unsafe {
@@ -6295,46 +6295,45 @@ impl GpuTrainer {
                     ]
                 }
             }?;
-
-            #[cfg(feature = "native")]
-            if self.qat_active() {
-                self.qat_activations(1, b)?;
-            }
         }
         prof_tick!("fwd_L1tail");
 
-        // -- Forward step 11: L2 per-bucket dense → l2_dense_out (B × l2_out) --
-        let (l2_forward_w, l2_forward_b) = self
-            .stack_shared_delta
-            .as_ref()
-            .map_or((&self.l2_w, &self.l2_b), |f| {
-                (&f.l2.folded_w, &f.l2.folded_b)
-            });
-        unsafe {
-            // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
-            // stream の完了を待つ同期点まで生存する device allocation。
-            cuda_launch! {
-                kernel: dense_mm_fwd_bucket,
-                stream: self.stream,
-                module: self.module,
-                config: cfg_1d(b * l2_out),
-                args: [
-                    slice(self.ws.l2_input),
-                    slice(l2_forward_w),
-                    slice(l2_forward_b),
-                    slice(self.ws.bucket_idx_dev),
-                    slice_mut(self.ws.l2_dense_out),
-                    b_u32, l2_in as u32, l2_out as u32, self.num_buckets as u32
-                ]
-            }
-        }?;
-
+        if !dense_qat {
+            // -- Forward step 11: L2 per-bucket dense → l2_dense_out (B × l2_out) --
+            let (l2_forward_w, l2_forward_b) = self
+                .stack_shared_delta
+                .as_ref()
+                .map_or((&self.l2_w, &self.l2_b), |f| {
+                    (&f.l2.folded_w, &f.l2.folded_b)
+                });
+            unsafe {
+                // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                // stream の完了を待つ同期点まで生存する device allocation。
+                cuda_launch! {
+                    kernel: dense_mm_fwd_bucket,
+                    stream: self.stream,
+                    module: self.module,
+                    config: cfg_1d(b * l2_out),
+                    args: [
+                        slice(self.ws.l2_input),
+                        slice(l2_forward_w),
+                        slice(l2_forward_b),
+                        slice(self.ws.bucket_idx_dev),
+                        slice_mut(self.ws.l2_dense_out),
+                        b_u32, l2_in as u32, l2_out as u32, self.num_buckets as u32
+                    ]
+                }
+            }?;
+        }
         #[cfg(feature = "native")]
-        if self.qat_active() {
+        if dense_qat {
             self.qat_dense_forward(2, b)?;
         }
         if self.ws.head == LayerStackHead::DenseConcat {
             self.dense_concat_activations(b, true)?;
+        } else if dense_qat {
+            #[cfg(feature = "native")]
+            self.qat_activations(2, b)?;
         } else {
             // -- Forward step 12: l2_acted = CReLU(l2_dense_out) (B × l2_out) --
             unsafe {
@@ -6352,47 +6351,46 @@ impl GpuTrainer {
                     ]
                 }
             }?;
-
-            #[cfg(feature = "native")]
-            if self.qat_active() {
-                self.qat_activations(2, b)?;
-            }
         }
 
         prof_tick!("fwd_L2");
 
-        // -- Forward step 13: L3 per-bucket dense → l3_out (B × 1) --
-        let (l3_forward_w, l3_forward_b) = self
-            .stack_shared_delta
-            .as_ref()
-            .map_or((&self.l3_w, &self.l3_b), |f| {
-                (&f.l3.folded_w, &f.l3.folded_b)
-            });
-        unsafe {
-            // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
-            // stream の完了を待つ同期点まで生存する device allocation。
-            cuda_launch! {
-                kernel: dense_mm_fwd_bucket,
-                stream: self.stream,
-                module: self.module,
-                config: cfg_1d(b),
-                args: [
-                    slice(self.ws.l2_acted),
-                    slice(l3_forward_w),
-                    slice(l3_forward_b),
-                    slice(self.ws.bucket_idx_dev),
-                    slice_mut(self.ws.l3_out),
-                    b_u32, self.ws.l3_in() as u32, 1_u32, self.num_buckets as u32
-                ]
-            }
-        }?;
-
+        if !dense_qat {
+            // -- Forward step 13: L3 per-bucket dense → l3_out (B × 1) --
+            let (l3_forward_w, l3_forward_b) = self
+                .stack_shared_delta
+                .as_ref()
+                .map_or((&self.l3_w, &self.l3_b), |f| {
+                    (&f.l3.folded_w, &f.l3.folded_b)
+                });
+            unsafe {
+                // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                // stream の完了を待つ同期点まで生存する device allocation。
+                cuda_launch! {
+                    kernel: dense_mm_fwd_bucket,
+                    stream: self.stream,
+                    module: self.module,
+                    config: cfg_1d(b),
+                    args: [
+                        slice(self.ws.l2_acted),
+                        slice(l3_forward_w),
+                        slice(l3_forward_b),
+                        slice(self.ws.bucket_idx_dev),
+                        slice_mut(self.ws.l3_out),
+                        b_u32, self.ws.l3_in() as u32, 1_u32, self.num_buckets as u32
+                    ]
+                }
+            }?;
+        }
         #[cfg(feature = "native")]
-        if self.qat_active() {
+        if dense_qat {
             self.qat_dense_forward(3, b)?;
         }
         if self.ws.head == LayerStackHead::DenseConcat {
             self.dense_concat_output(b)?;
+        } else if dense_qat {
+            #[cfg(feature = "native")]
+            self.qat_activations(3, b)?;
         } else {
             // -- Forward step 14: net_output = l3_out + l1_skip (B × 1) --
             unsafe {
@@ -6411,11 +6409,6 @@ impl GpuTrainer {
                     ]
                 }
             }?;
-
-            #[cfg(feature = "native")]
-            if self.qat_active() {
-                self.qat_activations(3, b)?;
-            }
         }
 
         // -- Forward step 14.5 (optional): PSQT shortcut を net_output に in-place 加算 --

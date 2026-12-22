@@ -94,6 +94,7 @@ extern "C" __global__ void qat_weight(
     const float* w, unsigned long long n,
     const float* shared, unsigned long long,
     float* out, unsigned long long,
+    signed char* l1_bytes, unsigned long long,
     unsigned int inputs, unsigned int outputs, unsigned int merge, unsigned int bias
 ) {
     const unsigned long long i = static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -104,6 +105,7 @@ extern "C" __global__ void qat_weight(
     double q = round(static_cast<double>(value) * scale);
     q = fmin(bias ? 2147483647.0 : 127.0, fmax(bias ? -2147483648.0 : -128.0, q));
     out[i] = static_cast<float>(q / scale);
+    if (merge && !bias) l1_bytes[i] = static_cast<signed char>(q);
 }
 
 // Integer MAC avoids flooring an activation just below its lattice point after a floating sum.
@@ -212,14 +214,30 @@ __device__ __forceinline__ int dot_signed_bytes(int a, int b, int sum) {
 #endif
 }
 
+__device__ __forceinline__ int load_qat_bytes(
+    const signed char* src, unsigned int stride, unsigned int remaining
+) {
+    // Each group starts at a multiple of four within a row, but row strides can be odd.
+    if ((stride & 3U) == 0) {
+        int packed;
+        memcpy(&packed, __builtin_assume_aligned(src, 4), sizeof(packed));
+        return packed;
+    }
+    unsigned int word = 0;
+#pragma unroll
+    for (unsigned int i = 0; i < 4; ++i) {
+        if (i < remaining) word |= static_cast<unsigned int>(static_cast<unsigned char>(src[i])) << (8 * i);
+    }
+    return static_cast<int>(word);
+}
+
 // `qat_dense_wide` over bucket-sorted rows, writing to `permutation[sorted_row]`. A 16-row tile
 // shares one bucket because bucket segments start on 16-row boundaries, so its quantized weights
 // are staged in shared memory once per tile. The partial sums are integers, so combining the 16
-// lanes of a row in any order reproduces `qat_dense_wide` exactly. Packed values require
-// activations on [0,127]/127 and weights on [-128,127]/64.
+// lanes of a row in any order reproduces `qat_dense_wide` exactly.
 extern "C" __global__ void qat_dense_wide_sorted(
-    const float* x_sorted, unsigned long long,
-    const float* w, unsigned long long,
+    const signed char* x_sorted, unsigned long long,
+    const signed char* w, unsigned long long,
     const float* bias, unsigned long long,
     const float* shared_bias, unsigned long long,
     const int* bucket_sorted, unsigned long long,
@@ -251,30 +269,17 @@ extern "C" __global__ void qat_dense_wide_sorted(
         for (unsigned int k = threadIdx.x; k < GROUP * PACKED; k += blockDim.x) {
             const unsigned int o = k / PACKED;
             const unsigned int j = (k % PACKED) * 4;
-            unsigned int packed = 0;
-#pragma unroll
-            for (unsigned int byte = 0; byte < 4; ++byte) {
-                const int q = o < count && j + byte < width
-                    ? __float2int_rn(w[static_cast<unsigned long long>(neuron_base + o)
-                                      * inputs + base + j + byte] * 64.0F)
-                    : 0;
-                packed |= (static_cast<unsigned int>(q) & 0xffU) << (byte * 8);
-            }
-            weight_tile[o][j / 4] = static_cast<int>(packed);
+            weight_tile[o][j / 4] = o < count && j < width
+                ? load_qat_bytes(w + static_cast<unsigned long long>(neuron_base + o) * inputs
+                                 + base + j, inputs, width - j)
+                : 0;
         }
         __syncthreads();
         for (unsigned int j = lane * 4; j < width; j += GROUP * 4) {
-            unsigned int packed = 0;
-#pragma unroll
-            for (unsigned int byte = 0; byte < 4; ++byte) {
-                const int q = j + byte < width
-                    ? __float2int_rn(x_sorted[row_base + base + j + byte] * 127.0F)
-                    : 0;
-                packed |= (static_cast<unsigned int>(q) & 0xffU) << (byte * 8);
-            }
+            const int packed = load_qat_bytes(x_sorted + row_base + base + j, inputs, width - j);
 #pragma unroll
             for (unsigned int o = 0; o < GROUP; ++o) {
-                sums[o] = dot_signed_bytes(static_cast<int>(packed), weight_tile[o][j / 4], sums[o]);
+                sums[o] = dot_signed_bytes(packed, weight_tile[o][j / 4], sums[o]);
             }
         }
         __syncthreads();
@@ -305,13 +310,13 @@ extern "C" __global__ void qat_dense_wide_sorted(
     out[i] = static_cast<float>(static_cast<double>(raw[i]) / 8128.0);
 }
 
-__device__ __forceinline__ float ft_pairwise_qa255(float a, float b) {
+__device__ __forceinline__ int ft_pairwise_qa255_level(float a, float b) {
     const int qa = static_cast<int>(roundf(fminf(1.0F, fmaxf(0.0F, a)) * 255.0F));
     const int qb = static_cast<int>(roundf(fminf(1.0F, fmaxf(0.0F, b)) * 255.0F));
-    return static_cast<float>((qa * qb) >> 9) / 127.0F;
+    return (qa * qb) >> 9;
 }
 
-// `floor(clamp(x * 127, 0, 127)) / 127` evaluated in single precision without rounding the
+// `floor(clamp(x * 127, 0, 127))` evaluated in single precision without rounding the
 // product first. While `x * 127` is finite, `product` is its nearest float and `error`, from
 // `fmaf`, the exact remainder. Inside the unsaturated range, a `product` that is not an integer
 // floors like the exact value, because an integer between the two would have been the nearer
@@ -319,14 +324,14 @@ __device__ __forceinline__ float ft_pairwise_qa255(float a, float b) {
 // that range the correction may be lost to rounding or to an infinite / NaN `error`, but `level`
 // stays on the same side of the clamp, so the clamp gives the same endpoint. Clamping the floored
 // integer equals flooring the clamped value, and `fmaxf` returns +0 for NaN and for -0.
-__device__ __forceinline__ float quantize_activation(float value) {
+__device__ __forceinline__ float activation_level(float value) {
     const float product = __fmul_rn(value, 127.0F);
     const float error = fmaf(value, 127.0F, -product);
     float level = floorf(product);
     if (level == product && error < 0.0F) {
         level -= 1.0F;
     }
-    return fminf(127.0F, fmaxf(0.0F, level)) / 127.0F;
+    return fminf(127.0F, fmaxf(0.0F, level));
 }
 
 extern "C" __global__ void qat_activation(
@@ -335,19 +340,27 @@ extern "C" __global__ void qat_activation(
 ) {
     const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
-        x[i] = quantize_activation(x[i]);
+        x[i] = activation_level(x[i]) / 127.0F;
     }
 }
 
 extern "C" __global__ void qat_l1_activation(
     const int* raw, unsigned long long,
+    const float* total, unsigned long long,
+    float* linear, unsigned long long,
+    float* pre, unsigned long long,
     float* out, unsigned long long,
-    unsigned int batch, unsigned int outputs
+    unsigned int batch, unsigned int outputs, float scale
 ) {
     const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     const unsigned int main = outputs - 1;
     if (i >= batch * main) return;
     const unsigned int row = i / main, col = i % main;
+    // The STE uses the unclipped affine and squared values, including at saturation.
+    const float x = total[row * outputs + col];
+    linear[i] = x;
+    pre[row * main * 2 + col] = x * x * scale;
+    pre[row * main * 2 + main + col] = x;
     const long long q = raw[row * outputs + col];
     out[row * main * 2 + col] = static_cast<float>(min(127LL, (q * q) >> 19)) / 127.0F;
     out[row * main * 2 + main + col] = static_cast<float>(fmin(127.0, fmax(0.0, floor(q / 64.0)))) / 127.0F;
@@ -1806,7 +1819,8 @@ __device__ __forceinline__ void ft_post_perspective_fwd_fp16_sorted_impl(
     float* combined,
     unsigned int batch,
     unsigned int ft_dimension,
-    float scale
+    float scale,
+    signed char* levels = nullptr
 ) {
     const unsigned int index = blockIdx.x * blockDim.x + threadIdx.x;
     const unsigned long long count = static_cast<unsigned long long>(batch) * ft_dimension;
@@ -1823,8 +1837,15 @@ __device__ __forceinline__ void ft_post_perspective_fwd_fp16_sorted_impl(
     const float second = native_clamp_unit(
         __half2float(source[base + half + pair]) + bias[half + pair]
     );
-    combined[static_cast<unsigned long long>(inverse_permutation[batch_index]) * ft_dimension + row] = Qa255 ? ft_pairwise_qa255(first, second)
-        : Quantize ? quantize_activation(first * second * scale) : first * second * scale;
+    const unsigned long long dst = static_cast<unsigned long long>(inverse_permutation[batch_index]) * ft_dimension + row;
+    if constexpr (Quantize) {
+        const float level = Qa255 ? static_cast<float>(ft_pairwise_qa255_level(first, second))
+                                  : activation_level(first * second * scale);
+        levels[dst] = static_cast<signed char>(level);
+        combined[dst] = level / 127.0F;
+    } else {
+        combined[dst] = first * second * scale;
+    }
 }
 
 extern "C" __global__ void ft_post_perspective_fwd_fp16_sorted(
@@ -1856,11 +1877,12 @@ extern "C" __global__ void ft_post_perspective_fwd_fp16_qat_sorted(
     unsigned long long,
     float* combined,
     unsigned long long,
+    signed char* levels, unsigned long long,
     unsigned int batch,
     unsigned int ft_dimension,
     float scale
 ) {
-    ft_post_perspective_fwd_fp16_sorted_impl<true>(stm_output, nstm_output, bias, inverse_permutation, combined, batch, ft_dimension, scale);
+    ft_post_perspective_fwd_fp16_sorted_impl<true>(stm_output, nstm_output, bias, inverse_permutation, combined, batch, ft_dimension, scale, levels);
 }
 
 extern "C" __global__ void ft_post_perspective_fwd_fp16_qat_qa255_sorted(
@@ -1874,11 +1896,12 @@ extern "C" __global__ void ft_post_perspective_fwd_fp16_qat_qa255_sorted(
     unsigned long long,
     float* combined,
     unsigned long long,
+    signed char* levels, unsigned long long,
     unsigned int batch,
     unsigned int ft_dimension,
     float scale
 ) {
-    ft_post_perspective_fwd_fp16_sorted_impl<true, true>(stm_output, nstm_output, bias, inverse_permutation, combined, batch, ft_dimension, scale);
+    ft_post_perspective_fwd_fp16_sorted_impl<true, true>(stm_output, nstm_output, bias, inverse_permutation, combined, batch, ft_dimension, scale, levels);
 }
 
 template <bool Squared>
@@ -2951,7 +2974,8 @@ __device__ __forceinline__ void ft_post_perspective_fwd_sorted_impl(
     float* combined,
     unsigned int batch,
     unsigned int ft_columns,
-    float scale
+    float scale,
+    signed char* levels = nullptr
 ) {
     const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= batch * ft_columns) {
@@ -2967,8 +2991,15 @@ __device__ __forceinline__ void ft_post_perspective_fwd_sorted_impl(
     const float xb = ft_output[base + half + pair] + bias[half + pair];
     const float ya = xa < 0.0F ? 0.0F : (xa > 1.0F ? 1.0F : xa);
     const float yb = xb < 0.0F ? 0.0F : (xb > 1.0F ? 1.0F : xb);
-    combined[static_cast<unsigned long long>(inverse_permutation[row]) * ft_columns + column] = Qa255 ? ft_pairwise_qa255(ya, yb)
-        : Quantize ? quantize_activation(ya * yb * scale) : ya * yb * scale;
+    const unsigned long long dst = static_cast<unsigned long long>(inverse_permutation[row]) * ft_columns + column;
+    if constexpr (Quantize) {
+        const float level = Qa255 ? static_cast<float>(ft_pairwise_qa255_level(ya, yb))
+                                  : activation_level(ya * yb * scale);
+        levels[dst] = static_cast<signed char>(level);
+        combined[dst] = level / 127.0F;
+    } else {
+        combined[dst] = ya * yb * scale;
+    }
 }
 
 extern "C" __global__ void ft_post_perspective_fwd_sorted(
@@ -3000,11 +3031,12 @@ extern "C" __global__ void ft_post_perspective_fwd_qat_sorted(
     unsigned long long,
     float* combined,
     unsigned long long,
+    signed char* levels, unsigned long long,
     unsigned int batch,
     unsigned int ft_columns,
     float scale
 ) {
-    ft_post_perspective_fwd_sorted_impl<true>(stm_ft_output, nstm_ft_output, bias, inverse_permutation, combined, batch, ft_columns, scale);
+    ft_post_perspective_fwd_sorted_impl<true>(stm_ft_output, nstm_ft_output, bias, inverse_permutation, combined, batch, ft_columns, scale, levels);
 }
 
 extern "C" __global__ void ft_post_perspective_fwd_qat_qa255_sorted(
@@ -3018,11 +3050,12 @@ extern "C" __global__ void ft_post_perspective_fwd_qat_qa255_sorted(
     unsigned long long,
     float* combined,
     unsigned long long,
+    signed char* levels, unsigned long long,
     unsigned int batch,
     unsigned int ft_columns,
     float scale
 ) {
-    ft_post_perspective_fwd_sorted_impl<true, true>(stm_ft_output, nstm_ft_output, bias, inverse_permutation, combined, batch, ft_columns, scale);
+    ft_post_perspective_fwd_sorted_impl<true, true>(stm_ft_output, nstm_ft_output, bias, inverse_permutation, combined, batch, ft_columns, scale, levels);
 }
 
 extern "C" __global__ void ft_post_perspective_grad(

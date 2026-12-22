@@ -424,15 +424,19 @@ fn qat_ft_post_sorted_matches_separate_quantization() -> TestResult {
                 args: [slice(reference), (padded * width) as u32]
             }
         }?;
+        t.qat_prepare()?;
         t.launch_ft_post_qat_sorted(batch)?;
         let expected = reference.to_host_vec(&t.stream)?;
+        let levels = t.qat_workspace().l1_inputs.to_host_vec(&t.stream)?;
         let actual = t.ws.combined_sorted.to_host_vec(&t.stream)?;
         for (i, (&a, &b)) in actual.iter().zip(&expected).enumerate() {
+            assert_eq!(levels[i], (b * 127.0).round() as i8);
             assert_eq!(a.to_bits(), b.to_bits(), "half={half}, index={i}");
         }
 
         t.ft_qa = FtQa::Qa255;
         t.launch_ft_post_qat_sorted(batch)?;
+        let levels = t.qat_workspace().l1_inputs.to_host_vec(&t.stream)?;
         let actual = t.ws.combined_sorted.to_host_vec(&t.stream)?;
         let factor = |value: f32, bias: f32| {
             let value = if half { (value as f16) as f32 } else { value };
@@ -454,6 +458,7 @@ fn qat_ft_post_sorted_matches_separate_quantization() -> TestResult {
                     );
                     let index = sorted_row as usize * width + perspective * (width / 2) + pair;
                     let expected = ((a * b) >> 9) as f32 / 127.0;
+                    assert_eq!(levels[index], ((a * b) >> 9) as i8);
                     assert_eq!(actual[index].to_bits(), expected.to_bits());
                 }
             }
@@ -657,6 +662,8 @@ fn qat_integer_forward_export_and_master_preservation() -> TestResult {
         let actual = t.validate(&batch.as_ref(), 0.0, SMOKE_LOSS_WRM)?;
         let x = t.combined_original_order_for_test(16)?;
         let raw1 = t.qat_workspace().raw[0].to_host_vec(&t.stream)?;
+        let linear = t.ws.l1_main.to_host_vec(&t.stream)?;
+        let pre = t.ws.l2_pre.to_host_vec(&t.stream)?;
         let raw2 = t.qat_workspace().raw[1].to_host_vec(&t.stream)?;
         for row in 0..16 {
             let bucket = batch.bucket_idx[row] as usize;
@@ -674,6 +681,13 @@ fn qat_integer_forward_export_and_master_preservation() -> TestResult {
                 if out == 15 {
                     skip = z;
                 } else {
+                    let value = (z as f64 / 8128.0) as f32;
+                    assert_eq!(linear[row * 15 + out].to_bits(), value.to_bits());
+                    assert_eq!(pre[row * 30 + 15 + out].to_bits(), value.to_bits());
+                    assert_eq!(
+                        pre[row * 30 + out].to_bits(),
+                        (value * value * L1_SQR_SCALE).to_bits()
+                    );
                     a2[out] = ((z * z) >> 19).clamp(0, 127);
                     a2[15 + out] = (z >> 6).clamp(0, 127);
                 }
@@ -1023,6 +1037,30 @@ fn qat_dense_wide_matches_qat_dense() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn qat_l1_bytes_match_merged_weight_rounding() -> TestResult {
+    let ctx = test_cuda_context()?;
+    let mut t = trainer(&ctx, 128, true)?;
+    let weights: Vec<_> = (0..t.l1_w.len())
+        .map(|i| ((i % 277) as f32 - 138.5) / 64.0)
+        .collect();
+    let shared: Vec<_> = (0..t.l1_shared_weight.len())
+        .map(|i| ((i % 13) as f32 - 6.0) / 256.0)
+        .collect();
+    t.l1_w = DeviceBuffer::from_host(&t.stream, &weights)?;
+    t.l1_shared_weight = DeviceBuffer::from_host(&t.stream, &shared)?;
+    t.qat_prepare()?;
+    let bytes = t.qat_workspace().l1_weights.to_host_vec(&t.stream)?;
+    let floats = t.l1_w.to_host_vec(&t.stream)?;
+    for (i, &w) in weights.iter().enumerate() {
+        let expected = quant_weight(w + shared[(i % 128) * 16 + (i / 128) % 16]);
+        assert_eq!(bytes[i], expected as i8);
+        assert_eq!(floats[i].to_bits(), (expected as f32 / 64.0).to_bits());
+    }
+    t.qat_swap();
+    Ok(())
+}
+
 /// `qat_dense_wide_sorted` の raw / 出力が `qat_dense_wide` と bit 単位で一致すること。行の並べ替え
 /// (bucket ごとに 16 行境界から始まり、端を -1 で埋める) は L1 の bucket sort と同じ形を host で作る。
 #[test]
@@ -1077,8 +1115,12 @@ fn qat_dense_wide_sorted_matches_qat_dense_wide() -> TestResult {
         }
         let upload_f32 = |v: &[f32]| DeviceBuffer::from_host(&t.stream, v);
         let upload_i32 = |v: &[i32]| DeviceBuffer::from_host(&t.stream, v);
-        let (x_dev, x_sorted_dev, w_dev) =
-            (upload_f32(&x)?, upload_f32(&x_sorted)?, upload_f32(&w)?);
+        let x_dev = upload_f32(&x)?;
+        let w_dev = upload_f32(&w)?;
+        let levels: Vec<i8> = x_sorted.iter().map(|x| (x * 127.0).round() as i8).collect();
+        let weights: Vec<i8> = w.iter().map(|w| (w * 64.0) as i8).collect();
+        let x_sorted_dev = DeviceBuffer::from_host(&t.stream, &levels)?;
+        let w_sorted_dev = DeviceBuffer::from_host(&t.stream, &weights)?;
         let (bias_dev, shared_dev) = (upload_f32(&bias)?, upload_f32(&shared)?);
         let (bucket_dev, bucket_sorted_dev, permutation_dev) = (
             upload_i32(&bucket)?,
@@ -1101,7 +1143,7 @@ fn qat_dense_wide_sorted_matches_qat_dense_wide() -> TestResult {
                             block_dim: (256, 1, 1),
                             shared_mem_bytes: 0,
                         },
-                        args: [slice(x_sorted_dev), slice(w_dev), slice(bias_dev), slice(shared_dev),
+                        args: [slice(x_sorted_dev), slice(w_sorted_dev), slice(bias_dev), slice(shared_dev),
                             slice(bucket_sorted_dev), slice(permutation_dev), slice(out), slice(raw),
                             inputs as u32, outputs as u32, 1u32]
                     }
