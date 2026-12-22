@@ -2095,6 +2095,11 @@ pub(crate) struct LayerstackArgs {
     #[arg(long)]
     pub(crate) stack_shared_delta: bool,
 
+    /// Sum bucket gradients for the shared L1 parameters and combine weights
+    /// before TF32 products. Rounding can differ, especially with TF32.
+    #[arg(long)]
+    pub(crate) l1_shared_from_buckets: bool,
+
     /// Opt-in flag to use Ampere+ Tensor Cores in TF32 mode. `true` calls cuBLAS
     /// `cublasSetMathMode(handle, CUBLAS_TF32_TENSOR_OP_MATH)`, rounding the
     /// FP32 Sgemm inputs to 10-bit-mantissa TF32 and running TC mma → FP32

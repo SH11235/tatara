@@ -1273,6 +1273,9 @@ pub(crate) fn run_training(
         )?;
     }
     trainer.set_freeze_ft(cli.freeze_ft);
+    if layerstack.l1_shared_from_buckets {
+        trainer.enable_l1_shared_from_buckets()?;
+    }
     trainer.ft_qa = cli.ft_qa();
     trainer.ft_weight_clamp_i8 = cli.ft_weight_clamp_i8;
     trainer.threat_weight_clamp_i8 = cli.threat_weight_clamp_i8;

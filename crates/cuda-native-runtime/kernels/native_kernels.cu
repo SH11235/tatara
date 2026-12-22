@@ -3724,6 +3724,36 @@ extern "C" __global__ void elementwise_add(
     }
 }
 
+extern "C" __global__ void l1_compose_buckets(
+    const float* w, unsigned long long, const float* b, unsigned long long,
+    const float* shared_w, unsigned long long, const float* shared_b, unsigned long long,
+    float* effective_w, unsigned long long, float* effective_b, unsigned long long,
+    unsigned int inputs, unsigned int outputs, unsigned int buckets
+) {
+    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < outputs * buckets * inputs) {
+        effective_w[i] = w[i] + shared_w[(i % inputs) * outputs + i / inputs % outputs];
+    }
+    if (i < outputs * buckets) effective_b[i] = b[i] + shared_b[i % outputs];
+}
+
+extern "C" __global__ void l1_reduce_bucket_grads(
+    const float* dw, unsigned long long, const float* db, unsigned long long,
+    float* shared_dw, unsigned long long, float* shared_db, unsigned long long,
+    unsigned int inputs, unsigned int outputs, unsigned int buckets
+) {
+    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= outputs * inputs) return;
+    const unsigned int offset = (i % outputs) * inputs + i / outputs;
+    float weight = 0.0f, bias = 0.0f;
+    for (unsigned int g = 0; g < buckets; ++g) {
+        weight += dw[g * outputs * inputs + offset];
+        if (i < outputs) bias += db[g * outputs + i];
+    }
+    shared_dw[i] = weight;
+    if (i < outputs) shared_db[i] = bias;
+}
+
 extern "C" __global__ void stack_shared_delta_fold(
     const float* bucketed,
     unsigned long long,
