@@ -1072,15 +1072,108 @@ impl Batch {
         }
 
         let bi = self.n_positions;
-        let row_off = bi * self.max_active;
+        let row = bi * self.max_active..(bi + 1) * self.max_active;
+        let written = BatchRow {
+            stm_indices: &mut self.stm_indices[row.clone()],
+            nstm_indices: &mut self.nstm_indices[row],
+            nnz: &mut self.nnz[bi],
+            score: &mut self.score[bi],
+            wdl: &mut self.wdl[bi],
+        }
+        .write(self.feature_set, board)?;
+        // overflow は `write` がエラーにするので `written <= max_active`、bin index は必ず範囲内。
+        if let Some(hist) = active_hist {
+            hist[written] += 1;
+        }
+        // per_pos_norm はデフォルト 1.0 (with_capacity 時に初期化済)。
 
-        let spec = self.feature_set;
+        self.n_positions += 1;
+        Ok(true)
+    }
+
+    /// batch を空にして `n` 局面を `threads` 本で並列に詰める。`fill(i, row)` が `i` 番目の
+    /// 局面を書くので、中身は `threads` によらない。`n <= batch_size` が前提。
+    pub(crate) fn fill_parallel(
+        &mut self,
+        n: usize,
+        threads: usize,
+        extra: &mut [i32],
+        fill: impl Fn(usize, BatchRow<'_>, &mut i32) -> io::Result<()> + Sync,
+    ) -> io::Result<()> {
+        assert!(n <= self.batch_size && extra.len() == n);
+        self.reset();
         let max_active = self.max_active;
-        let stm_slice = &mut self.stm_indices[row_off..row_off + max_active];
-        let nstm_slice = &mut self.nstm_indices[row_off..row_off + max_active];
+        let chunk = n.div_ceil(threads.max(1)).max(1);
+        let fill = &fill;
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = self.stm_indices[..n * max_active]
+                .chunks_mut(chunk * max_active)
+                .zip(self.nstm_indices[..n * max_active].chunks_mut(chunk * max_active))
+                .zip(self.nnz[..n].chunks_mut(chunk))
+                .zip(self.score[..n].chunks_mut(chunk))
+                .zip(self.wdl[..n].chunks_mut(chunk))
+                .zip(extra.chunks_mut(chunk))
+                .enumerate()
+                .map(|(c, (((((stm, nstm), nnz), score), wdl), extra))| {
+                    scope.spawn(move || {
+                        let indices = stm
+                            .chunks_exact_mut(max_active)
+                            .zip(nstm.chunks_exact_mut(max_active));
+                        let labels = nnz.iter_mut().zip(score).zip(wdl).zip(extra);
+                        for (i, ((stm_indices, nstm_indices), (((nnz, score), wdl), extra))) in
+                            indices.zip(labels).enumerate()
+                        {
+                            let row = BatchRow {
+                                stm_indices,
+                                nstm_indices,
+                                nnz,
+                                score,
+                                wdl,
+                            };
+                            fill(c * chunk + i, row, extra)?;
+                        }
+                        Ok::<(), io::Error>(())
+                    })
+                })
+                .collect();
+            workers.into_iter().try_for_each(|worker| {
+                worker
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+        })?;
+        self.n_positions = n;
+        Ok(())
+    }
+
+    /// 詰めた position 数を返す (`n_positions` と同値)。
+    pub fn len(&self) -> usize {
+        self.n_positions
+    }
+
+    /// `n_positions == 0` 判定。
+    pub fn is_empty(&self) -> bool {
+        self.n_positions == 0
+    }
+}
+
+/// [`Batch`] の 1 局面分の書き込み先。
+pub(crate) struct BatchRow<'a> {
+    stm_indices: &'a mut [i32],
+    nstm_indices: &'a mut [i32],
+    nnz: &'a mut i32,
+    score: &'a mut f32,
+    wdl: &'a mut f32,
+}
+
+impl BatchRow<'_> {
+    /// 特徴・score・wdl を書き、実 active 数を返す。`max_active` を超えたら `Err`。
+    #[inline(always)]
+    pub(crate) fn write(self, spec: FeatureSetSpec, board: &ShogiBoard) -> io::Result<usize> {
+        let max_active = self.stm_indices.len();
         // `extract_active_features` は **実 active 数** を返す (cap 越えは書き込み
         // しないが戻り値には反映)。
-        let written = spec.extract_active_features(board, stm_slice, nstm_slice);
+        let written = spec.extract_active_features(board, self.stm_indices, self.nstm_indices);
         if written > max_active {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -1092,39 +1185,20 @@ impl Batch {
                 ),
             ));
         }
-        // overflow 済み後なので `written <= max_active`、bin index は必ず範囲内。
-        if let Some(hist) = active_hist {
-            hist[written] += 1;
-        }
-        self.nnz[bi] = written as i32;
-
-        // score / wdl / norm
-        self.score[bi] = f32::from(board.score);
+        *self.nnz = written as i32;
+        *self.score = f32::from(board.score);
         // `ShogiBoard::result` は raw i8 (`{-1=Loss, 0=Draw, +1=Win}`、PSV wire
         // 形式 = `PackedSfenValue::game_result()` と同じ値)。これを WDL 軸の
         // `{0.0, 0.5, 1.0}` (Loss / Draw / Win) に sign-aware に map する
         // (`>0 → 1.0`, `<0 → 0.0`, `==0 → 0.5`)。`as u8 / 2.0` で直訳すると
         // Win=1 が誤って 0.5 に潰れるので必ず本 match を使うこと。
-        self.wdl[bi] = match board.result {
+        *self.wdl = match board.result {
             EVAL_ONLY_GAME_RESULT => EVAL_ONLY_WDL,
             r if r > 0 => 1.0,
             r if r < 0 => 0.0,
             _ => 0.5,
         };
-        // per_pos_norm はデフォルト 1.0 (with_capacity 時に初期化済)。
-
-        self.n_positions += 1;
-        Ok(true)
-    }
-
-    /// 詰めた position 数を返す (`n_positions` と同値)。
-    pub fn len(&self) -> usize {
-        self.n_positions
-    }
-
-    /// `n_positions == 0` 判定。
-    pub fn is_empty(&self) -> bool {
-        self.n_positions == 0
+        Ok(written)
     }
 }
 

@@ -439,8 +439,8 @@ pub(crate) struct Cli {
     /// whole reserved tail). With a limit, the first usable positions up to the
     /// limit are used. The count is rounded down to a multiple of 16 regardless of
     /// training batch size, and at least 16 usable positions are required. The
-    /// held-out set is decoded once at startup and kept in host memory (about
-    /// 0.35 KB per position, about 1.9 KB with Threat features). Used with
+    /// held-out set is kept in host memory (about 40 bytes per position) and
+    /// features are extracted one batch at a time during evaluation. Used with
     /// --test-data or --test-tail-positions.
     #[arg(long, global = true)]
     pub(crate) test_positions: Option<usize>,
