@@ -191,8 +191,9 @@ FT の前半・後半の対応する列に入る。FT factorizer が学習パラ
 自陣（7〜9段）では既存の全体の共有行を使う。追加行は FT グループの学習率を使い、
 ネットの書き出し時に駒の実特徴行へ畳み込む。
 
-native CUDA の LayerStack、`halfka-hm-merged`、幅を縮めた Threat、4の倍数の FT 幅、
-FT 因子分解が必要。norm loss、駒と Threat の i8 制限、FT 重みの QAT、
+native CUDA の LayerStack、`halfka-hm-merged`、Threat、4の倍数の FT 幅、
+FT 因子分解が必要。Threat の幅が FT と同じときは、`--threat-square-factorize` か
+`--ft-i8-clamp` の指定も必要。norm loss、駒と Threat の i8 制限、FT 重みの QAT、
 `--threat-square-factorize` と併用できる。PSQT と FT 精度診断は対象外。
 raw チェックポイントから再開する際は、このオプションの有効・無効を揃える。
 

@@ -1087,8 +1087,8 @@ pub(crate) struct Cli {
     pub(crate) threat_square_factorize: bool,
 
     /// Share additional piece FT rows within king ranks 1–3 and 4–6. Native LayerStack
-    /// with HalfKA_hm-merged and partial-width Threat only. Full width also needs
-    /// --threat-square-factorize or --ft-i8-clamp.
+    /// and HalfKA_hm-merged only. Requires a --threat-width smaller than --ft-out, or full-width
+    /// Threat together with --threat-square-factorize or --ft-i8-clamp.
     #[arg(long, global = true)]
     pub(crate) king_region_factorize: bool,
     /// Weight of the training-only king safety and declaration point regression.

@@ -232,8 +232,9 @@ king before assigning ranks. Kings on ranks 7–9
 use the existing global piece factor alone. The new rows use the FT group's
 learning rate and are folded into the exported network's real piece rows.
 
-This option requires native CUDA LayerStack, `halfka-hm-merged`, compact
-Threat rows, an FT width divisible by four, and the FT factorizer. It works
+This option requires native CUDA LayerStack, `halfka-hm-merged`, a Threat
+profile, an FT width divisible by four, and the FT factorizer. Full-width Threat
+also needs `--threat-square-factorize` or `--ft-i8-clamp`. It works
 with norm loss, i8 FT and Threat clamps, FT weight QAT, and
 `--threat-square-factorize`. PSQT and FT precision sampling are unsupported.
 Keep the option setting when resuming a raw checkpoint.
