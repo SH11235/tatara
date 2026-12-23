@@ -202,10 +202,12 @@ fn partial_consumption_drop_joins_direct_and_windowed_workers() {
             drop(slot);
             let stop = Arc::clone(&loader.stop);
             let result_rx = loader.result_rx.take().unwrap();
+            // Keep draining so the detached receiver cannot leave a worker blocked on a full channel.
+            let drain = thread::spawn(move || result_rx.iter().all(|result| result.is_ok()));
             drop(loader);
             assert!(stop.load(Ordering::Relaxed));
             assert!(
-                result_rx.try_iter().all(|result| result.is_ok()),
+                drain.join().unwrap(),
                 "Drop cancellation is not an input failure"
             );
             completed_tx.send(()).unwrap();
