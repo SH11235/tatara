@@ -30,9 +30,9 @@ validation requires at least 16 usable positions.
 The held-out set is read once at startup and the same set is evaluated each
 superbatch. Host memory holds the teacher records themselves, about 40 bytes per
 position (about 40 MB per million positions); features are extracted one batch at
-a time during evaluation. While evaluating, two decoded batches are held as well
+a time during evaluation. While evaluating, up to two decoded batches are held as well
 (about 50 MB at batch size 65536, or about 250 MB with Threat features). Decoding
-uses `--threads` threads. Validation time also grows with the number of
+uses up to `--threads` threads. Validation time also grows with the number of
 positions, so pass `--test-positions` to cap a large validation file.
 
 ## Which source to pick

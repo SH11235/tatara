@@ -1097,10 +1097,9 @@ impl Batch {
         &mut self,
         n: usize,
         threads: usize,
-        extra: &mut [i32],
-        fill: impl Fn(usize, BatchRow<'_>, &mut i32) -> io::Result<()> + Sync,
+        fill: impl Fn(usize, BatchRow<'_>) -> io::Result<()> + Sync,
     ) -> io::Result<()> {
-        assert!(n <= self.batch_size && extra.len() == n);
+        assert!(n <= self.batch_size);
         self.reset();
         let max_active = self.max_active;
         let chunk = n.div_ceil(threads.max(1)).max(1);
@@ -1112,15 +1111,14 @@ impl Batch {
                 .zip(self.nnz[..n].chunks_mut(chunk))
                 .zip(self.score[..n].chunks_mut(chunk))
                 .zip(self.wdl[..n].chunks_mut(chunk))
-                .zip(extra.chunks_mut(chunk))
                 .enumerate()
-                .map(|(c, (((((stm, nstm), nnz), score), wdl), extra))| {
+                .map(|(c, ((((stm, nstm), nnz), score), wdl))| {
                     scope.spawn(move || {
                         let indices = stm
                             .chunks_exact_mut(max_active)
                             .zip(nstm.chunks_exact_mut(max_active));
-                        let labels = nnz.iter_mut().zip(score).zip(wdl).zip(extra);
-                        for (i, ((stm_indices, nstm_indices), (((nnz, score), wdl), extra))) in
+                        let labels = nnz.iter_mut().zip(score).zip(wdl);
+                        for (i, ((stm_indices, nstm_indices), ((nnz, score), wdl))) in
                             indices.zip(labels).enumerate()
                         {
                             let row = BatchRow {
@@ -1130,7 +1128,7 @@ impl Batch {
                                 score,
                                 wdl,
                             };
-                            fill(c * chunk + i, row, extra)?;
+                            fill(c * chunk + i, row)?;
                         }
                         Ok::<(), io::Error>(())
                     })

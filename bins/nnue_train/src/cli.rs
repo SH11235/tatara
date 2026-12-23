@@ -1157,6 +1157,7 @@ pub(crate) struct Cli {
     /// of worker completion order. With bucket sampling, workers read numbered raw
     /// chunks under the input lock, then decode and filter outside the lock.
     /// Accepted positions are assembled in chunk order into full batches.
+    /// Held-out validation also decodes with up to this many threads.
     #[arg(long, default_value_t = 16, global = true)]
     pub(crate) threads: usize,
     /// Decompression threads for each compressed teacher file (`.psv.zst`) being read.

@@ -54,12 +54,11 @@ pub struct ValidationReport {
 pub struct HeldoutSet {
     /// 絞り込みと score の差し替えを済ませた record。件数は [`TILED_BATCH_ALIGNMENT`] の倍数。
     records: Vec<TeacherRecord>,
+    /// `records` と同じ並びの bucket。学習側と同じ [`BucketMode`] で決める。
+    buckets: Vec<u8>,
     batch_size: usize,
     score_clamp_abs: Option<i16>,
-    /// 学習側と同じ bucket の決め方を使う。
-    bucket_mode: BucketMode,
     feature_set: FeatureSetSpec,
-    num_buckets: usize,
     decode_threads: usize,
 }
 
@@ -233,17 +232,22 @@ impl HeldoutSet {
         assert!(num_buckets >= 1, "num_buckets must be >= 1");
         let limit = test_positions.map_or(usize::MAX, |t| t - t % TILED_BATCH_ALIGNMENT);
         let expected = available.min(limit);
+        let bucket_mode = (*bucket_mode).into();
         let mut records = Vec::new();
-        records.try_reserve_exact(expected).map_err(|err| {
-            io::Error::new(
-                io::ErrorKind::OutOfMemory,
-                format!(
-                    "cannot allocate memory for {expected} held-out positions of {}; \
+        let mut buckets = Vec::new();
+        records
+            .try_reserve_exact(expected)
+            .and_then(|()| buckets.try_reserve_exact(expected))
+            .map_err(|err| {
+                io::Error::new(
+                    io::ErrorKind::OutOfMemory,
+                    format!(
+                        "cannot allocate memory for {expected} held-out positions of {}; \
                      set a smaller --test-positions: {err}",
-                    path.display()
-                ),
-            )
-        })?;
+                        path.display()
+                    ),
+                )
+            })?;
         // 展開できない record を最初の評価まで持ち越さず、起動時にエラーにする。
         let mut probe = Batch::with_capacity(1, feature_set);
         while records.len() < limit {
@@ -259,9 +263,12 @@ impl HeldoutSet {
             probe.reset();
             probe.push_decoded(&board)?;
             records.push(record);
+            buckets.push(bucket_mode.bucket_board(&board, num_buckets));
         }
         records.truncate(records.len() - records.len() % TILED_BATCH_ALIGNMENT);
         records.shrink_to_fit();
+        buckets.truncate(records.len());
+        buckets.shrink_to_fit();
 
         if records.is_empty() {
             let within = test_positions
@@ -274,11 +281,10 @@ impl HeldoutSet {
         }
         Ok(Self {
             records,
+            buckets,
             batch_size,
             score_clamp_abs,
-            bucket_mode: (*bucket_mode).into(),
             feature_set,
-            num_buckets,
             decode_threads: 1,
         })
     }
@@ -299,28 +305,15 @@ impl HeldoutSet {
         self.records.len().div_ceil(self.batch_size)
     }
 
-    fn fill_batch(
-        &self,
-        records: &[TeacherRecord],
-        batch: &mut Batch,
-        buckets: &mut Vec<i32>,
-    ) -> io::Result<()> {
-        buckets.resize(records.len(), 0);
-        batch.fill_parallel(
-            records.len(),
-            self.decode_threads,
-            buckets,
-            |i, row, bucket| {
-                let mut board = records[i].decode()?;
-                // Clamp after filtering so mate scores cannot bypass score-drop.
-                if let Some(c) = self.score_clamp_abs {
-                    board.score = board.score.clamp(-c, c);
-                }
-                row.write(self.feature_set, &board)?;
-                *bucket = i32::from(self.bucket_mode.bucket_board(&board, self.num_buckets));
-                Ok(())
-            },
-        )
+    fn fill_batch(&self, records: &[TeacherRecord], batch: &mut Batch) -> io::Result<()> {
+        batch.fill_parallel(records.len(), self.decode_threads, |i, row| {
+            let mut board = records[i].decode()?;
+            // Clamp after filtering so mate scores cannot bypass score-drop.
+            if let Some(c) = self.score_clamp_abs {
+                board.score = board.score.clamp(-c, c);
+            }
+            row.write(self.feature_set, &board).map(drop)
+        })
     }
 
     /// 検証 batch を先頭から順に `visit` へ渡す。`visit` の間に次の batch を展開しておくので、
@@ -330,36 +323,39 @@ impl HeldoutSet {
         mut visit: impl FnMut(&Batch, &[i32]) -> io::Result<()>,
     ) -> io::Result<()> {
         let capacity = self.batch_size.min(self.records.len());
-        let (empty_tx, empty_rx) = mpsc::channel::<(Batch, Vec<i32>)>();
+        let (empty_tx, empty_rx) = mpsc::channel();
         let (filled_tx, filled_rx) = mpsc::channel();
         for _ in 0..self.n_batches().min(2) {
-            let batch = Batch::with_capacity(capacity, self.feature_set);
             empty_tx
-                .send((batch, Vec::with_capacity(capacity)))
+                .send(Batch::with_capacity(capacity, self.feature_set))
                 .expect("receiver is alive");
         }
         std::thread::scope(|scope| {
             scope.spawn(move || {
                 for records in self.records.chunks(self.batch_size) {
                     // 受け手が途中で抜けたら channel が閉じるので、残りは展開しない。
-                    let Ok((mut batch, mut buckets)) = empty_rx.recv() else {
+                    let Ok(mut batch) = empty_rx.recv() else {
                         return;
                     };
-                    let filled = self
-                        .fill_batch(records, &mut batch, &mut buckets)
-                        .map(|()| (batch, buckets));
+                    let filled = self.fill_batch(records, &mut batch).map(|()| batch);
                     if filled_tx.send(filled).is_err() {
                         return;
                     }
                 }
             });
-            // `move` で scope の終わりまでに channel を閉じ、展開側を待たせたままにしない。
+            // この closure を抜けるときに channel を閉じ、展開側を待たせたままにしない。
             let (empty_tx, filled_rx) = (empty_tx, filled_rx);
-            for filled in filled_rx {
-                let (batch, buckets) = filled?;
-                visit(&batch, &buckets)?;
+            let mut batch_buckets = Vec::with_capacity(capacity);
+            for (filled, buckets) in filled_rx
+                .into_iter()
+                .zip(self.buckets.chunks(self.batch_size))
+            {
+                let batch = filled?;
+                batch_buckets.clear();
+                batch_buckets.extend(buckets.iter().copied().map(i32::from));
+                visit(&batch, &batch_buckets)?;
                 // 最後の batch のあとは展開側が終わっていて、受け取り手がいない。
-                let _ = empty_tx.send((batch, buckets));
+                let _ = empty_tx.send(batch);
             }
             Ok(())
         })
@@ -657,48 +653,93 @@ mod tests {
 
     #[test]
     fn heldout_batches_match_sequential_decode_for_any_thread_count() {
-        let path = sample_psv_path();
-        let spec = test_spec();
-        for threads in [0, 1, 3, 16, 100] {
-            let set = HeldoutSet::load(
-                &path,
-                32,
-                None,
-                Some(500),
-                None,
-                &BucketMode::KingRank9,
-                spec,
-                9,
-            )
-            .expect("load held-out set")
-            .with_decode_threads(threads);
+        // 満杯の batch 2 つを使い回すよう、96 局面を 16 局面ずつに分ける。score drop で
+        // record の並びと batch の行をずらす。
+        let path = sample_psv_variant("sequential", 100, |index, record| {
+            let score = if index == 5 { 2000 } else { index as i16 * 12 };
+            record[32..34].copy_from_slice(&score.to_le_bytes());
+        });
+        let loss = LossKind::Sigmoid { scale: 1.0 };
+        for spec in [
+            test_spec(),
+            test_spec().with_threat_profile(shogi_features::ThreatProfile::Full),
+        ] {
+            let mut boards = Vec::new();
             let mut reader = PsvFileLoader::new(&path).expect("open sample PSV");
-            for (batch, buckets) in decoded_batches(&set) {
-                let mut expected = Batch::with_capacity(batch.n_positions, spec);
-                let mut expected_buckets = Vec::new();
-                for _ in 0..batch.n_positions {
-                    let mut board = reader.next_psv().unwrap().unwrap().decode();
-                    board.score = board.score.clamp(-500, 500);
-                    expected.push_decoded(&board).unwrap();
-                    expected_buckets
-                        .push(i32::from(shogi_features::kingrank9_bucket_board(&board)));
+            while let Some(psv) = reader.next_psv().expect("read sample PSV") {
+                let mut board = psv.decode();
+                if board.score < 2000 {
+                    board.score = board.score.min(1000);
+                    boards.push(board);
                 }
-                let n = batch.n_positions;
-                assert_eq!(buckets, expected_buckets);
-                assert_eq!(batch.nnz[..n], expected.nnz);
-                assert_eq!(batch.score[..n], expected.score);
-                assert_eq!(batch.wdl[..n], expected.wdl);
-                for i in 0..n {
-                    let start = i * batch.max_active;
-                    let row = start..start + batch.nnz[i] as usize;
+            }
+            boards.truncate(96);
+            let mut expected_loss = 0.0;
+            let mut expected_accuracy = (0, 0);
+            let expected: Vec<_> = boards
+                .chunks(16)
+                .map(|boards| {
+                    let mut batch = Batch::with_capacity(16, spec);
+                    let mut buckets = Vec::new();
+                    for board in boards {
+                        batch.push_decoded(board).unwrap();
+                        buckets.push(i32::from(shogi_features::kingrank9_bucket_board(board)));
+                    }
+                    let out = MockBackend::new()
+                        .validate_step(&batch, &buckets, 0.5, loss)
+                        .unwrap();
+                    expected_loss += out.weighted_loss_sum;
+                    let (correct, counted) = sign_agreement(&out.net_output, &batch);
+                    expected_accuracy.0 += correct;
+                    expected_accuracy.1 += counted;
+                    (batch, buckets)
+                })
+                .collect();
+            for threads in [0, 1, 3, 16, 100] {
+                let set = HeldoutSet::load(
+                    &path,
+                    16,
+                    Some(2000),
+                    Some(1000),
+                    None,
+                    &BucketMode::KingRank9,
+                    spec,
+                    9,
+                )
+                .expect("load held-out set")
+                .with_decode_threads(threads);
+                let batches = decoded_batches(&set);
+                assert_eq!(batches.len(), expected.len());
+                for ((batch, buckets), (reference, reference_buckets)) in
+                    batches.iter().zip(&expected)
+                {
+                    assert_eq!(buckets, reference_buckets);
+                    assert_eq!(batch.n_positions, reference.n_positions);
+                    assert_eq!(batch.nnz, reference.nnz);
+                    assert_eq!(batch.score, reference.score);
+                    assert_eq!(batch.wdl, reference.wdl);
+                    for (i, &nnz) in batch.nnz.iter().enumerate() {
+                        let start = i * batch.max_active;
+                        let row = start..start + nnz as usize;
+                        assert_eq!(
+                            batch.stm_indices[row.clone()],
+                            reference.stm_indices[row.clone()]
+                        );
+                        assert_eq!(batch.nstm_indices[row.clone()], reference.nstm_indices[row]);
+                    }
+                }
+                for _ in 0..2 {
+                    let report = set.evaluate(&mut MockBackend::new(), 0.5, loss).unwrap();
+                    assert_eq!(report.mean_loss.to_bits(), (expected_loss / 96.0).to_bits());
+                    assert_eq!(report.n_counted, expected_accuracy.1);
                     assert_eq!(
-                        batch.stm_indices[row.clone()],
-                        expected.stm_indices[row.clone()]
+                        report.accuracy.to_bits(),
+                        (expected_accuracy.0 as f64 / expected_accuracy.1 as f64).to_bits()
                     );
-                    assert_eq!(batch.nstm_indices[row.clone()], expected.nstm_indices[row]);
                 }
             }
         }
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
