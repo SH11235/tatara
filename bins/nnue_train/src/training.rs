@@ -1759,7 +1759,9 @@ pub(crate) fn run_training(
                 );
             }
         };
-        let report = set.evaluate(&mut trainer, wdl_lambda, loss)?;
+        let report =
+            set.with_decode_threads(cfg.threads)
+                .evaluate(&mut trainer, wdl_lambda, loss)?;
         println!(
             "[eval-only] test_loss={:.8} test_accuracy={:.6} n_positions={} n_counted={} \
              wdl_lambda={wdl_lambda}",

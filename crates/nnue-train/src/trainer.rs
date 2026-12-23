@@ -1209,7 +1209,8 @@ where
                     score_source: None,
                     tree_sample_eval_only: cfg.tree_sample_eval_only,
                 },
-            )?;
+            )?
+            .with_decode_threads(cfg.threads);
             println!(
                 "[train] held-out validation (external file): data={} | {} batches ({} positions)",
                 test_path.display(),
@@ -1234,7 +1235,8 @@ where
                     score_source: cfg.score_source.as_ref().map(ScoreSource::as_deref),
                     tree_sample_eval_only: cfg.tree_sample_eval_only,
                 },
-            )?;
+            )?
+            .with_decode_threads(cfg.threads);
             println!(
                 "[train] held-out validation (training tail): data={} | range [{}, {}) | \
                  {} batches ({} positions)",

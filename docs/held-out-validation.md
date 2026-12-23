@@ -27,11 +27,13 @@ first usable positions in the source up to that limit. Either way the count is
 rounded down to a multiple of 16 independently of the training batch size, and
 validation requires at least 16 usable positions.
 
-The held-out set is decoded once at startup, kept in host memory, and evaluated
-again each superbatch. Memory grows with the number of positions: about 0.35 KB
-per position, or about 1.9 KB with Threat features. One million positions take
-about 0.35 GB (about 1.9 GB with Threat features), so pass `--test-positions`
-to cap a large validation file.
+The held-out set is read once at startup and the same set is evaluated each
+superbatch. Host memory holds the teacher records themselves, about 40 bytes per
+position (about 40 MB per million positions); features are extracted one batch at
+a time during evaluation. While evaluating, up to two decoded batches are held as well
+(about 50 MB at batch size 65536, or about 250 MB with Threat features). Decoding
+uses up to `--threads` threads. Validation time also grows with the number of
+positions, so pass `--test-positions` to cap a large validation file.
 
 ## Which source to pick
 
