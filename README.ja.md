@@ -204,6 +204,11 @@ tatara が出力する量子化 `.bin` は [rshogi](https://github.com/SH11235/r
 - [bullet-shogi](https://github.com/SH11235/bullet-shogi) — bullet の将棋向け fork
 - [cuda-oxide](https://github.com/NVlabs/cuda-oxide) — Rust → PTX rustc backend
 
+## 開発の支援
+
+[GitHub Sponsors](https://github.com/sponsors/SH11235) で開発を支援できます。「レシピ」の段で支援すると、評価関数の学習条件と対局結果をまとめた非公開リポジトリと、
+NNUE Lab の[スポンサー向け実験記録](https://nnue-lab.sh11235.com/sponsor) (学習曲線と対局結果) を閲覧できます。
+
 ## License
 
 MIT (see [LICENSE](LICENSE))。

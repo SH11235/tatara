@@ -232,6 +232,12 @@ own net, see the [setup guide](docs/setup.md).
 - [bullet-shogi](https://github.com/SH11235/bullet-shogi) — a shogi-oriented fork of bullet
 - [cuda-oxide](https://github.com/NVlabs/cuda-oxide) — the Rust → PTX rustc backend
 
+## Sponsoring
+
+You can support development through [GitHub Sponsors](https://github.com/sponsors/SH11235). The "レシピ" (Recipe) tier gives you access to a private
+repository with NNUE training recipes and match results, and to the [sponsor experiment records](https://nnue-lab.sh11235.com/sponsor)
+on NNUE Lab (training curves and match results). These materials are in Japanese.
+
 ## License
 
 MIT (see [LICENSE](LICENSE)).
