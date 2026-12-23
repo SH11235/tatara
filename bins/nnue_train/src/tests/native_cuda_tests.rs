@@ -5335,6 +5335,49 @@ fn explicit_full_threat_width_preserves_training() -> Result<(), Box<dyn std::er
     Ok(())
 }
 
+/// The packed Threat path at full width must train the same weights as the unpacked path.
+#[cfg(feature = "native")]
+#[test]
+fn packed_full_width_threat_matches_unpacked_training() -> Result<(), Box<dyn std::error::Error>> {
+    let context = test_cuda_context()?;
+    for half in [false, true] {
+        let options = LayerStackTestOptions {
+            feature_set: FeatureSet::HalfKaHmMerged
+                .spec()
+                .with_threat_profile(ThreatProfile::CrossSide)
+                .with_ft_factorize(),
+            precision: PrecisionFlags {
+                ft_fp16: half,
+                ft_fp16_out: half,
+                fp16_opt_state: half,
+                ..PrecisionFlags::default()
+            },
+            norm_loss_factor: Some(1.0e-4),
+            ..LayerStackTestOptions::standard()
+        };
+        let packed_options = LayerStackTestOptions {
+            feature_set: options.feature_set.with_packed_threat(),
+            ..options
+        };
+        let mut unpacked = create_layerstack_trainer_with_options(&context, true, options)?;
+        let mut packed = create_layerstack_trainer_with_options(&context, true, packed_options)?;
+        for _ in 0..7 {
+            let batch = BatchData::smoke_dummy(SMOKE_BATCH, options.feature_set);
+            let a = unpacked.step(&batch.as_ref(), 1.0e-3, 0.0, SMOKE_LOSS_WRM)?;
+            let batch = BatchData::smoke_dummy(SMOKE_BATCH, packed_options.feature_set);
+            let b = packed.step(&batch.as_ref(), 1.0e-3, 0.0, SMOKE_LOSS_WRM)?;
+            assert!((a - b).abs() <= 1.0e-5 * a.abs(), "half={half}: {a} vs {b}");
+        }
+        let (_, a) = unpacked.raw_checkpoint_state_to_host()?;
+        let (_, b) = packed.raw_checkpoint_state_to_host()?;
+        assert_eq!(a.len(), b.len());
+        for ((name, a), (_, b)) in a.iter().zip(&b) {
+            assert_states_close(name, &b.0, &a.0, 1.0e-4);
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn freeze_ft_keeps_weights_through_norm_decay_and_lookahead()
 -> Result<(), Box<dyn std::error::Error>> {

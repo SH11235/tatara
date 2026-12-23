@@ -935,6 +935,14 @@ pub(crate) fn run_training(
     } else {
         feature_set
     };
+    // Only the packed Threat path implements these two options.
+    let feature_set = if feature_set.threat_profile().is_some()
+        && (cli.ft_i8_clamp || cli.threat_square_factorize)
+    {
+        feature_set.with_packed_threat()
+    } else {
+        feature_set
+    };
     let feature_set = if cli.ft_factorize_enabled() {
         if cli.init_from.is_some() {
             println!(
@@ -2282,10 +2290,11 @@ pub(crate) fn validate_threat_square_trainer(
         return Err("--threat-square-factorize cannot be combined with effect buckets".into());
     }
     let width = feature_set.threat_width(ft_out);
-    if width == ft_out || !width.is_multiple_of(8) || !ft_out.is_multiple_of(4) {
+    if !feature_set.packed_threat(ft_out) || !width.is_multiple_of(8) || !ft_out.is_multiple_of(4) {
         return Err(
-            "--threat-square-factorize requires a --threat-width smaller than --ft-out \
-                    and a multiple of 8, and an --ft-out divisible by 4"
+            "--threat-square-factorize requires packed Threat rows, a Threat width \
+                    (--threat-width, or --ft-out without it) that is a multiple of 8, \
+                    and an --ft-out divisible by 4"
                 .into(),
         );
     }
@@ -2315,7 +2324,7 @@ pub(crate) fn validate_king_region_trainer(
         || spec.feature_set() != shogi_features::FeatureSet::HalfKaHmMerged
         || !spec.ft_factorize()
         || spec.effect_bucket_config().is_some()
-        || spec.threat_width(ft_out) == ft_out
+        || !spec.packed_threat(ft_out)
         || !ft_out.is_multiple_of(4)
         || psqt
     {
@@ -4228,7 +4237,8 @@ mod shared_cli_tests {
         assert!(error(&on, base).contains("--threat-profile"));
         assert!(error(&on, threat.without_ft_factorize()).contains("FT factorizer"));
         let full_width = base.with_threat_profile(ThreatProfile::Full);
-        assert!(error(&on, full_width).contains("--threat-width"));
+        assert!(error(&on, full_width).contains("packed Threat rows"));
+        assert!(apply(&on, full_width.with_packed_threat()).is_ok());
         let norm = parse(&["--threat-square-factorize", "--norm-loss"]);
         assert_eq!(apply(&norm, threat).unwrap(), spec);
         let mut psqt = parse(&["--threat-square-factorize"]);

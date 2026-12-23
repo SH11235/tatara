@@ -172,8 +172,8 @@ threat-pair 仮想行が共有される。`--threat-square-factorize` は、実�
 共有の全体の行を max(0.25, 1 − 2 × 倍率) に下げる規則は、そこでは駒の特徴に掛かるもので、
 Threat の行には掛からない。
 
-native CUDA backend・layerstack・`--ft-out` より小さく 8 の倍数の `--threat-width` が
-必要。`--init-from`・`--no-ft-factorize`・effect bucket・`--psqt`・
+native CUDA backend・layerstack と、8 の倍数の Threat の幅 (`--threat-width`、省略時は
+`--ft-out`) が必要。`--init-from`・`--no-ft-factorize`・effect bucket・`--psqt`・
 `--precision-steps` とは併用できない。畳み込みは融合 optimizer の後の別の手順で行う。
 checkpoint の FT の行数が増えるので、resume には同じ指定が要る。食い違いは checkpoint を
 読むときに報告する。`ckpt_average` はこの checkpoint を平均するとき、升の行を本物の
@@ -191,8 +191,9 @@ FT の前半・後半の対応する列に入る。FT factorizer が学習パラ
 自陣（7〜9段）では既存の全体の共有行を使う。追加行は FT グループの学習率を使い、
 ネットの書き出し時に駒の実特徴行へ畳み込む。
 
-native CUDA の LayerStack、`halfka-hm-merged`、幅を縮めた Threat、4の倍数の FT 幅、
-FT 因子分解が必要。norm loss、駒と Threat の i8 制限、FT 重みの QAT、
+native CUDA の LayerStack、`halfka-hm-merged`、Threat、4の倍数の FT 幅、
+FT 因子分解が必要。Threat の幅が FT と同じときは、`--threat-square-factorize` か
+`--ft-i8-clamp` の指定も必要。norm loss、駒と Threat の i8 制限、FT 重みの QAT、
 `--threat-square-factorize` と併用できる。PSQT と FT 精度診断は対象外。
 raw チェックポイントから再開する際は、このオプションの有効・無効を揃える。
 

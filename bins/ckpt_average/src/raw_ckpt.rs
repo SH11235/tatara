@@ -288,7 +288,6 @@ fn training_feature_spec(id: &CkptIdentity, ft_out: usize) -> io::Result<Feature
                 .clone()
                 .filter(|spec| {
                     id.ft_factorize
-                        && width.is_some()
                         && spec.feature_set() == FeatureSet::HalfKaHmMerged
                         && spec.threat_profile().is_some()
                         && ft_out.is_multiple_of(4)
@@ -1121,6 +1120,9 @@ pub(crate) mod tests {
             .with_ft_factorize()
             .with_king_region_factorize();
         let king_relative = king_regions.with_king_relative_factorize();
+        let full_width = plain
+            .with_threat_profile(ThreatProfile::StepAttacker)
+            .with_ft_factorize();
         for profile in ThreatProfile::ALL {
             let spec = king_regions.with_threat_profile(profile);
             let square = spec.with_threat_square_factorize();
@@ -1162,6 +1164,34 @@ pub(crate) mod tests {
                 false,
             ),
             ("king-region", king_regions, 15, RAdam, false, false),
+            (
+                "full-width-factors",
+                full_width.with_threat_square_factorize(),
+                11,
+                Ranger,
+                false,
+                false,
+            ),
+            (
+                "full-width-king-region-and-threat",
+                full_width
+                    .with_king_region_factorize()
+                    .with_threat_square_factorize(),
+                11,
+                Ranger,
+                false,
+                false,
+            ),
+            (
+                "full-width-king-relative-and-threat",
+                full_width
+                    .with_king_relative_factorize()
+                    .with_threat_square_factorize(),
+                11,
+                Ranger,
+                false,
+                false,
+            ),
             (
                 "king-region-and-threat",
                 king_regions.with_threat_square_factorize(),
