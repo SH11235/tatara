@@ -6,7 +6,7 @@ LayerStack training can keep the piece feature transformer at its full output wi
 nnue-train --data /path/to/train.psv --output /path/to/run layerstack --layerstack-head split-skip --ft-out 1536 --threat-profile full --threat-width 512
 ```
 
-Use the normal training data, output and schedule options for your run. `--threat-width` is a LayerStack option, requires a Threat profile and accepts a positive even number no larger than `--ft-out`. Omitting it uses the full FT output width. An explicit full width has the same training and artifact layout as omission. `experiment.json` records a partial width as `params.threat_width`; the field is omitted for full width.
+Use the normal training data, output and schedule options for your run. `--threat-width` is a LayerStack option, requires a Threat profile and accepts a positive even number no larger than `--ft-out`. Omitting it uses the full FT output width. An explicit full width has the same training and artifact layout as omission. `--threat-square-factorize` and `--ft-i8-clamp` use the packed layout below at full width too; files are unchanged. `experiment.json` records a partial width as `params.threat_width`; the field is omitted for full width.
 
 ## Defended targets
 
@@ -47,7 +47,7 @@ are off by default. Compare playing strength before adopting them for a recipe.
   weights, clipped to ±127. The exported weights are clipped the same way. Both
   start together with FT weight QAT, so nothing changes before
   `--ft-weight-qat-start-sb`. It requires native LayerStack training,
-  `--ft-weight-qat`, `--ft-qa 255`, partial-width Threat, `--ft-fp16` and
+  `--ft-weight-qat`, `--ft-qa 255`, `--threat-profile`, `--ft-fp16` and
   `--ft-fp16-out` (the last two are included in `--all-optim`). Both widths
   must be divisible by 16, with at most 257 active features per perspective
   and automatic forward selection.

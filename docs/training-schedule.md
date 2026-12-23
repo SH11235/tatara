@@ -208,7 +208,7 @@ a shared global row to max(0.25, 1 − 2 × multiplier) applies there to the pie
 features, not to Threat rows.
 
 The option requires the native CUDA backend, the layerstack subcommand and a
-`--threat-width` smaller than `--ft-out` that is a multiple of 8. It cannot be
+Threat width (`--threat-width`, or `--ft-out` without it) that is a multiple of 8. It cannot be
 combined with `--init-from`, `--no-ft-factorize`, effect buckets, `--psqt`,
 or `--precision-steps`. The fold runs as a separate step after the
 fused optimizer. The checkpoint has more FT rows, so resuming requires the same

@@ -118,6 +118,7 @@ impl FeatureSet {
                 ft_factorize_mode: FtFactorizeMode::Base,
                 threat_profile: None,
                 threat_width: None,
+                packed_full_threat: false,
                 #[cfg(feature = "king-features")]
                 pinned_pieces: false,
                 threat_defended: false,
@@ -139,6 +140,7 @@ impl FeatureSet {
                 ft_factorize_mode: FtFactorizeMode::Base,
                 threat_profile: None,
                 threat_width: None,
+                packed_full_threat: false,
                 #[cfg(feature = "king-features")]
                 pinned_pieces: false,
                 threat_defended: false,
@@ -160,6 +162,7 @@ impl FeatureSet {
                 ft_factorize_mode: FtFactorizeMode::Base,
                 threat_profile: None,
                 threat_width: None,
+                packed_full_threat: false,
                 #[cfg(feature = "king-features")]
                 pinned_pieces: false,
                 threat_defended: false,
@@ -181,6 +184,7 @@ impl FeatureSet {
                 ft_factorize_mode: FtFactorizeMode::Base,
                 threat_profile: None,
                 threat_width: None,
+                packed_full_threat: false,
                 #[cfg(feature = "king-features")]
                 pinned_pieces: false,
                 threat_defended: false,
@@ -202,6 +206,7 @@ impl FeatureSet {
                 ft_factorize_mode: FtFactorizeMode::Base,
                 threat_profile: None,
                 threat_width: None,
+                packed_full_threat: false,
                 #[cfg(feature = "king-features")]
                 pinned_pieces: false,
                 threat_defended: false,
@@ -324,6 +329,8 @@ pub struct FeatureSetSpec {
     /// 追加で配線する)。PSQT との併用のみ CLI が hard-error にする。
     threat_profile: Option<ThreatProfile>,
     threat_width: Option<usize>,
+    /// Keeps full-width Threat rows in the packed row layout (see `packed_threat`).
+    packed_full_threat: bool,
     threat_defended: bool,
     #[cfg(feature = "king-features")]
     pinned_pieces: bool,
@@ -437,6 +444,25 @@ impl FeatureSetSpec {
         match self.threat_width {
             Some(width) => width,
             None => ft_out,
+        }
+    }
+
+    /// Whether training uses the packed Threat path: piece and Threat rows as separate blocks,
+    /// with Threat column `j` added to `j` or `ft_out / 2 + j - width / 2`. The mapping is the
+    /// identity at full width, so weights and files are the same as on the unpacked path.
+    pub const fn packed_threat(&self, ft_out: usize) -> bool {
+        self.packed_full_threat || self.threat_width(ft_out) != ft_out
+    }
+
+    /// Use the packed Threat path at full width too.
+    pub const fn with_packed_threat(self) -> Self {
+        assert!(
+            self.threat_profile.is_some(),
+            "packed Threat rows require a Threat profile"
+        );
+        Self {
+            packed_full_threat: true,
+            ..self
         }
     }
 

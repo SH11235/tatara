@@ -1038,7 +1038,7 @@ pub(crate) struct Cli {
     pub(crate) ft_weight_qat: bool,
     /// Clamp merged forward weights to ±127 and sum as integers with --ft-weight-qat at scale 255.
     /// Clips the export copy too. Leaves the FP32 master intact. Requires native LayerStack,
-    /// partial-width Threat, --ft-fp16 and --ft-fp16-out.
+    /// --threat-profile, --ft-fp16 and --ft-fp16-out.
     #[arg(long, global = true)]
     pub(crate) ft_i8_clamp: bool,
     /// First superbatch (1-indexed) trained with --ft-weight-qat; earlier superbatches use unquantized FT weights.
@@ -1082,12 +1082,13 @@ pub(crate) struct Cli {
     /// from square, to square and relative offset. They are folded into the real
     /// Threat rows on export, so the network file is unchanged. Requires the native
     /// CUDA backend, the layerstack subcommand with the FT factorizer, --threat-profile
-    /// and a --threat-width smaller than --ft-out and a multiple of 8.
+    /// and a Threat width (--threat-width, or --ft-out without it) that is a multiple of 8.
     #[arg(long, global = true)]
     pub(crate) threat_square_factorize: bool,
 
     /// Share additional piece FT rows within king ranks 1–3 and 4–6. Native LayerStack
-    /// with compact Threat rows and HalfKA_hm-merged only.
+    /// with HalfKA_hm-merged and partial-width Threat only. Full width also needs
+    /// --threat-square-factorize or --ft-i8-clamp.
     #[arg(long, global = true)]
     pub(crate) king_region_factorize: bool,
     /// Weight of the training-only king safety and declaration point regression.
