@@ -20,8 +20,9 @@ direction. These profiles keep only one of them, so fewer features are active:
 | `compact-symdedup` | 6 | 198,288 | Same active features as `center-symdedup`, without input rows that can never be active |
 | `compact-direct` | 7 | 198,288 | Same table as `compact-symdedup`, without mirroring Threat squares by king position |
 
-Distance from the center compares files first, then ranks. When both are equal,
-both directions stay active. Weights cannot be moved between profiles, even when
+For pieces of the same class, distance from the center compares files first, then
+ranks; when both are equal, both directions stay active. Between different
+classes one direction is always dropped, whatever the distances. Weights cannot be moved between profiles, even when
 the number of inputs is the same. Use an engine built for the same profile ID.
 
 ## Defended targets

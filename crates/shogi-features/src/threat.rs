@@ -17,8 +17,8 @@
 //! table であり movegen ではない。`pair_base` は [`ThreatProfile`] ごとに除外
 //! pair を sentinel skip + prefix-sum で詰め直して構築する。マス座標は
 //! 視点変換後に compact-direct 以外で HM mirror を適用し、両視点で別 index を
-//! 出す。index の式と、full・same-class・same-class-major-pawn・step-attacker の
-//! 除外規則と golden 値は bullet-shogi 正準ベクタの移植。
+//! 出す。index の式と、full・same-class・same-class-major-pawn・cross-side の
+//! 除外規則は bullet-shogi からの移植。
 
 use std::sync::LazyLock;
 
