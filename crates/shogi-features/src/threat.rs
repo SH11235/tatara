@@ -725,6 +725,8 @@ pub fn normalize_sq(sq: Square, perspective: Color, hm_mirror: bool) -> Square {
 struct AttackTarget {
     to: Square,
     skip: u8,
+    // 逆向きの利きは相手の色込みの移動パターンで決まる。無方向の4種は両色で共有。
+    drop_mask: u16,
     offsets: [[u16; 2]; 2],
 }
 
@@ -769,7 +771,23 @@ static ATTACK_LISTS: LazyLock<AttackLists> = LazyLock::new(|| {
                             u16::try_from(offset).unwrap()
                         })
                     });
+                    let mut drop_mask = 0u16;
+                    for dc in ALL_CLASSES {
+                        for target_color in [Color::Black, Color::White] {
+                            if ThreatProfile::CenterSymDedup.drops_edge(&RawThreatEdge {
+                                attacker_class: class,
+                                attacker_color: color,
+                                from_sq: from,
+                                attacked_class: dc,
+                                target_color,
+                                to_sq: to,
+                            }) {
+                                drop_mask |= 1 << attack_pattern_id(dc, target_color);
+                            }
+                        }
+                    }
                     targets.push(AttackTarget {
+                        drop_mask,
                         to,
                         skip: 0,
                         offsets,
@@ -834,6 +852,7 @@ fn threat_index(params: &ThreatParams, pair_base: &[usize; NUM_PAIRS]) -> Option
 #[derive(Clone, Debug)]
 pub struct ThreatIndexer {
     profile: ThreatProfile,
+    drop_patterns: [u16; NUM_THREAT_CLASSES],
     pair_base: [usize; NUM_PAIRS],
     threat_dims: usize,
 }
@@ -848,8 +867,20 @@ impl ThreatIndexer {
     /// 指定 profile で構築する。
     pub fn new(profile: ThreatProfile) -> Self {
         let (pair_base, threat_dims) = build_pair_base(profile);
+        // FullSymDedup では同種の相互利きを残す。両色のビットを外しておく。
+        const { assert!(NUM_ATTACK_PATTERNS <= u16::BITS as usize) }
+        let drop_patterns = ALL_CLASSES.map(|ac| match profile {
+            ThreatProfile::FullSymDedup => {
+                let same = (1u16 << attack_pattern_id(ac, Color::Black))
+                    | (1u16 << attack_pattern_id(ac, Color::White));
+                !same
+            }
+            _ if profile.drops_canonical_dead() => u16::MAX,
+            _ => 0,
+        });
         Self {
             profile,
+            drop_patterns,
             pair_base,
             threat_dims,
         }
@@ -1119,14 +1150,8 @@ impl ThreatIndexer {
                 let Some(dc) = ThreatClass::from_piece_type(target.piece_type) else {
                     continue;
                 };
-                if self.profile.drops_edge(&RawThreatEdge {
-                    attacker_class: ac,
-                    attacker_color: attacker.color,
-                    from_sq: Square(sq as u8),
-                    attacked_class: dc,
-                    target_color: target.color,
-                    to_sq: entry.to,
-                }) {
+                let bit = 1u16 << attack_pattern_id(dc, target.color);
+                if entry.drop_mask & self.drop_patterns[ac as usize] & bit != 0 {
                     continue;
                 }
                 let base = |side| {
@@ -1787,6 +1812,42 @@ mod tests {
                     dead,
                     "dropped feature count must equal canonical-dead edge count"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn attack_masks_match_raw_edges_for_all_profiles() {
+        let lists = &*ATTACK_LISTS;
+        for profile in ThreatProfile::ALL {
+            let indexer = ThreatIndexer::shared(profile);
+            for ac in ALL_CLASSES {
+                for attacker_color in [Color::Black, Color::White] {
+                    let ranges = &lists.ranges[attack_pattern_id(ac, attacker_color)];
+                    for (sq, range) in ranges.iter().enumerate() {
+                        for entry in &lists.targets[range.start as usize..range.end as usize] {
+                            for dc in ALL_CLASSES {
+                                for target_color in [Color::Black, Color::White] {
+                                    let edge = RawThreatEdge {
+                                        attacker_class: ac,
+                                        attacker_color,
+                                        from_sq: Square(sq as u8),
+                                        attacked_class: dc,
+                                        target_color,
+                                        to_sq: entry.to,
+                                    };
+                                    let bit = 1u16 << attack_pattern_id(dc, target_color);
+                                    assert_eq!(
+                                        entry.drop_mask & indexer.drop_patterns[ac as usize] & bit
+                                            != 0,
+                                        profile.drops_edge(&edge),
+                                        "{profile:?} {edge:?}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
