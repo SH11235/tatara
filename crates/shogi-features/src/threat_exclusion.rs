@@ -6,7 +6,7 @@
 //! 詰めて除外される (該当 edge は active feature として出力されない)。
 //!
 //! id と除外規則 (id 0-10) は bullet-shogi 正準ベクタに揃える。`step-attacker`
-//! (id 3) と `full-symdedup` (id 4) は donor に無い engine-native profile
+//! (id 3) と `full-symdedup` (id 4)、`center-symdedup` (id 5) は donor に無い engine-native profile
 //! (tatara ↔ rshogi 間で id/規則を直接一致させる)。`step-attacker` は占有依存
 //! slider を attacker から外して利き列挙コストを削る狙い。`full-symdedup` は
 //! pair 除外ではなく emit 時の対称重複除去で、index 空間は `full` と同一 (dims
@@ -20,6 +20,7 @@
 //! | 2  | `same-class-major-pawn` | `ac == dc \|\| (ac >= 5 && dc == 0)` |
 //! | 3  | `step-attacker`         | `ac == 1 \|\| ac >= 5` (slider attacker 全除外) |
 //! | 4  | `full-symdedup`         | pair 除外なし + canonical-dead edge を emit で drop |
+//! | 5  | `center-symdedup`       | id 4 に加えて同 class の相互利きを中央距離で間引く |
 //! | 10 | `cross-side`            | `as == ds \|\| ac == dc` |
 
 /// Threat pair 除外 profile。
@@ -37,17 +38,20 @@ pub enum ThreatProfile {
     /// pair 除外はせず (index 空間は `Full` と同一)、逆向き edge が全局面で共
     /// active な canonical-dead edge を emit 時に落とす対称重複除去。
     FullSymDedup,
+    /// 同 class の相互利きも中央距離で区別できる場合は片側を落とす。
+    CenterSymDedup,
     /// 同 side (味方→味方 / 敵→敵) と同種 class を除外し、cross-side 異種のみ残す。
     CrossSide,
 }
 
 impl ThreatProfile {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Full,
         Self::SameClass,
         Self::SameClassMajorPawn,
         Self::StepAttacker,
         Self::FullSymDedup,
+        Self::CenterSymDedup,
         Self::CrossSide,
     ];
 
@@ -59,6 +63,7 @@ impl ThreatProfile {
             "same-class-major-pawn" => Some(Self::SameClassMajorPawn),
             "step-attacker" => Some(Self::StepAttacker),
             "full-symdedup" => Some(Self::FullSymDedup),
+            "center-symdedup" => Some(Self::CenterSymDedup),
             "cross-side" => Some(Self::CrossSide),
             _ => None,
         }
@@ -72,16 +77,17 @@ impl ThreatProfile {
             Self::SameClassMajorPawn => 2,
             Self::StepAttacker => 3,
             Self::FullSymDedup => 4,
+            Self::CenterSymDedup => 5,
             Self::CrossSide => 10,
         }
     }
 
     /// canonical-dead edge を emit で落とす profile か。`Full` と同じ index 空間の
     /// まま、逆向き edge が全局面で共 active な edge のみ active から間引く
-    /// ([`crate::threat_symmetric::is_canonical_dead`] で判定)。他 profile は false。
+    /// ([`Self::drops_edge`] で判定)。他 profile は false。
     #[inline]
     pub fn drops_canonical_dead(self) -> bool {
-        matches!(self, Self::FullSymDedup)
+        matches!(self, Self::FullSymDedup | Self::CenterSymDedup)
     }
 
     /// pair を除外すべきか判定する。
@@ -98,7 +104,7 @@ impl ThreatProfile {
         match self {
             // FullSymDedup は pair 除外をしない (index 空間 = Full)。active edge の
             // 間引きは emit 側の canonical-dead drop が担う (drops_canonical_dead)。
-            Self::Full | Self::FullSymDedup => false,
+            Self::Full | Self::FullSymDedup | Self::CenterSymDedup => false,
             Self::SameClass => ac == dc,
             Self::SameClassMajorPawn => ac == dc || (ac >= 5 && dc == 0),
             Self::StepAttacker => ac == 1 || ac >= 5,
@@ -108,7 +114,7 @@ impl ThreatProfile {
 
     /// 利用可能な profile 名の一覧 (ヘルプ表示用)。
     pub fn available() -> &'static str {
-        "full, same-class, same-class-major-pawn, step-attacker, full-symdedup, cross-side"
+        "full, same-class, same-class-major-pawn, step-attacker, full-symdedup, center-symdedup, cross-side"
     }
 }
 
@@ -120,6 +126,7 @@ impl std::fmt::Display for ThreatProfile {
             Self::SameClassMajorPawn => "same-class-major-pawn",
             Self::StepAttacker => "step-attacker",
             Self::FullSymDedup => "full-symdedup",
+            Self::CenterSymDedup => "center-symdedup",
             Self::CrossSide => "cross-side",
         };
         f.write_str(name)
@@ -138,6 +145,7 @@ mod tests {
             ThreatProfile::SameClassMajorPawn,
             ThreatProfile::StepAttacker,
             ThreatProfile::FullSymDedup,
+            ThreatProfile::CenterSymDedup,
             ThreatProfile::CrossSide,
         ] {
             assert_eq!(ThreatProfile::from_cli(&p.to_string()), Some(p));
@@ -152,6 +160,7 @@ mod tests {
         assert_eq!(ThreatProfile::SameClassMajorPawn.profile_id(), 2);
         assert_eq!(ThreatProfile::StepAttacker.profile_id(), 3);
         assert_eq!(ThreatProfile::FullSymDedup.profile_id(), 4);
+        assert_eq!(ThreatProfile::CenterSymDedup.profile_id(), 5);
         assert_eq!(ThreatProfile::CrossSide.profile_id(), 10);
     }
 
@@ -163,11 +172,13 @@ mod tests {
                 for ds in 0..2 {
                     for dc in 0..9 {
                         assert!(!ThreatProfile::FullSymDedup.is_excluded(as_, ac, ds, dc));
+                        assert!(!ThreatProfile::CenterSymDedup.is_excluded(as_, ac, ds, dc));
                     }
                 }
             }
         }
         assert!(ThreatProfile::FullSymDedup.drops_canonical_dead());
+        assert!(ThreatProfile::CenterSymDedup.drops_canonical_dead());
         for p in [
             ThreatProfile::Full,
             ThreatProfile::SameClass,

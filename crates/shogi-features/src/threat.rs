@@ -26,7 +26,7 @@ use shogi_format::types::{Color, PieceType, Square};
 
 use crate::halfka_hm::is_hm_mirror;
 pub use crate::threat_exclusion::ThreatProfile;
-use crate::threat_symmetric::{RawThreatEdge, is_canonical_dead};
+use crate::threat_symmetric::RawThreatEdge;
 
 /// ThreatClass の数 (King 除外、9 family)。
 pub const NUM_THREAT_CLASSES: usize = 9;
@@ -46,7 +46,7 @@ pub const fn threat_dimensions_of(profile: ThreatProfile) -> usize {
         ThreatProfile::SameClassMajorPawn => 173_568,
         ThreatProfile::StepAttacker => 33_408,
         // FullSymDedup は emit の対称重複除去のみで index 空間は Full と同一。
-        ThreatProfile::FullSymDedup => 216_720,
+        ThreatProfile::FullSymDedup | ThreatProfile::CenterSymDedup => 216_720,
         ThreatProfile::CrossSide => 96_320,
     }
 }
@@ -695,6 +695,8 @@ static SHARED_STEP_ATTACKER: LazyLock<ThreatIndexer> =
     LazyLock::new(|| ThreatIndexer::new(ThreatProfile::StepAttacker));
 static SHARED_FULL_SYM_DEDUP: LazyLock<ThreatIndexer> =
     LazyLock::new(|| ThreatIndexer::new(ThreatProfile::FullSymDedup));
+static SHARED_CENTER_SYM_DEDUP: LazyLock<ThreatIndexer> =
+    LazyLock::new(|| ThreatIndexer::new(ThreatProfile::CenterSymDedup));
 static SHARED_CROSS_SIDE: LazyLock<ThreatIndexer> =
     LazyLock::new(|| ThreatIndexer::new(ThreatProfile::CrossSide));
 
@@ -851,6 +853,7 @@ impl ThreatIndexer {
             ThreatProfile::SameClassMajorPawn => &SHARED_SAME_CLASS_MAJOR_PAWN,
             ThreatProfile::StepAttacker => &SHARED_STEP_ATTACKER,
             ThreatProfile::FullSymDedup => &SHARED_FULL_SYM_DEDUP,
+            ThreatProfile::CenterSymDedup => &SHARED_CENTER_SYM_DEDUP,
             ThreatProfile::CrossSide => &SHARED_CROSS_SIDE,
         }
     }
@@ -918,16 +921,14 @@ impl ThreatIndexer {
                     else {
                         return; // King / None
                     };
-                    if self.profile.drops_canonical_dead()
-                        && is_canonical_dead(&RawThreatEdge {
-                            attacker_class,
-                            attacker_color,
-                            from_sq,
-                            attacked_class,
-                            target_color: target.color,
-                            to_sq,
-                        })
-                    {
+                    if self.profile.drops_edge(&RawThreatEdge {
+                        attacker_class,
+                        attacker_color,
+                        from_sq,
+                        attacked_class,
+                        target_color: target.color,
+                        to_sq,
+                    }) {
                         return;
                     }
                     let attacked_side = usize::from(target.color != friend);
@@ -1105,16 +1106,14 @@ impl ThreatIndexer {
                 let Some(dc) = ThreatClass::from_piece_type(target.piece_type) else {
                     continue;
                 };
-                if self.profile.drops_canonical_dead()
-                    && is_canonical_dead(&RawThreatEdge {
-                        attacker_class: ac,
-                        attacker_color: attacker.color,
-                        from_sq: Square(sq as u8),
-                        attacked_class: dc,
-                        target_color: target.color,
-                        to_sq: entry.to,
-                    })
-                {
+                if self.profile.drops_edge(&RawThreatEdge {
+                    attacker_class: ac,
+                    attacker_color: attacker.color,
+                    from_sq: Square(sq as u8),
+                    attacked_class: dc,
+                    target_color: target.color,
+                    to_sq: entry.to,
+                }) {
                     continue;
                 }
                 let base = |side| {
@@ -1233,14 +1232,13 @@ impl ThreatSquareFactors {
     /// Table for `profile`, built once per process.
     pub fn shared(profile: ThreatProfile) -> &'static ThreatSquareFactors {
         use std::sync::OnceLock;
-        static TABLES: [OnceLock<ThreatSquareFactors>; 6] = [const { OnceLock::new() }; 6];
+        static TABLES: [OnceLock<ThreatSquareFactors>; 5] = [const { OnceLock::new() }; 5];
         let slot = match profile {
-            ThreatProfile::Full => 0,
+            ThreatProfile::Full | ThreatProfile::FullSymDedup | ThreatProfile::CenterSymDedup => 0,
             ThreatProfile::SameClass => 1,
             ThreatProfile::SameClassMajorPawn => 2,
             ThreatProfile::StepAttacker => 3,
-            ThreatProfile::FullSymDedup => 4,
-            ThreatProfile::CrossSide => 5,
+            ThreatProfile::CrossSide => 4,
         };
         TABLES[slot].get_or_init(|| Self::new(profile))
     }
@@ -1533,6 +1531,7 @@ mod tests {
             ThreatProfile::SameClassMajorPawn,
             ThreatProfile::StepAttacker,
             ThreatProfile::FullSymDedup,
+            ThreatProfile::CenterSymDedup,
             ThreatProfile::CrossSide,
         ] {
             assert_eq!(
@@ -1660,6 +1659,7 @@ mod tests {
             ThreatProfile::SameClassMajorPawn,
             ThreatProfile::StepAttacker,
             ThreatProfile::FullSymDedup,
+            ThreatProfile::CenterSymDedup,
             ThreatProfile::CrossSide,
         ] {
             assert_indices_in_range(profile, &startpos_board());
@@ -1709,6 +1709,7 @@ mod tests {
             ThreatProfile::SameClassMajorPawn,
             ThreatProfile::StepAttacker,
             ThreatProfile::FullSymDedup,
+            ThreatProfile::CenterSymDedup,
             ThreatProfile::CrossSide,
         ] {
             let indexer = ThreatIndexer::shared(profile);
@@ -1837,12 +1838,13 @@ mod square_factor_tests {
     use crate::FeatureSet;
     use std::collections::HashMap;
 
-    const PROFILES: [ThreatProfile; 6] = [
+    const PROFILES: [ThreatProfile; 7] = [
         ThreatProfile::Full,
         ThreatProfile::SameClass,
         ThreatProfile::SameClassMajorPawn,
         ThreatProfile::StepAttacker,
         ThreatProfile::FullSymDedup,
+        ThreatProfile::CenterSymDedup,
         ThreatProfile::CrossSide,
     ];
 

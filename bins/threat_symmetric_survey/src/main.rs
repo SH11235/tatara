@@ -2,7 +2,7 @@
 //! the symmetric-pair filter over PSV data.
 //!
 //! Each active threat edge `attacker → target` is classified with
-//! [`shogi_features::is_canonical_dead`]. A "dead" edge can be dropped without
+//! [`shogi_features::ThreatProfile::drops_edge`]. A "dead" edge can be dropped without
 //! losing information because its reverse edge is active in every position where
 //! it is active. The reduction rate `X = dead / total` bounds the NPS gain of
 //! the filter (empirical anchor: NPS gain ≈ 0.2..0.3 · X%).
@@ -24,7 +24,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
-use shogi_features::{for_each_active_threat_edge, is_canonical_dead};
+use shogi_features::{ThreatProfile, for_each_active_threat_edge};
 use shogi_format::PackedSfenValue;
 
 const NUM_CLASSES: usize = 9;
@@ -36,6 +36,9 @@ const PLY_BINS: usize = 4;
     about = "Measure active-edge reduction of the symmetric-pair threat filter over PSV data"
 )]
 struct Args {
+    /// Symmetric-pair filter to measure.
+    #[arg(long, default_value = "full-symdedup", value_parser = parse_profile)]
+    profile: ThreatProfile,
     /// PSV data file (`.bin`).
     #[arg(long)]
     data: PathBuf,
@@ -119,14 +122,22 @@ fn read_record(file: &mut File) -> io::Result<Option<PackedSfenValue>> {
     }
 }
 
-fn accumulate(stats: &mut Stats, psv: &PackedSfenValue) {
+fn parse_profile(name: &str) -> Result<ThreatProfile, String> {
+    ThreatProfile::from_cli(name)
+        .filter(|profile| profile.drops_canonical_dead())
+        .ok_or_else(|| "expected full-symdedup or center-symdedup".to_owned())
+}
+
+fn accumulate(stats: &mut Stats, psv: &PackedSfenValue, profile: ThreatProfile) {
     let board = psv.decode();
     let bin = ply_bin(board.ply);
 
-    // 同一局面の active directed edge を集める (逆向き edge の存在確認に使う)。
+    // 同一局面で除去後に残る directed edge を集める (逆向き edge の存在確認に使う)。
     let mut active: HashSet<(u8, u8)> = HashSet::new();
     for_each_active_threat_edge(&board, |e| {
-        active.insert((e.from_sq.0, e.to_sq.0));
+        if !profile.drops_edge(e) {
+            active.insert((e.from_sq.0, e.to_sq.0));
+        }
     });
 
     stats.positions += 1;
@@ -136,7 +147,7 @@ fn accumulate(stats: &mut Stats, psv: &PackedSfenValue) {
         stats.total_edges += 1;
         stats.pair_total[ac][dc] += 1;
         stats.ply_total[bin] += 1;
-        if is_canonical_dead(e) {
+        if profile.drops_edge(e) {
             stats.dead_edges += 1;
             stats.pair_dead[ac][dc] += 1;
             stats.ply_dead[bin] += 1;
@@ -144,7 +155,7 @@ fn accumulate(stats: &mut Stats, psv: &PackedSfenValue) {
                 stats.violations += 1;
                 if stats.first_violations.len() < 8 {
                     stats.first_violations.push(format!(
-                        "{}@{}→{}@{} ply={} (reverse inactive)",
+                        "{}@{}→{}@{} ply={} (reverse missing after filtering)",
                         class_name(ac),
                         e.from_sq.0,
                         class_name(dc),
@@ -268,13 +279,14 @@ fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         let Some(psv) = read_record(&mut file)? else {
             break;
         };
-        accumulate(&mut stats, &psv);
+        accumulate(&mut stats, &psv, args.profile);
         if args.stride > 1 {
             let skip = i64::try_from((args.stride - 1).saturating_mul(record)).unwrap_or(i64::MAX);
             file.seek(SeekFrom::Current(skip))?;
         }
     }
 
+    println!("profile: {}", args.profile);
     report(&stats, args.top);
 
     if stats.violations > 0 {
