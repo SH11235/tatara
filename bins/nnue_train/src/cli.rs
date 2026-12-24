@@ -2326,13 +2326,23 @@ pub(crate) struct LayerstackArgs {
     pub(crate) ft_factorize_effect_bucket_share: EffectBucketFactorizeShare,
 
     /// Threat sparse feature profile. One of: off (default), full, same-class,
-    /// same-class-major-pawn, step-attacker, full-symdedup, cross-side. When not
-    /// `off`, threat edge features (one piece attacking another) are concatenated
-    /// after the base feature transformer inputs, growing the FT input dimension
-    /// and the active-feature count. `off` is bit-identical to the base feature
-    /// set. `full-symdedup` shares `full`'s input dimension but drops each
-    /// symmetric-redundant edge (one side of a mutually-implied attack pair),
-    /// lowering the active-feature count without changing the index space.
+    /// same-class-major-pawn, step-attacker, full-symdedup, center-symdedup,
+    /// compact-symdedup, compact-direct, cross-side. When not `off`, threat edge
+    /// features (one piece attacking another) are concatenated after the base
+    /// feature transformer inputs, growing the FT input dimension and the
+    /// active-feature count. `off` is bit-identical to the base feature set.
+    ///
+    /// The symdedup profiles drop one direction when two pieces attack each
+    /// other, which lowers the active-feature count. `full-symdedup` does this
+    /// for pieces of different classes and keeps the input dimension of `full`.
+    /// `center-symdedup` also does it for pieces of the same class: it drops the
+    /// attack from the piece nearer the board center, comparing file distance
+    /// first and then rank distance, and keeps both directions when the
+    /// distances are equal. `compact-symdedup` has the same active features as
+    /// `center-symdedup` but leaves out input rows that can never be active.
+    /// `compact-direct` uses the `compact-symdedup` table without mirroring
+    /// Threat squares by king position. The base feature set is unchanged.
+    /// Weights cannot be moved between profiles, even at equal dimensions.
     ///
     /// Threat coexists with the FT factorizer (the fold/reduce/coalesce paths
     /// stay within the base rows and never touch the threat block); it is still

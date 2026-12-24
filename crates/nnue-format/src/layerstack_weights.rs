@@ -576,8 +576,8 @@ pub fn features_token(feature_name: &str, input_size: usize, ft_out: usize) -> S
 /// arch_str / stream に書く threat profile identity (rshogi 契約)。`dims` はその
 /// profile の THREAT_DIMENSIONS、`profile_id` は profile の数値 id (full=0 /
 /// same-class=1 / same-class-major-pawn=2 / step-attacker=3 / full-symdedup=4 /
-/// cross-side=10)。full-symdedup は dims が full と同一 (216_720) なので profile
-/// の判別は id token のみが担う。
+/// center-symdedup=5 / compact-symdedup=6 / compact-direct=7 / cross-side=10)。
+/// 同じ次元数でも正規化や除外規則が異なるため id で識別する。
 #[derive(Clone, Copy, Debug)]
 pub struct ThreatArch {
     pub dims: usize,
@@ -2358,6 +2358,9 @@ mod tests {
                 ThreatProfile::SameClassMajorPawn,
                 ThreatProfile::StepAttacker,
                 ThreatProfile::FullSymDedup,
+                ThreatProfile::CenterSymDedup,
+                ThreatProfile::CompactSymDedup,
+                ThreatProfile::CompactDirect,
                 ThreatProfile::CrossSide,
             ] {
                 let spec = fs.spec().with_threat_profile(profile).with_ft_factorize();
@@ -2820,6 +2823,58 @@ mod tests {
         assert!((loaded.ft_w[0] - 1.0).abs() < 1e-6);
         assert!((loaded.ft_w[base_ft_w_n] - (-1.0)).abs() < 1e-6);
         assert!((loaded.ft_w[base_ft_w_n + 1] - 5.0 / 127.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn symdedup_roundtrips_and_rejects_other_profiles() {
+        use shogi_features::ThreatProfile;
+        for (saved, id) in [
+            (ThreatProfile::CenterSymDedup, 5),
+            (ThreatProfile::CompactSymDedup, 6),
+            (ThreatProfile::CompactDirect, 7),
+        ] {
+            let spec = threat_spec(saved);
+            let net = LayerStackWeights::zeroed(
+                spec,
+                8,
+                DEFAULT_L1_OUT,
+                DEFAULT_L2_OUT,
+                DEFAULT_NUM_BUCKETS,
+            );
+            let mut buf = Vec::new();
+            net.save_quantised(&mut buf, Some(FV_SCALE)).unwrap();
+            let arch = super::read_layerstack_arch(&mut buf.as_slice()).unwrap();
+            assert!(arch.contains(&format!("ThreatProfile={id},")));
+            let parsed =
+                super::feature_spec_from_arch(FeatureSet::HalfKaHmMerged, &arch, 8).unwrap();
+            assert_eq!(parsed.threat_profile(), spec.threat_profile());
+            let load = |expected| {
+                LayerStackWeights::load_quantised(
+                    &mut buf.as_slice(),
+                    expected,
+                    8,
+                    DEFAULT_L1_OUT,
+                    DEFAULT_L2_OUT,
+                    DEFAULT_NUM_BUCKETS,
+                )
+            };
+            load(spec).unwrap();
+            for profile in [
+                ThreatProfile::Full,
+                ThreatProfile::FullSymDedup,
+                ThreatProfile::CenterSymDedup,
+                ThreatProfile::CompactSymDedup,
+                ThreatProfile::CompactDirect,
+            ] {
+                if profile == saved {
+                    continue;
+                }
+                assert_eq!(
+                    load(threat_spec(profile)).unwrap_err().kind(),
+                    io::ErrorKind::InvalidData
+                );
+            }
+        }
     }
 
     #[test]

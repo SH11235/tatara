@@ -16,8 +16,9 @@
 //! `from_offset` / `attack_order` は空盤面利きから事前計算する index 算出用の
 //! table であり movegen ではない。`pair_base` は [`ThreatProfile`] ごとに除外
 //! pair を sentinel skip + prefix-sum で詰め直して構築する。マス座標は
-//! perspective swap → HM mirror の順で正規化し、STM / NSTM 両視点で別 index を
-//! 出す。式・除外規則・golden 値は bullet-shogi 正準ベクタの移植。
+//! 視点変換後に compact-direct 以外で HM mirror を適用し、両視点で別 index を
+//! 出す。index の式と、full・same-class・same-class-major-pawn・cross-side の
+//! 除外規則は bullet-shogi からの移植。
 
 use std::sync::LazyLock;
 
@@ -26,7 +27,7 @@ use shogi_format::types::{Color, PieceType, Square};
 
 use crate::halfka_hm::is_hm_mirror;
 pub use crate::threat_exclusion::ThreatProfile;
-use crate::threat_symmetric::{RawThreatEdge, is_canonical_dead};
+use crate::threat_symmetric::RawThreatEdge;
 
 /// ThreatClass の数 (King 除外、9 family)。
 pub const NUM_THREAT_CLASSES: usize = 9;
@@ -46,7 +47,8 @@ pub const fn threat_dimensions_of(profile: ThreatProfile) -> usize {
         ThreatProfile::SameClassMajorPawn => 173_568,
         ThreatProfile::StepAttacker => 33_408,
         // FullSymDedup は emit の対称重複除去のみで index 空間は Full と同一。
-        ThreatProfile::FullSymDedup => 216_720,
+        ThreatProfile::FullSymDedup | ThreatProfile::CenterSymDedup => 216_720,
+        ThreatProfile::CompactSymDedup | ThreatProfile::CompactDirect => 198_288,
         ThreatProfile::CrossSide => 96_320,
     }
 }
@@ -695,6 +697,12 @@ static SHARED_STEP_ATTACKER: LazyLock<ThreatIndexer> =
     LazyLock::new(|| ThreatIndexer::new(ThreatProfile::StepAttacker));
 static SHARED_FULL_SYM_DEDUP: LazyLock<ThreatIndexer> =
     LazyLock::new(|| ThreatIndexer::new(ThreatProfile::FullSymDedup));
+static SHARED_CENTER_SYM_DEDUP: LazyLock<ThreatIndexer> =
+    LazyLock::new(|| ThreatIndexer::new(ThreatProfile::CenterSymDedup));
+static SHARED_COMPACT_SYM_DEDUP: LazyLock<ThreatIndexer> =
+    LazyLock::new(|| ThreatIndexer::new(ThreatProfile::CompactSymDedup));
+static SHARED_COMPACT_DIRECT: LazyLock<ThreatIndexer> =
+    LazyLock::new(|| ThreatIndexer::new(ThreatProfile::CompactDirect));
 static SHARED_CROSS_SIDE: LazyLock<ThreatIndexer> =
     LazyLock::new(|| ThreatIndexer::new(ThreatProfile::CrossSide));
 
@@ -718,6 +726,8 @@ pub fn normalize_sq(sq: Square, perspective: Color, hm_mirror: bool) -> Square {
 struct AttackTarget {
     to: Square,
     skip: u8,
+    // 逆向きの利きは相手の色込みの移動パターンで決まる。無方向の4種は両色で共有。
+    drop_mask: u16,
     offsets: [[u16; 2]; 2],
 }
 
@@ -762,7 +772,23 @@ static ATTACK_LISTS: LazyLock<AttackLists> = LazyLock::new(|| {
                             u16::try_from(offset).unwrap()
                         })
                     });
+                    let mut drop_mask = 0u16;
+                    for dc in ALL_CLASSES {
+                        for target_color in [Color::Black, Color::White] {
+                            if ThreatProfile::CenterSymDedup.drops_edge(&RawThreatEdge {
+                                attacker_class: class,
+                                attacker_color: color,
+                                from_sq: from,
+                                attacked_class: dc,
+                                target_color,
+                                to_sq: to,
+                            }) {
+                                drop_mask |= 1 << attack_pattern_id(dc, target_color);
+                            }
+                        }
+                    }
                     targets.push(AttackTarget {
+                        drop_mask,
                         to,
                         skip: 0,
                         offsets,
@@ -827,16 +853,35 @@ fn threat_index(params: &ThreatParams, pair_base: &[usize; NUM_PAIRS]) -> Option
 #[derive(Clone, Debug)]
 pub struct ThreatIndexer {
     profile: ThreatProfile,
+    drop_patterns: [u16; NUM_THREAT_CLASSES],
     pair_base: [usize; NUM_PAIRS],
     threat_dims: usize,
 }
 
 impl ThreatIndexer {
+    /// ベース FT の玉座標モードとは独立に Threat の左右反転を判定する。
+    #[inline]
+    fn mirror(&self, king: Square, side: Color) -> bool {
+        self.profile != ThreatProfile::CompactDirect && is_hm_mirror(king, side)
+    }
+
     /// 指定 profile で構築する。
     pub fn new(profile: ThreatProfile) -> Self {
         let (pair_base, threat_dims) = build_pair_base(profile);
+        // FullSymDedup では同種の相互利きを残す。両色のビットを外しておく。
+        const { assert!(NUM_ATTACK_PATTERNS <= u16::BITS as usize) }
+        let drop_patterns = ALL_CLASSES.map(|ac| match profile {
+            ThreatProfile::FullSymDedup => {
+                let same = (1u16 << attack_pattern_id(ac, Color::Black))
+                    | (1u16 << attack_pattern_id(ac, Color::White));
+                !same
+            }
+            _ if profile.drops_canonical_dead() => u16::MAX,
+            _ => 0,
+        });
         Self {
             profile,
+            drop_patterns,
             pair_base,
             threat_dims,
         }
@@ -851,6 +896,9 @@ impl ThreatIndexer {
             ThreatProfile::SameClassMajorPawn => &SHARED_SAME_CLASS_MAJOR_PAWN,
             ThreatProfile::StepAttacker => &SHARED_STEP_ATTACKER,
             ThreatProfile::FullSymDedup => &SHARED_FULL_SYM_DEDUP,
+            ThreatProfile::CenterSymDedup => &SHARED_CENTER_SYM_DEDUP,
+            ThreatProfile::CompactSymDedup => &SHARED_COMPACT_SYM_DEDUP,
+            ThreatProfile::CompactDirect => &SHARED_COMPACT_DIRECT,
             ThreatProfile::CrossSide => &SHARED_CROSS_SIDE,
         }
     }
@@ -881,7 +929,7 @@ impl ThreatIndexer {
         if !king_sq.is_valid() || !enemy_king_sq.is_valid() {
             return;
         }
-        let hm = is_hm_mirror(king_sq, perspective);
+        let hm = self.mirror(king_sq, perspective);
 
         let occ = Occupied::from_board(board);
 
@@ -918,16 +966,14 @@ impl ThreatIndexer {
                     else {
                         return; // King / None
                     };
-                    if self.profile.drops_canonical_dead()
-                        && is_canonical_dead(&RawThreatEdge {
-                            attacker_class,
-                            attacker_color,
-                            from_sq,
-                            attacked_class,
-                            target_color: target.color,
-                            to_sq,
-                        })
-                    {
+                    if self.profile.drops_edge(&RawThreatEdge {
+                        attacker_class,
+                        attacker_color,
+                        from_sq,
+                        attacked_class,
+                        target_color: target.color,
+                        to_sq,
+                    }) {
                         return;
                     }
                     let attacked_side = usize::from(target.color != friend);
@@ -1069,8 +1115,8 @@ impl ThreatIndexer {
         if !stm_king.is_valid() || !nstm_king.is_valid() {
             return;
         }
-        let stm_hm = is_hm_mirror(stm_king, stm);
-        let nstm_hm = is_hm_mirror(nstm_king, nstm);
+        let stm_hm = self.mirror(stm_king, stm);
+        let nstm_hm = self.mirror(nstm_king, nstm);
 
         let mut attacks = [0u128; 2];
         if DEFENDED {
@@ -1105,16 +1151,8 @@ impl ThreatIndexer {
                 let Some(dc) = ThreatClass::from_piece_type(target.piece_type) else {
                     continue;
                 };
-                if self.profile.drops_canonical_dead()
-                    && is_canonical_dead(&RawThreatEdge {
-                        attacker_class: ac,
-                        attacker_color: attacker.color,
-                        from_sq: Square(sq as u8),
-                        attacked_class: dc,
-                        target_color: target.color,
-                        to_sq: entry.to,
-                    })
-                {
+                let bit = 1u16 << attack_pattern_id(dc, target.color);
+                if entry.drop_mask & self.drop_patterns[ac as usize] & bit != 0 {
                     continue;
                 }
                 let base = |side| {
@@ -1235,12 +1273,12 @@ impl ThreatSquareFactors {
         use std::sync::OnceLock;
         static TABLES: [OnceLock<ThreatSquareFactors>; 6] = [const { OnceLock::new() }; 6];
         let slot = match profile {
-            ThreatProfile::Full => 0,
+            ThreatProfile::Full | ThreatProfile::FullSymDedup | ThreatProfile::CenterSymDedup => 0,
             ThreatProfile::SameClass => 1,
             ThreatProfile::SameClassMajorPawn => 2,
             ThreatProfile::StepAttacker => 3,
-            ThreatProfile::FullSymDedup => 4,
-            ThreatProfile::CrossSide => 5,
+            ThreatProfile::CrossSide => 4,
+            ThreatProfile::CompactSymDedup | ThreatProfile::CompactDirect => 5,
         };
         TABLES[slot].get_or_init(|| Self::new(profile))
     }
@@ -1497,6 +1535,38 @@ mod tests {
         }
     }
 
+    /// 全色・全 class・全升を走査し、中央距離方式で一度も残らない組と除外表が一致するかを確認。
+    #[test]
+    fn compact_excludes_exactly_the_empty_center_blocks() {
+        for_each_threat_pair_range(ThreatProfile::Full, |a, ac, d, dc, _, _| {
+            let attacker_color = [Color::Black, Color::White][a];
+            let target_color = [Color::Black, Color::White][d];
+            let mut empty = true;
+            for from in 0..81 {
+                let from_sq = Square(from);
+                let (targets, n) = attacks_empty_board(ac, attacker_color, from_sq);
+                for &to in &targets[..n] {
+                    let edge = RawThreatEdge {
+                        attacker_class: ac,
+                        attacker_color,
+                        from_sq,
+                        attacked_class: dc,
+                        target_color,
+                        to_sq: Square(to),
+                    };
+                    let dead = ThreatProfile::CenterSymDedup.drops_edge(&edge);
+                    assert_eq!(dead, ThreatProfile::CompactSymDedup.drops_edge(&edge));
+                    empty &= dead;
+                }
+            }
+            assert_eq!(
+                ThreatProfile::CompactSymDedup.is_excluded(a, ac as usize, d, dc as usize),
+                empty,
+                "{a}:{ac:?} -> {d}:{dc:?}"
+            );
+        });
+    }
+
     #[test]
     fn profile_dimensions_match_canonical() {
         assert_eq!(
@@ -1533,6 +1603,9 @@ mod tests {
             ThreatProfile::SameClassMajorPawn,
             ThreatProfile::StepAttacker,
             ThreatProfile::FullSymDedup,
+            ThreatProfile::CenterSymDedup,
+            ThreatProfile::CompactSymDedup,
+            ThreatProfile::CompactDirect,
             ThreatProfile::CrossSide,
         ] {
             assert_eq!(
@@ -1653,6 +1726,45 @@ mod tests {
     }
 
     #[test]
+    fn compact_direct_keeps_rotation_without_king_dependent_mirroring() {
+        let direct = ThreatIndexer::shared(ThreatProfile::CompactDirect);
+        let hm = ThreatIndexer::shared(ThreatProfile::CompactSymDedup);
+        for (black, white, expected_hm) in [(4, 4, (13475, 115764)), (5, 0, (13671, 115568))] {
+            let mut board = ShogiBoard {
+                black_king_sq: Square::new(black, 8),
+                white_king_sq: Square::new(white, 0),
+                ..Default::default()
+            };
+            for c in [Color::Black, Color::White] {
+                let sq = board.king_square(c);
+                board.board[sq.index()] = Piece::new(c, PieceType::King);
+            }
+            for file in [2, 3] {
+                board.board[Square::new(file, 1).index()] =
+                    Piece::new(Color::Black, PieceType::Gold);
+            }
+            for (indexer, expected) in [(direct, (13475, 115764)), (hm, expected_hm)] {
+                assert_eq!(
+                    indexer.active_threat_indices(&board, Color::Black),
+                    [expected.0]
+                );
+                assert_eq!(
+                    indexer.active_threat_indices(&board, Color::White),
+                    [expected.1]
+                );
+                let mut pairs = Vec::new();
+                indexer.for_each_active_threat_index_pair(
+                    &board,
+                    Color::Black,
+                    Color::White,
+                    |b, w| pairs.push((b, w)),
+                );
+                assert_eq!(pairs, [expected]);
+            }
+        }
+    }
+
+    #[test]
     fn all_profiles_in_range_on_test_boards() {
         for profile in [
             ThreatProfile::Full,
@@ -1660,6 +1772,9 @@ mod tests {
             ThreatProfile::SameClassMajorPawn,
             ThreatProfile::StepAttacker,
             ThreatProfile::FullSymDedup,
+            ThreatProfile::CenterSymDedup,
+            ThreatProfile::CompactSymDedup,
+            ThreatProfile::CompactDirect,
             ThreatProfile::CrossSide,
         ] {
             assert_indices_in_range(profile, &startpos_board());
@@ -1702,6 +1817,42 @@ mod tests {
         }
     }
 
+    #[test]
+    fn attack_masks_match_raw_edges_for_all_profiles() {
+        let lists = &*ATTACK_LISTS;
+        for profile in ThreatProfile::ALL {
+            let indexer = ThreatIndexer::shared(profile);
+            for ac in ALL_CLASSES {
+                for attacker_color in [Color::Black, Color::White] {
+                    let ranges = &lists.ranges[attack_pattern_id(ac, attacker_color)];
+                    for (sq, range) in ranges.iter().enumerate() {
+                        for entry in &lists.targets[range.start as usize..range.end as usize] {
+                            for dc in ALL_CLASSES {
+                                for target_color in [Color::Black, Color::White] {
+                                    let edge = RawThreatEdge {
+                                        attacker_class: ac,
+                                        attacker_color,
+                                        from_sq: Square(sq as u8),
+                                        attacked_class: dc,
+                                        target_color,
+                                        to_sq: entry.to,
+                                    };
+                                    let bit = 1u16 << attack_pattern_id(dc, target_color);
+                                    assert_eq!(
+                                        entry.drop_mask & indexer.drop_patterns[ac as usize] & bit
+                                            != 0,
+                                        profile.drops_edge(&edge),
+                                        "{profile:?} {edge:?}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn assert_pair_order(board: &ShogiBoard) {
         for profile in [
             ThreatProfile::Full,
@@ -1709,6 +1860,9 @@ mod tests {
             ThreatProfile::SameClassMajorPawn,
             ThreatProfile::StepAttacker,
             ThreatProfile::FullSymDedup,
+            ThreatProfile::CenterSymDedup,
+            ThreatProfile::CompactSymDedup,
+            ThreatProfile::CompactDirect,
             ThreatProfile::CrossSide,
         ] {
             let indexer = ThreatIndexer::shared(profile);
@@ -1837,12 +1991,15 @@ mod square_factor_tests {
     use crate::FeatureSet;
     use std::collections::HashMap;
 
-    const PROFILES: [ThreatProfile; 6] = [
+    const PROFILES: [ThreatProfile; 9] = [
         ThreatProfile::Full,
         ThreatProfile::SameClass,
         ThreatProfile::SameClassMajorPawn,
         ThreatProfile::StepAttacker,
         ThreatProfile::FullSymDedup,
+        ThreatProfile::CenterSymDedup,
+        ThreatProfile::CompactSymDedup,
+        ThreatProfile::CompactDirect,
         ThreatProfile::CrossSide,
     ];
 

@@ -17,6 +17,7 @@
 use shogi_format::ShogiBoard;
 use shogi_format::types::{Color, Square};
 
+use crate::ThreatProfile;
 use crate::threat::{Occupied, ThreatClass, empty_board_attacks, for_each_attack};
 
 /// 1 つの active threat edge を raw (視点非依存) 座標・色で表す。
@@ -58,20 +59,33 @@ pub fn is_necessarily_mutual(edge: &RawThreatEdge) -> bool {
     )
 }
 
-/// この edge が necessarily-mutual pair の「落とす側」(canonical dead) か。
-///
-/// tie-break は **perspective swap と HM (Half-Mirror) file 反転のどちらでも不変な
-/// 量**でなければならない (trainer は両視点 + HM 正規化後の index を突き合わせる)。
-/// `ThreatClass` discriminant の大小は駒種の順序でミラー・回転・視点反転いずれにも
-/// 不変なので、class が違う pair は大きい class を attacker とする側を残し、小さい側
-/// (`ac < dc`) を dead にする。
-///
-/// 同 class pair は class では区別できず raw マス番号でしか順序付けできないが、raw
-/// file 順は HM ミラーで反転する。ミラー等価な 2 局面で「残す側」が逆転し、正規化
-/// index 空間で HM 等価性 (同一 index 集合) と dead 保証 (dead の相方が必ず active)
-/// が壊れるため、同 class 相互 pair は dedup せず両側を emit する。
+/// `full-symdedup` では異なる class の相互利きだけを対象にする。
 pub fn is_canonical_dead(edge: &RawThreatEdge) -> bool {
-    is_necessarily_mutual(edge) && (edge.attacker_class as u8) < (edge.attacked_class as u8)
+    ThreatProfile::FullSymDedup.drops_edge(edge)
+}
+
+/// 筋、段の順に中央からの距離を比較する。左右反転と180度回転で値が変わらない。
+fn center_key(sq: Square) -> (u8, u8) {
+    (sq.file().abs_diff(4), sq.rank().abs_diff(4))
+}
+
+impl ThreatProfile {
+    /// 対称重複除去で落とす active edge か。class の小さい側を落とし、
+    /// 中央距離を使う profile は同 class でも中央距離の小さい側を落とす。
+    /// 同順位なら両方向を残す。pair 自体の除外は `is_excluded` で扱う。
+    #[inline]
+    pub fn drops_edge(self, edge: &RawThreatEdge) -> bool {
+        if !self.drops_canonical_dead() {
+            return false;
+        }
+        let drop_direction = (edge.attacker_class as u8) < (edge.attacked_class as u8)
+            || (matches!(
+                self,
+                Self::CenterSymDedup | Self::CompactSymDedup | Self::CompactDirect
+            ) && edge.attacker_class == edge.attacked_class
+                && center_key(edge.from_sq) < center_key(edge.to_sq));
+        drop_direction && is_necessarily_mutual(edge)
+    }
 }
 
 /// 1 局面の active directed threat edge を raw 表現で 1 つずつ `f` へ渡す。
@@ -140,6 +154,79 @@ mod tests {
         let sq = Square::new(file, rank);
         board.board[sq.index()] = Piece::new(color, pt);
         sq
+    }
+
+    #[test]
+    fn center_symdedup_keeps_outer_gold_under_mirror_and_rotation() {
+        let profile = ThreatProfile::CenterSymDedup;
+        for (outer, inner, color) in [
+            (Square::new(2, 1), Square::new(3, 1), Color::Black),
+            (Square::new(6, 1), Square::new(5, 1), Color::Black),
+            (Square::new(6, 7), Square::new(5, 7), Color::White),
+            (Square::new(2, 1), Square::new(2, 2), Color::Black),
+        ] {
+            let mut board = bare_board();
+            for sq in [outer, inner] {
+                put(&mut board, sq.file(), sq.rank(), color, PieceType::Gold);
+            }
+            let mut kept = Vec::new();
+            for_each_active_threat_edge(&board, |edge| {
+                assert!(!is_canonical_dead(edge));
+                if !profile.drops_edge(edge) {
+                    kept.push((edge.from_sq, edge.to_sq));
+                }
+            });
+            assert_eq!(kept, [(outer, inner)]);
+        }
+    }
+
+    #[test]
+    fn center_symdedup_preserves_ties_and_one_way_edges() {
+        let profile = ThreatProfile::CenterSymDedup;
+        let mut board = bare_board();
+        put(&mut board, 3, 4, Color::Black, PieceType::Rook);
+        put(&mut board, 5, 4, Color::White, PieceType::Rook);
+        put(&mut board, 1, 2, Color::Black, PieceType::Pawn);
+        put(&mut board, 1, 1, Color::Black, PieceType::Pawn);
+        let mut count = 0;
+        for_each_active_threat_edge(&board, |edge| {
+            assert!(!profile.drops_edge(edge));
+            count += 1;
+        });
+        assert_eq!(count, 3);
+    }
+
+    #[test]
+    fn center_symdedup_emits_expected_sample_counts_in_both_perspectives() {
+        use crate::ThreatIndexer;
+        let profiles = [
+            ThreatProfile::Full,
+            ThreatProfile::FullSymDedup,
+            ThreatProfile::CenterSymDedup,
+        ];
+        let mut totals = [0; 3];
+        for bytes in include_bytes!("../../shogi-format/tests/data/sample.psv").chunks_exact(40) {
+            let mut record = shogi_format::PackedSfenValue::default();
+            record.as_bytes_mut().copy_from_slice(bytes);
+            let board = record.decode();
+            let mut previous: Option<Vec<_>> = None;
+            for (total, profile) in totals.iter_mut().zip(profiles) {
+                let indexer = ThreatIndexer::shared(profile);
+                let mut pairs = Vec::new();
+                indexer.for_each_active_threat_index_pair(
+                    &board,
+                    Color::Black,
+                    Color::White,
+                    |b, w| pairs.push((b, w)),
+                );
+                if let Some(ref larger) = previous {
+                    assert!(pairs.iter().all(|pair| larger.contains(pair)));
+                }
+                *total += pairs.len();
+                previous = Some(pairs);
+            }
+        }
+        assert_eq!(totals, [2827, 2608, 2531]);
     }
 
     /// 局面の active directed edge を `(from, to)` 集合として集める。

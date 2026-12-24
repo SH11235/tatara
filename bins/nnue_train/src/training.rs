@@ -171,7 +171,7 @@ fn gpu_oom_error(
     );
     if matches!(feature_config.threat_profile, Some(p) if p != "off") {
         msg.push_str(
-            "  - smaller `--threat-profile` (dims 降順: full > same-class > same-class-major-pawn > cross-side > step-attacker、または off)\n",
+            "  - smaller `--threat-profile` (dims 降順: full > compact-symdedup / compact-direct > same-class > same-class-major-pawn > cross-side > step-attacker、または off)\n",
         );
     }
     if matches!(feature_config.effect_bucket_config, Some(c) if c != "off") {

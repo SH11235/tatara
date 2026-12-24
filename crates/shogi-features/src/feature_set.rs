@@ -274,6 +274,9 @@ const fn threat_profile_hash(profile: ThreatProfile) -> u32 {
         ThreatProfile::SameClassMajorPawn => fnv1a32("threat-same-class-major-pawn"),
         ThreatProfile::StepAttacker => fnv1a32("threat-step-attacker"),
         ThreatProfile::FullSymDedup => fnv1a32("threat-full-symdedup"),
+        ThreatProfile::CenterSymDedup => fnv1a32("threat-center-symdedup"),
+        ThreatProfile::CompactSymDedup => fnv1a32("threat-compact-symdedup"),
+        ThreatProfile::CompactDirect => fnv1a32("threat-compact-direct"),
         ThreatProfile::CrossSide => fnv1a32("threat-cross-side"),
     }
 }
@@ -603,7 +606,12 @@ impl FeatureSetSpec {
             return 0;
         }
         match self.threat_profile {
-            Some(ThreatProfile::Full) | Some(ThreatProfile::FullSymDedup) => 24_948 * 2 + 5_688,
+            Some(ThreatProfile::Full)
+            | Some(ThreatProfile::FullSymDedup)
+            | Some(ThreatProfile::CenterSymDedup) => 24_948 * 2 + 5_688,
+            Some(ThreatProfile::CompactSymDedup | ThreatProfile::CompactDirect) => {
+                20_988 * 2 + 5_260
+            }
             Some(ThreatProfile::SameClass) => 22_176 * 2 + 5_056,
             Some(ThreatProfile::SameClassMajorPawn) => 20_880 * 2 + 4_512,
             Some(ThreatProfile::StepAttacker) => 10_692 * 2 + 504,
@@ -732,9 +740,10 @@ impl FeatureSetSpec {
     /// Threat profile に残る pair 数。virtual threat-pair rows の行数に使う。
     pub const fn threat_factorize_pair_count(&self) -> usize {
         match self.threat_profile {
-            Some(ThreatProfile::Full) | Some(ThreatProfile::FullSymDedup) => {
-                324 + self.pin_groups()
-            }
+            Some(ThreatProfile::Full)
+            | Some(ThreatProfile::FullSymDedup)
+            | Some(ThreatProfile::CenterSymDedup) => 324 + self.pin_groups(),
+            Some(ThreatProfile::CompactSymDedup | ThreatProfile::CompactDirect) => 272,
             Some(ThreatProfile::SameClass) => 288,
             Some(ThreatProfile::SameClassMajorPawn) => 272,
             Some(ThreatProfile::StepAttacker) => 144,
@@ -1549,12 +1558,15 @@ mod tests {
 
     // ---- Threat 連結 ----
 
-    const ALL_PROFILES: [ThreatProfile; 6] = [
+    const ALL_PROFILES: [ThreatProfile; 9] = [
         ThreatProfile::Full,
         ThreatProfile::SameClass,
         ThreatProfile::SameClassMajorPawn,
         ThreatProfile::StepAttacker,
         ThreatProfile::FullSymDedup,
+        ThreatProfile::CenterSymDedup,
+        ThreatProfile::CompactSymDedup,
+        ThreatProfile::CompactDirect,
         ThreatProfile::CrossSide,
     ];
 
@@ -1585,6 +1597,9 @@ mod tests {
             (ThreatProfile::StepAttacker, 33_408),
             // FullSymDedup は index 空間が Full と同一 (dims 216_720)。
             (ThreatProfile::FullSymDedup, 216_720),
+            (ThreatProfile::CenterSymDedup, 216_720),
+            (ThreatProfile::CompactSymDedup, 198_288),
+            (ThreatProfile::CompactDirect, 198_288),
             (ThreatProfile::CrossSide, 96_320),
         ];
         for fs in FeatureSet::ALL {
@@ -1637,7 +1652,7 @@ mod tests {
 
     #[test]
     fn threat_profile_hashes_keep_all_specs_distinct() {
-        // 全 base(5) × {off + 6 profile} = 35 通りの合成 feature_hash が pairwise
+        // 全 base × {off + 全 profile} の合成 feature_hash が pairwise
         // distinct (profile compaction / dedup で row の意味が変わるため load 時に
         // 弾ける。FullSymDedup は dims が Full と同一なので特に hash で判別する)。
         let mut seen = Vec::new();
@@ -1659,7 +1674,7 @@ mod tests {
         let n = seen.len();
         seen.sort_unstable();
         seen.dedup();
-        assert_eq!(seen.len(), n, "合成 feature_hash に衝突がある (35 通り)");
+        assert_eq!(seen.len(), n, "合成 feature_hash に衝突がある");
     }
 
     #[test]

@@ -5,13 +5,9 @@
 //! 部分集合を選んで次元を間引く。`is_excluded` が true の pair は index 空間から
 //! 詰めて除外される (該当 edge は active feature として出力されない)。
 //!
-//! id と除外規則 (id 0-10) は bullet-shogi 正準ベクタに揃える。`step-attacker`
-//! (id 3) と `full-symdedup` (id 4) は donor に無い engine-native profile
-//! (tatara ↔ rshogi 間で id/規則を直接一致させる)。`step-attacker` は占有依存
-//! slider を attacker から外して利き列挙コストを削る狙い。`full-symdedup` は
-//! pair 除外ではなく emit 時の対称重複除去で、index 空間は `full` と同一 (dims
-//! 不変)、逆向き edge が全局面で共 active な canonical-dead edge のみ active から
-//! 落とす ([`crate::threat_symmetric`] の分類器で判定):
+//! id 3〜7 の規則は tatara と rshogi で共有する。id 4 と 5 は利きの列挙時に
+//! 重複を除去する。id 6 は id 5 の発火条件を保ったまま、発火しない組を
+//! 重み行列からも取り除く。モデルを読み込む際は次元数と id の両方を照合する。
 //!
 //! | id | CLI 値 | 除外規則 |
 //! |----|--------|---------|
@@ -20,6 +16,9 @@
 //! | 2  | `same-class-major-pawn` | `ac == dc \|\| (ac >= 5 && dc == 0)` |
 //! | 3  | `step-attacker`         | `ac == 1 \|\| ac >= 5` (slider attacker 全除外) |
 //! | 4  | `full-symdedup`         | pair 除外なし + canonical-dead edge を emit で drop |
+//! | 5  | `center-symdedup`       | id 4 に加えて同 class の相互利きを中央距離で間引く |
+//! | 6  | `compact-symdedup`      | id 5 で全行が除去される pair を index 空間から除外 |
+//! | 7  | `compact-direct`        | id 6 と同じ除外規則。Threat の左右反転なし、後手視点の180度回転あり |
 //! | 10 | `cross-side`            | `as == ds \|\| ac == dc` |
 
 /// Threat pair 除外 profile。
@@ -37,17 +36,26 @@ pub enum ThreatProfile {
     /// pair 除外はせず (index 空間は `Full` と同一)、逆向き edge が全局面で共
     /// active な canonical-dead edge を emit 時に落とす対称重複除去。
     FullSymDedup,
+    /// 同 class の相互利きも中央距離で区別できる場合は片側を落とす。
+    CenterSymDedup,
+    /// CenterSymDedup で一度も発火しない pair の行を詰める。
+    CompactSymDedup,
+    /// CompactSymDedup と同じ行構成で、Threat の左右反転だけを無効化する。
+    CompactDirect,
     /// 同 side (味方→味方 / 敵→敵) と同種 class を除外し、cross-side 異種のみ残す。
     CrossSide,
 }
 
 impl ThreatProfile {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 9] = [
         Self::Full,
         Self::SameClass,
         Self::SameClassMajorPawn,
         Self::StepAttacker,
         Self::FullSymDedup,
+        Self::CenterSymDedup,
+        Self::CompactSymDedup,
+        Self::CompactDirect,
         Self::CrossSide,
     ];
 
@@ -59,6 +67,9 @@ impl ThreatProfile {
             "same-class-major-pawn" => Some(Self::SameClassMajorPawn),
             "step-attacker" => Some(Self::StepAttacker),
             "full-symdedup" => Some(Self::FullSymDedup),
+            "center-symdedup" => Some(Self::CenterSymDedup),
+            "compact-symdedup" => Some(Self::CompactSymDedup),
+            "compact-direct" => Some(Self::CompactDirect),
             "cross-side" => Some(Self::CrossSide),
             _ => None,
         }
@@ -72,16 +83,22 @@ impl ThreatProfile {
             Self::SameClassMajorPawn => 2,
             Self::StepAttacker => 3,
             Self::FullSymDedup => 4,
+            Self::CenterSymDedup => 5,
+            Self::CompactSymDedup => 6,
+            Self::CompactDirect => 7,
             Self::CrossSide => 10,
         }
     }
 
-    /// canonical-dead edge を emit で落とす profile か。`Full` と同じ index 空間の
-    /// まま、逆向き edge が全局面で共 active な edge のみ active から間引く
-    /// ([`crate::threat_symmetric::is_canonical_dead`] で判定)。他 profile は false。
+    /// canonical-dead edge を emit で落とす profile か。
+    /// 逆向き edge が全局面で共 active な edge のみ active から間引く
+    /// ([`Self::drops_edge`] で判定)。他 profile は false。
     #[inline]
     pub fn drops_canonical_dead(self) -> bool {
-        matches!(self, Self::FullSymDedup)
+        matches!(
+            self,
+            Self::FullSymDedup | Self::CenterSymDedup | Self::CompactSymDedup | Self::CompactDirect
+        )
     }
 
     /// pair を除外すべきか判定する。
@@ -98,7 +115,15 @@ impl ThreatProfile {
         match self {
             // FullSymDedup は pair 除外をしない (index 空間 = Full)。active edge の
             // 間引きは emit 側の canonical-dead drop が担う (drops_canonical_dead)。
-            Self::Full | Self::FullSymDedup => false,
+            Self::Full | Self::FullSymDedup | Self::CenterSymDedup => false,
+            // 全ての利きで逆向きも成立し、かつ ac < dc の組だけを詰める。
+            // 歩に対する香・銀の逆向きは敵味方の向きに依存する。
+            Self::CompactSymDedup | Self::CompactDirect => {
+                matches!(
+                    (ac, dc),
+                    (0, 4 | 6..=8) | (1, 6 | 8) | (3 | 4, 7 | 8) | (5, 7) | (6, 8)
+                ) || (as_ != ds && matches!((ac, dc), (0, 1 | 3)))
+            }
             Self::SameClass => ac == dc,
             Self::SameClassMajorPawn => ac == dc || (ac >= 5 && dc == 0),
             Self::StepAttacker => ac == 1 || ac >= 5,
@@ -108,7 +133,7 @@ impl ThreatProfile {
 
     /// 利用可能な profile 名の一覧 (ヘルプ表示用)。
     pub fn available() -> &'static str {
-        "full, same-class, same-class-major-pawn, step-attacker, full-symdedup, cross-side"
+        "full, same-class, same-class-major-pawn, step-attacker, full-symdedup, center-symdedup, compact-symdedup, compact-direct, cross-side"
     }
 }
 
@@ -120,6 +145,9 @@ impl std::fmt::Display for ThreatProfile {
             Self::SameClassMajorPawn => "same-class-major-pawn",
             Self::StepAttacker => "step-attacker",
             Self::FullSymDedup => "full-symdedup",
+            Self::CenterSymDedup => "center-symdedup",
+            Self::CompactSymDedup => "compact-symdedup",
+            Self::CompactDirect => "compact-direct",
             Self::CrossSide => "cross-side",
         };
         f.write_str(name)
@@ -138,6 +166,9 @@ mod tests {
             ThreatProfile::SameClassMajorPawn,
             ThreatProfile::StepAttacker,
             ThreatProfile::FullSymDedup,
+            ThreatProfile::CenterSymDedup,
+            ThreatProfile::CompactSymDedup,
+            ThreatProfile::CompactDirect,
             ThreatProfile::CrossSide,
         ] {
             assert_eq!(ThreatProfile::from_cli(&p.to_string()), Some(p));
@@ -152,6 +183,9 @@ mod tests {
         assert_eq!(ThreatProfile::SameClassMajorPawn.profile_id(), 2);
         assert_eq!(ThreatProfile::StepAttacker.profile_id(), 3);
         assert_eq!(ThreatProfile::FullSymDedup.profile_id(), 4);
+        assert_eq!(ThreatProfile::CenterSymDedup.profile_id(), 5);
+        assert_eq!(ThreatProfile::CompactSymDedup.profile_id(), 6);
+        assert_eq!(ThreatProfile::CompactDirect.profile_id(), 7);
         assert_eq!(ThreatProfile::CrossSide.profile_id(), 10);
     }
 
@@ -163,11 +197,15 @@ mod tests {
                 for ds in 0..2 {
                     for dc in 0..9 {
                         assert!(!ThreatProfile::FullSymDedup.is_excluded(as_, ac, ds, dc));
+                        assert!(!ThreatProfile::CenterSymDedup.is_excluded(as_, ac, ds, dc));
                     }
                 }
             }
         }
         assert!(ThreatProfile::FullSymDedup.drops_canonical_dead());
+        assert!(ThreatProfile::CenterSymDedup.drops_canonical_dead());
+        assert!(ThreatProfile::CompactSymDedup.drops_canonical_dead());
+        assert!(ThreatProfile::CompactDirect.drops_canonical_dead());
         for p in [
             ThreatProfile::Full,
             ThreatProfile::SameClass,
