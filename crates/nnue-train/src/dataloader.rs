@@ -31,6 +31,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 
+use crate::packed_indices::{IndexAllocator, PackedIndices, PageableIndices, active_rows};
 use shogi_features::progress_kpabs::ShogiProgressKPAbs;
 use shogi_features::{FeatureSetSpec, kingrank9_bucket_board};
 use shogi_format::{HCPE_RECORD_BYTES, HuffmanCodedPosAndEval, PackedSfenValue, ShogiBoard};
@@ -977,6 +978,8 @@ pub struct Batch {
     pub max_active: usize,
     pub stm_indices: Vec<i32>,
     pub nstm_indices: Vec<i32>,
+    /// `Some` なら index はここにだけあり、`stm_indices` / `nstm_indices` は空。
+    pub packed: Option<PackedIndices>,
     /// position ごとの実 active feature 数。stm / nstm は対称に emit されるため共通。
     pub nnz: Vec<i32>,
     pub score: Vec<f32>,
@@ -999,6 +1002,7 @@ impl Batch {
             max_active,
             stm_indices: vec![-1; batch_size * max_active],
             nstm_indices: vec![-1; batch_size * max_active],
+            packed: None,
             nnz: vec![0; batch_size],
             score: vec![0.0; batch_size],
             wdl: vec![0.0; batch_size],
@@ -1006,6 +1010,79 @@ impl Batch {
             n_positions: 0,
             teacher_counts: Vec::new(),
         }
+    }
+
+    /// index を padding 無しの [`PackedIndices`] に持つ空 `Batch` を確保する。
+    pub fn with_packed_indices(
+        batch_size: usize,
+        feature_set: FeatureSetSpec,
+        allocator: Arc<dyn IndexAllocator>,
+    ) -> io::Result<Self> {
+        let max_active = feature_set.max_active();
+        Ok(Self {
+            batch_size,
+            feature_set,
+            max_active,
+            stm_indices: Vec::new(),
+            nstm_indices: Vec::new(),
+            packed: Some(PackedIndices::new(batch_size, max_active, allocator)?),
+            nnz: vec![0; batch_size],
+            score: vec![0.0; batch_size],
+            wdl: vec![0.0; batch_size],
+            per_pos_norm: vec![1.0; batch_size],
+            n_positions: 0,
+            teacher_counts: Vec::new(),
+        })
+    }
+
+    /// `packed` に確保元があれば [`Self::with_packed_indices`]、無ければ [`Self::with_capacity`]。
+    fn for_loader(
+        batch_size: usize,
+        feature_set: FeatureSetSpec,
+        packed: Option<&Arc<dyn IndexAllocator>>,
+    ) -> io::Result<Self> {
+        match packed {
+            Some(allocator) => {
+                Self::with_packed_indices(batch_size, feature_set, Arc::clone(allocator))
+            }
+            None => Ok(Self::with_capacity(batch_size, feature_set)),
+        }
+    }
+
+    /// 各局面の active index を手番側・相手側の順に返す。index の持ち方によらない。
+    pub fn active_rows(&self) -> [impl Iterator<Item = &[i32]>; 2] {
+        let nnz = &self.nnz[..self.n_positions];
+        [(&self.stm_indices, 0), (&self.nstm_indices, 1)].map(|(padded, side)| {
+            let packed = self.packed.as_ref().map(|indices| (indices, side));
+            active_rows(padded, self.max_active, packed, nnz)
+        })
+    }
+
+    /// `other` の `source` の局面を末尾へ写す。index の持ち方は両者で同じであること。
+    fn append(&mut self, other: &Self, source: std::ops::Range<usize>) -> io::Result<()> {
+        let start = self.n_positions;
+        let target = start..start + source.len();
+        let stride = self.max_active;
+        match (&mut self.packed, &other.packed) {
+            (Some(to), Some(from)) => {
+                to.append(start, from, source.clone(), &other.nnz[source.clone()])?;
+            }
+            (None, None) => {
+                let (to, from) = (
+                    target.start * stride..target.end * stride,
+                    source.start * stride..source.end * stride,
+                );
+                self.stm_indices[to.clone()].copy_from_slice(&other.stm_indices[from.clone()]);
+                self.nstm_indices[to].copy_from_slice(&other.nstm_indices[from]);
+            }
+            _ => unreachable!("one loader uses a single index form"),
+        }
+        self.nnz[target.clone()].copy_from_slice(&other.nnz[source.clone()]);
+        self.score[target.clone()].copy_from_slice(&other.score[source.clone()]);
+        self.wdl[target.clone()].copy_from_slice(&other.wdl[source.clone()]);
+        self.per_pos_norm[target.clone()].copy_from_slice(&other.per_pos_norm[source]);
+        self.n_positions = target.end;
+        Ok(())
     }
 
     /// 既存 `Batch` を再利用し、局面数と教師ごとの件数を 0 に戻す。
@@ -1022,6 +1099,9 @@ impl Batch {
     /// 観測されない。`per_pos_norm` Vec は下流が scalar `1/n_pos` を再計算するため未使用。
     pub fn reset(&mut self) {
         self.n_positions = 0;
+        if let Some(packed) = &mut self.packed {
+            packed.clear();
+        }
         self.teacher_counts.fill(0);
     }
 
@@ -1072,15 +1152,27 @@ impl Batch {
         }
 
         let bi = self.n_positions;
-        let row = bi * self.max_active..(bi + 1) * self.max_active;
+        let [stm_indices, nstm_indices] = match &mut self.packed {
+            Some(packed) => packed.next_row()?,
+            None => {
+                let row = bi * self.max_active..(bi + 1) * self.max_active;
+                [
+                    &mut self.stm_indices[row.clone()],
+                    &mut self.nstm_indices[row],
+                ]
+            }
+        };
         let written = BatchRow {
-            stm_indices: &mut self.stm_indices[row.clone()],
-            nstm_indices: &mut self.nstm_indices[row],
+            stm_indices,
+            nstm_indices,
             nnz: &mut self.nnz[bi],
             score: &mut self.score[bi],
             wdl: &mut self.wdl[bi],
         }
         .write(self.feature_set, board)?;
+        if let Some(packed) = &mut self.packed {
+            packed.commit_row(bi, written)?;
+        }
         // overflow は `write` がエラーにするので `written <= max_active`、bin index は必ず範囲内。
         if let Some(hist) = active_hist {
             hist[written] += 1;
@@ -1100,6 +1192,7 @@ impl Batch {
         fill: impl Fn(usize, BatchRow<'_>) -> io::Result<()> + Sync,
     ) -> io::Result<()> {
         assert!(n <= self.batch_size);
+        assert!(self.packed.is_none(), "parallel fill needs padded rows");
         self.reset();
         let max_active = self.max_active;
         let chunk = n.div_ceil(threads.max(1)).max(1);
@@ -2964,6 +3057,7 @@ struct BucketAssembly {
     batch_size: usize,
     feature_set: FeatureSetSpec,
     teacher_count: usize,
+    packed: Option<Arc<dyn IndexAllocator>>,
 }
 
 /// 共有 reader (`PsvEpochReader`) を `--threads` 本の worker で読み、各 worker が
@@ -3166,7 +3260,40 @@ impl BucketedPrefetchedLoader {
             .sampling
             .prepare_keep_bucket()?
             .map(|prepared| prepared.evaluator);
-        Self::spawn_with_prepared_sampling(paths, options, mixes, mix_seed, resume, keep_bucket)
+        Self::spawn_with_prepared_sampling(
+            paths,
+            options,
+            mixes,
+            mix_seed,
+            resume,
+            keep_bucket,
+            None,
+        )
+    }
+
+    /// Like [`Self::spawn_mixed_resumable`], but workers write the feature indices of each batch
+    /// in packed form into buffers from `packed`.
+    pub fn spawn_packed_resumable(
+        paths: &[impl AsRef<Path>],
+        options: BucketedLoaderOptions<'_>,
+        mixes: &[MixSource],
+        mix_seed: u64,
+        resume: Option<&TeacherPosition>,
+        packed: Arc<dyn IndexAllocator>,
+    ) -> io::Result<Self> {
+        let keep_bucket = options
+            .sampling
+            .prepare_keep_bucket()?
+            .map(|prepared| prepared.evaluator);
+        Self::spawn_with_prepared_sampling(
+            paths,
+            options,
+            mixes,
+            mix_seed,
+            resume,
+            keep_bucket,
+            Some(packed),
+        )
     }
 
     pub(crate) fn spawn_with_prepared_sampling(
@@ -3176,6 +3303,7 @@ impl BucketedPrefetchedLoader {
         mix_seed: u64,
         resume: Option<&TeacherPosition>,
         keep_bucket: Option<crate::sampling::KeepBucketEvaluator>,
+        packed: Option<Arc<dyn IndexAllocator>>,
     ) -> io::Result<Self> {
         let BucketedLoaderOptions {
             sampling,
@@ -3293,7 +3421,8 @@ impl BucketedPrefetchedLoader {
             monitor_active,
             reader,
             &teacher_data_label(paths),
-        );
+            packed,
+        )?;
         loader.sampling_counts = counts;
         loader.position = resume.cloned().unwrap_or_default();
         if let Some(assembly) = &mut loader.assembly {
@@ -3315,7 +3444,8 @@ impl BucketedPrefetchedLoader {
         monitor_active: bool,
         reader: TrainingPsvReader,
         data_path: &Path,
-    ) -> Self {
+        packed: Option<Arc<dyn IndexAllocator>>,
+    ) -> io::Result<Self> {
         let num_workers = num_workers.max(1);
         let data_path: Arc<Path> = Arc::from(data_path);
         let prefetch_depth = prefetch_depth_for(num_workers);
@@ -3343,9 +3473,15 @@ impl BucketedPrefetchedLoader {
         let (result_tx, result_rx) =
             mpsc::sync_channel::<io::Result<(u64, DecodedChunk)>>(prefetch_depth);
         let (pool_tx, pool_rx) = mpsc::sync_channel::<BatchSlot>(n_slots);
+        // With a bucket filter the chunks are only regrouped on the host, so the allocator's
+        // memory is kept for the regrouped batches.
+        let chunk_indices: Option<Arc<dyn IndexAllocator>> = match &packed {
+            Some(_) if bucket_filter => Some(Arc::new(PageableIndices)),
+            other => other.clone(),
+        };
         for _ in 0..n_slots {
             let slot = (
-                Batch::with_capacity(batch_size, feature_set),
+                Batch::for_loader(batch_size, feature_set, chunk_indices.as_ref())?,
                 Vec::with_capacity(batch_size),
             );
             pool_tx
@@ -3566,7 +3702,7 @@ impl BucketedPrefetchedLoader {
         // は loader struct が `pool_tx` を保持 (recycle 用)、`result_tx` は drop。
         drop(result_tx);
 
-        Self {
+        Ok(Self {
             result_rx: Some(result_rx),
             pending: BTreeMap::new(),
             assembly: bucket_filter.then(|| BucketAssembly {
@@ -3577,6 +3713,7 @@ impl BucketedPrefetchedLoader {
                 batch_size,
                 feature_set,
                 teacher_count,
+                packed,
             }),
             next_sequence: 0,
             ordered: true,
@@ -3589,7 +3726,7 @@ impl BucketedPrefetchedLoader {
             stop,
             #[cfg(test)]
             after_stop: None,
-        }
+        })
     }
 
     /// Cumulative physical reads and survivors, including prefetched records.
@@ -3727,17 +3864,18 @@ impl BucketedPrefetchedLoader {
     }
 
     fn assemble_batch(&mut self, assembly: &mut BucketAssembly) -> io::Result<Option<BatchSlot>> {
-        let mut output = assembly
-            .outputs
-            .lock()
-            .expect("output pool poisoned")
-            .pop()
-            .unwrap_or_else(|| {
-                (
-                    Batch::with_capacity(assembly.batch_size, assembly.feature_set),
-                    Vec::with_capacity(assembly.batch_size),
-                )
-            });
+        let recycled = assembly.outputs.lock().expect("output pool poisoned").pop();
+        let mut output = match recycled {
+            Some(output) => output,
+            None => (
+                Batch::for_loader(
+                    assembly.batch_size,
+                    assembly.feature_set,
+                    assembly.packed.as_ref(),
+                )?,
+                Vec::with_capacity(assembly.batch_size),
+            ),
+        };
         output.0.reset();
         output.0.teacher_counts.resize(assembly.teacher_count, 0);
         output.1.clear();
@@ -3765,20 +3903,8 @@ impl BucketedPrefetchedLoader {
             let start = assembly.offset;
             let count =
                 (chunk.slot.0.n_positions - start).min(assembly.batch_size - output.0.n_positions);
-            let dst = output.0.n_positions;
             let src = &chunk.slot.0;
-            let max_active = src.max_active;
-            output.0.stm_indices[dst * max_active..(dst + count) * max_active].copy_from_slice(
-                &src.stm_indices[start * max_active..(start + count) * max_active],
-            );
-            output.0.nstm_indices[dst * max_active..(dst + count) * max_active].copy_from_slice(
-                &src.nstm_indices[start * max_active..(start + count) * max_active],
-            );
-            output.0.nnz[dst..dst + count].copy_from_slice(&src.nnz[start..start + count]);
-            output.0.score[dst..dst + count].copy_from_slice(&src.score[start..start + count]);
-            output.0.wdl[dst..dst + count].copy_from_slice(&src.wdl[start..start + count]);
-            output.0.per_pos_norm[dst..dst + count]
-                .copy_from_slice(&src.per_pos_norm[start..start + count]);
+            output.0.append(src, start..start + count)?;
             if !chunk.slot.1.is_empty() {
                 output
                     .1
@@ -3789,7 +3915,6 @@ impl BucketedPrefetchedLoader {
                     output.0.teacher_counts[source] += 1;
                 }
             }
-            output.0.n_positions += count;
             assembly.offset += count;
             if assembly.offset == src.n_positions {
                 let chunk = assembly.chunk.take().expect("exhausted chunk");

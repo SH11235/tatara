@@ -654,7 +654,9 @@ fn mixed_sampling_preserves_teacher_identity_rates_and_bucket_sets_across_worker
                 false,
                 input,
                 &fixture,
-            );
+                None,
+            )
+            .unwrap();
             let mut completed = false;
             for _ in 0..1000 {
                 let (batch, buckets) = loader.next_batch().unwrap().unwrap();
@@ -1076,7 +1078,9 @@ fn delivered_teacher_mix_is_weighted_by_bucket_acceptance() {
         false,
         TrainingPsvReader::Mixed(Box::new(mixed)),
         &main,
-    );
+        None,
+    )
+    .unwrap();
     let mut delivered = [0; 3];
     for _ in 0..128 {
         let slot = loader.next_batch().unwrap().unwrap();

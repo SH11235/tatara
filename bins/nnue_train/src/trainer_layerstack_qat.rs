@@ -16,11 +16,11 @@ const QAT_DENSE_WIDE_GROUP: usize = 8;
 
 #[cfg(feature = "native")]
 pub(super) struct QatWorkspace {
-    weights: Vec<DeviceBuffer<f32>>,
-    raw: Vec<DeviceBuffer<i32>>,
+    pub(super) weights: Vec<DeviceBuffer<f32>>,
+    pub(super) raw: Vec<DeviceBuffer<i32>>,
     pub(super) l1_inputs: DeviceBuffer<i8>,
     l1_weights: DeviceBuffer<i8>,
-    l2_weights: DeviceBuffer<i8>,
+    pub(super) l2_weights: DeviceBuffer<i8>,
 }
 
 #[cfg(feature = "native")]

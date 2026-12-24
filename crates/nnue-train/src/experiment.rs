@@ -228,6 +228,33 @@ impl SamplingParams {
     }
 }
 
+/// 学習の速さのために計算の順序や精度を変えるオプション。すべて無効が既定で、
+/// 無効な項目は記録に現れない。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
+pub struct SpeedOptions {
+    /// dense QAT で共有 L1 重みが 0 の step で、その内積を計算しない。
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub l1_skip_zero_shared: bool,
+    /// 局面を選ぶ勾配の大きさを、FT 活性の勾配を書く kernel の中で求める。
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ft_grad_keep_norm_in_post: bool,
+    /// FT 以外の重みとバイアスの更新を 1 組の kernel でまとめて行う。
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub batch_dense_optimizer: bool,
+    /// L1 重みの勾配を、入力の小数の写しではなく 0..=127 の整数の入力から求める。
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub l1_grad_from_levels: bool,
+    /// FT の forward と、その活性から L1 の入力を作る計算を 1 つの kernel で行う。
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub fuse_ft_forward_post: bool,
+    /// L1 の出力から L1 の勾配までを 1 つの kernel で計算する。
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub fuse_layerstack_tail: bool,
+    /// 行列積で勾配を求める、出現の多い FT 行の数。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ft_dense_rows: Option<usize>,
+}
+
 /// 学習パラメータ。`nnue-lab` が index する key (`architecture` / `lr` 等) と、
 /// 本リポ固有の knob (`loss_kind` / `ft_fp16` 等) を flat に並べる。flat 配置は
 /// `nnue-lab` のパラメータ差分表が run 間で比較できるようにするため。
@@ -334,6 +361,8 @@ pub struct Params {
     pub ft_weight_clamp_i8: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ft_grad_keep: Option<f32>,
+    #[serde(flatten)]
+    pub speed: SpeedOptions,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ft_weight_qat: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1449,6 +1478,7 @@ mod tests {
             ft_weight_decay: None,
             ft_weight_clamp_i8: None,
             ft_grad_keep: None,
+            speed: Default::default(),
             ft_weight_qat: None,
             ft_i8_clamp: None,
             ft_weight_qat_start_sb: None,

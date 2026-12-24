@@ -1828,7 +1828,7 @@ pub(crate) enum ArchCommand {
     BuildInfo,
     /// Bucketed LayerStack architecture (FT → L1 → L2; layer dimensions set by --ft-out / --l1 / --l2).
     #[command(name = "layerstack")]
-    LayerStack(LayerstackArgs),
+    LayerStack(Box<LayerstackArgs>),
     /// Simple 4-layer dense architecture (no buckets / PSQT / skip).
     Simple(SimpleArgs),
     /// Run reproducible end-to-end training benchmarks from TOML configuration.
@@ -2060,6 +2060,74 @@ impl FtPairRows {
     }
 }
 
+/// Native LayerStack options that trade code paths or rounding for training speed.
+#[derive(Args, Debug, Clone, Copy, Default)]
+pub(crate) struct SpeedArgs {
+    /// Skip the shared L1 product in the FT gradient while dense QAT holds the shared weights
+    /// at zero. The gradient bits do not change. Requires --qat dense and --ft-fp16-out; steps
+    /// before QAT starts use the full product. Above 64 L1 outputs it requires
+    /// --l1-shared-from-buckets true, which already skips the product, so it has no effect.
+    #[arg(long)]
+    pub(crate) l1_skip_zero_shared: bool,
+
+    /// Compute the gradient norm used by --ft-grad-keep while the FT output gradient is written,
+    /// instead of reading that gradient again. Only the summation order changes. Requires
+    /// --ft-grad-keep below 1, --ft-fp16-out and at most 64 L1 outputs. Has no effect with
+    /// --king-aux-weight above 0.
+    #[arg(long)]
+    pub(crate) ft_grad_keep_norm_in_post: bool,
+
+    /// Update all weights and biases outside the FT weight table in one set of GPU launches.
+    /// The summation order of the --norm-loss norms changes, and the last bits of an updated
+    /// weight can differ. The PSQT weights of --psqt and the shared parts of --stack-shared-delta
+    /// keep separate launches.
+    #[arg(long)]
+    pub(crate) batch_dense_optimizer: bool,
+
+    /// Compute the L1 weight gradient from the integer L1 inputs in FP32 and stop writing their
+    /// FP32 copy. Only the rounding of the gradient changes. Requires --qat dense, --ft-fp16-out
+    /// and --l1-shared-from-buckets true. Steps before dense QAT starts, and batches with a
+    /// position outside every bucket, use the FP32 copy.
+    #[arg(long)]
+    pub(crate) l1_grad_from_levels: bool,
+
+    /// Compute the FT sums and the L1 inputs in one pass instead of reading the FT output back.
+    /// The values do not change. Requires --qat dense and --ft-i8-clamp; steps before both QATs
+    /// start use separate passes.
+    #[arg(long)]
+    pub(crate) fuse_ft_forward_post: bool,
+
+    /// Compute L2, L3, the loss and their gradients in one GPU kernel. Only the summation order
+    /// of the L2 and L3 gradients and of the loss changes, so rounding can differ. Requires
+    /// --qat dense, the dense-concat head, 16, 32, 48, 64 or 80 L1 outputs and at most 64
+    /// L2 outputs. Validation and steps before QAT starts use the separate kernels.
+    #[arg(long)]
+    pub(crate) fuse_layerstack_tail: bool,
+
+    /// Sum the FT gradient of about the N most frequent rows with a matrix product instead of the
+    /// sparse index (a multiple of 128 up to 4096; 0 disables). The rows are chosen from the first
+    /// batch of each superbatch. Only rounding changes: the sampling factors of these rows are
+    /// stored in FP16. Requires --ft-grad-keep below 1, --ft-fp16-out, and --ft-out and
+    /// --threat-width divisible by 8. Conflicts with --freeze-ft, --psqt and --precision-steps.
+    #[arg(long, default_value_t = 0, value_name = "N")]
+    pub(crate) ft_dense_rows: usize,
+}
+
+impl SpeedArgs {
+    #[cfg(feature = "gpu")]
+    pub(crate) fn options(self) -> nnue_train::experiment::SpeedOptions {
+        nnue_train::experiment::SpeedOptions {
+            l1_skip_zero_shared: self.l1_skip_zero_shared,
+            ft_grad_keep_norm_in_post: self.ft_grad_keep_norm_in_post,
+            batch_dense_optimizer: self.batch_dense_optimizer,
+            l1_grad_from_levels: self.l1_grad_from_levels,
+            fuse_ft_forward_post: self.fuse_ft_forward_post,
+            fuse_layerstack_tail: self.fuse_layerstack_tail,
+            ft_dense_rows: (self.ft_dense_rows > 0).then_some(self.ft_dense_rows),
+        }
+    }
+}
+
 /// LayerStack アーキ固有の引数。
 #[derive(Args, Debug)]
 pub(crate) struct LayerstackArgs {
@@ -2128,9 +2196,9 @@ pub(crate) struct LayerstackArgs {
 
     /// Output dimension of the L1 (per-bucket dense) layer. Specify a value in
     /// [2, 256]. The default keeps the network bit-identical to the standard
-    /// layout and resume-compatible with existing checkpoints. Every value runs
-    /// on the same per-bucket tiled matmul kernels — the output dimension is
-    /// processed in 16-wide tiles — so non-default widths are not penalized.
+    /// layout and resume-compatible with existing checkpoints. The per-bucket
+    /// matmul processes the output dimension in 16-wide tiles. Some speed options
+    /// support only some widths; startup reports the ones that do not apply.
     #[arg(long, default_value_t = DEFAULT_L1_OUT)]
     pub(crate) l1: usize,
 
@@ -2170,6 +2238,9 @@ pub(crate) struct LayerstackArgs {
     /// Only the summation order changes, so rounding can differ.
     #[arg(long, default_value = "auto", value_name = "auto|N")]
     pub(crate) ft_pair_rows: FtPairRows,
+
+    #[command(flatten)]
+    pub(crate) speed: SpeedArgs,
 
     /// Sum bucket gradients for shared L1 and combine weights before TF32 products.
     /// Enabled by default during training. Use --l1-shared-from-buckets=false to

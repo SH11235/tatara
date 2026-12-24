@@ -49,6 +49,22 @@ impl GpuTrainer {
 }
 
 impl Sampling {
+    /// Weight of each of the first `b` positions in the FT gradient; dropped positions have zero.
+    #[cfg(test)]
+    pub(super) fn gather_factors_for_test(
+        &self,
+        stream: &CudaStream,
+        b: usize,
+    ) -> Result<Vec<f32>, Box<dyn std::error::Error>> {
+        let mut factors = self.factors.to_host_vec(stream)?;
+        factors.truncate(b);
+        Ok(factors)
+    }
+
+    pub(super) fn ratio(&self) -> f32 {
+        self.ratio
+    }
+
     pub(super) fn draw(
         &self,
         trainer: &GpuTrainer,
@@ -71,7 +87,15 @@ impl Sampling {
                 }?
             };
         }
-        if trainer.ft_fp16_out {
+        if let Some((parts, stride)) = trainer.inline_ft_norm_parts() {
+            // SAFETY: the FT activation gradient kernels wrote all parts of the first `b` rows.
+            unsafe {
+                cuda_launch! {
+                    kernel: ft_sampling_norm_finish, stream: trainer.stream, module: trainer.module, config: cfg_1d(b),
+                    args: [slice(parts), slice(self.factors), b as u32, stride]
+                }
+            }?;
+        } else if trainer.ft_fp16_out {
             norm!(
                 ws.dft_stm_out_h.as_ref().unwrap(),
                 ws.dft_nstm_out_h.as_ref().unwrap()
