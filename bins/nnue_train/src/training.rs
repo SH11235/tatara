@@ -1090,6 +1090,11 @@ pub(crate) fn run_training(
         .into());
     }
     head.validate_dimensions(layerstack.l1, layerstack.l2)?;
+    if head == nnue_format::LayerStackHead::DenseConcat
+        && (layerstack.crelu_ste_l1.is_some() || layerstack.crelu_ste_l2.is_some())
+    {
+        return Err("--crelu-ste-l1/--crelu-ste-l2 require --layerstack-head split-skip".into());
+    }
     std::fs::create_dir_all(&cli.output)
         .map_err(|error| nnue_train::artifact::path_error(&cli.output, error))?;
     let _transfer_lock = cli
@@ -1328,6 +1333,8 @@ pub(crate) fn run_training(
             cli.precision_seed,
         )?;
     }
+    trainer.crelu_ste_l1 = layerstack.crelu_ste_l1.unwrap_or(0.0);
+    trainer.crelu_ste_l2 = layerstack.crelu_ste_l2.unwrap_or(0.0);
     trainer.set_freeze_ft(cli.freeze_ft);
     let (ft_pair_rows, reason) = layerstack.ft_pair_rows.resolve(
         pairs_supported,
@@ -2933,6 +2940,14 @@ fn build_experiment_params(
         beta1,
         lookahead_init: match &cli.arch {
             ArchCommand::LayerStack(args) => args.lookahead_init.clone(),
+            _ => None,
+        },
+        crelu_ste_l1: match &cli.arch {
+            ArchCommand::LayerStack(args) => args.crelu_ste_l1,
+            _ => None,
+        },
+        crelu_ste_l2: match &cli.arch {
+            ArchCommand::LayerStack(args) => args.crelu_ste_l2,
             _ => None,
         },
         bucket_mode: trainer.bucket_mode,

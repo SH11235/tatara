@@ -2988,6 +2988,8 @@ pub(crate) mod tests {
             ft_in: 73_305,
             ft_factorize: None,
             stack_shared_delta: None,
+            crelu_ste_l1: None,
+            crelu_ste_l2: None,
             ft_pair_rows: None,
             l0: 1536,
             l1: 16,
