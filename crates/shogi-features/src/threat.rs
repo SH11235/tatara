@@ -16,7 +16,7 @@
 //! `from_offset` / `attack_order` は空盤面利きから事前計算する index 算出用の
 //! table であり movegen ではない。`pair_base` は [`ThreatProfile`] ごとに除外
 //! pair を sentinel skip + prefix-sum で詰め直して構築する。マス座標は
-//! perspective swap → HM mirror の順で正規化し、STM / NSTM 両視点で別 index を
+//! 視点変換後に compact-direct 以外で HM mirror を適用し、両視点で別 index を
 //! 出す。式・除外規則・golden 値は bullet-shogi 正準ベクタの移植。
 
 use std::sync::LazyLock;
@@ -47,7 +47,7 @@ pub const fn threat_dimensions_of(profile: ThreatProfile) -> usize {
         ThreatProfile::StepAttacker => 33_408,
         // FullSymDedup は emit の対称重複除去のみで index 空間は Full と同一。
         ThreatProfile::FullSymDedup | ThreatProfile::CenterSymDedup => 216_720,
-        ThreatProfile::CompactSymDedup => 198_288,
+        ThreatProfile::CompactSymDedup | ThreatProfile::CompactDirect => 198_288,
         ThreatProfile::CrossSide => 96_320,
     }
 }
@@ -700,6 +700,8 @@ static SHARED_CENTER_SYM_DEDUP: LazyLock<ThreatIndexer> =
     LazyLock::new(|| ThreatIndexer::new(ThreatProfile::CenterSymDedup));
 static SHARED_COMPACT_SYM_DEDUP: LazyLock<ThreatIndexer> =
     LazyLock::new(|| ThreatIndexer::new(ThreatProfile::CompactSymDedup));
+static SHARED_COMPACT_DIRECT: LazyLock<ThreatIndexer> =
+    LazyLock::new(|| ThreatIndexer::new(ThreatProfile::CompactDirect));
 static SHARED_CROSS_SIDE: LazyLock<ThreatIndexer> =
     LazyLock::new(|| ThreatIndexer::new(ThreatProfile::CrossSide));
 
@@ -837,6 +839,12 @@ pub struct ThreatIndexer {
 }
 
 impl ThreatIndexer {
+    /// ベース FT の玉座標モードとは独立に Threat の左右反転を判定する。
+    #[inline]
+    fn mirror(&self, king: Square, side: Color) -> bool {
+        self.profile != ThreatProfile::CompactDirect && is_hm_mirror(king, side)
+    }
+
     /// 指定 profile で構築する。
     pub fn new(profile: ThreatProfile) -> Self {
         let (pair_base, threat_dims) = build_pair_base(profile);
@@ -858,6 +866,7 @@ impl ThreatIndexer {
             ThreatProfile::FullSymDedup => &SHARED_FULL_SYM_DEDUP,
             ThreatProfile::CenterSymDedup => &SHARED_CENTER_SYM_DEDUP,
             ThreatProfile::CompactSymDedup => &SHARED_COMPACT_SYM_DEDUP,
+            ThreatProfile::CompactDirect => &SHARED_COMPACT_DIRECT,
             ThreatProfile::CrossSide => &SHARED_CROSS_SIDE,
         }
     }
@@ -888,7 +897,7 @@ impl ThreatIndexer {
         if !king_sq.is_valid() || !enemy_king_sq.is_valid() {
             return;
         }
-        let hm = is_hm_mirror(king_sq, perspective);
+        let hm = self.mirror(king_sq, perspective);
 
         let occ = Occupied::from_board(board);
 
@@ -1074,8 +1083,8 @@ impl ThreatIndexer {
         if !stm_king.is_valid() || !nstm_king.is_valid() {
             return;
         }
-        let stm_hm = is_hm_mirror(stm_king, stm);
-        let nstm_hm = is_hm_mirror(nstm_king, nstm);
+        let stm_hm = self.mirror(stm_king, stm);
+        let nstm_hm = self.mirror(nstm_king, nstm);
 
         let mut attacks = [0u128; 2];
         if DEFENDED {
@@ -1243,7 +1252,7 @@ impl ThreatSquareFactors {
             ThreatProfile::SameClassMajorPawn => 2,
             ThreatProfile::StepAttacker => 3,
             ThreatProfile::CrossSide => 4,
-            ThreatProfile::CompactSymDedup => 5,
+            ThreatProfile::CompactSymDedup | ThreatProfile::CompactDirect => 5,
         };
         TABLES[slot].get_or_init(|| Self::new(profile))
     }
@@ -1570,6 +1579,7 @@ mod tests {
             ThreatProfile::FullSymDedup,
             ThreatProfile::CenterSymDedup,
             ThreatProfile::CompactSymDedup,
+            ThreatProfile::CompactDirect,
             ThreatProfile::CrossSide,
         ] {
             assert_eq!(
@@ -1690,6 +1700,45 @@ mod tests {
     }
 
     #[test]
+    fn compact_direct_keeps_rotation_without_king_dependent_mirroring() {
+        let direct = ThreatIndexer::shared(ThreatProfile::CompactDirect);
+        let hm = ThreatIndexer::shared(ThreatProfile::CompactSymDedup);
+        for (black, white, expected_hm) in [(4, 4, (13475, 115764)), (5, 0, (13671, 115568))] {
+            let mut board = ShogiBoard {
+                black_king_sq: Square::new(black, 8),
+                white_king_sq: Square::new(white, 0),
+                ..Default::default()
+            };
+            for c in [Color::Black, Color::White] {
+                let sq = board.king_square(c);
+                board.board[sq.index()] = Piece::new(c, PieceType::King);
+            }
+            for file in [2, 3] {
+                board.board[Square::new(file, 1).index()] =
+                    Piece::new(Color::Black, PieceType::Gold);
+            }
+            for (indexer, expected) in [(direct, (13475, 115764)), (hm, expected_hm)] {
+                assert_eq!(
+                    indexer.active_threat_indices(&board, Color::Black),
+                    [expected.0]
+                );
+                assert_eq!(
+                    indexer.active_threat_indices(&board, Color::White),
+                    [expected.1]
+                );
+                let mut pairs = Vec::new();
+                indexer.for_each_active_threat_index_pair(
+                    &board,
+                    Color::Black,
+                    Color::White,
+                    |b, w| pairs.push((b, w)),
+                );
+                assert_eq!(pairs, [expected]);
+            }
+        }
+    }
+
+    #[test]
     fn all_profiles_in_range_on_test_boards() {
         for profile in [
             ThreatProfile::Full,
@@ -1699,6 +1748,7 @@ mod tests {
             ThreatProfile::FullSymDedup,
             ThreatProfile::CenterSymDedup,
             ThreatProfile::CompactSymDedup,
+            ThreatProfile::CompactDirect,
             ThreatProfile::CrossSide,
         ] {
             assert_indices_in_range(profile, &startpos_board());
@@ -1750,6 +1800,7 @@ mod tests {
             ThreatProfile::FullSymDedup,
             ThreatProfile::CenterSymDedup,
             ThreatProfile::CompactSymDedup,
+            ThreatProfile::CompactDirect,
             ThreatProfile::CrossSide,
         ] {
             let indexer = ThreatIndexer::shared(profile);
@@ -1878,7 +1929,7 @@ mod square_factor_tests {
     use crate::FeatureSet;
     use std::collections::HashMap;
 
-    const PROFILES: [ThreatProfile; 8] = [
+    const PROFILES: [ThreatProfile; 9] = [
         ThreatProfile::Full,
         ThreatProfile::SameClass,
         ThreatProfile::SameClassMajorPawn,
@@ -1886,6 +1937,7 @@ mod square_factor_tests {
         ThreatProfile::FullSymDedup,
         ThreatProfile::CenterSymDedup,
         ThreatProfile::CompactSymDedup,
+        ThreatProfile::CompactDirect,
         ThreatProfile::CrossSide,
     ];
 

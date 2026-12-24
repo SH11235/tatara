@@ -576,8 +576,8 @@ pub fn features_token(feature_name: &str, input_size: usize, ft_out: usize) -> S
 /// arch_str / stream に書く threat profile identity (rshogi 契約)。`dims` はその
 /// profile の THREAT_DIMENSIONS、`profile_id` は profile の数値 id (full=0 /
 /// same-class=1 / same-class-major-pawn=2 / step-attacker=3 / full-symdedup=4 /
-/// center-symdedup=5 / compact-symdedup=6 / cross-side=10)。id 4, 5 は dims が full と同一 (216_720) なので profile
-/// の判別は id token のみが担う。
+/// center-symdedup=5 / compact-symdedup=6 / compact-direct=7 / cross-side=10)。
+/// 同じ次元数でも正規化や除外規則が異なるため id で識別する。
 #[derive(Clone, Copy, Debug)]
 pub struct ThreatArch {
     pub dims: usize,
@@ -2360,6 +2360,7 @@ mod tests {
                 ThreatProfile::FullSymDedup,
                 ThreatProfile::CenterSymDedup,
                 ThreatProfile::CompactSymDedup,
+                ThreatProfile::CompactDirect,
                 ThreatProfile::CrossSide,
             ] {
                 let spec = fs.spec().with_threat_profile(profile).with_ft_factorize();
@@ -2830,6 +2831,7 @@ mod tests {
         for (saved, id) in [
             (ThreatProfile::CenterSymDedup, 5),
             (ThreatProfile::CompactSymDedup, 6),
+            (ThreatProfile::CompactDirect, 7),
         ] {
             let spec = threat_spec(saved);
             let net = LayerStackWeights::zeroed(
@@ -2862,6 +2864,7 @@ mod tests {
                 ThreatProfile::FullSymDedup,
                 ThreatProfile::CenterSymDedup,
                 ThreatProfile::CompactSymDedup,
+                ThreatProfile::CompactDirect,
             ] {
                 if profile == saved {
                     continue;

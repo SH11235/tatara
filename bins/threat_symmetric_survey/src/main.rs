@@ -125,7 +125,9 @@ fn read_record(file: &mut File) -> io::Result<Option<PackedSfenValue>> {
 fn parse_profile(name: &str) -> Result<ThreatProfile, String> {
     ThreatProfile::from_cli(name)
         .filter(|profile| profile.drops_canonical_dead())
-        .ok_or_else(|| "expected full-symdedup, center-symdedup or compact-symdedup".to_owned())
+        .ok_or_else(|| {
+            "expected full-symdedup, center-symdedup, compact-symdedup or compact-direct".to_owned()
+        })
 }
 
 fn accumulate(stats: &mut Stats, psv: &PackedSfenValue, profile: ThreatProfile) {

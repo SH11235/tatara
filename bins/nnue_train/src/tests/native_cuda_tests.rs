@@ -2362,6 +2362,7 @@ fn complete_layerstack_native_feature_matrix_runs_one_step()
         ThreatProfile::FullSymDedup,
         ThreatProfile::CenterSymDedup,
         ThreatProfile::CompactSymDedup,
+        ThreatProfile::CompactDirect,
         ThreatProfile::CrossSide,
     ];
     let effects = [
@@ -2491,6 +2492,7 @@ fn all_threat_and_effect_profiles_layerstack_native_match_cuda_oxide()
         ThreatProfile::FullSymDedup,
         ThreatProfile::CenterSymDedup,
         ThreatProfile::CompactSymDedup,
+        ThreatProfile::CompactDirect,
         ThreatProfile::CrossSide,
     ];
     let effects = [

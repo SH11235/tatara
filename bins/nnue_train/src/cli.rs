@@ -2256,7 +2256,7 @@ pub(crate) struct LayerstackArgs {
 
     /// Threat sparse feature profile. One of: off (default), full, same-class,
     /// same-class-major-pawn, step-attacker, full-symdedup, center-symdedup,
-    /// compact-symdedup, cross-side. When not `off`, threat edge features (one piece attacking another) are concatenated
+    /// compact-symdedup, compact-direct, cross-side. When not `off`, threat edge features (one piece attacking another) are concatenated
     /// after the base feature transformer inputs, growing the FT input dimension
     /// and the active-feature count. `off` is bit-identical to the base feature
     /// set. The full and center symdedup profiles retain the full input dimension and drop one
@@ -2264,6 +2264,8 @@ pub(crate) struct LayerstackArgs {
     /// also deduplicates same-class pairs with distinct center-distance keys.
     /// `compact-symdedup` keeps the same active edges as `center-symdedup`
     /// and omits unused class-pair blocks from the input table.
+    /// `compact-direct` uses that same table without king-dependent left/right
+    /// mirroring of Threat squares. The base feature set is unchanged.
     ///
     /// Threat coexists with the FT factorizer (the fold/reduce/coalesce paths
     /// stay within the base rows and never touch the threat block); it is still
