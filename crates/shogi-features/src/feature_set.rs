@@ -275,6 +275,7 @@ const fn threat_profile_hash(profile: ThreatProfile) -> u32 {
         ThreatProfile::StepAttacker => fnv1a32("threat-step-attacker"),
         ThreatProfile::FullSymDedup => fnv1a32("threat-full-symdedup"),
         ThreatProfile::CenterSymDedup => fnv1a32("threat-center-symdedup"),
+        ThreatProfile::CompactSymDedup => fnv1a32("threat-compact-symdedup"),
         ThreatProfile::CrossSide => fnv1a32("threat-cross-side"),
     }
 }
@@ -607,6 +608,7 @@ impl FeatureSetSpec {
             Some(ThreatProfile::Full)
             | Some(ThreatProfile::FullSymDedup)
             | Some(ThreatProfile::CenterSymDedup) => 24_948 * 2 + 5_688,
+            Some(ThreatProfile::CompactSymDedup) => 20_988 * 2 + 5_260,
             Some(ThreatProfile::SameClass) => 22_176 * 2 + 5_056,
             Some(ThreatProfile::SameClassMajorPawn) => 20_880 * 2 + 4_512,
             Some(ThreatProfile::StepAttacker) => 10_692 * 2 + 504,
@@ -738,6 +740,7 @@ impl FeatureSetSpec {
             Some(ThreatProfile::Full)
             | Some(ThreatProfile::FullSymDedup)
             | Some(ThreatProfile::CenterSymDedup) => 324 + self.pin_groups(),
+            Some(ThreatProfile::CompactSymDedup) => 272,
             Some(ThreatProfile::SameClass) => 288,
             Some(ThreatProfile::SameClassMajorPawn) => 272,
             Some(ThreatProfile::StepAttacker) => 144,
@@ -1552,13 +1555,14 @@ mod tests {
 
     // ---- Threat 連結 ----
 
-    const ALL_PROFILES: [ThreatProfile; 7] = [
+    const ALL_PROFILES: [ThreatProfile; 8] = [
         ThreatProfile::Full,
         ThreatProfile::SameClass,
         ThreatProfile::SameClassMajorPawn,
         ThreatProfile::StepAttacker,
         ThreatProfile::FullSymDedup,
         ThreatProfile::CenterSymDedup,
+        ThreatProfile::CompactSymDedup,
         ThreatProfile::CrossSide,
     ];
 
@@ -1590,6 +1594,7 @@ mod tests {
             // FullSymDedup は index 空間が Full と同一 (dims 216_720)。
             (ThreatProfile::FullSymDedup, 216_720),
             (ThreatProfile::CenterSymDedup, 216_720),
+            (ThreatProfile::CompactSymDedup, 198_288),
             (ThreatProfile::CrossSide, 96_320),
         ];
         for fs in FeatureSet::ALL {

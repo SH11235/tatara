@@ -71,7 +71,7 @@ fn center_key(sq: Square) -> (u8, u8) {
 
 impl ThreatProfile {
     /// 対称重複除去で落とす active edge か。class の小さい側を落とし、
-    /// CenterSymDedup は同 class でも中央距離の小さい側を落とす。
+    /// CenterSymDedup と CompactSymDedup は同 class でも中央距離の小さい側を落とす。
     /// 同順位なら両方向を残す。pair 自体の除外は `is_excluded` で扱う。
     #[inline]
     pub fn drops_edge(self, edge: &RawThreatEdge) -> bool {
@@ -79,7 +79,7 @@ impl ThreatProfile {
             return false;
         }
         let drop_direction = (edge.attacker_class as u8) < (edge.attacked_class as u8)
-            || (self == Self::CenterSymDedup
+            || (matches!(self, Self::CenterSymDedup | Self::CompactSymDedup)
                 && edge.attacker_class == edge.attacked_class
                 && center_key(edge.from_sq) < center_key(edge.to_sq));
         drop_direction && is_necessarily_mutual(edge)

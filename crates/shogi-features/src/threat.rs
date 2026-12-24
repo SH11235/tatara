@@ -47,6 +47,7 @@ pub const fn threat_dimensions_of(profile: ThreatProfile) -> usize {
         ThreatProfile::StepAttacker => 33_408,
         // FullSymDedup は emit の対称重複除去のみで index 空間は Full と同一。
         ThreatProfile::FullSymDedup | ThreatProfile::CenterSymDedup => 216_720,
+        ThreatProfile::CompactSymDedup => 198_288,
         ThreatProfile::CrossSide => 96_320,
     }
 }
@@ -697,6 +698,8 @@ static SHARED_FULL_SYM_DEDUP: LazyLock<ThreatIndexer> =
     LazyLock::new(|| ThreatIndexer::new(ThreatProfile::FullSymDedup));
 static SHARED_CENTER_SYM_DEDUP: LazyLock<ThreatIndexer> =
     LazyLock::new(|| ThreatIndexer::new(ThreatProfile::CenterSymDedup));
+static SHARED_COMPACT_SYM_DEDUP: LazyLock<ThreatIndexer> =
+    LazyLock::new(|| ThreatIndexer::new(ThreatProfile::CompactSymDedup));
 static SHARED_CROSS_SIDE: LazyLock<ThreatIndexer> =
     LazyLock::new(|| ThreatIndexer::new(ThreatProfile::CrossSide));
 
@@ -854,6 +857,7 @@ impl ThreatIndexer {
             ThreatProfile::StepAttacker => &SHARED_STEP_ATTACKER,
             ThreatProfile::FullSymDedup => &SHARED_FULL_SYM_DEDUP,
             ThreatProfile::CenterSymDedup => &SHARED_CENTER_SYM_DEDUP,
+            ThreatProfile::CompactSymDedup => &SHARED_COMPACT_SYM_DEDUP,
             ThreatProfile::CrossSide => &SHARED_CROSS_SIDE,
         }
     }
@@ -1232,13 +1236,14 @@ impl ThreatSquareFactors {
     /// Table for `profile`, built once per process.
     pub fn shared(profile: ThreatProfile) -> &'static ThreatSquareFactors {
         use std::sync::OnceLock;
-        static TABLES: [OnceLock<ThreatSquareFactors>; 5] = [const { OnceLock::new() }; 5];
+        static TABLES: [OnceLock<ThreatSquareFactors>; 6] = [const { OnceLock::new() }; 6];
         let slot = match profile {
             ThreatProfile::Full | ThreatProfile::FullSymDedup | ThreatProfile::CenterSymDedup => 0,
             ThreatProfile::SameClass => 1,
             ThreatProfile::SameClassMajorPawn => 2,
             ThreatProfile::StepAttacker => 3,
             ThreatProfile::CrossSide => 4,
+            ThreatProfile::CompactSymDedup => 5,
         };
         TABLES[slot].get_or_init(|| Self::new(profile))
     }
@@ -1495,6 +1500,38 @@ mod tests {
         }
     }
 
+    /// 全色・全 class・全升を走査し、中央距離方式で一度も残らない組と除外表が一致するかを確認。
+    #[test]
+    fn compact_excludes_exactly_the_empty_center_blocks() {
+        for_each_threat_pair_range(ThreatProfile::Full, |a, ac, d, dc, _, _| {
+            let attacker_color = [Color::Black, Color::White][a];
+            let target_color = [Color::Black, Color::White][d];
+            let mut empty = true;
+            for from in 0..81 {
+                let from_sq = Square(from);
+                let (targets, n) = attacks_empty_board(ac, attacker_color, from_sq);
+                for &to in &targets[..n] {
+                    let edge = RawThreatEdge {
+                        attacker_class: ac,
+                        attacker_color,
+                        from_sq,
+                        attacked_class: dc,
+                        target_color,
+                        to_sq: Square(to),
+                    };
+                    let dead = ThreatProfile::CenterSymDedup.drops_edge(&edge);
+                    assert_eq!(dead, ThreatProfile::CompactSymDedup.drops_edge(&edge));
+                    empty &= dead;
+                }
+            }
+            assert_eq!(
+                ThreatProfile::CompactSymDedup.is_excluded(a, ac as usize, d, dc as usize),
+                empty,
+                "{a}:{ac:?} -> {d}:{dc:?}"
+            );
+        });
+    }
+
     #[test]
     fn profile_dimensions_match_canonical() {
         assert_eq!(
@@ -1532,6 +1569,7 @@ mod tests {
             ThreatProfile::StepAttacker,
             ThreatProfile::FullSymDedup,
             ThreatProfile::CenterSymDedup,
+            ThreatProfile::CompactSymDedup,
             ThreatProfile::CrossSide,
         ] {
             assert_eq!(
@@ -1660,6 +1698,7 @@ mod tests {
             ThreatProfile::StepAttacker,
             ThreatProfile::FullSymDedup,
             ThreatProfile::CenterSymDedup,
+            ThreatProfile::CompactSymDedup,
             ThreatProfile::CrossSide,
         ] {
             assert_indices_in_range(profile, &startpos_board());
@@ -1710,6 +1749,7 @@ mod tests {
             ThreatProfile::StepAttacker,
             ThreatProfile::FullSymDedup,
             ThreatProfile::CenterSymDedup,
+            ThreatProfile::CompactSymDedup,
             ThreatProfile::CrossSide,
         ] {
             let indexer = ThreatIndexer::shared(profile);
@@ -1838,13 +1878,14 @@ mod square_factor_tests {
     use crate::FeatureSet;
     use std::collections::HashMap;
 
-    const PROFILES: [ThreatProfile; 7] = [
+    const PROFILES: [ThreatProfile; 8] = [
         ThreatProfile::Full,
         ThreatProfile::SameClass,
         ThreatProfile::SameClassMajorPawn,
         ThreatProfile::StepAttacker,
         ThreatProfile::FullSymDedup,
         ThreatProfile::CenterSymDedup,
+        ThreatProfile::CompactSymDedup,
         ThreatProfile::CrossSide,
     ];
 
