@@ -1746,6 +1746,14 @@ impl GpuTrainer {
         Ok((forward, grad))
     }
 
+    fn trace_buffer<T: gpu_runtime::DeviceElement>(name: &str, buffer: &DeviceBuffer<T>) {
+        eprintln!(
+            "[ft-layout] {name} addr={:#x} bytes={}",
+            buffer.cu_deviceptr(),
+            buffer.len() * std::mem::size_of::<T>()
+        );
+    }
+
     /// Launches the fused FT update. With the factorizer, virtual rows are updated first and
     /// real rows second, so the comb written by the second launch reads final virtual rows.
     /// `norm_lr` is the scheduled LR the separate `norm_loss_apply` path uses.
@@ -1853,6 +1861,7 @@ impl GpuTrainer {
                 (0, 0, 0, ft_out, step.lr),
             ]
         };
+        let trace = std::mem::take(&mut self.trace_ft_layout);
         for (begin, end, out, row_width, row_lr) in ranges {
             if begin == end {
                 continue;
@@ -1909,6 +1918,13 @@ impl GpuTrainer {
                 None
             }
             .unwrap_or((fold_rows, 0));
+            let config = ft_fused_launch_config(end - begin, row_width)?;
+            if trace {
+                eprintln!(
+                    "[ft-layout] l1={} step={} begin={begin} end={end} width={row_width} grid={} block={} flags={launch_flags:#x} active_base={active_row_base} fold_bounds={fold_bounds} extra_base={extra_base}",
+                    self.ws.l1_out, self.step_count, config.grid_dim.0, config.block_dim.0
+                );
+            }
             // Unused pointer slots (`slow` without lookahead, the norm buffers without norm-loss,
             // the active-row mask without `FT_FUSED_ACTIVE_ROWS`, the forward output when
             // `out == 0`) receive a live buffer the kernel never touches.
@@ -1922,6 +1938,19 @@ impl GpuTrainer {
                     debug_assert!($v.cu_deviceptr().is_multiple_of(state_alignment));
                     let output_alignment = if output_mode == FT_FUSED_OUT_COMB_F32 { 16 } else { 8 };
                     debug_assert!($forward.cu_deviceptr().is_multiple_of(output_alignment));
+                    if trace && begin == 0 {
+                        Self::trace_buffer("weights", &self.ft_w);
+                        Self::trace_buffer("momentum", $m);
+                        Self::trace_buffer("velocity", $v);
+                        Self::trace_buffer("slow", &self.ft_w_slow);
+                        Self::trace_buffer("gradient", &self.ft_w_grad);
+                        Self::trace_buffer("active", &self.ws.ft_active_rows);
+                        Self::trace_buffer("norms", &self.ft_norms);
+                        Self::trace_buffer("norm_sums", &self.ft_norm_sums);
+                        Self::trace_buffer("fold_rows", fold_rows);
+                        Self::trace_buffer("extra_partners", extra_partners);
+                        Self::trace_buffer("forward", &$forward);
+                    }
                     unsafe {
                         // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
                         // stream の完了を待つ同期点まで生存する device allocation。`[begin, end)` は
@@ -1932,7 +1961,7 @@ impl GpuTrainer {
                         cuda_launch! {
                             kernel: ft_fused_optimizer_step,
                             stream: self.stream, module: self.module,
-                            config: ft_fused_launch_config(end - begin, row_width)?,
+                            config: config,
                             args: [slice_mut(self.ft_w), slice_mut($m), slice_mut($v),
                                    slice(self.ft_w_grad), slice_mut(self.ft_w_slow),
                                    slice(self.ft_norms), slice_mut(self.ft_norm_sums),
@@ -1971,6 +2000,19 @@ impl GpuTrainer {
                 (MomentBuf::F32(m), MomentBuf::F32(v)) => with_forward!(m, v),
                 _ => unreachable!("ft_w m and v moment buffers always share precision"),
             }
+        }
+        if trace && self.ft_grad_active_rows_only {
+            // Read back only after the entire launch sequence to preserve its ordering.
+            let mask = self.ws.ft_active_rows.to_host_vec(&self.stream)?;
+            let (pieces, threats) = mask.split_at(piece_rows);
+            let active = |rows: &[u32]| rows.iter().filter(|&&v| v != 0).count();
+            eprintln!(
+                "[ft-layout] active_piece={}/{} active_threat={}/{}",
+                active(pieces),
+                pieces.len(),
+                active(threats),
+                threats.len()
+            );
         }
         if self.norm_loss_factor.is_some() {
             self.ft_norm_sums_current = true;
@@ -2605,6 +2647,8 @@ pub(crate) struct GpuTrainer {
     /// other real rows hold stale values, so only the fused FT optimizer may consume the step.
     #[cfg(feature = "native")]
     ft_grad_active_rows_only: bool,
+    #[cfg(feature = "native")]
+    trace_ft_layout: bool,
     /// Per-column FT norms read by the fused FT optimizer (`ft_out` floats).
     #[cfg(feature = "native")]
     ft_norms: DeviceBuffer<f32>,
@@ -3839,6 +3883,8 @@ impl GpuTrainer {
             skip_optimizer_for_test: false,
             #[cfg(feature = "native")]
             ft_grad_active_rows_only: false,
+            #[cfg(feature = "native")]
+            trace_ft_layout: false,
             #[cfg(feature = "native")]
             ft_norms: DeviceBuffer::<f32>::zeroed(&stream, ft_out)?,
             #[cfg(feature = "native")]
@@ -5607,11 +5653,40 @@ impl GpuTrainer {
         }
         #[cfg(feature = "native")]
         if self.ft_i8_clamp && self.partial_forward != PartialForward::ColumnTileI8 {
-            self.partial_ft_w_h.take();
+            // Keep the old cache or a temporary allocation live across the INT8
+            // allocation to probe address reuse without offsetting kernel pointers.
+            let probe = std::env::var_os("TATARA_FT_LAYOUT");
+            let mode = probe.as_deref().unwrap_or_default();
+            let hold = mode == "hold";
+            let bytes = if hold || probe.is_none() {
+                0
+            } else {
+                mode.to_str()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .ok_or("TATARA_FT_LAYOUT expects hold or a padding size in bytes")?
+            };
+            let mut old = self.partial_ft_w_h.take();
+            if probe.is_some()
+                && let Some(buffer) = &old
+            {
+                Self::trace_buffer("old_fp16", buffer);
+            }
+            if !hold {
+                drop(old.take());
+            }
+            let padding = if bytes > 0 {
+                let buffer = DeviceBuffer::<u8>::zeroed(&self.stream, bytes)?;
+                Self::trace_buffer("padding", &buffer);
+                Some(buffer)
+            } else {
+                None
+            };
             self.partial_ft_w_h = Some(DeviceBuffer::zeroed(
                 &self.stream,
                 self.feature_set.ft_weight_len(self.ws.ft_out) / 2,
             )?);
+            drop((old, padding));
+            self.trace_ft_layout = probe.is_some();
             self.partial_forward = PartialForward::ColumnTileI8;
             println!(
                 "[train] FT forward clamps merged weights to ±127 at scale 255 and sums in integer precision"
