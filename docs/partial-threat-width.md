@@ -8,6 +8,22 @@ nnue-train --data /path/to/train.psv --output /path/to/run layerstack --layersta
 
 Use the normal training data, output and schedule options for your run. `--threat-width` is a LayerStack option, requires a Threat profile and accepts a positive even number no larger than `--ft-out`. Omitting it uses the full FT output width. An explicit full width has the same training and artifact layout as omission. `--threat-square-factorize` and `--ft-i8-clamp` use the packed layout below at full width too; files are unchanged. `experiment.json` records a partial width as `params.threat_width`; the field is omitted for full width.
 
+## Dropping mutual attacks
+
+When two pieces attack each other, Threat normally activates one feature per
+direction. These profiles keep only one of them, so fewer features are active:
+
+| `--threat-profile` | Profile ID | Threat inputs | What changes |
+| --- | --- | --- | --- |
+| `full-symdedup` | 4 | 216,720 | Drops one direction between pieces of different classes |
+| `center-symdedup` | 5 | 216,720 | Also handles pieces of the same class, dropping the attack from the piece nearer the board center |
+| `compact-symdedup` | 6 | 198,288 | Same active features as `center-symdedup`, without input rows that can never be active |
+| `compact-direct` | 7 | 198,288 | Same table as `compact-symdedup`, without mirroring Threat squares by king position |
+
+Distance from the center compares files first, then ranks. When both are equal,
+both directions stay active. Weights cannot be moved between profiles, even when
+the number of inputs is the same. Use an engine built for the same profile ID.
+
 ## Defended targets
 
 LayerStack accepts `--threat-defended` with `--threat-profile cross-side`. It uses the
