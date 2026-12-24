@@ -224,6 +224,18 @@ pub(crate) fn is_forward_only(cli: &Cli) -> bool {
     cli.eval_only || cli.rescore_input.is_some()
 }
 
+/// The note for a run that trains nothing but was given training speed options.
+#[cfg(feature = "native")]
+pub(crate) fn forward_only_speed_note(
+    cli: &Cli,
+    speed: &crate::cli::SpeedArgs,
+) -> Option<&'static str> {
+    (is_forward_only(cli) && speed.options() != Default::default()).then_some(
+        "the training speed options have no effect and are not checked with --eval-only or \
+         --rescore-input",
+    )
+}
+
 /// Rescoring takes the record count and the sidecar identity from the input's file size, so a
 /// compressed PSV must be decompressed (`zstd -d`) first.
 #[cfg(any(feature = "gpu", test))]
@@ -1599,13 +1611,30 @@ pub(crate) fn run_training(
     };
 
     #[cfg(feature = "native")]
-    trainer.configure_ft_sampling(cli.ft_grad_keep, cli.teacher_shuffle_seed)?;
+    {
+        trainer.configure_ft_sampling(cli.ft_grad_keep, cli.teacher_shuffle_seed)?;
+        trainer.configure_ft_i8(cli.ft_i8_clamp)?;
+        if let Some(note) = forward_only_speed_note(cli, &layerstack.speed) {
+            println!("[train] {note}");
+        }
+        if !is_forward_only(cli) {
+            trainer.configure_speed(layerstack.speed.options())?;
+            if !cli.freeze_ft && !crate::trainer_layerstack::l1_input_gradient_fused(layerstack.l1)
+            {
+                println!(
+                    "[train] FT output gradient: separate kernels, slower than the fused kernel for at most 64 L1 outputs"
+                );
+            }
+        }
+    }
+    #[cfg(not(feature = "native"))]
+    if layerstack.speed.options() != Default::default() {
+        return Err("the training speed options require the native backend".into());
+    }
 
     // forward 用 FT weight (`--ft-fp16` の mirror / factorizer の comb) を学習
     // 開始時の `ft_w` (init / --init-from / --resume いずれか) と一度同期する。
     // 以降は optimizer (mirror) または step 末の fold (comb) が維持する。
-    #[cfg(feature = "native")]
-    trainer.configure_ft_i8(cli.ft_i8_clamp)?;
     if cli.ft_weight_qat {
         match cli.ft_weight_qat_start_sb {
             Some(start) => trainer.ft_weight_qat_start_sb = Some(start),
@@ -1613,6 +1642,14 @@ pub(crate) fn run_training(
         }
     }
     trainer.sync_ft_forward_weights()?;
+    #[cfg(feature = "native")]
+    if !is_forward_only(cli) {
+        let superbatches = (cli.superbatches + 1).saturating_sub(start_superbatch) as u64;
+        let steps = superbatches.saturating_mul(cli.batches_per_superbatch as u64);
+        for note in trainer.speed_option_notes(start_superbatch as u64, steps) {
+            println!("[train] {note}");
+        }
+    }
 
     if let Some(rescore_input) = &cli.rescore_input {
         if cli.rescore_qat_forward && cli.ft_weight_qat_start_sb.is_some() {
@@ -2964,6 +3001,10 @@ fn build_experiment_params(
         ft_weight_decay: trainer.optim_groups.map(|groups| groups.ft.weight_decay),
         ft_weight_clamp_i8: cli.ft_weight_clamp_i8.then_some(true),
         ft_grad_keep: (cli.ft_grad_keep < 1.0).then_some(cli.ft_grad_keep),
+        speed: match &cli.arch {
+            ArchCommand::LayerStack(args) => args.speed.options(),
+            _ => Default::default(),
+        },
         ft_weight_qat: cli.ft_weight_qat.then_some(true),
         ft_i8_clamp: cli.ft_i8_clamp.then_some(true),
         ft_qa: cli
@@ -5036,6 +5077,32 @@ mod tests {
         let sampled = build(&["--ft-grad-keep", "0.5"]);
         assert_eq!(read(&sampled)["params"]["ft_grad_keep"], 0.5);
         assert_ne!(disabled.recipe_fingerprint(), sampled.recipe_fingerprint());
+        for (flag, key) in [
+            ("--l1-skip-zero-shared", "l1_skip_zero_shared"),
+            ("--ft-grad-keep-norm-in-post", "ft_grad_keep_norm_in_post"),
+            ("--batch-dense-optimizer", "batch_dense_optimizer"),
+            ("--l1-grad-from-levels", "l1_grad_from_levels"),
+            ("--fuse-ft-forward-post", "fuse_ft_forward_post"),
+            ("--fuse-layerstack-tail", "fuse_layerstack_tail"),
+        ] {
+            assert!(json["params"].get(key).is_none());
+            let enabled = build(&[flag]);
+            assert_eq!(read(&enabled)["params"][key], true);
+            assert_ne!(disabled.recipe_fingerprint(), enabled.recipe_fingerprint());
+        }
+        assert!(json["params"].get("ft_dense_rows").is_none());
+        let zero_rows = build(&["--ft-dense-rows", "0"]);
+        assert!(read(&zero_rows)["params"].get("ft_dense_rows").is_none());
+        assert_eq!(
+            disabled.recipe_fingerprint(),
+            zero_rows.recipe_fingerprint()
+        );
+        let dense_rows = build(&["--ft-dense-rows", "256"]);
+        assert_eq!(read(&dense_rows)["params"]["ft_dense_rows"], 256);
+        assert_ne!(
+            disabled.recipe_fingerprint(),
+            dense_rows.recipe_fingerprint()
+        );
         assert_eq!(json["params"]["beta1"].as_f64().unwrap() as f32, 0.99_f32);
         assert!(json["params"].get("lookahead_init").is_none());
         for mode in ["zero", "fast"] {

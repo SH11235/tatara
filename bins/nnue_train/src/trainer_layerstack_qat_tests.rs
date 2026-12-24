@@ -433,7 +433,7 @@ fn qat_ft_post_sorted_matches_separate_quantization() -> TestResult {
             }
         }?;
         t.qat_prepare()?;
-        t.launch_ft_post_qat_sorted(batch)?;
+        t.launch_ft_post_qat_sorted(batch, true)?;
         let expected = reference.to_host_vec(&t.stream)?;
         let levels = t.qat_workspace().l1_inputs.to_host_vec(&t.stream)?;
         let actual = t.ws.combined_sorted.to_host_vec(&t.stream)?;
@@ -443,7 +443,7 @@ fn qat_ft_post_sorted_matches_separate_quantization() -> TestResult {
         }
 
         t.ft_qa = FtQa::Qa255;
-        t.launch_ft_post_qat_sorted(batch)?;
+        t.launch_ft_post_qat_sorted(batch, true)?;
         let levels = t.qat_workspace().l1_inputs.to_host_vec(&t.stream)?;
         let actual = t.ws.combined_sorted.to_host_vec(&t.stream)?;
         let factor = |value: f32, bias: f32| {

@@ -41,6 +41,8 @@ mod native_bench;
 #[cfg(any(feature = "gpu", test))]
 mod optim_groups;
 #[cfg(feature = "native")]
+mod pinned_indices;
+#[cfg(feature = "native")]
 mod precision_diagnostics;
 mod qat;
 #[cfg(any(feature = "gpu", test))]

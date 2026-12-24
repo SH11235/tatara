@@ -550,7 +550,9 @@ fn bucket_loader(sampling: Sampling, workers: usize, shuffle: bool) -> BucketedP
         false,
         input,
         &fixture("sample.psv"),
-    );
+        None,
+    )
+    .unwrap();
     loader.sampling_counts = vec![counts];
     loader
 }
@@ -913,6 +915,7 @@ fn bucket_assembly_orders_pending_chunks_reuses_buffers_and_surfaces_missing_chu
                 batch_size: 4,
                 feature_set: spec,
                 teacher_count: 2,
+                packed: None,
             }),
             next_sequence: 0,
             ordered: true,

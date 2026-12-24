@@ -11,15 +11,7 @@ fn pick(batch: &Batch, rows: usize, limit: usize) -> Vec<[usize; 2]> {
     let spec = batch.feature_set;
     let features = spec.ft_in();
     let base = spec.base_ft_in();
-    let positions = || {
-        [&batch.stm_indices, &batch.nstm_indices]
-            .into_iter()
-            .flat_map(|side| {
-                side.chunks_exact(batch.max_active)
-                    .zip(&batch.nnz[..batch.n_positions])
-                    .map(|(row, &n)| &row[..n as usize])
-            })
-    };
+    let positions = || batch.active_rows().into_iter().flatten();
     let mut freq = vec![0usize; features];
     for &f in positions().flatten() {
         if let Some(n) = freq.get_mut(f as usize) {
@@ -361,7 +353,7 @@ mod tests {
         let crate::cli::ArchCommand::LayerStack(options) = cli.arch else {
             unreachable!()
         };
-        options
+        *options
     }
 
     #[test]

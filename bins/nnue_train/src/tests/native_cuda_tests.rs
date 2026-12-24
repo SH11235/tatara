@@ -495,6 +495,8 @@ fn every_layerstack_native_kernel_is_exported() {
         include_str!("../trainer_layerstack.rs"),
         include_str!("../trainer_layerstack_pairs.rs"),
         include_str!("../trainer_layerstack/sampling.rs"),
+        include_str!("../trainer_layerstack/dense_rows.rs"),
+        include_str!("../trainer_layerstack/speed.rs"),
         include_str!("../trainer_layerstack_qat.rs"),
         include_str!("../ft_factorize_host.rs"),
         include_str!("../trainer_common.rs"),
@@ -503,7 +505,7 @@ fn every_layerstack_native_kernel_is_exported() {
     for source in launch_sources {
         required.extend(cuda_launch_symbols(source));
     }
-    assert_eq!(required.len(), 146, "LayerStack kernel inventory changed");
+    assert_eq!(required.len(), 182, "LayerStack kernel inventory changed");
     assert!(required.contains("clamp_piece_ft_weights"));
     assert!(required.contains("clamp_threat_ft_weights"));
     assert!(required.contains("partial_ft_fold_king_regions"));
@@ -515,7 +517,7 @@ fn every_layerstack_native_kernel_is_exported() {
 #[test]
 fn every_production_cuda_launch_is_exported() {
     let required = production_cuda_launch_symbols();
-    assert_eq!(required.len(), 164, "production kernel inventory changed");
+    assert_eq!(required.len(), 200, "production kernel inventory changed");
     assert_native_exports(&required);
 }
 
@@ -4410,7 +4412,7 @@ fn ft_sparse_backward_gradient_matches_host_sum() -> Result<(), Box<dyn std::err
 
 /// FT 活性勾配の kernel が L1 入力勾配をその場で計算しても、FP32 の L1 入力勾配を buffer に
 /// 書いてから読む経路と bit 単位で同じ勾配になること。tf32 でも本番は L1 入力勾配を f32 で
-/// 計算するので、参照は精度 flag によらず FP32 経路。
+/// 計算するので、参照は精度 flag によらず FP32 経路。無効な bucket の行は共有重みだけで計算する。
 #[cfg(feature = "native")]
 #[test]
 fn ft_post_grad_from_l1_matches_materialized_l1_input_gradient()
@@ -4424,12 +4426,15 @@ fn ft_post_grad_from_l1_matches_materialized_l1_input_gradient()
         fp16_opt_state: true,
         ft_state_host: false,
     };
-    for (name, precision, l1_out) in [
-        ("fp32-16", PrecisionFlags::default(), 16),
-        ("all-optim-16", all_optim, 16),
-        ("fp32-32", PrecisionFlags::default(), 32),
-        ("all-optim-32", all_optim, 32),
-    ] {
+    for (name, precision, l1_out) in [8, 15, 16, 24, 32, 33, 48, 49, 56, 64]
+        .into_iter()
+        .flat_map(|l1_out| {
+            [
+                (format!("fp32-{l1_out}"), PrecisionFlags::default(), l1_out),
+                (format!("all-optim-{l1_out}"), all_optim, l1_out),
+            ]
+        })
+    {
         let options = LayerStackTestOptions {
             precision,
             l1_out,
@@ -4438,9 +4443,15 @@ fn ft_post_grad_from_l1_matches_materialized_l1_input_gradient()
         };
         let mut trainer = create_layerstack_trainer_with_options(&context, true, options)?;
         trainer.set_skip_optimizer_for_test(true);
+        let mut net = trainer.to_layerstack_weights()?;
+        for (i, w) in net.l1_shared_weight.iter_mut().enumerate() {
+            *w = ((i % 23) as f32 - 11.0) * 0.004;
+        }
+        trainer.load_layerstack_weights(&net)?;
+        trainer.sync_ft_forward_weights()?;
         let mut batch = BatchData::smoke_dummy(SMOKE_BATCH, options.feature_set);
         batch.bucket_idx = (0..SMOKE_BATCH as i32)
-            .map(|r| [3, 0, 2, 0, 1][r as usize % 5])
+            .map(|r| [3, 0, 2, 0, 1, 4, -1][r as usize % 7])
             .collect();
         let _ = trainer.step(&batch.as_ref(), 1.0e-3, 0.0, SMOKE_LOSS_WRM)?;
         let (production, reference, nonzero) =
