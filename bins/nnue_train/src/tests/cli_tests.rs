@@ -1430,6 +1430,25 @@ fn forward_only_covers_eval_only_and_rescore() {
     assert!(is_forward_only(&rescore));
 }
 
+#[cfg(feature = "native")]
+#[test]
+fn forward_only_runs_report_ignored_speed_options() {
+    let noted = |global: &[&str], speed: &[&str]| {
+        let args = [&["nnue-train"], global, &["layerstack"], speed].concat();
+        let cli = Cli::try_parse_from(args).unwrap();
+        let ArchCommand::LayerStack(layerstack) = &cli.arch else {
+            unreachable!()
+        };
+        crate::training::forward_only_speed_note(&cli, &layerstack.speed).is_some()
+    };
+    for speed in [&["--fuse-ft-forward-post"][..], &["--ft-dense-rows", "100"]] {
+        assert!(!noted(&[], speed));
+        assert!(noted(&["--eval-only"], speed));
+        assert!(noted(&["--rescore-input", "x.psv"], speed));
+    }
+    assert!(!noted(&["--eval-only"], &[]));
+}
+
 /// main は `--eval-only` 等の診断フラグでは `--data` 不在でも `run_training` へ dispatch
 /// する。reject が `data.expect` より前に走らないと clean error が panic に化けるため、
 /// 実経路 (`run_training` → `run_simple_training`) で clean な `Err` になることを固定する。
@@ -1586,7 +1605,7 @@ fn layerstack_args(argv: &[&str]) -> LayerstackArgs {
         .expect("layerstack CLI should parse")
         .arch
     {
-        ArchCommand::LayerStack(args) => args,
+        ArchCommand::LayerStack(args) => *args,
         ArchCommand::Simple(_) => unreachable!("layerstack subcommand was requested"),
         ArchCommand::BenchPos(_) => unreachable!("layerstack subcommand was requested"),
         ArchCommand::BuildInfo | ArchCommand::LoaderDigest(_) => {

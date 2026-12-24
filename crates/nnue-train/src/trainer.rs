@@ -63,6 +63,7 @@ use shogi_features::progress_kpabs::ShogiProgressKPAbs;
 
 use crate::dataloader::{Batch, BucketMode, BucketedPrefetchedLoader, DualLabelMode, ScoreSource};
 use crate::experiment::{ExperimentLogger, format_utc_iso, now_epoch_secs};
+use crate::packed_indices::IndexAllocator;
 use crate::schedule::{LrScheduler, WdlScheduler};
 use crate::wdl_jitter::WdlJitter;
 use gpu_kernels::pointwise::wdl_jitter::WdlBlend;
@@ -296,6 +297,12 @@ impl<'a> CheckpointProducer<'a> {
 /// `bins/nnue_train::GpuTrainer` が impl する。本 trait を介すことで loop driver
 /// を GPU 非依存に保ち (CPU-only crate に置ける)、mock backend で単体テストできる。
 pub trait TrainerBackend {
+    /// Memory for loader batches in packed form, or `None` when [`Self::train_step`] reads the
+    /// padded rows of the batch.
+    fn packed_index_allocator(&self) -> Option<std::sync::Arc<dyn IndexAllocator>> {
+        None
+    }
+
     fn prepare_ft_pairs(&mut self, _batch: &Batch) -> io::Result<Option<usize>> {
         Ok(None)
     }
@@ -1150,6 +1157,7 @@ where
         cfg.mix_seed,
         resume_position,
         keep_bucket,
+        backend.packed_index_allocator(),
     )?;
 
     let (score_override, score_override_mask, dual_label_psv) = match &cfg.score_source {
@@ -1277,6 +1285,8 @@ where
     // 直前 batch を `prev_pending` に保持し、次 `train_step` が queue 済 H2D を消化
     // した時点で recycle する (次 step の event sync が直前 batch の full pipeline
     // 完了を保証する)。同期 backend では実害なしだが、async backend を含めて統一形。
+    // backend が確保した index buffer は書き込み前に自分の転送完了を待つので、この遅延は
+    // worker をそこで待たせない役割になる。
     let mut prev_pending: Option<(Batch, Vec<i32>)> = None;
 
     // sb 内 batch 進捗 print の頻度 (env var で可変、`0` で disable)。stderr が
@@ -1377,8 +1387,9 @@ where
                 }
             }
             let loss = backend.train_step(&batch, &buckets, lr, wdl, cfg.loss)?;
-            // 直前 batch を recycle: その H2D は今 `train_step` 呼出内の event sync で
-            // 完了済 (lag-1 pipeline)。very first batch は prev_pending=None で no-op。
+            // 直前 batch を recycle: 詰めた index buffer は書き込み前に自分の転送完了を待ち、
+            // それ以外の H2D は今 `train_step` 呼出内の event sync で完了済 (lag-1 pipeline)。
+            // very first batch は prev_pending=None で no-op。
             if let Some(prev) = prev_pending.take() {
                 loader.recycle(prev);
             }
@@ -2315,6 +2326,7 @@ pub(crate) mod tests {
         seen_features: Vec<Vec<i32>>,
         write_checkpoints: bool,
         bucketless: bool,
+        packed: bool,
         control_updates: Vec<(usize, PathBuf, String)>,
         /// `validate_step` の呼び出し回数 (held-out validation の検証用)。
         validate_steps: usize,
@@ -2348,6 +2360,7 @@ pub(crate) mod tests {
                 seen_features: Vec::new(),
                 write_checkpoints: false,
                 bucketless: false,
+                packed: false,
                 control_updates: vec![],
                 validate_steps: 0,
                 clamp_reads: 0,
@@ -2363,6 +2376,13 @@ pub(crate) mod tests {
     }
 
     impl TrainerBackend for MockBackend {
+        fn packed_index_allocator(&self) -> Option<std::sync::Arc<dyn IndexAllocator>> {
+            self.packed.then(|| {
+                std::sync::Arc::new(crate::packed_indices::PageableIndices)
+                    as std::sync::Arc<dyn IndexAllocator>
+            })
+        }
+
         fn completed_steps(&self) -> u64 {
             self.steps as u64
         }
@@ -2405,12 +2425,10 @@ pub(crate) mod tests {
             self.max_batch_positions = self.max_batch_positions.max(batch.n_positions);
             self.seen_scores
                 .extend_from_slice(&batch.score[..batch.n_positions]);
-            for i in 0..batch.n_positions {
-                let start = i * batch.max_active;
-                let end = start + batch.nnz[i] as usize;
-                let mut features = batch.stm_indices[start..end].to_vec();
-                features.extend_from_slice(&batch.nstm_indices[start..end]);
-                self.seen_features.push(features);
+            assert_eq!(batch.packed.is_some(), self.packed);
+            let [stm, nstm] = batch.active_rows();
+            for (stm, nstm) in stm.zip(nstm) {
+                self.seen_features.push([stm, nstm].concat());
             }
             self.seen_lr.push(lr);
             self.seen_wdl.push(wdl_lambda);
@@ -3023,6 +3041,7 @@ pub(crate) mod tests {
             ft_weight_decay: None,
             ft_weight_clamp_i8: None,
             ft_grad_keep: None,
+            speed: Default::default(),
             ft_weight_qat: None,
             ft_i8_clamp: None,
             ft_weight_qat_start_sb: None,
@@ -3114,6 +3133,76 @@ pub(crate) mod tests {
             Some(nnue_format::layerstack_weights::FV_SCALE),
         );
         ExperimentLogger::new(path, doc)
+    }
+
+    #[test]
+    fn packed_batches_train_and_resume_like_padded_batches() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = sample_psv_path();
+        let train = |packed, cfg: &TrainingConfig| {
+            let mut backend = MockBackend::new().with_file_writes();
+            backend.packed = packed;
+            run(
+                &mut backend,
+                std::slice::from_ref(&path),
+                &ShogiProgressKPAbs,
+                &ConstantLR { value: 1e-3 },
+                &ConstantWDL { value: 0.0 },
+                cfg,
+                None,
+            )
+            .unwrap();
+            (backend.seen_features, backend.seen_scores)
+        };
+        let state = |output: &Path, superbatch: usize| {
+            crate::loader_state::LoaderState::load(&output.join(format!("test-{superbatch}.ckpt")))
+                .unwrap()
+                .expect("loader state")
+        };
+        for (window_mib, filtered) in [(0, false), (1, false), (0, true), (1, true)] {
+            let config = |name: &str| TrainingConfig {
+                batch_size: 16,
+                output_dir: dir.path().join(format!("{name}-{window_mib}-{filtered}")),
+                batches_per_superbatch: 5,
+                end_superbatch: 4,
+                save_rate: 1,
+                threads: 3,
+                test_data: Some(path.clone()),
+                test_positions: Some(32),
+                teacher_shuffle_buffer_mib: window_mib,
+                teacher_shuffle: window_mib != 0,
+                mix_sources: vec![crate::dataloader::MixSource::new(path.clone(), 0.25)],
+                sampling: crate::sampling::Sampling {
+                    bucket_keep_rates: filtered.then(|| vec![0.6; 9]),
+                    ..Default::default()
+                },
+                ..base_cfg()
+            };
+            let padded = config("padded");
+            let expected = train(false, &padded);
+            let packed = config("packed");
+            assert_eq!(train(true, &packed), expected);
+            for superbatch in 1..=4 {
+                assert_eq!(
+                    format!("{:?}", state(&packed.output_dir, superbatch)),
+                    format!("{:?}", state(&padded.output_dir, superbatch)),
+                );
+            }
+
+            let resumed = TrainingConfig {
+                start_superbatch: 3,
+                resume_checkpoint: Some(padded.output_dir.join("test-2.ckpt")),
+                ..config("resumed")
+            };
+            let (features, scores) = train(true, &resumed);
+            let consumed = 2 * 5 * 16;
+            assert_eq!(features, expected.0[consumed..]);
+            assert_eq!(scores, expected.1[consumed..]);
+            assert_eq!(
+                format!("{:?}", state(&resumed.output_dir, 4)),
+                format!("{:?}", state(&padded.output_dir, 4)),
+            );
+        }
     }
 
     #[test]

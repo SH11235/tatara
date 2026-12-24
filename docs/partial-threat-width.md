@@ -55,9 +55,31 @@ are off by default. Compare playing strength before adopting them for a recipe.
 The gain depends on the GPU and is hidden when reading the training data is the
 bottleneck. Use the same values when resuming a run.
 
+## Faster training with the same objective
+
+These LayerStack options are off by default. They change which GPU kernels run
+and at most the rounding, not the training objective. They require the native
+backend and can be combined when the requirements of each are met.
+
+| Option | Effect | Requirements |
+| --- | --- | --- |
+| `--l1-skip-zero-shared` | Skips the shared L1 product in the FT gradient while dense QAT holds the shared weights at zero | `--qat dense`, `--ft-fp16-out`; above 64 L1 outputs also `--l1-shared-from-buckets true`, which already skips the product |
+| `--ft-grad-keep-norm-in-post` | Computes the gradient norm for `--ft-grad-keep` while writing the FT output gradient | `--ft-grad-keep` below 1, `--ft-fp16-out`, at most 64 L1 outputs |
+| `--batch-dense-optimizer` | Updates the weights and biases outside the FT weight table together | None |
+| `--l1-grad-from-levels` | Computes the L1 weight gradient from the integer L1 inputs | `--qat dense`, `--ft-fp16-out`, `--l1-shared-from-buckets true` |
+| `--fuse-ft-forward-post` | Computes the FT sums and the L1 inputs in one pass | `--qat dense`, `--ft-i8-clamp` |
+| `--fuse-layerstack-tail` | Computes L2, L3, the loss and their gradients in one kernel | `--qat dense`, `--layerstack-head dense-concat`, 16, 32, 48, 64 or 80 L1 outputs, at most 64 L2 outputs |
+| `--ft-dense-rows N` | Sums the FT gradient of about the N most frequent rows with a matrix product; N is a multiple of 128 up to 4096 | `--ft-grad-keep` below 1, `--ft-fp16-out`, `--ft-out` and `--threat-width` divisible by 8; conflicts with `--freeze-ft`, `--psqt` and `--precision-steps` |
+
+`--l1-shared-from-buckets` is on by default, and `--all-optim` includes
+`--ft-fp16-out`. Training stops at startup when a requirement is not met. The
+startup log also names requested options that stay inactive for the whole run
+or start only once QAT does. With `--eval-only` or `--rescore-input` these
+options have no effect, and the log says so.
+
 ## Sharing FT gradient sums
 
-Usually you can leave both LayerStack speed settings at their defaults.
+Usually you can leave `--ft-pair-rows` and `--l1-shared-from-buckets` at their defaults.
 `--ft-pair-rows auto` shares gradient sums for up to 1,000 disjoint feature
 pairs only when the trainer automatically chooses tile gather because a column
 tile takes more than half of the GPU's L2 cache (known L2 below 80 MiB).
@@ -93,7 +115,7 @@ superbatch 2 onward. Specify 1000 if it is consistently faster.
 LayerStack training also sums bucket gradients for shared L1 parameters by
 default. The TF32 path can combine weights before multiplication.
 `--l1-shared-from-buckets` enables this explicitly and
-`--l1-shared-from-buckets=false` disables it. Both speed settings preserve
+`--l1-shared-from-buckets=false` disables it. `--ft-pair-rows` and `--l1-shared-from-buckets` preserve
 the training objective. Floating-point rounding can differ, especially with
 TF32, so subsequent training can diverge.
 

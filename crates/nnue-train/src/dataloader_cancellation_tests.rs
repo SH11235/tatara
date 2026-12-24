@@ -89,7 +89,9 @@ fn spawn_controlled_reader(reader: TrainingPsvReader) -> BucketedPrefetchedLoade
         false,
         reader,
         Path::new("teacher.psv"),
+        None,
     )
+    .unwrap()
 }
 
 #[test]

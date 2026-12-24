@@ -4,7 +4,7 @@ use gpu_runtime::{
     CudaContext, CudaEvent, CudaModule, CudaStream, DeviceBuffer, LaunchConfig, cuda_launch,
 };
 use nnue_format::layerstack_weights::FtQa;
-use nnue_train::dataloader::Batch;
+use nnue_train::{dataloader::Batch, packed_indices::PackedIndices};
 use shogi_features::FeatureSetSpec;
 
 use crate::kernel_module::*;
@@ -281,6 +281,8 @@ pub(crate) struct BatchData<'a> {
     pub(crate) n_pos: usize,
     pub(crate) stm_indices: &'a [i32], // (n_pos × max_active)、-1 padding 可
     pub(crate) nstm_indices: &'a [i32],
+    /// `Some` なら index はここにあり、上の 2 slice は空。
+    pub(crate) packed: Option<&'a PackedIndices>,
     pub(crate) nnz: &'a [i32], // (n_pos)、両 perspective 共通の実 active 数
     pub(crate) bucket_idx: &'a [i32], // (n_pos)、progress-kpabs が emit する 0..num_buckets-1
     pub(crate) score: &'a [f32], // (n_pos)、target eval cp の元
@@ -307,6 +309,7 @@ impl BatchDataOwned {
             n_pos: n,
             stm_indices: &self.stm_indices,
             nstm_indices: &self.nstm_indices,
+            packed: None,
             nnz: &self.nnz,
             bucket_idx: &self.bucket_idx,
             score: &self.score,
@@ -392,7 +395,11 @@ impl BatchData<'_> {
             batch.feature_set.canonical_name(),
             max_active
         );
-        let span = n_pos * max_active;
+        let span = if batch.packed.is_some() {
+            0
+        } else {
+            n_pos * max_active
+        };
         let norm = if n_pos == 0 {
             0.0
         } else {
@@ -402,6 +409,7 @@ impl BatchData<'_> {
             n_pos,
             stm_indices: &batch.stm_indices[..span],
             nstm_indices: &batch.nstm_indices[..span],
+            packed: batch.packed.as_ref(),
             nnz: &batch.nnz[..n_pos],
             bucket_idx,
             score: &batch.score[..n_pos],
@@ -417,6 +425,7 @@ macro_rules! trainer_backend_impl {
         feature_set: $($feature_set:ident).+,
         batch: $batch_kind:ident,
         weights: $weights:ident,
+        $(index_allocator: $index_allocator:ident,)?
         $(prepare_pairs: $prepare_pairs:ident,)?
         $(begin_superbatch: $begin_superbatch:ident,)?
         $(finish_superbatch: $finish_superbatch:ident,)?
@@ -431,6 +440,15 @@ macro_rules! trainer_backend_impl {
             fn completed_steps(&self) -> u64 {
                 self.step_count
             }
+
+            $(
+                #[cfg(feature = "native")]
+                fn packed_index_allocator(
+                    &self,
+                ) -> Option<std::sync::Arc<dyn nnue_train::packed_indices::IndexAllocator>> {
+                    self.$index_allocator()
+                }
+            )?
 
             $(
                 #[cfg(feature = "native")]
@@ -750,7 +768,8 @@ pub(crate) fn copy_host_to_device_async_i32(
     // SAFETY: `buf.cu_deviceptr()` は確保済みの有効 device ptr で、直上の assert
     // により `bytes` は容量内。`stream` は同 context。copy は async のため `src`
     // の生存は caller が保証する: pinned 経路 (`InputUploadRing`) は h2d 完了
-    // event で slot 再利用を gate し、pageable 経路 (`BatchData` の slice) は
+    // event で slot 再利用を gate し、`PinnedIndexBuffer` は書き込みと解放の前に自分の
+    // 転送完了 event を待ち、pageable 経路 (`BatchData` の slice) は
     // 「pageable src は staging へ copy してから return する」という CUDA Driver
     // API の同期挙動 (API synchronization behavior) に依る。
     unsafe { gpu_runtime::memcpy_htod_async(buf, src, stream)? };
@@ -842,6 +861,54 @@ unsafe extern "C" {
         c: *mut f32,
         ldc: std::os::raw::c_int,
     ) -> cublasStatus_t;
+    #[cfg(feature = "native")]
+    fn cublasGemmEx(
+        handle: cublasHandle_t,
+        transa: cublasOperation_t,
+        transb: cublasOperation_t,
+        m: std::os::raw::c_int,
+        n: std::os::raw::c_int,
+        k: std::os::raw::c_int,
+        alpha: *const std::ffi::c_void,
+        a: *const std::ffi::c_void,
+        a_type: std::os::raw::c_int,
+        lda: std::os::raw::c_int,
+        b: *const std::ffi::c_void,
+        b_type: std::os::raw::c_int,
+        ldb: std::os::raw::c_int,
+        beta: *const std::ffi::c_void,
+        c: *mut std::ffi::c_void,
+        c_type: std::os::raw::c_int,
+        ldc: std::os::raw::c_int,
+        compute_type: std::os::raw::c_int,
+        algo: std::os::raw::c_int,
+    ) -> cublasStatus_t;
+}
+
+/// `cudaDataType` / `cublasComputeType_t` / `cublasGemmAlgo_t` values from the CUDA headers.
+#[cfg(feature = "native")]
+const CUDA_R_32F: std::os::raw::c_int = 0;
+#[cfg(feature = "native")]
+const CUDA_R_16F: std::os::raw::c_int = 2;
+#[cfg(feature = "native")]
+const CUBLAS_COMPUTE_32F: std::os::raw::c_int = 68;
+#[cfg(feature = "native")]
+const CUBLAS_GEMM_DEFAULT: std::os::raw::c_int = -1;
+
+/// Row-major `C[m, n] += scale * X[k, m]^T Y[k, n]` (or `=`) with row strides in elements.
+#[cfg(feature = "native")]
+pub(crate) struct HalfGemm {
+    pub(crate) m: usize,
+    pub(crate) n: usize,
+    pub(crate) k: usize,
+    pub(crate) x: *const f16,
+    pub(crate) x_stride: usize,
+    pub(crate) y: *const f16,
+    pub(crate) y_stride: usize,
+    pub(crate) c: *mut f32,
+    pub(crate) c_stride: usize,
+    pub(crate) scale: f32,
+    pub(crate) add: bool,
 }
 
 /// RAII wrapper for `cublasHandle_t`。Create 失敗 / Set stream 失敗 / Destroy 失敗を
@@ -957,6 +1024,47 @@ impl CublasHandle {
         };
         if status != CUBLAS_STATUS_SUCCESS {
             return Err(format!("cublasSgemm_v2 (fwd) failed: status={status}").into());
+        }
+        Ok(())
+    }
+
+    /// FP16 inputs with FP32 accumulation and output.
+    ///
+    /// SAFETY: every pointer is device memory covering its rows at the given stride, and `c`
+    /// does not overlap the inputs.
+    #[cfg(feature = "native")]
+    pub(crate) unsafe fn gemm_half_xt_y_rowmajor(
+        &self,
+        g: &HalfGemm,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let alpha = g.scale;
+        let beta = f32::from(u8::from(g.add));
+        // Row-major storage is the column-major transpose, so C^T = Y^T X is evaluated.
+        let status = unsafe {
+            cublasGemmEx(
+                self.handle,
+                CUBLAS_OP_N,
+                CUBLAS_OP_T,
+                i32::try_from(g.n)?,
+                i32::try_from(g.m)?,
+                i32::try_from(g.k)?,
+                (&raw const alpha).cast(),
+                g.y.cast(),
+                CUDA_R_16F,
+                i32::try_from(g.y_stride)?,
+                g.x.cast(),
+                CUDA_R_16F,
+                i32::try_from(g.x_stride)?,
+                (&raw const beta).cast(),
+                g.c.cast(),
+                CUDA_R_32F,
+                i32::try_from(g.c_stride)?,
+                CUBLAS_COMPUTE_32F,
+                CUBLAS_GEMM_DEFAULT,
+            )
+        };
+        if status != CUBLAS_STATUS_SUCCESS {
+            return Err(format!("cublasGemmEx failed: status={status}").into());
         }
         Ok(())
     }
@@ -1200,7 +1308,7 @@ impl Drop for AsyncLossRing {
 }
 
 #[cfg(feature = "native")]
-fn pack_sparse_index_rows(
+pub(crate) fn pack_sparse_index_rows(
     indices: &[i32],
     nnz: &[i32],
     stride: usize,
@@ -1329,6 +1437,9 @@ impl InputUploadRing {
     /// caller (`step_impl`) は呼出前に active / back device buffer を `mem::swap` 済で、
     /// `dev_*` は直前 step が読んでいない側の物理 buffer であること。これにより H2D は
     /// 直前 step の compute と物理 buffer 競合なしに並走する。
+    ///
+    /// `packed` があれば index はそこから送り、`h_stm` / `h_nstm` は読まない。同じ copy stream
+    /// 用の page-locked buffer なら直接転送し、それ以外は ring の pinned を経由する。
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn upload(
         &mut self,
@@ -1345,6 +1456,7 @@ impl InputUploadRing {
         h_score: &[f32],
         dev_wdl: &DeviceBuffer<f32>,
         h_wdl: &[f32],
+        packed: Option<&PackedIndices>,
         overlap_index_staging: bool,
     ) -> Result<(), Box<dyn std::error::Error>> {
         assert!(
@@ -1378,9 +1490,29 @@ impl InputUploadRing {
             .as_ref()
             .expect("InputUploadRing::upload (LayerStack) requires bucket-enabled ring");
         let cs: &CudaStream = &self.copy_stream;
+        if let Some(packed) = packed {
+            // The device expands `nnz.len()` rows and finds the indices right after their offsets.
+            if self.compact_stride.is_none() || packed.rows() != h_nnz.len() {
+                return Err(
+                    "packed input indices need a full batch and packed device input".into(),
+                );
+            }
+        }
+        let direct = match packed {
+            Some(packed) => self.upload_page_locked(packed, dev_stm, dev_nstm)?,
+            None => false,
+        };
+        let [h_stm, h_nstm] = match packed {
+            Some(_) if direct => [&[][..]; 2],
+            Some(packed) => packed.used(),
+            None => [h_stm, h_nstm],
+        };
         let stage = |source: &[i32], pinned: *mut i32| {
+            assert!(source.len() <= self.cap_idx);
             #[cfg(feature = "native")]
-            if let Some(stride) = self.compact_stride {
+            if packed.is_none()
+                && let Some(stride) = self.compact_stride
+            {
                 // SAFETY: this slot's DMA has finished. Only the packed prefix is initialized.
                 let dest = unsafe { std::slice::from_raw_parts_mut(pinned.cast(), self.cap_idx) };
                 return pack_sparse_index_rows(source, h_nnz, stride, dest);
@@ -1445,6 +1577,38 @@ impl InputUploadRing {
         // compute stream は H2D 完了後に forward が input を読むよう待つ。
         compute_stream.wait(&self.h2d_done[slot])?;
         Ok(())
+    }
+
+    /// Queues the index copies straight from `packed` when its buffers are page-locked and tied to
+    /// this copy stream. Returns whether it did.
+    #[cfg(feature = "native")]
+    fn upload_page_locked(
+        &self,
+        packed: &PackedIndices,
+        dev_stm: &DeviceBuffer<i32>,
+        dev_nstm: &DeviceBuffer<i32>,
+    ) -> Result<bool, Box<dyn std::error::Error>> {
+        let [Some(stm), Some(nstm)] = packed.buffers().map(|buffer| {
+            (buffer as &dyn std::any::Any)
+                .downcast_ref::<crate::pinned_indices::PinnedIndexBuffer>()
+                .filter(|buffer| buffer.uses(&self.copy_stream))
+        }) else {
+            return Ok(false);
+        };
+        let len = packed.used()[0].len();
+        stm.upload(dev_stm, len)?;
+        nstm.upload(dev_nstm, len)?;
+        Ok(true)
+    }
+
+    #[cfg(not(feature = "native"))]
+    fn upload_page_locked(
+        &self,
+        _packed: &PackedIndices,
+        _dev_stm: &DeviceBuffer<i32>,
+        _dev_nstm: &DeviceBuffer<i32>,
+    ) -> Result<bool, Box<dyn std::error::Error>> {
+        Ok(false)
     }
 
     /// Simple アーキ用 upload: bucket buffer を持たない 5 buffer 版
