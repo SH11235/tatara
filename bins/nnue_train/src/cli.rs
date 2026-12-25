@@ -2123,10 +2123,13 @@ pub(crate) struct SpeedArgs {
     /// Update the FT weights only once per K steps (1, 2, 3 or 6; 1 disables), from the sum of
     /// the K gradients. Learning rates, weight decay and norm-loss of the skipped steps are
     /// applied together, and the second moment uses the square of the sum. The FT bias and the
-    /// layers after the FT keep their per-step updates. Changes the training result. Requires
-    /// --optimizer ranger, --ft-grad-keep below 1, --ft-fp16, --ft-fp16-out, --ft-factorize, and
-    /// a Threat profile with a partial --threat-width, --ft-i8-clamp or --threat-square-factorize.
-    /// Conflicts with --freeze-ft, --psqt, --precision-steps and --ft-pair-rows.
+    /// layers after the FT keep their per-step updates. The first few steps of a new run, before
+    /// the optimizer uses its variance estimate, and the last step of a superbatch always update.
+    /// Changes the training result. Requires --optimizer ranger, --ft-grad-keep below 1,
+    /// --ft-fp16, --ft-fp16-out, --ft-factorize, and a Threat profile with a partial
+    /// --threat-width, --ft-i8-clamp or --threat-square-factorize. The Threat width must be
+    /// divisible by 8. Conflicts with --freeze-ft, --psqt, --precision-steps, --ft-pair-rows and
+    /// an --ft-weight-clamp-i8-interval above 0.
     #[arg(long, default_value_t = 1, value_name = "K", value_parser = parse_update_interval)]
     pub(crate) ft_update_interval: u64,
 }

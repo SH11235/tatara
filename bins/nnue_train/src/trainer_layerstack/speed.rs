@@ -971,8 +971,8 @@ mod tests {
         Ok(())
     }
 
-    /// All speed options except --ft-dense-rows together: a run that starts before either QAT
-    /// resumes bit for bit.
+    /// All speed options except --ft-dense-rows and --ft-update-interval together: a run that
+    /// starts before either QAT resumes bit for bit.
     #[test]
     fn speed_options_resume_across_qat_start() -> Result<(), Box<dyn std::error::Error>> {
         let ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(4)?;
@@ -1716,8 +1716,8 @@ mod tests {
         Ok(state)
     }
 
-    /// All speed options except --ft-dense-rows together against the same run without them. A
-    /// third run adds --ft-dense-rows.
+    /// All speed options except --ft-dense-rows and --ft-update-interval together against the
+    /// same run without them. A third run adds --ft-dense-rows.
     #[test]
     fn speed_options_together_match_the_default_run() -> Result<(), Box<dyn std::error::Error>> {
         let ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(6)?;

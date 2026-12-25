@@ -73,11 +73,13 @@ are off by default. Compare playing strength before adopting them for a recipe.
   norm-loss of those steps are applied together, and the optimizer's second
   moment uses the square of the summed gradient. The FT bias and the layers
   after the FT are still updated on every step. A superbatch always ends with an
-  update, even when its length is not a multiple of K. It requires native
+  update, even when its length is not a multiple of K. The first few steps of a
+  new run, before the optimizer uses its variance estimate, also update every
+  time. It requires native
   LayerStack training, `--optimizer ranger`, `--ft-grad-keep` below 1,
   `--ft-factorize`, `--ft-fp16`, `--ft-fp16-out` and `--threat-profile` with a
-  partial `--threat-width`, `--ft-i8-clamp` or `--threat-square-factorize`. It
-  cannot be combined with `--freeze-ft`, `--psqt`, `--precision-steps`,
+  partial `--threat-width`, `--ft-i8-clamp` or `--threat-square-factorize`. The
+  Threat width must be divisible by 8. It cannot be combined with `--freeze-ft`, `--psqt`, `--precision-steps`,
   `--ft-pair-rows` or an `--ft-weight-clamp-i8-interval` above 0. The default of
   1 updates on every step.
 

@@ -2,8 +2,8 @@
 //!
 //! Inside a window the gradients of the real rows add up in `ft_w_grad`, and every FT weight,
 //! including the factorizer rows, stays where it is. A window closes on steps that are a multiple
-//! of the interval, which divides `RANGER_K` so that every lookahead falls on such a step, and at
-//! the end of a superbatch. The FT bias keeps its per-step update.
+//! of the interval, which divides `RANGER_K` so that every lookahead falls on such a step, on every
+//! step before the variance estimate is usable, and at the end of a superbatch. The FT bias keeps its per-step update.
 use super::*;
 
 /// Kernel parameter; must match `FtUpdateWindow` in `native_kernels.cu`.
@@ -77,7 +77,7 @@ impl GpuTrainer {
                     && self.ft_fp16_out
                     && self.sampling.is_some()
                     && self.feature_set.ft_factorize(),
-                "--ft-update-interval requires --optimizer ranger, --ft-grad-keep below 1, --ft-fp16, --ft-fp16-out, --ft-factorize, and a Threat profile with a partial --threat-width, --ft-i8-clamp or --threat-square-factorize",
+                "--ft-update-interval requires --optimizer ranger, --ft-grad-keep below 1, --ft-fp16, --ft-fp16-out, --ft-factorize, and a Threat profile with a partial --threat-width, --ft-i8-clamp or --threat-square-factorize; the Threat width must be divisible by 8",
             ),
             (
                 !self.freeze_ft
@@ -311,6 +311,9 @@ mod tests {
     const BATCH: usize = 64;
     const FT_OUT: usize = 128;
     const LR: f32 = 1e-3;
+    /// Rate of the checked window. With its decay and norm-loss factors it is large enough for
+    /// every part of the update to show in the weights.
+    const WINDOW_LR: f32 = 0.3;
     const LOSS: LossKind = LossKind::Sigmoid { scale: 1.0 / 600.0 };
 
     #[test]
@@ -381,6 +384,8 @@ mod tests {
         t.ft_w_slow.copy_from_host(&t.stream, &weights)?;
         t.optim_groups.ft_piece_lr_mult = 0.25;
         t.optim_groups.threat_lr_mult = 0.5;
+        t.optim_groups.threat_pair_virtual_lr_mult = 0.75;
+        t.optim_groups.threat_square_virtual_lr_mult = 3.0;
         t.ft_qa = FtQa::Qa255;
         t.configure_qat(Some(crate::qat::QatMode::Dense))?;
         t.enable_ft_weight_qat()?;
@@ -450,24 +455,27 @@ mod tests {
                 }
             }
             t.ft_interval = interval;
+            t.optim_groups.ft.weight_decay = 5.0;
+            t.norm_loss_factor = Some(1.0);
             t.set_skip_optimizer_for_test(false);
             let weights = t.ft_w.to_host_vec(&t.stream)?;
+            let before = FtState::read(&t)?;
             let dense = t.l1_w.to_host_vec(&t.stream)?;
             // Only the FT gradient is of interest: keep the layers after the FT in place so that
             // the three steps see the same network as above.
             let saved: Vec<Vec<f32>> = dense_state(&t)?;
             for seed in 20..22 {
-                t.step(&batch(t.feature_set, seed).as_ref(), LR, 0.0, LOSS)?;
+                t.step(&batch(t.feature_set, seed).as_ref(), WINDOW_LR, 0.0, LOSS)?;
                 assert!(t.ft_window_is_open());
                 assert!(t.weights_for_export().is_err());
                 assert_eq!(t.ft_w.to_host_vec(&t.stream)?, weights);
                 assert_ne!(t.l1_w.to_host_vec(&t.stream)?, dense);
                 restore_dense_state(&mut t, &saved)?;
             }
-            t.step(&batch(t.feature_set, 22).as_ref(), LR, 0.0, LOSS)?;
+            t.step(&batch(t.feature_set, 22).as_ref(), WINDOW_LR, 0.0, LOSS)?;
             assert!(!t.ft_window_is_open());
-            assert_ne!(t.ft_w.to_host_vec(&t.stream)?, weights);
             let (forward, gradient) = t.ft_forward_state_to_host_for_test()?;
+            check_replayed_update(&t, &before, &gradient)?;
             let scale = expected.iter().fold(0.0_f64, |m, g| m.max(g.abs()));
             assert!(scale > 0.0);
             close(
@@ -488,6 +496,114 @@ mod tests {
             assert_eq!(t.ft_forward_state_to_host_for_test()?.0, forward);
             t.weights_for_export()?;
         }
+        Ok(())
+    }
+
+    struct FtState {
+        weights: Vec<f32>,
+        momentum: Vec<f32>,
+        velocity: Vec<f32>,
+        slow: Vec<f32>,
+    }
+
+    impl FtState {
+        fn read(t: &GpuTrainer) -> Result<Self, Box<dyn std::error::Error>> {
+            Ok(Self {
+                weights: t.ft_w.to_host_vec(&t.stream)?,
+                momentum: t.ft_w_m.to_host_f32(&t.stream, FT_OPT_M_SCALE)?,
+                velocity: t.ft_w_v.to_host_f32(&t.stream, FT_OPT_V_SCALE)?,
+                slow: t.ft_w_slow.to_host_vec(&t.stream)?,
+            })
+        }
+    }
+
+    /// Replays the three steps of the window that just closed one by one on the host, giving each
+    /// a third of the summed gradient, and compares the weights after the lookahead.
+    fn check_replayed_update(
+        t: &GpuTrainer,
+        before: &FtState,
+        gradient: &[f32],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        const STEPS: u64 = 3;
+        assert!(t.step_count.is_multiple_of(RANGER_K));
+        let lr = f64::from(WINDOW_LR);
+        let (b1, b2) = (f64::from(t.beta1()), f64::from(BETA2));
+        let width = t.feature_set.threat_width(FT_OUT);
+        let real = t.feature_set.ft_weight_len(FT_OUT);
+        let piece_virtual_end = real + t.feature_set.piece_inputs() * FT_OUT;
+        // (end, row width, learning-rate multiplier) in memory order.
+        let ranges = [
+            (t.ft_threat_start(), FT_OUT, 0.25),
+            (real, width, 0.5),
+            (piece_virtual_end, FT_OUT, 1.0),
+            (t.threat_square_base(), width, 0.75),
+            (t.king_region_base(), width, 0.5 * 3.0),
+        ];
+        assert_eq!(t.king_region_base(), before.weights.len());
+        let mut layout = Vec::with_capacity(before.weights.len());
+        for (end, row_width, multiplier) in ranges {
+            let begin = layout.len();
+            assert!(begin < end);
+            // The halves of a narrow row belong to the first columns of each perspective half.
+            layout.extend((0..end - begin).map(|i| match i % row_width {
+                c if c < row_width / 2 => (c, multiplier),
+                c => (FT_OUT / 2 + c - row_width / 2, multiplier),
+            }));
+        }
+        let mut norms = [0.0_f64; FT_OUT];
+        for (&w, &(column, _)) in before.weights.iter().zip(&layout) {
+            norms[column] += f64::from(w).powi(2);
+        }
+        let norm_scale = norms.map(|sum| {
+            let correction = 2.0 * (1.0 - 1.0 / (sum.sqrt() + f64::from(EPS)));
+            (1.0 - lr * correction).powi(STEPS as i32)
+        });
+        let step_sizes: Vec<f64> = (t.step_count - STEPS + 1..=t.step_count)
+            .map(|step| {
+                let (step_size, denom, ..) = t.optimizer.kernel_scalars(
+                    step,
+                    t.beta1(),
+                    BETA2,
+                    N_SMA_THRESHOLD,
+                    EPS,
+                    t.adam_bias_correction,
+                );
+                assert_ne!(denom, 0);
+                f64::from(step_size)
+            })
+            .collect();
+        // The kernel spreads the rates evenly over the window, too.
+        let mean_step_size = step_sizes.iter().sum::<f64>() / STEPS as f64;
+        let after = t.ft_w.to_host_vec(&t.stream)?;
+        let mut moved = [0.0_f64; 5];
+        for (i, &(column, multiplier)) in layout.iter().enumerate() {
+            let g = f64::from(gradient[i]);
+            let mut m = f64::from(before.momentum[i]);
+            let v = b2.powi(STEPS as i32) * f64::from(before.velocity[i]) + (1.0 - b2) * g * g;
+            let mut w = f64::from(before.weights[i]) * norm_scale[column];
+            for step_size in &step_sizes {
+                w *= 1.0 - 5.0 * lr * multiplier * step_size;
+            }
+            for _ in 0..STEPS {
+                m = b1 * m + (1.0 - b1) * g / STEPS as f64;
+                w -= lr * multiplier * mean_step_size * m / (v.sqrt() + f64::from(EPS));
+            }
+            let slow = f64::from(before.slow[i]);
+            let expected = slow + f64::from(RANGER_ALPHA) * (w - slow);
+            let actual = f64::from(after[i]);
+            let change = expected - f64::from(before.weights[i]);
+            assert!(
+                (actual - expected).abs() <= 1e-3 * change.abs() + 3e-7 * expected.abs() + 1e-7,
+                "weight {i}: {actual} {expected}, before {}",
+                before.weights[i]
+            );
+            let range = ranges
+                .iter()
+                .position(|&(end, ..)| i < end)
+                .expect("a range");
+            moved[range] = moved[range].max(change.abs());
+        }
+        assert!(moved.iter().all(|&m| m > 1e-5), "{moved:?}");
         Ok(())
     }
 
