@@ -48,7 +48,7 @@ The training matrix is packed as `[piece real × L, Threat real × T, piece virt
 
 ## Faster training with changed updates
 
-Five options make training faster and also change what the network learns. All
+Six options make training faster and also change what the network learns. All
 are off by default. Compare playing strength before adopting them for a recipe.
 
 - `--ft-grad-keep R` (0.05 to 1) computes FT weight gradients from a random
@@ -99,6 +99,18 @@ are off by default. Compare playing strength before adopting them for a recipe.
   requires `--ft-grad-keep` below 1, `--ft-fp16-out` and at most 64 L1 outputs,
   and cannot be combined with a positive `--king-aux-weight`.
   `--ft-grad-keep-norm-in-post` has no effect with it.
+- `--ft-grad-gather-i8` rounds the FT output gradient of each position kept by
+  `--ft-grad-keep` to int8 before the sparse index sums it. Each position has
+  its own scale, set by its largest value over both perspectives, so values
+  below about 1/254 of that become zero. Rows summed by `--ft-dense-rows` keep
+  FP16. It can be combined with the other options of this list. It is meant for a wide Threat part on a GPU with a large L2 cache, and
+  adds about 2 × batch size × `--ft-out` bytes of GPU memory. It requires
+  native LayerStack training, `--ft-grad-keep` below 1, `--ft-fp16-out`,
+  `--threat-profile`, `--ft-out` up to 8192, both widths divisible by 8, and a
+  gather that reads both perspectives together. Automatic selection uses such a
+  gather for most widths on GPUs with at least 80 MiB of L2; elsewhere set
+  `TATARA_PARTIAL_GATHER` to `interleaved` or `interleaved-tile`. It cannot be
+  combined with `--freeze-ft`, `--psqt` or `--precision-steps`.
 
 `--ft-grad-keep` and `--ft-update-interval` can change during a run. A list such
 as `--ft-update-interval 6,3@120` starts with 6 and uses 3 from superbatch 120

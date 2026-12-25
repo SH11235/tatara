@@ -2577,6 +2577,9 @@ pub(crate) struct GpuTrainer {
     #[cfg(feature = "native")]
     kept_rows: Option<kept_rows::KeptRows>,
     #[cfg(feature = "native")]
+    /// `--ft-grad-gather-i8` の勾配の写し。無効なら `None`。
+    int8_gradient: Option<int8_gradient::Int8Gradient>,
+    #[cfg(feature = "native")]
     /// `--ft-update-interval` の状態。1 なら `None`。
     ft_interval: Option<ft_interval::FtInterval>,
     #[cfg(feature = "native")]
@@ -3907,6 +3910,8 @@ impl GpuTrainer {
             dense_rows: None,
             #[cfg(feature = "native")]
             kept_rows: None,
+            #[cfg(feature = "native")]
+            int8_gradient: None,
             #[cfg(feature = "native")]
             ft_interval: None,
             #[cfg(feature = "native")]
@@ -8660,6 +8665,8 @@ impl GpuTrainer {
             self.begin_dense_rows(b)?;
         }
         #[cfg(feature = "native")]
+        self.pack_int8_gradient(b)?;
+        #[cfg(feature = "native")]
         let active_rows_only = self.ft_fused_optimizer_applies(self.step_count + 1);
         #[cfg(not(feature = "native"))]
         let active_rows_only = false;
@@ -8877,7 +8884,10 @@ impl GpuTrainer {
             prof_tick!("phC_scat");
             #[cfg(feature = "native")]
             if let Some(stm) = interleaved {
-                if iter_idx == 1 && self.partial_gather == PartialGather::InterleavedTile {
+                if let (1, Some(int8)) = (iter_idx, &self.int8_gradient) {
+                    self.launch_int8_gather(int8, stm, dft_inv_scale)?;
+                    prof_tick!("phD_interleaved");
+                } else if iter_idx == 1 && self.partial_gather == PartialGather::InterleavedTile {
                     self.launch_ft_gather_interleaved_tile(stm, dft_inv_scale)?;
                     prof_tick!("phD_interleaved");
                 } else if iter_idx == 1 {
@@ -11558,6 +11568,8 @@ mod checkpoint_snapshot_tests;
 mod dense_rows;
 #[cfg(feature = "native")]
 mod ft_interval;
+#[cfg(feature = "native")]
+mod int8_gradient;
 #[cfg(feature = "native")]
 mod kept_rows;
 #[cfg(feature = "native")]

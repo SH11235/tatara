@@ -258,11 +258,15 @@ pub struct SpeedOptions {
     /// 行列積で勾配を求める、出現の多い FT 行の数。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ft_dense_rows: Option<usize>,
+    /// 残した局面の FT の勾配を、局面ごとの倍率を付けた 8 bit の整数に丸めてから集約する。
+    /// 勾配に丸めの誤差が加わり、学習の結果が変わる。
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ft_grad_gather_i8: bool,
     /// 勾配の無い FT 行の moment を書かず、次に使うときに経過した step 数だけまとめて減衰する。
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub ft_lazy_moments: bool,
-    /// FT の重みを、この step 数ごとに勾配の和でまとめて更新する。計算の順序や精度だけを
-    /// 変える他の項目と違い、学習の結果が変わる。superbatch で切り替える run では文字列になる。
+    /// FT の重みを、この step 数ごとに勾配の和でまとめて更新する。学習の結果が変わる。
+    /// superbatch で切り替える run では文字列になる。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ft_update_interval: Option<SuperbatchSchedule<u64>>,
     /// FT の活性を、bias を足して 0..=255 に丸めた 1 byte の整数で保存する。勾配を通す列と

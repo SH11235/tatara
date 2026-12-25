@@ -4047,6 +4047,7 @@ mod tests {
                 r#""6,3@120""#,
             ),
             (&["--ft-dense-rows", "256"], "ft_dense_rows", "256"),
+            (&["--ft-grad-gather-i8"], "ft_grad_gather_i8", "true"),
             (&["--ft-update-interval", "3"], "ft_update_interval", "3"),
             (&["--ft-u8-activation"], "ft_u8_activation", "true"),
             (&["--ft-grad-keep-from-l1"], "ft_grad_keep_from_l1", "true"),

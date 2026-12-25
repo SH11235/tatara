@@ -7896,6 +7896,156 @@ extern "C" __global__ void ft_dense_rows_compact(
     }
 }
 
+// Int8 copy of the sampled FT gradient, with one scale per position over both perspectives.
+namespace ft_grad_i8 {
+// Two FP16 magnitudes as integers. They order like the values, with infinity and NaN on top.
+__device__ __forceinline__ unsigned larger_magnitude(unsigned pair) {
+    return max(pair & 0x7fffU, pair >> 16 & 0x7fffU);
+}
+
+__device__ __forceinline__ unsigned level(unsigned short bits, float scale) {
+    return static_cast<unsigned>(static_cast<int>(rintf(__half2float(__ushort_as_half(bits)) * scale))) & 0xffU;
+}
+
+__device__ __forceinline__ unsigned two_levels(unsigned pair, float scale) {
+    return level(static_cast<unsigned short>(pair), scale)
+        | level(static_cast<unsigned short>(pair >> 16), scale) << 8;
+}
+
+struct Word {
+    unsigned levels;
+    float factor;
+};
+
+struct Columns {
+    const signed char* gradient;
+    const unsigned* positions;
+    unsigned next, end;
+};
+
+__device__ __forceinline__ Word load(
+    const Columns& side, unsigned position, unsigned rows, const float* factors
+) {
+    const auto word = reinterpret_cast<const unsigned*>(side.gradient + partial_ft_row_offset(position, rows));
+    return {*word, factors[position]};
+}
+
+__device__ __forceinline__ void accumulate(float (&sum)[4], Word value, float scale) {
+#pragma unroll
+    for (unsigned k = 0; k < 4; ++k) {
+        const auto level = static_cast<signed char>(value.levels >> 8 * k);
+        sum[k] = __fmaf_rn(static_cast<float>(level), scale * value.factor, sum[k]);
+    }
+}
+
+__device__ __forceinline__ void add_rest(
+    float (&sum)[4], Columns side, unsigned rows, float scale, const float* factors
+) {
+    auto load_word = [&](unsigned position) { return load(side, position, rows, factors); };
+    auto add_word = [&](unsigned, Word value) { accumulate(sum, value, scale); };
+#pragma unroll 1
+    for (; side.end - side.next >= 12; side.next += 12) gather_fp16_group<12>(side.positions, side.next, load_word, add_word);
+#pragma unroll 1
+    for (; side.end - side.next >= 4; side.next += 4) gather_fp16_group<4>(side.positions, side.next, load_word, add_word);
+    for (; side.next < side.end; ++side.next) add_word(0, load_word(side.positions[side.next]));
+}
+}
+
+// Rounds the kept positions of both perspectives to `levels`, and with `dense` copies their FP16
+// rows to `slots` from the same read. With `compact` the kept positions fill the gradient rows
+// below `*used`, and the later rows and factors are stale. `level_factors` gets the sampling factor
+// times the value of one level: zero for an all-zero position, and NaN for one with a non-finite
+// value, so that every row that uses the position turns NaN. The rows of dropped positions keep old
+// levels; no index refers to them. The dynamic shared memory holds both rows of each warp's position.
+extern "C" __global__ void ft_grad_i8_compact(
+    const __half* stm, unsigned long long, const __half* nstm, unsigned long long,
+    signed char* stm_levels, unsigned long long, signed char* nstm_levels, unsigned long long,
+    const float* factors, unsigned long long, float* level_factors, unsigned long long,
+    __half* stm_rows, unsigned long long, __half* nstm_rows, unsigned long long,
+    const unsigned* slots, unsigned long long, const unsigned* used, unsigned long long,
+    unsigned batch, unsigned rows, unsigned dense, unsigned compact) {
+    extern __shared__ uint2 staged[];
+    const unsigned warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const unsigned i = blockIdx.x * (blockDim.x / 32) + warp;
+    if (i >= (compact ? *used : batch) || factors[i] == 0) return;
+    const unsigned words = rows / 4;
+    const unsigned slot = dense ? slots[i] : 0xffffffffU;
+    unsigned largest = 0;
+#pragma unroll
+    for (unsigned side = 0; side < 2; ++side) {
+        const auto from = reinterpret_cast<const uint2*>((side ? nstm : stm) + partial_ft_row_offset(i, rows));
+        const auto to = reinterpret_cast<uint2*>((side ? nstm_rows : stm_rows) + partial_ft_row_offset(slot, rows));
+        uint2* stage = staged + (2 * warp + side) * words;
+        for (unsigned w = lane; w < words; w += 32) {
+            const uint2 x = from[w];
+            stage[w] = x;
+            if (slot != 0xffffffffU) to[w] = x;
+            largest = max(largest, max(ft_grad_i8::larger_magnitude(x.x), ft_grad_i8::larger_magnitude(x.y)));
+        }
+    }
+#pragma unroll
+    for (int d = 16; d; d /= 2) largest = max(largest, __shfl_xor_sync(0xffffffffU, largest, d));
+    const bool finite = largest < 0x7c00U;
+    const float maximum = __half2float(__ushort_as_half(static_cast<unsigned short>(largest)));
+    const float scale = finite && largest ? 127.f / maximum : 0.f;
+#pragma unroll
+    for (unsigned side = 0; side < 2; ++side) {
+        const auto to = reinterpret_cast<unsigned*>((side ? nstm_levels : stm_levels) + partial_ft_row_offset(i, rows));
+        const uint2* stage = staged + (2 * warp + side) * words;
+        for (unsigned w = lane; w < words; w += 32) {
+            const uint2 x = stage[w];
+            to[w] = finite ? ft_grad_i8::two_levels(x.x, scale) | ft_grad_i8::two_levels(x.y, scale) << 16 : 0U;
+        }
+    }
+    if (lane == 0) level_factors[i] = finite ? factors[i] * (maximum / 127.f) : __uint_as_float(0x7fc00000U);
+}
+
+// `ft_gather_interleaved_tile` for the levels of `ft_grad_i8_compact`; a thread handles four
+// columns. Positions have different factors, so their levels add up in FP32. Without `tile` the
+// grid is one-dimensional, a block holds one row, and all columns of a row come before the next.
+extern "C" __global__ void ft_gather_interleaved_i8(
+    const signed char* stm, unsigned long long, const unsigned* sp, unsigned long long,
+    const unsigned* so, unsigned long long, const signed char* nstm, unsigned long long,
+    const unsigned* np, unsigned long long, const unsigned* no, unsigned long long,
+    float* result, unsigned long long, const unsigned* active, unsigned long long,
+    const float* level_factors, unsigned long long, const unsigned* window_rows, unsigned long long,
+    unsigned first, unsigned features, unsigned rows, unsigned width, float scale,
+    unsigned window, unsigned tile
+) {
+    const unsigned span = 4 * blockDim.x;
+    const unsigned tiles = (width + span - 1) / span;
+    const unsigned feature = tile ? blockIdx.x * blockDim.y + threadIdx.y : blockIdx.x / tiles;
+    const unsigned c = (tile ? blockIdx.y : blockIdx.x % tiles) * span + 4 * threadIdx.x;
+    if (feature >= features || c >= width) return;
+    const unsigned f = first + feature;
+    const unsigned col = c >= width / 2 ? c + (rows - width) / 2 : c;
+    ft_grad_i8::Columns x{stm + col, sp, so[f], so[f + 1]}, y{nstm + col, np, no[f], no[f + 1]};
+    const bool add = window && ft_window_adds(window_rows, f);
+    if (x.next == x.end && y.next == y.end && (add || !active[f])) return;
+    float sum[4] = {}, other[4] = {};
+#pragma unroll 1
+    for (; x.end - x.next >= 12 && y.end - y.next >= 12; x.next += 12, y.next += 12) {
+        ft_grad_i8::Word a[12], b[12];
+#pragma unroll
+        for (unsigned k = 0; k < 12; ++k) {
+            a[k] = ft_grad_i8::load(x, sp[x.next + k], rows, level_factors);
+            b[k] = ft_grad_i8::load(y, np[y.next + k], rows, level_factors);
+        }
+#pragma unroll
+        for (unsigned k = 0; k < 12; ++k) {
+            ft_grad_i8::accumulate(sum, a[k], scale);
+            ft_grad_i8::accumulate(other, b[k], scale);
+        }
+    }
+    ft_grad_i8::add_rest(sum, x, rows, scale, level_factors);
+    ft_grad_i8::add_rest(other, y, rows, scale, level_factors);
+    float4* target = reinterpret_cast<float4*>(
+        result + partial_ft_row_offset(first, rows) + partial_ft_row_offset(feature, width) + c);
+    const float4 old = add ? *target : float4{};
+    *target = make_float4(old.x + (sum[0] + other[0]), old.y + (sum[1] + other[1]),
+                          old.z + (sum[2] + other[2]), old.w + (sum[3] + other[3]));
+}
+
 // Adds the products of the chosen rows, piece rows first, to the gradient. Every product has `rows`
 // columns, of which Threat rows use the first `width / 2` of each half. Rows without a reference in
 // the batch hold an old gradient and are skipped.

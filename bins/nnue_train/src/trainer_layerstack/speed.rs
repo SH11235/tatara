@@ -637,6 +637,10 @@ impl GpuTrainer {
             &mut unmet,
             self.new_dense_rows(options.ft_dense_rows.unwrap_or(0)),
         )?;
+        self.int8_gradient = collect_unmet(
+            &mut unmet,
+            self.new_int8_gradient(options.ft_grad_gather_i8),
+        )?;
         self.idle_ft_interval = None;
         self.ft_interval = collect_unmet(
             &mut unmet,
@@ -659,6 +663,14 @@ impl GpuTrainer {
         }
         if let Some(schedule) = &options.ft_update_interval {
             self.set_ft_interval(schedule.at(1));
+        }
+        if let Some(int8) = &self.int8_gradient {
+            println!(
+                "[train] FT gradient gather: int8, {:?} with {} columns per block, {} MiB of device memory",
+                self.partial_gather,
+                self.int8_gather_columns(),
+                int8.bytes() >> 20
+            );
         }
         self.speed = options;
         Ok(())

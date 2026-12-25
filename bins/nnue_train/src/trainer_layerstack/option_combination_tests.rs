@@ -1,6 +1,6 @@
 //! Speed options that promise the same bits must keep them when they run together.
 use super::ft_interval::tests::{FullState, full_state, uniform_batch};
-use super::speed::tests::{BATCH, FT_OUT, LOSS, integer_trainer, shape};
+use super::speed::tests::{BATCH, FT_OUT, LOSS, integer_trainer, shape, shortened, uneven_batch};
 use super::*;
 use nnue_train::experiment::SpeedOptions;
 use nnue_train::superbatch_schedule::SuperbatchSchedule;
@@ -51,12 +51,18 @@ fn assert_same_state(a: &FullState, b: &FullState, name: &str) {
 #[test]
 fn column_slab_gather_keeps_the_bits_of_a_whole_run() -> Result<()> {
     let ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(6)?;
-    for ft_dense_rows in [None, Some(128)] {
+    for (ft_dense_rows, ft_grad_gather_i8) in [
+        (None, false),
+        (Some(128), false),
+        (None, true),
+        (Some(128), true),
+    ] {
         let mut states = Vec::new();
         for gather in [PartialGather::Interleaved, PartialGather::InterleavedTile] {
             let mut t = trainer(&ctx, gather)?;
             t.configure_speed(SpeedOptions {
                 ft_dense_rows,
+                ft_grad_gather_i8,
                 ..together()
             })?;
             let initial = t.ft_w.to_host_vec(&t.stream)?;
@@ -80,9 +86,12 @@ fn schedules_keep_the_bits_of_fixed_superbatches() -> Result<()> {
     let ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(6)?;
     const INTERVALS: [u64; 4] = [3, 6, 1, 3];
     const RATIOS: [f32; 4] = [0.5, 0.2, 0.2, 0.7];
-    for ft_grad_keep_from_l1 in [false, true] {
+    for (ft_grad_keep_from_l1, ft_grad_gather_i8) in
+        [(false, false), (true, false), (false, true), (true, true)]
+    {
         let options = SpeedOptions {
             ft_grad_keep_from_l1,
+            ft_grad_gather_i8,
             ..together()
         };
         let mut scheduled = trainer(&ctx, PartialGather::Interleaved)?;
@@ -128,6 +137,53 @@ fn schedules_keep_the_bits_of_fixed_superbatches() -> Result<()> {
                 &format!("superbatch {}", i + 1),
             );
         }
+    }
+    Ok(())
+}
+
+/// Rounding the kept gradients to int8 changes the sum of a three-step window only slightly, with
+/// every other option on and a last step of fewer positions.
+#[test]
+fn int8_gather_stays_close_to_fp16_over_a_window() -> Result<()> {
+    let ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(6)?;
+    for gather in [PartialGather::Interleaved, PartialGather::InterleavedTile] {
+        let mut gradients = Vec::new();
+        for ft_grad_gather_i8 in [false, true] {
+            let mut t = trainer(&ctx, gather)?;
+            t.configure_speed(together())?;
+            for i in 0..9 {
+                step(&mut t, i % 4, BATCH)?;
+            }
+            t.finish_clamp_superbatch()?;
+            // Storing the idle moments allows setting the options again.
+            full_state(&t)?;
+            t.configure_speed(SpeedOptions {
+                ft_grad_gather_i8,
+                ..together()
+            })?;
+            // Rows without a gradient keep the mark.
+            let unused = vec![f32::NAN; t.ft_w_grad.len()];
+            t.ft_w_grad.copy_from_host(&t.stream, &unused)?;
+            for positions in [BATCH, BATCH, 48] {
+                let batch = shortened(uneven_batch(&t), positions);
+                t.step(&batch.as_ref(), LR, 0.0, LOSS)?;
+                assert_eq!(t.ft_window_is_open(), positions == BATCH);
+            }
+            let mut gradient = t.ft_w_grad.to_host_vec(&t.stream)?;
+            gradient.truncate(t.feature_set.ft_weight_len(FT_OUT));
+            gradients.push(gradient);
+        }
+        let (mut error, mut norm) = (0.0_f64, 0.0_f64);
+        for (&fp16, &int8) in gradients[0].iter().zip(&gradients[1]) {
+            assert_eq!(fp16.is_nan(), int8.is_nan());
+            if !fp16.is_nan() {
+                error += (f64::from(int8) - f64::from(fp16)).powi(2);
+                norm += f64::from(fp16).powi(2);
+            }
+        }
+        let relative = (error / norm).sqrt();
+        println!("{gather:?}: relative error {relative:.5}");
+        assert!((1e-5..0.03).contains(&relative), "{relative}");
     }
     Ok(())
 }
