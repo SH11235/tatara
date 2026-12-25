@@ -3653,11 +3653,15 @@ fn full_feature_native_configurations_run_one_step() -> Result<(), Box<dyn std::
         }
         batch.score.fill(200.0);
         batch.wdl.fill(0.8);
-        let before = trainer.validate(&batch.as_ref(), 0.0, loss)?.loss;
+        let before = trainer.validate(&batch.as_ref(), 0.0, loss)?;
         let _ = trainer.step(&batch.as_ref(), 1.0e-3, 0.0, loss)?;
-        let after = trainer.validate(&batch.as_ref(), 0.0, loss)?.loss;
-        assert!(after.is_finite());
-        assert_ne!(before, after, "the step left the weights unchanged");
+        let after = trainer.validate(&batch.as_ref(), 0.0, loss)?;
+        assert!(after.loss.is_finite());
+        // The first Ranger step is too small to move the f32 loss, so compare the outputs.
+        assert_ne!(
+            before.net_output, after.net_output,
+            "the step left the weights unchanged"
+        );
         assert!(
             trainer.l3_b_m_to_host()?.iter().any(|&m| m != 0.0),
             "no gradient reached the output layer optimizer"
