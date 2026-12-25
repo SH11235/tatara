@@ -65,7 +65,7 @@ fn mixing_matches_rates_and_seed_and_wraps_each_teacher_independently() {
         assert!((count as f64 / 5_000.0 - expected).abs() < 0.025);
     }
     for (reader, count) in a.sources.iter().zip(counts) {
-        let len = ((reader.end_offset - reader.start_offset) / reader.record_bytes) as usize;
+        let len = ((reader.end_offset - reader.start_offset) / reader.filter.record_bytes) as usize;
         assert_eq!(reader.epoch as usize, (count - 1) / len);
         assert_eq!(reader.record_index as usize, (count - 1) % len + 1);
     }
@@ -437,8 +437,8 @@ fn decided_filter_uses_selected_score_before_clamping_and_exempts_trees_and_mixe
     }
     std::fs::write(&main, bytes).unwrap();
     let mut primary = main_reader(&main, Some(1500), Some(500));
-    primary.tree_sample_eval_only = true;
-    primary.dual_label_psv = Some(DualLabelMode::Gated);
+    primary.filter_mut().tree_sample_eval_only = true;
+    primary.filter_mut().dual_label_psv = Some(DualLabelMode::Gated);
     primary.configure_sampling(
         crate::sampling::Sampling {
             decided_score: Some(1000),
@@ -499,8 +499,8 @@ fn wld_filter_uses_selected_psv_score_for_either_color_and_exempts_trees_and_mix
     std::fs::write(&mix, bytes).unwrap();
 
     let mut primary = main_reader(&main, None, Some(500));
-    primary.tree_sample_eval_only = true;
-    primary.dual_label_psv = Some(DualLabelMode::Gated);
+    primary.filter_mut().tree_sample_eval_only = true;
+    primary.filter_mut().dual_label_psv = Some(DualLabelMode::Gated);
     primary.configure_sampling(
         crate::sampling::Sampling {
             wld_skip: Some(crate::sampling::WldSkip {
@@ -532,7 +532,7 @@ fn wld_filter_uses_selected_psv_score_for_either_color_and_exempts_trees_and_mix
         primary.sampling_counts.wld_skipped.load(Ordering::Relaxed),
         3
     );
-    assert!(mixed.sources[1].sampling.wld_skip.is_none());
+    assert!(mixed.sources[1].filter.sampling.wld_skip.is_none());
     assert_eq!(mixed.sources[1].next().unwrap().score(), 500);
 }
 
@@ -622,7 +622,7 @@ fn marked_sampling_uses_its_own_probability_before_buckets() {
             ..Default::default()
         };
         let mut reader = main_reader(&path, None, None);
-        reader.tree_sample_eval_only = true;
+        reader.filter_mut().tree_sample_eval_only = true;
         reader.configure_sampling(sampling.clone(), None);
         let buckets = reader.bucket_sampling.clone().unwrap();
         let mut actual = Vec::new();
@@ -683,7 +683,7 @@ fn mix_keep_rate_bypasses_game_sampling_only_for_its_teacher() {
         std::fs::write(path, bytes.repeat(64)).unwrap();
     }
     let mut reader = main_reader(&main, None, None);
-    reader.tree_sample_eval_only = true;
+    reader.filter_mut().tree_sample_eval_only = true;
     reader.configure_sampling(sampling.clone(), None);
     let mut mixed = MixedTeacherReader::new(reader, &mixes, 123).unwrap();
     let buckets = mixed.bucket_samplings();

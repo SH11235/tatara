@@ -259,12 +259,11 @@ The `[sampling]` log and `results.skipped_in_check` record exclusions per teache
 (main teacher first, then mixed pools). Counts include prefetch and repeated epochs,
 start at zero for each invocation, and exclude rows already dropped by score or keep-rate/ply sampling.
 
-Check detection uses a shared pool of `--threads` workers, including when the shuffle window is disabled.
-Detection runs on all raw rows before sampling, including rows that score or keep-rate/ply filters will discard.
-This preserves the logical resume cursor and sampling counts while results are buffered; reducing keep-rate does not reduce check decoding work.
-Each teacher buffers at most `1024 * threads` raw records and check results; decoded boards are not retained.
-Results are consumed in input order before mixing and shuffling, preserving batch order and resume cursors.
-The check pool is additional to the feature-extraction workers.
+A pool of `--threads` helper workers, shared by all teachers, reads teacher rows and applies every filter except bucket sampling, in blocks of 4096 rows.
+Training always uses this pool, with or without `--skip-in-check` and the shuffle window, in addition to the feature-extraction workers.
+Each teacher reads ahead by at most 64 blocks. Results are consumed in input order before mixing and shuffling, preserving batch order and resume cursors.
+The helper workers also detect checks. For PSV they decode only the rows that pass the other filters.
+For HCPE without a mask they decode every row, so that a corrupt row is always reported.
 
 To avoid this decoding, write the check results of each teacher once and pass them to training:
 
@@ -276,7 +275,7 @@ nnue-train --data <teacher.psv> --skip-in-check --in-check-mask <teacher.check.b
 For several `--data` files, pass the same files in the same order to both commands.
 For additional teachers, write each mask with that file as `--data`, then repeat
 `--mix-in-check-mask PATH|none` once per `--mix-data` file in matching order.
-Teachers without a mask still use the check workers; when every teacher has one, no check workers are started.
+A mask removes only the decoding for check detection. The helper workers still read and filter the rows, even when every teacher has a mask.
 The batches, exclusion counts and resume positions are the same with and without masks, so masks can be added or removed when resuming.
 The mask depends only on the positions: teachers with the same rows and different scores can share it,
 and a mask written for `teacher.psv` also fits `teacher.psv.zst`.
@@ -472,8 +471,8 @@ Additional window memory (including record metadata) is approximately twice the 
 `--teacher-shuffle-buffer-mib 4096` adds about 8 GiB. A larger window can absorb longer
 HDD stalls, but it also increases the delay before the first batch, CPU time spent shuffling, and
 random memory traffic. When windowing is enabled, a small explicit value such as 256 keeps the
-first-batch delay, memory, and shuffle cost low. `--threads` controls decode workers; it does not parallelise the
-producer's window shuffle.
+first-batch delay, memory, and shuffle cost low. `--threads` sets the number of decode workers and, separately, of the helper
+workers that read and filter teacher rows; it does not parallelise the producer's window shuffle.
 
 ```bash
 # 1 GiB per window (up to about 2 GiB of additional window memory), with a fixed base seed

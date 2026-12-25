@@ -1224,14 +1224,7 @@ where
             masks.clone().count(),
             masks.filter(|masked| *masked).count(),
         );
-        println!(
-            "[train] skip-in-check: precomputed masks for {masked} of {teachers} teachers | {} check workers",
-            if masked == teachers {
-                0
-            } else {
-                cfg.threads.max(1)
-            },
-        );
+        println!("[train] skip-in-check: precomputed masks for {masked} of {teachers} teachers");
     }
 
     // held-out validation 集合を起動時に固定読み込みする
