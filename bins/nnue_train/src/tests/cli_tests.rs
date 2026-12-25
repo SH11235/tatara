@@ -1430,6 +1430,23 @@ fn forward_only_covers_eval_only_and_rescore() {
     assert!(is_forward_only(&rescore));
 }
 
+#[test]
+fn ft_update_interval_accepts_divisors_of_the_lookahead_period() {
+    let interval = |args: &[&str]| {
+        let cli = Cli::try_parse_from([&["nnue-train", "layerstack"], args].concat()).ok()?;
+        let ArchCommand::LayerStack(layerstack) = cli.arch else {
+            unreachable!()
+        };
+        Some(layerstack.speed.ft_update_interval)
+    };
+    assert_eq!(interval(&[]), Some(1));
+    for value in ["0", "1", "2", "3", "4", "5", "6", "12"] {
+        let accepted = ["1", "2", "3", "6"].contains(&value);
+        let expected = accepted.then(|| value.parse().unwrap());
+        assert_eq!(interval(&["--ft-update-interval", value]), expected);
+    }
+}
+
 #[cfg(feature = "native")]
 #[test]
 fn forward_only_runs_report_ignored_speed_options() {

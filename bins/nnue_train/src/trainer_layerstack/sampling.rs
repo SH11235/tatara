@@ -128,6 +128,7 @@ impl Sampling {
         side: usize,
         scale: f32,
         masked: bool,
+        accumulate: bool,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let ws = &trainer.ws;
         let rows = ws.ft_out;
@@ -167,7 +168,7 @@ impl Sampling {
                             kernel: ft_sampled_gather, stream: trainer.stream, module: trainer.module, config: config,
                             args: [slice($gradient), slice(ws.feat_positions), slice(ws.feat_offsets), slice(trainer.ft_w_grad),
                             slice(ws.ft_active_rows), slice(self.factors), first as u32, count as u32, rows as u32, width as u32,
-                            side as u32, $scale, u32::from(masked), u32::from(trainer.ft_fp16_out), u32::from(tile)]
+                            u32::from(side != 0 || accumulate), $scale, u32::from(masked), u32::from(trainer.ft_fp16_out), u32::from(tile)]
                         }
                     }?
                 };

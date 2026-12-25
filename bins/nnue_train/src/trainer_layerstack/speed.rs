@@ -571,6 +571,10 @@ impl GpuTrainer {
             &mut unmet,
             self.new_dense_rows(options.ft_dense_rows.unwrap_or(0)),
         )?;
+        self.ft_interval = collect_unmet(
+            &mut unmet,
+            self.new_ft_interval(options.ft_update_interval.unwrap_or(1)),
+        )?;
         if !unmet.is_empty() {
             return Err(UnmetConditions(unmet).into());
         }
@@ -967,8 +971,8 @@ mod tests {
         Ok(())
     }
 
-    /// All speed options except --ft-dense-rows together: a run that starts before either QAT
-    /// resumes bit for bit.
+    /// All speed options except --ft-dense-rows and --ft-update-interval together: a run that
+    /// starts before either QAT resumes bit for bit.
     #[test]
     fn speed_options_resume_across_qat_start() -> Result<(), Box<dyn std::error::Error>> {
         let ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(4)?;
@@ -1712,8 +1716,8 @@ mod tests {
         Ok(state)
     }
 
-    /// All speed options except --ft-dense-rows together against the same run without them. A
-    /// third run adds --ft-dense-rows.
+    /// All speed options except --ft-dense-rows and --ft-update-interval together against the
+    /// same run without them. A third run adds --ft-dense-rows.
     #[test]
     fn speed_options_together_match_the_default_run() -> Result<(), Box<dyn std::error::Error>> {
         let ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(6)?;
@@ -2201,17 +2205,20 @@ mod tests {
                 batch_dense_optimizer: true,
                 fuse_layerstack_tail: true,
                 ft_dense_rows: Some(100),
+                ft_update_interval: Some(4),
                 ..Default::default()
             })
             .unwrap_err()
             .to_string();
         for flag in [
-            "5 unmet conditions",
+            "7 unmet conditions",
             "--l1-skip-zero-shared requires",
             "--ft-grad-keep-norm-in-post requires",
             "--fuse-layerstack-tail requires",
             "--ft-dense-rows requires",
             "--ft-dense-rows must be",
+            "--ft-update-interval must be",
+            "--ft-update-interval requires",
         ] {
             assert!(error.contains(flag), "{flag}: {error}");
         }

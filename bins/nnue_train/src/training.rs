@@ -5090,19 +5090,21 @@ mod tests {
             assert_eq!(read(&enabled)["params"][key], true);
             assert_ne!(disabled.recipe_fingerprint(), enabled.recipe_fingerprint());
         }
-        assert!(json["params"].get("ft_dense_rows").is_none());
-        let zero_rows = build(&["--ft-dense-rows", "0"]);
-        assert!(read(&zero_rows)["params"].get("ft_dense_rows").is_none());
-        assert_eq!(
-            disabled.recipe_fingerprint(),
-            zero_rows.recipe_fingerprint()
-        );
-        let dense_rows = build(&["--ft-dense-rows", "256"]);
-        assert_eq!(read(&dense_rows)["params"]["ft_dense_rows"], 256);
-        assert_ne!(
-            disabled.recipe_fingerprint(),
-            dense_rows.recipe_fingerprint()
-        );
+        for (flag, key, off, on) in [
+            ("--ft-dense-rows", "ft_dense_rows", "0", "256"),
+            ("--ft-update-interval", "ft_update_interval", "1", "3"),
+        ] {
+            assert!(json["params"].get(key).is_none());
+            let explicit_off = build(&[flag, off]);
+            assert!(read(&explicit_off)["params"].get(key).is_none());
+            assert_eq!(
+                disabled.recipe_fingerprint(),
+                explicit_off.recipe_fingerprint()
+            );
+            let enabled = build(&[flag, on]);
+            assert_eq!(read(&enabled)["params"][key].to_string(), on);
+            assert_ne!(disabled.recipe_fingerprint(), enabled.recipe_fingerprint());
+        }
         assert_eq!(json["params"]["beta1"].as_f64().unwrap() as f32, 0.99_f32);
         assert!(json["params"].get("lookahead_init").is_none());
         for mode in ["zero", "fast"] {

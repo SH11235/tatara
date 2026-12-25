@@ -48,7 +48,7 @@ The training matrix is packed as `[piece real × L, Threat real × T, piece virt
 
 ## Faster training with changed updates
 
-Two options make training faster and also change what the network learns. Both
+Three options make training faster and also change what the network learns. All
 are off by default. Compare playing strength before adopting them for a recipe.
 
 - `--ft-grad-keep R` (0.05 to 1) computes FT weight gradients from a random
@@ -68,6 +68,20 @@ are off by default. Compare playing strength before adopting them for a recipe.
   `--ft-fp16-out` (the last two are included in `--all-optim`). Both widths
   must be divisible by 16, with at most 257 active features per perspective
   and automatic forward selection.
+- `--ft-update-interval K` (1, 2, 3 or 6) updates the FT weights once per K steps
+  from the sum of the K gradients. The learning rates, weight decay and
+  norm-loss of those steps are applied together, and the optimizer's second
+  moment uses the square of the summed gradient. The FT bias and the layers
+  after the FT are still updated on every step. A superbatch always ends with an
+  update, even when its length is not a multiple of K. The first few steps of a
+  new run, before the optimizer uses its variance estimate, also update every
+  time. It requires native
+  LayerStack training, `--optimizer ranger`, `--ft-grad-keep` below 1,
+  `--ft-factorize`, `--ft-fp16`, `--ft-fp16-out` and `--threat-profile` with a
+  partial `--threat-width`, `--ft-i8-clamp` or `--threat-square-factorize`. The
+  Threat width must be divisible by 8. It cannot be combined with `--freeze-ft`, `--psqt`, `--precision-steps`,
+  `--ft-pair-rows` or an `--ft-weight-clamp-i8-interval` above 0. The default of
+  1 updates on every step.
 
 The gain depends on the GPU and is hidden when reading the training data is the
 bottleneck. Use the same values when resuming a run.
