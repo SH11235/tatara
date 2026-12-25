@@ -687,6 +687,13 @@ checkpoint から再開できる。失うのはその checkpoint より後に学
 
 ### 止まったときに失う量を減らす
 
+LayerStack の trainer は superbatch の末尾で状態を host memory に写し、次の superbatch を
+学習しながら別の thread でファイルを書く。`checkpoint saved` の行はそのファイルを書き終えた
+時点で出る。`experiment.json` には、書き終わった superbatch の末尾で載る。次の保存の前と
+終了前には、進行中の書き込みを待つ。書き込みに失敗すると、superbatch の末尾か次の保存の前に
+学習が止まる。書き込み中に強制終了するとその checkpoint は失われるが、前の checkpoint は壊れない。
+書き込み中は、空き host memory が `.ckpt` の大きさの約 1.25 倍まで必要になる。
+
 最新の checkpoint (`--output` 下の `latest-checkpoints/` に置く raw checkpoint) は、
 `<net-id>-<sb>.ckpt` と対応する `.loader.json` の組で保存する。新しい組を書き終えるたびに、
 完全な組のうち番号の新しい 2 組より古いものを削除する。次の組の書き込み中は合計で

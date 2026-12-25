@@ -772,6 +772,16 @@ these differences, and for the `params` of the options removed above (`init_from
 
 ### Reducing the work lost when training stops
 
+The LayerStack trainer copies the state to host memory at the end of a superbatch
+and writes the files on a background thread while the next superbatch trains. A
+`checkpoint saved` line appears once that file is complete, and `experiment.json`
+lists the files at the end of the superbatch in which the write finished. The
+trainer waits for a running write before the next save and before it exits. A
+write error stops the run at the end of the superbatch or before the next save.
+A forced termination during the write loses that checkpoint, and the earlier ones
+stay intact. The copy needs up to about 1.25 times the size of the `.ckpt` file in
+free host memory while the files are written.
+
 The latest checkpoints (raw checkpoints stored in `latest-checkpoints/` under
 `--output`) come in pairs of `<net-id>-<sb>.ckpt` and its matching
 `.loader.json`. After writing a new pair, the trainer deletes complete latest

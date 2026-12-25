@@ -37,6 +37,7 @@
 //!   `SimpleInit::default_uniform`)。bin 側 trainer 構築子が初期重みを生成するのに使う
 
 pub mod artifact;
+pub mod checkpoint_writer;
 pub mod dataloader;
 pub mod experiment;
 pub mod in_check_mask;

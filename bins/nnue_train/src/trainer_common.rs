@@ -197,6 +197,21 @@ impl MomentBuf {
         }
     }
 
+    /// device → host download。[`Self::to_host_f32`] と違い格納精度のまま返す。
+    pub(crate) fn to_host_tensor(
+        &self,
+        stream: &CudaStream,
+        scale: f32,
+    ) -> Result<crate::ckpt::HostTensor, Box<dyn std::error::Error>> {
+        Ok(match self {
+            MomentBuf::F32(b) => crate::ckpt::HostTensor::F32(b.to_host_vec(stream)?),
+            MomentBuf::F16(b) => crate::ckpt::HostTensor::ScaledF16 {
+                values: b.to_host_vec(stream)?,
+                inverse_scale: 1.0_f32 / scale,
+            },
+        })
+    }
+
     /// **真値の `f32`** slice から moment buffer を作る (raw checkpoint resume 用)。
     /// `fp16` で variant を選ぶ。`f16` variant は `scale` を掛けてから半精度化し、
     /// `f16` 有限域 (`|x| <= 65504`) を超える値は clamp する (`f32` で書かれた
@@ -426,6 +441,7 @@ macro_rules! trainer_backend_impl {
         feature_set: $($feature_set:ident).+,
         batch: $batch_kind:ident,
         weights: $weights:ident,
+        $(snapshot: $snapshot:ident,)?
         $(index_allocator: $index_allocator:ident,)?
         $(prepare_pairs: $prepare_pairs:ident,)?
         $(begin_superbatch: $begin_superbatch:ident,)?
@@ -592,6 +608,22 @@ macro_rules! trainer_backend_impl {
                         Err(other) => std::io::Error::other(format!($resume_error, other)),
                     })
             }
+
+            $(
+                fn snapshot_checkpoint(
+                    &mut self,
+                    superbatch: usize,
+                    producer: &nnue_train::trainer::CheckpointProducer,
+                    lr_horizon: Option<usize>,
+                ) -> std::io::Result<
+                    Option<Box<dyn nnue_train::checkpoint_writer::CheckpointSource + Send>>,
+                > {
+                    let snapshot = self
+                        .$snapshot(superbatch, producer, lr_horizon)
+                        .map_err(|e| std::io::Error::other(format!($resume_error, e)))?;
+                    Ok(Some(Box::new(snapshot)))
+                }
+            )?
 
             fn read_fp16_clamp_count(&mut self) -> std::io::Result<(u64, u64)> {
                 // `to_host_vec` 内部の `stream.synchronize` で十分。cumulative counter は

@@ -11,6 +11,8 @@ pub(crate) use nnue_train::raw_checkpoint::RAW_CKPT_MAGIC;
 use nnue_train::raw_checkpoint::read_raw_ckpt_group_len;
 #[cfg(test)]
 pub(crate) use nnue_train::raw_checkpoint::write_f32_slice;
+#[cfg(all(feature = "gpu", not(test)))]
+use nnue_train::raw_checkpoint::write_f32_slice;
 #[cfg(any(feature = "gpu", test))]
 pub(crate) use nnue_train::raw_checkpoint::write_raw_ckpt_header;
 use nnue_train::raw_checkpoint::{
@@ -19,7 +21,7 @@ use nnue_train::raw_checkpoint::{
     read_raw_ckpt_exact,
 };
 #[cfg(feature = "gpu")]
-use nnue_train::raw_checkpoint::{MAX_RUN_ID_BYTES, write_raw_ckpt_group};
+use nnue_train::raw_checkpoint::{MAX_RUN_ID_BYTES, TENSORS_PER_GROUP, write_raw_ckpt_group};
 pub(crate) use nnue_train::raw_checkpoint::{RawCkptArch, RawCkptMeta};
 use shogi_features::FeatureSet;
 
@@ -274,6 +276,115 @@ impl RawCkptGroupSource<'_> {
                 v.to_host_f32(stream, FT_OPT_V_SCALE)?,
                 slow.to_host_vec(stream)?,
             ),
+        })
+    }
+}
+
+/// One downloaded tensor in the precision it has on the device.
+#[cfg(feature = "gpu")]
+pub(crate) enum HostTensor {
+    F32(Vec<f32>),
+    ScaledF16 {
+        values: Vec<f16>,
+        inverse_scale: f32,
+    },
+}
+
+#[cfg(feature = "gpu")]
+impl HostTensor {
+    fn len(&self) -> usize {
+        match self {
+            Self::F32(values) => values.len(),
+            Self::ScaledF16 { values, .. } => values.len(),
+        }
+    }
+
+    /// Writes the true values as FP32, whatever the stored precision.
+    fn write<W: std::io::Write>(&self, w: &mut W) -> std::io::Result<()> {
+        match self {
+            Self::F32(values) => write_f32_slice(w, values),
+            Self::ScaledF16 {
+                values,
+                inverse_scale,
+            } => {
+                let mut expanded = Vec::with_capacity(values.len().min(F32_IO_CHUNK_BYTES / 4));
+                for chunk in values.chunks(F32_IO_CHUNK_BYTES / 4) {
+                    expanded.clear();
+                    expanded.extend(chunk.iter().map(|&x| (x as f32) * inverse_scale));
+                    write_f32_slice(w, &expanded)?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Host copy of a whole raw checkpoint. FP16 moments stay in FP16 until they are written, so the
+/// copy needs less memory than the file has bytes.
+#[cfg(feature = "gpu")]
+pub(crate) struct RawCkptSnapshot {
+    header: Vec<u8>,
+    /// Master weights, first moment, second moment and slow weights of each group.
+    groups: Vec<[HostTensor; TENSORS_PER_GROUP]>,
+}
+
+#[cfg(feature = "gpu")]
+impl RawCkptSnapshot {
+    pub(crate) fn new(
+        stream: &CudaStream,
+        arch: &RawCkptArch,
+        meta: &RawCkptMeta,
+        sources: &[RawCkptGroupSource<'_>],
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let mut header = Vec::new();
+        write_header(&mut header, arch, meta, sources.len())?;
+        let groups = sources
+            .iter()
+            .map(|source| {
+                let host = |buffer: &DeviceBuffer<f32>| buffer.to_host_vec(stream);
+                let tensors = match source.bufs {
+                    RawCkptGroupBufs::Uniform { w, m, v, slow } => [
+                        HostTensor::F32(host(w)?),
+                        HostTensor::F32(host(m)?),
+                        HostTensor::F32(host(v)?),
+                        HostTensor::F32(host(slow)?),
+                    ],
+                    RawCkptGroupBufs::FtMoment { w, m, v, slow } => [
+                        HostTensor::F32(host(w)?),
+                        m.to_host_tensor(stream, FT_OPT_M_SCALE)?,
+                        v.to_host_tensor(stream, FT_OPT_V_SCALE)?,
+                        HostTensor::F32(host(slow)?),
+                    ],
+                };
+                check_group_lengths(source, tensors.each_ref().map(HostTensor::len))?;
+                Ok(tensors)
+            })
+            .collect::<Result<_, Box<dyn std::error::Error>>>()?;
+        Ok(Self { header, groups })
+    }
+
+    /// Master weights of the first group, which is the FT weight table in every architecture.
+    pub(crate) fn ft_weights(&self) -> &[f32] {
+        match &self.groups[0][0] {
+            HostTensor::F32(values) => values,
+            HostTensor::ScaledF16 { .. } => unreachable!("master weights are FP32"),
+        }
+    }
+
+    /// Writes the same file as [`save_raw_checkpoint_file`].
+    pub(crate) fn write(&self, path: &Path) -> std::io::Result<()> {
+        nnue_train::artifact::write_atomic(path, |w| {
+            let mut write = || {
+                std::io::Write::write_all(w, &self.header)?;
+                for group in &self.groups {
+                    std::io::Write::write_all(w, &(group[0].len() as u64).to_le_bytes())?;
+                    for tensor in group {
+                        tensor.write(w)?;
+                    }
+                }
+                Ok(())
+            };
+            write().map_err(|error| nnue_train::artifact::path_error(path, error))
         })
     }
 }
@@ -645,47 +756,63 @@ pub(crate) fn save_raw_checkpoint_file(
     meta: &RawCkptMeta,
     groups: &[RawCkptGroupSource<'_>],
 ) -> Result<(), Box<dyn std::error::Error>> {
+    nnue_train::artifact::write_atomic(path, |w| -> Result<(), Box<dyn std::error::Error>> {
+        write_header(w, arch, meta, groups.len())
+            .map_err(|error| nnue_train::artifact::path_error(path, error))?;
+        for g in groups {
+            let (w_host, m_host, v_host, slow_host) = g.to_host(stream)?;
+            check_group_lengths(
+                g,
+                [w_host.len(), m_host.len(), v_host.len(), slow_host.len()],
+            )?;
+            write_raw_ckpt_group(w, [&w_host, &m_host, &v_host, &slow_host])
+                .map_err(|error| nnue_train::artifact::path_error(path, error))?;
+        }
+        Ok(())
+    })
+}
+
+#[cfg(feature = "gpu")]
+fn write_header<W: std::io::Write>(
+    w: &mut W,
+    arch: &RawCkptArch,
+    meta: &RawCkptMeta,
+    groups: usize,
+) -> std::io::Result<()> {
     // 過長な run id (`{net_id}-{時刻}-{pid}`、通常数十バイト) は lineage という
     // メタデータのために学習を中断させる価値がない。上限超過時は埋め込みを
     // 省略 (長さ 0) し、warning を出して checkpoint 保存は続行する。
     let run_id = if meta.run_id.len() > MAX_RUN_ID_BYTES {
         eprintln!(
             "[train] warning: producer run id ({} bytes) exceeds {MAX_RUN_ID_BYTES}; \
-             omitting it from {} (resume lineage parent will be unresolved)",
+             omitting it from the superbatch {} checkpoint (resume lineage parent will be \
+             unresolved)",
             meta.run_id.len(),
-            path.display()
+            meta.superbatch,
         );
         ""
     } else {
         meta.run_id
     };
+    write_raw_ckpt_header(w, arch, &RawCkptMeta { run_id, ..*meta }, groups as u64)
+}
 
-    nnue_train::artifact::write_atomic(path, |w| -> Result<(), Box<dyn std::error::Error>> {
-        let header_meta = RawCkptMeta { run_id, ..*meta };
-        write_raw_ckpt_header(w, arch, &header_meta, groups.len() as u64)
-            .map_err(|error| nnue_train::artifact::path_error(path, error))?;
-        for g in groups {
-            let (w_host, m_host, v_host, slow_host) = g.to_host(stream)?;
-            // 念のため device buffer の要素数を arch 期待値と照合 (内部整合性)。
-            for (label, got) in [
-                ("w", w_host.len()),
-                ("m", m_host.len()),
-                ("v", v_host.len()),
-                ("slow", slow_host.len()),
-            ] {
-                if got != g.len {
-                    return Err(format!(
-                        "raw checkpoint: group {} {label} buffer len {got} != expected {}",
-                        g.name, g.len
-                    )
-                    .into());
-                }
-            }
-            write_raw_ckpt_group(w, [&w_host, &m_host, &v_host, &slow_host])
-                .map_err(|error| nnue_train::artifact::path_error(path, error))?;
+/// 念のため device buffer の要素数を arch 期待値と照合する (内部整合性)。
+#[cfg(feature = "gpu")]
+fn check_group_lengths(
+    group: &RawCkptGroupSource<'_>,
+    lengths: [usize; TENSORS_PER_GROUP],
+) -> Result<(), Box<dyn std::error::Error>> {
+    for (label, got) in ["w", "m", "v", "slow"].into_iter().zip(lengths) {
+        if got != group.len {
+            return Err(format!(
+                "raw checkpoint: group {} {label} buffer len {got} != expected {}",
+                group.name, group.len
+            )
+            .into());
         }
-        Ok(())
-    })
+    }
+    Ok(())
 }
 
 /// raw checkpoint を読み、header 照合 + 全 group の host `Vec` を返す (`--resume` 用)。
