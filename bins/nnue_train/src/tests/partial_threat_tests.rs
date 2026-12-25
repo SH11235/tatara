@@ -338,6 +338,12 @@ fn partial_threat_gpu_matches_cpu_forward_backward() -> Result<(), Box<dyn std::
 }
 
 #[cfg(feature = "native")]
+const TILE_BLOCK: crate::trainer_layerstack::GatherBlock = crate::trainer_layerstack::GatherBlock {
+    threads: 128,
+    rows: 2,
+};
+
+#[cfg(feature = "native")]
 #[test]
 fn partial_threat_active_gather_and_reduce_preserve_gradient_bits()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -459,7 +465,7 @@ fn check_partial_threat_active_gather_bits(
                         {
                             cuda_launch! {
                                 kernel: partial_ft_gather_fp16_pairs_active_tile, stream: stream, module: module,
-                                config: partial_ft_gather_tile_config(count, packed_width),
+                                config: partial_ft_gather_tile_config(count, packed_width, TILE_BLOCK),
                                 args: [slice(half), slice(positions), slice(offsets), slice(actual), slice(mask),
                                        first as u32, count as u32, rows as u32, packed_width as u32, add, scale]
                             }?;
@@ -551,11 +557,14 @@ fn check_partial_threat_active_gather_bits(
 }
 
 /// The gathers of an update window overwrite the rows that are new in it. The reference clears
-/// those rows first and then adds to every row.
+/// those rows first and then adds to every row. The gather by column slabs matches the one by
+/// rows bit for bit with every block shape.
 #[cfg(feature = "native")]
 #[test]
 fn window_gathers_match_clearing_new_rows() -> Result<(), Box<dyn std::error::Error>> {
-    use crate::trainer_layerstack::{partial_ft_gather_row_config, partial_ft_gather_tile_config};
+    use crate::trainer_layerstack::{
+        GatherBlock, partial_ft_gather_row_config, partial_ft_gather_tile_config,
+    };
 
     const BATCH: usize = 61;
     const PIECES: usize = 5;
@@ -640,7 +649,7 @@ fn window_gathers_match_clearing_new_rows() -> Result<(), Box<dyn std::error::Er
                     for (first, count, width) in [(0, PIECES, rows), (PIECES, THREATS, width)] {
                         let tile = layout == "tile";
                         let config = if tile {
-                            partial_ft_gather_tile_config(count, width)
+                            partial_ft_gather_tile_config(count, width, TILE_BLOCK)
                         } else {
                             partial_ft_gather_row_config(0, count, rows, width)?
                         };
@@ -670,6 +679,74 @@ fn window_gathers_match_clearing_new_rows() -> Result<(), Box<dyn std::error::Er
             assert!(changed > rows, "{layout} {rows}/{width}");
             // Only the unused row outside the window keeps its old value.
             assert_eq!(actual.iter().filter(|a| a.is_nan()).count(), rows);
+        }
+        // Without the window, the rows keep a value that no sum produces where nothing is written.
+        let untouched = vec![f32::from_bits(0x7fc0_0001); stale.len()];
+        for (sampled, in_window) in [(false, false), (true, false), (true, true)] {
+            let start = if in_window { &stale } else { &untouched };
+            let rows_first = DeviceBuffer::from_host(&stream, start)?;
+            let config = partial_ft_gather_row_config(PIECES, THREATS, rows, width)?;
+            // SAFETY: the indices and the grid match the packed shape.
+            unsafe {
+                match (sampled, in_window) {
+                    (false, _) => cuda_launch! {
+                        kernel: partial_ft_gather_fp16_pairs_active_interleaved,
+                        stream: stream, module: module, config: config,
+                        args: [slice(gradients[0]), slice(index[0].0), slice(index[0].1),
+                               slice(gradients[1]), slice(index[1].0), slice(index[1].1),
+                               slice(rows_first), slice(shape), 0.013_f32, slice(active)]
+                    },
+                    (true, false) => cuda_launch! {
+                        kernel: ft_sampled_gather_interleaved,
+                        stream: stream, module: module, config: config,
+                        args: [slice(gradients[0]), slice(index[0].0), slice(index[0].1),
+                               slice(gradients[1]), slice(index[1].0), slice(index[1].1),
+                               slice(rows_first), slice(shape), 0.013_f32, slice(active),
+                               slice(factors)]
+                    },
+                    (true, true) => cuda_launch! {
+                        kernel: ft_sampled_gather_interleaved_window,
+                        stream: stream, module: module, config: config,
+                        args: [slice(gradients[0]), slice(index[0].0), slice(index[0].1),
+                               slice(gradients[1]), slice(index[1].0), slice(index[1].1),
+                               slice(rows_first), slice(shape), 0.013_f32, slice(active),
+                               slice(factors), slice(window)]
+                    },
+                }
+            }?;
+            let bits = |b: &DeviceBuffer<f32>| -> Result<Vec<u32>, Box<dyn std::error::Error>> {
+                Ok(b.to_host_vec(&stream)?
+                    .into_iter()
+                    .map(f32::to_bits)
+                    .collect())
+            };
+            let expected = bits(&rows_first)?;
+            for (threads, block_rows) in [(64, 1), (128, 1), (128, 2), (96, 3), (512, 4), (512, 8)]
+            {
+                let block = GatherBlock {
+                    threads,
+                    rows: block_rows,
+                };
+                let slabs = DeviceBuffer::from_host(&stream, start)?;
+                for (first, count, width) in [(0, PIECES, rows), (PIECES, THREATS, width)] {
+                    // SAFETY: each launch covers one section of the packed shape.
+                    unsafe {
+                        cuda_launch! {
+                            kernel: ft_gather_interleaved_tile, stream: stream, module: module,
+                            config: partial_ft_gather_tile_config(count, width, block),
+                            args: [slice(gradients[0]), slice(index[0].0), slice(index[0].1),
+                                   slice(gradients[1]), slice(index[1].0), slice(index[1].1),
+                                   slice(slabs), slice(active), slice(factors), slice(window),
+                                   first as u32, count as u32, rows as u32, width as u32, 0.013_f32,
+                                   u32::from(sampled), u32::from(in_window)]
+                        }
+                    }?;
+                }
+                assert!(
+                    bits(&slabs)? == expected,
+                    "{block:?} {rows}/{width} sampled={sampled} window={in_window}"
+                );
+            }
         }
     }
     Ok(())
@@ -1774,7 +1851,7 @@ fn ft_sampling_unbiased_zero_and_replay() -> Result<(), Box<dyn std::error::Erro
     for tile in [0_u32, 1] {
         result.copy_from_host(&stream, &[f32::NAN; 16])?;
         let config = if tile == 1 {
-            crate::trainer_layerstack::partial_ft_gather_tile_config(4, 4)
+            crate::trainer_layerstack::partial_ft_gather_tile_config(4, 4, TILE_BLOCK)
         } else {
             LaunchConfig {
                 grid_dim: (4, 1, 1),

@@ -337,15 +337,7 @@ mod tests {
             None,
             &LayerStackInit::default_uniform(),
         )?;
-        t.partial_gather = gather;
-        t.stm_index = if gather == PartialGather::Interleaved {
-            Some(StmInverseIndex {
-                offsets: DeviceBuffer::zeroed(&t.stream, spec.ft_in() + 1)?,
-                positions: DeviceBuffer::zeroed(&t.stream, BATCH * spec.max_active())?,
-            })
-        } else {
-            None
-        };
+        t.force_gather_for_test(gather)?;
         // A fresh trainer starts its lookahead weights at zero, which would kill the activations.
         let weights = t.ft_w.to_host_vec(&t.stream)?;
         t.ft_w_slow.copy_from_host(&t.stream, &weights)?;
@@ -422,6 +414,9 @@ mod tests {
             (PartialGather::Interleaved, None, 64),
             (PartialGather::Interleaved, Some(256), 64),
             (PartialGather::Interleaved, Some(256), FT_OUT),
+            (PartialGather::InterleavedTile, None, FT_OUT),
+            (PartialGather::InterleavedTile, Some(256), 64),
+            (PartialGather::InterleavedTile, Some(256), FT_OUT),
         ] {
             let mut t = trainer(&ctx, Some(3), gather, dense_rows, threat_width)?;
             for seed in 0..9 {
@@ -500,6 +495,7 @@ mod tests {
             t.sync_ft_forward_weights()?;
             assert_eq!(t.ft_forward_state_to_host_for_test()?.0, forward);
             t.weights_for_export()?;
+            assert_eq!(t.partial_gather, gather);
         }
         Ok(())
     }

@@ -323,15 +323,7 @@ mod tests {
             None,
             &LayerStackInit::default_uniform(),
         )?;
-        t.partial_gather = gather;
-        t.stm_index = if gather == PartialGather::Interleaved {
-            Some(StmInverseIndex {
-                offsets: DeviceBuffer::zeroed(&t.stream, spec.ft_in() + 1)?,
-                positions: DeviceBuffer::zeroed(&t.stream, BATCH * spec.max_active())?,
-            })
-        } else {
-            None
-        };
+        t.force_gather_for_test(gather)?;
         t.set_skip_optimizer_for_test(true);
         t.configure_ft_sampling(0.5, 7)?;
         t.sync_ft_forward_weights()?;
@@ -545,6 +537,8 @@ mod tests {
             (160, PartialGather::Tile),
             (160, PartialGather::Row),
             (FT_OUT, PartialGather::Interleaved),
+            (160, PartialGather::InterleavedTile),
+            (FT_OUT, PartialGather::InterleavedTile),
         ] {
             let mut t = trainer(&ctx, width, gather)?;
             let base = t.feature_set.base_ft_in() as u32;
@@ -563,6 +557,7 @@ mod tests {
                     let actual = t.ft_w_grad.to_host_vec(&t.stream)?;
                     check(&t, &actual, &reference(&t, &batch)?, &active);
                     check_index(&t, &batch)?;
+                    assert_eq!(t.partial_gather, gather);
                     let dense = t.dense_rows.as_ref().unwrap();
                     let chosen = dense.chosen.as_ref().unwrap();
                     let features = chosen.features.to_host_vec(&t.stream)?;

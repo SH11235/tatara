@@ -6254,6 +6254,39 @@ __device__ __forceinline__ float2 partial_ft_gather_fp16_pair_sum(
     return sum;
 }
 
+// Sum of both perspectives for one column pair. Overlaps their loads while preserving each
+// perspective's FMA order, so the result equals adding two separate perspective sums.
+template <bool Sampled>
+__device__ __forceinline__ float2 gather_ft_perspectives(
+    const __half* stm, const unsigned* sp, unsigned i, unsigned end,
+    const __half* nstm, const unsigned* np, unsigned j, unsigned ne,
+    unsigned rows, float scale, const float* factors
+) {
+    float2 sum = {}, other = {};
+    const bool has_nstm = j != ne;
+#pragma unroll 1
+    for (; end - i >= 12 && ne - j >= 12; i += 12, j += 12) {
+        FtGradientPair x[12], y[12];
+#pragma unroll
+        for (unsigned k = 0; k < 12; ++k) {
+            x[k] = load_ft_pair<Sampled>(stm, sp[i + k], rows, factors);
+            y[k] = load_ft_pair<Sampled>(nstm, np[j + k], rows, factors);
+        }
+#pragma unroll
+        for (unsigned k = 0; k < 12; ++k) {
+            partial_ft_accumulate_pair(sum, x[k].packed, scale * x[k].factor);
+            partial_ft_accumulate_pair(other, y[k].packed, scale * y[k].factor);
+        }
+    }
+    sum = partial_ft_gather_fp16_pair_sum<true, Sampled>(stm, sp, i, end, rows, scale, sum, factors);
+    if (has_nstm) {
+        other = partial_ft_gather_fp16_pair_sum<true, Sampled>(nstm, np, j, ne, rows, scale, other, factors);
+        sum.x = __fadd_rn(sum.x, other.x);
+        sum.y = __fadd_rn(sum.y, other.y);
+    }
+    return sum;
+}
+
 // Whether the gradient of row `f` already holds a sum of this window of accumulated steps. The
 // gather overwrites the other rows, whose old values belong to an earlier window.
 __device__ __forceinline__ bool ft_window_adds(const unsigned* window_rows, unsigned f) {
@@ -6287,35 +6320,11 @@ __device__ __forceinline__ void partial_ft_gather_fp16_pairs_impl(
     float* target = result + start + c;
     float2 sum = {};
     if constexpr (Interleaved) {
-        float2 other = {};
-        unsigned i = begin, j = no[f];
-        const unsigned ne = no[f + 1];
+        const unsigned nb = no[f], ne = no[f + 1];
         if (window_rows) add = ft_window_adds(window_rows, f);
-        if (i == end && j == ne && (add || !active_rows[f])) return;
-        auto load = [&](const __half* input, unsigned position) {
-            return load_ft_pair<Sampled>(input + col, position, rows, factors);
-        };
-        // Overlap loads while preserving each perspective's FMA order.
-#pragma unroll 1
-        for (; end - i >= 12 && ne - j >= 12; i += 12, j += 12) {
-            FtGradientPair x[12], y[12];
-#pragma unroll
-            for (unsigned k = 0; k < 12; ++k) {
-                x[k] = load(gradient, positions[i + k]);
-                y[k] = load(nstm, np[j + k]);
-            }
-#pragma unroll
-            for (unsigned k = 0; k < 12; ++k) {
-                partial_ft_accumulate_pair(sum, x[k].packed, scale * x[k].factor);
-                partial_ft_accumulate_pair(other, y[k].packed, scale * y[k].factor);
-            }
-        }
-        sum = partial_ft_gather_fp16_pair_sum<true, Sampled>(gradient + col, positions, i, end, rows, scale, sum, factors);
-        if (no[f] != ne) {
-            other = partial_ft_gather_fp16_pair_sum<true, Sampled>(nstm + col, np, j, ne, rows, scale, other, factors);
-            sum.x = __fadd_rn(sum.x, other.x);
-            sum.y = __fadd_rn(sum.y, other.y);
-        }
+        if (begin == end && nb == ne && (add || !active_rows[f])) return;
+        sum = gather_ft_perspectives<Sampled>(
+            gradient + col, positions, begin, end, nstm + col, np, nb, ne, rows, scale, factors);
         if (add) {
             sum.x = __fadd_rn(target[0], sum.x);
             sum.y = __fadd_rn(target[1], sum.y);
@@ -6360,6 +6369,37 @@ extern "C" __global__ void ft_sampled_gather_interleaved_window(
     const unsigned* window_rows, unsigned long long) {
     partial_ft_gather_fp16_pairs_impl<true, true, true>(
         stm, sp, so, result, shape, 0, scale, active_rows, nstm, np, no, factors, window_rows);
+}
+
+// Both perspectives in one launch, sweeping every feature of a column slab before the next slab.
+// The grid's y dimension walks the slabs and a block holds `blockDim.y` features. With `window` it
+// adds to the rows marked in `window_rows`. `factors` is read only if `sampled`.
+extern "C" __global__ void ft_gather_interleaved_tile(
+    const __half* stm, unsigned long long, const unsigned* sp, unsigned long long,
+    const unsigned* so, unsigned long long, const __half* nstm, unsigned long long,
+    const unsigned* np, unsigned long long, const unsigned* no, unsigned long long,
+    float* result, unsigned long long, const unsigned* active, unsigned long long,
+    const float* factors, unsigned long long, const unsigned* window_rows, unsigned long long,
+    unsigned first, unsigned features, unsigned rows, unsigned width, float scale,
+    unsigned sampled, unsigned window
+) {
+    const unsigned feature = blockIdx.x * blockDim.y + threadIdx.y;
+    const unsigned c = 2 * (blockIdx.y * blockDim.x + threadIdx.x);
+    if (feature >= features || c >= width) return;
+    const unsigned f = first + feature;
+    const unsigned i = so[f], end = so[f + 1], j = no[f], ne = no[f + 1];
+    const bool add = window && ft_window_adds(window_rows, f);
+    if (i == end && j == ne && (add || !active[f])) return;
+    const unsigned col = c >= width / 2 ? c + (rows - width) / 2 : c;
+    float2 sum = sampled
+        ? gather_ft_perspectives<true>(stm + col, sp, i, end, nstm + col, np, j, ne, rows, scale, factors)
+        : gather_ft_perspectives<false>(stm + col, sp, i, end, nstm + col, np, j, ne, rows, scale, nullptr);
+    float* target = result + partial_ft_row_offset(first, rows) + partial_ft_row_offset(feature, width) + c;
+    if (add) {
+        sum.x = __fadd_rn(target[0], sum.x);
+        sum.y = __fadd_rn(target[1], sum.y);
+    }
+    *reinterpret_cast<float2*>(target) = sum;
 }
 
 // Marks in `target` every row marked in `source`.

@@ -27,6 +27,7 @@ impl GpuTrainer {
         ratio: f32,
         seed: u64,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        self.refresh_auto_interleaved_gather(ratio);
         self.sampling = if ratio == 1.0 {
             None
         } else {
@@ -160,7 +161,7 @@ impl Sampling {
             }
             let pair = trainer.ft_fp16_out && rows.is_multiple_of(4) && width.is_multiple_of(4);
             let config = if tile {
-                partial_ft_gather_tile_config(count, width)
+                partial_ft_gather_tile_config(count, width, trainer.gather_block)
             } else {
                 let span = if pair { 128 } else { 64 };
                 LaunchConfig {
