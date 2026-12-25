@@ -567,17 +567,15 @@ impl GpuTrainer {
                 )
             })
             .transpose()?;
+        let interval = options.ft_update_interval.unwrap_or(1);
         self.dense_rows = collect_unmet(
             &mut unmet,
             self.new_dense_rows(
                 options.ft_dense_rows.unwrap_or(0),
-                options.ft_update_tile_columns.is_some(),
+                options.ft_update_tile_columns.map(|_| interval as usize),
             ),
         )?;
-        self.ft_interval = collect_unmet(
-            &mut unmet,
-            self.new_ft_interval(options.ft_update_interval.unwrap_or(1)),
-        )?;
+        self.ft_interval = collect_unmet(&mut unmet, self.new_ft_interval(interval))?;
         self.ft_update_tiles = collect_unmet(
             &mut unmet,
             self.new_ft_update_tiles(

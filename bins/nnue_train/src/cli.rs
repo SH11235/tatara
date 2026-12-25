@@ -2125,12 +2125,13 @@ pub(crate) struct SpeedArgs {
 
     /// Experimental: sum and apply the FT weight gradient N columns at a time (a multiple of 64 up
     /// to --ft-out; 0 disables), so that the gradient of one tile can stay in a large GPU L2
-    /// cache. Only the summation order changes. The buffer for the kept positions leaves room for
-    /// eight standard deviations; if it still overflows, training stops at the end of the
-    /// superbatch.
+    /// cache. Only the summation order changes. With --ft-update-interval K above 1 the kept
+    /// positions of the K steps are stored and summed once, when the weights are updated; the
+    /// store replaces the gradient buffer. The store leaves room for eight standard deviations; if
+    /// it still overflows, training stops at the end of the superbatch.
     /// Requires --ft-dense-rows and its requirements, --ft-fp16, --ft-factorize, and a Threat
     /// profile with a partial --threat-width, --ft-i8-clamp or --threat-square-factorize.
-    /// Conflicts with --ft-pair-rows and an --ft-update-interval above 1.
+    /// Conflicts with --ft-pair-rows.
     #[arg(long, default_value_t = 0, value_name = "N")]
     pub(crate) ft_update_tile_columns: usize,
 }

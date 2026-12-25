@@ -18,7 +18,7 @@ pub(super) struct ChosenRows {
 pub(super) struct DenseRows {
     pub(super) count: usize,
     /// Matrix rows. A kept position beyond them stays in the index, unless the FT is updated in
-    /// column tiles: then it is left out.
+    /// column tiles: then `gradients` is the only copy that lasts until the update.
     pub(super) capacity: usize,
     /// `None` until the first training batch of a superbatch has been counted.
     pub(super) chosen: Option<ChosenRows>,
@@ -85,8 +85,13 @@ impl GpuTrainer {
             && self.ft_fused_optimizer_applies(self.step_count + 1)
     }
 
-    /// With `stored`, the matrix is the store of an FT update in column tiles.
-    pub(super) fn new_dense_rows(&self, count: usize, stored: bool) -> Result<Option<DenseRows>> {
+    /// `stored_steps` is the number of steps whose kept positions are collected for one update in
+    /// column tiles, or `None` without tiles.
+    pub(super) fn new_dense_rows(
+        &self,
+        count: usize,
+        stored_steps: Option<usize>,
+    ) -> Result<Option<DenseRows>> {
         if count == 0 {
             return Ok(None);
         }
@@ -104,11 +109,12 @@ impl GpuTrainer {
         let sampling = self.sampling.as_ref().expect("sampling is supported");
         let (batch, stream) = (self.ws.len_batch, &self.stream);
         let ratio = sampling.ratio();
-        let (capacity, listed) = if stored {
-            let rows = ft_update_tiles::store_rows(batch, ratio);
-            (rows, rows)
-        } else {
-            (matrix_rows(batch, ratio), batch)
+        let (capacity, listed) = match stored_steps {
+            Some(steps) => {
+                let rows = ft_update_tiles::store_rows(batch, ratio, steps);
+                (rows, rows)
+            }
+            None => (matrix_rows(batch, ratio), batch),
         };
         let slots = listed * self.ws.max_active;
         Ok(Some(DenseRows {

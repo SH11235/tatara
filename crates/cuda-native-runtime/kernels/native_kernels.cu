@@ -3081,7 +3081,7 @@ extern "C" __global__ __launch_bounds__(FT_FUSED_BLOCK_THREADS, 16) void ft_wind
         momentum_scale, velocity_scale, lookahead_alpha, flags, window);
 }
 
-// The single-step update for one column tile.
+// The same updates for one column tile.
 extern "C" __global__ __launch_bounds__(FT_FUSED_BLOCK_THREADS, 16) void ft_tile_optimizer_step(
     float* weights,
     unsigned long long,
@@ -3140,6 +3140,67 @@ extern "C" __global__ __launch_bounds__(FT_FUSED_BLOCK_THREADS, 16) void ft_tile
         norm_learning_rate, norm_factor, norm_epsilon, learning_rate, step_size,
         use_variance_denom, decay, beta1, beta2, epsilon, min_weight, max_weight,
         momentum_scale, velocity_scale, lookahead_alpha, flags, {}, tile);
+}
+
+extern "C" __global__ __launch_bounds__(FT_FUSED_BLOCK_THREADS, 16) void ft_tile_window_optimizer_step(
+    float* weights,
+    unsigned long long,
+    void* momentum_storage,
+    unsigned long long,
+    void* velocity_storage,
+    unsigned long long,
+    const float* gradient,
+    unsigned long long,
+    float* slow_weights,
+    unsigned long long,
+    const float* norms,
+    unsigned long long,
+    double* column_sum_squared,
+    unsigned long long,
+    const unsigned int* active_rows,
+    unsigned long long active_row_count,
+    unsigned int active_row_base,
+    void* forward_output,
+    unsigned long long,
+    const unsigned int* fold_rows,
+    unsigned long long fold_rows_len,
+    const unsigned int* extra_partners,
+    unsigned long long,
+    unsigned long long extra_base,
+    unsigned long long ft_bounds,
+    unsigned int ft_out,
+    unsigned int norm_width,
+    unsigned int piece_inputs,
+    unsigned int effect_bucket_factorize,
+    unsigned long long element_begin,
+    unsigned long long element_end,
+    float norm_learning_rate,
+    float norm_factor,
+    float norm_epsilon,
+    float learning_rate,
+    float step_size,
+    int use_variance_denom,
+    float decay,
+    float beta1,
+    float beta2,
+    float epsilon,
+    float min_weight,
+    float max_weight,
+    float momentum_scale,
+    float velocity_scale,
+    float lookahead_alpha,
+    unsigned int flags,
+    FtUpdateWindow window,
+    FtColumnTile tile
+) {
+    ft_fused_optimizer_body<true, true>(
+        weights, momentum_storage, velocity_storage, gradient, slow_weights, norms,
+        column_sum_squared, active_rows, active_row_count, active_row_base, forward_output,
+        fold_rows, fold_rows_len, extra_partners, extra_base, ft_bounds, ft_out, norm_width,
+        piece_inputs, effect_bucket_factorize, element_begin, element_end,
+        norm_learning_rate, norm_factor, norm_epsilon, learning_rate, step_size,
+        use_variance_denom, decay, beta1, beta2, epsilon, min_weight, max_weight,
+        momentum_scale, velocity_scale, lookahead_alpha, flags, window, tile);
 }
 
 // Multiplies this step's norm-loss factor into the per-column window product.
@@ -7521,13 +7582,13 @@ extern "C" __global__ void ft_dense_rows_slots(
 // and `slots` a position to its place in the matrix (`UINT_MAX` without one). The caller zeroes
 // the matrix and `row_counts`.
 //
-// With `BySlot` the remaining features go to the position's matrix row instead of its batch row, and
-// positions without a place are left out.
+// With `BySlot` the remaining features go to the position's matrix row instead of its batch row,
+// positions without a place are left out, and the matrix holds `relative_scale` times the factors.
 template <bool BySlot>
 __device__ __forceinline__ void ft_dense_rows_split_impl(
     const int* indices, const int* counts, const unsigned* columns, const unsigned* slots,
     const float* factors, int* rest, unsigned* row_counts, __half* matrix,
-    unsigned batch, unsigned max_active, unsigned n, unsigned rows) {
+    unsigned batch, unsigned max_active, unsigned n, unsigned rows, float relative_scale) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= batch * max_active) return;
     const unsigned position = i / max_active, entry = i % max_active;
@@ -7544,7 +7605,7 @@ __device__ __forceinline__ void ft_dense_rows_split_impl(
         *rest = -1;
         return;
     }
-    const float factor = factors[position];
+    const float factor = BySlot ? factors[position] * relative_scale : factors[position];
     bool move = columns[feature] != 0xffffffffU && slot != 0xffffffffU && factor < 65504.f;
     // The matrix holds one reference per position and row, so a repeated one stays in the index.
     for (unsigned k = position * max_active; move && k < i; ++k) move = indices[k] != feature;
@@ -7564,7 +7625,7 @@ extern "C" __global__ void ft_dense_rows_split(
     unsigned* row_counts, unsigned long long, __half* matrix, unsigned long long,
     unsigned batch, unsigned max_active, unsigned n, unsigned rows) {
     ft_dense_rows_split_impl<false>(indices, counts, columns, slots, factors, rest, row_counts,
-        matrix, batch, max_active, n, rows);
+        matrix, batch, max_active, n, rows, 1.f);
 }
 
 extern "C" __global__ void ft_kept_rows_split(
@@ -7572,9 +7633,9 @@ extern "C" __global__ void ft_kept_rows_split(
     const unsigned* columns, unsigned long long, const unsigned* slots, unsigned long long,
     const float* factors, unsigned long long, int* rest, unsigned long long,
     unsigned* row_counts, unsigned long long, __half* matrix, unsigned long long,
-    unsigned batch, unsigned max_active, unsigned n, unsigned rows) {
+    unsigned batch, unsigned max_active, unsigned n, unsigned rows, float relative_scale) {
     ft_dense_rows_split_impl<true>(indices, counts, columns, slots, factors, rest, row_counts,
-        matrix, batch, max_active, n, rows);
+        matrix, batch, max_active, n, rows, relative_scale);
 }
 
 // Copies the FP16 gradient rows of the kept positions of both perspectives to `slots`.
@@ -7611,14 +7672,14 @@ extern "C" __global__ void ft_dense_rows_add(
     result[start + j % stride] += products[i];
 }
 
-// Gives each kept position its own row of the store, and writes its factor and feature count there.
-// A position that finds the store full is left out and counted in `dropped`. The caller zeroes
-// `used`.
+// Gives each kept position the next free row of the store that collects the positions of one
+// update, and writes its factor and feature count there. `used` counts on from the earlier steps
+// of the update. A position that finds the store full is left out and counted in `dropped`.
 extern "C" __global__ void ft_kept_rows_slots(
     const float* factors, unsigned long long, const int* counts, unsigned long long,
     unsigned* slots, unsigned long long, unsigned* used, unsigned long long,
     unsigned* dropped, unsigned long long, float* kept_factors, unsigned long long,
-    int* kept_counts, unsigned long long, unsigned batch, unsigned capacity) {
+    int* kept_counts, unsigned long long, unsigned batch, unsigned capacity, float relative_scale) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= batch) return;
     slots[i] = 0xffffffffU;
@@ -7629,7 +7690,7 @@ extern "C" __global__ void ft_kept_rows_slots(
         return;
     }
     slots[i] = slot;
-    kept_factors[slot] = factors[i];
+    kept_factors[slot] = factors[i] * relative_scale;
     kept_counts[slot] = counts[i];
 }
 

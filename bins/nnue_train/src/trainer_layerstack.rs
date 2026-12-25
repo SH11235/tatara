@@ -1903,6 +1903,14 @@ impl GpuTrainer {
                     }
                 };
             }
+            macro_rules! tile_window {
+                ($args:tt) => {
+                    cuda_launch! {
+                        kernel: ft_tile_window_optimizer_step,
+                        stream: self.stream, module: self.module, config: config, args: $args
+                    }
+                };
+            }
             // Unused pointer slots (`slow` without lookahead, the norm buffers without norm-loss,
             // the active-row mask without `FT_FUSED_ACTIVE_ROWS`, the forward output when
             // `out == 0`) receive a live buffer the kernel never touches.
@@ -1931,7 +1939,9 @@ impl GpuTrainer {
                             (Some((windows, interval)), None) => update!(
                                 window, $m, $v, self.ft_w_grad, $forward, interval.norm_products,
                                 windows[range]),
-                            (Some(_), Some(_)) => unreachable!("column tiles exclude an update window"),
+                            (Some((windows, interval)), Some(tile)) => update!(
+                                tile_window, $m, $v, tile_gradient!(), $forward, interval.norm_products,
+                                windows[range], tile),
                         }
                     }?
                 }};

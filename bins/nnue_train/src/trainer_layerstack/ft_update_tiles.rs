@@ -1,8 +1,8 @@
 //! FT weight updates that sum the gradient and apply it one tile of adjacent columns at a time, so
 //! that the gradient needs a buffer of one tile instead of the size of the weight table.
 //!
-//! The kept positions are copied into a store. The update then builds an inverse index over the
-//! store and runs gather, factorizer reduction and optimizer for each tile in turn. Every
+//! A step only copies its kept positions into a store. The update then builds one inverse index
+//! over the store and runs gather, factorizer reduction and optimizer for each tile in turn. Every
 //! one of these passes treats the columns independently.
 use super::speed::reject_unmet;
 use super::*;
@@ -40,10 +40,11 @@ impl Section {
     }
 }
 
-/// The kept positions of a step.
+/// The kept positions of the steps that the next update covers.
 struct Store {
-    /// Positions before sampling, an upper bound of the used store rows.
+    /// Positions of these steps before sampling, an upper bound of the used store rows.
     positions: usize,
+    /// Gradient scale of the first step; `factors` are relative to it.
     scale: f32,
     factors: DeviceBuffer<f32>,
     /// Active features per store row; zero for the unused rows.
@@ -73,9 +74,10 @@ pub(super) struct TileUpdate {
     pub(super) columns: usize,
 }
 
-/// Store rows: the expected number of kept positions plus eight times the largest possible
-/// standard deviation. A position is kept with a probability of at least 0.05.
-pub(super) fn store_rows(positions: usize, ratio: f32) -> usize {
+/// Store rows for `steps` steps: the expected number of kept positions plus eight times the
+/// largest possible standard deviation. A position is kept with a probability of at least 0.05.
+pub(super) fn store_rows(batch: usize, ratio: f32, steps: usize) -> usize {
+    let positions = batch * steps;
     let expected = (positions as f64 * f64::from(ratio).max(0.05)).ceil() as usize;
     let margin = (4.0 * (positions as f64).sqrt()).ceil() as usize;
     (expected + margin).min(positions).next_multiple_of(64)
@@ -100,7 +102,7 @@ fn gather_config(rows: usize, columns: usize) -> (LaunchConfig, u32) {
 }
 
 impl GpuTrainer {
-    /// Call after the dense rows and the update interval are configured. `dense_rows_requested` is also true if their own
+    /// Call after the dense rows are configured. `dense_rows_requested` is also true if their own
     /// conditions were not met.
     pub(super) fn new_ft_update_tiles(
         &self,
@@ -123,10 +125,6 @@ impl GpuTrainer {
             (
                 packed_output && dense_rows_requested,
                 "--ft-update-tile-columns requires --ft-dense-rows, --ft-fp16, --ft-factorize, and a Threat profile with a partial --threat-width, --ft-i8-clamp or --threat-square-factorize",
-            ),
-            (
-                self.ft_interval.is_none(),
-                "--ft-update-tile-columns conflicts with an --ft-update-interval above 1",
             ),
             (
                 self.pair_rows.is_none(),
@@ -255,25 +253,38 @@ impl GpuTrainer {
         }
     }
 
-    /// Copies the kept positions of this step to the store. `scale` turns the FP16 output gradients
+    /// Adds the kept positions of this step to the store. `scale` turns the FP16 output gradients
     /// into the gradient of the batch mean.
     pub(super) fn store_kept_positions(&mut self, b: usize, scale: f32) -> Result<()> {
+        let first = !self.ft_window_is_open();
         let state = self.ft_update_tiles.as_mut().ok_or("no FT update tiles")?;
-        state.store.positions = b;
-        state.store.scale = scale;
+        if first {
+            state.store.positions = 0;
+            state.store.scale = scale;
+        }
+        state.store.positions += b;
         let store = &self
             .ft_update_tiles
             .as_ref()
             .ok_or("no FT update tiles")?
             .store;
+        let relative = scale / store.scale;
         let dense = self.dense_rows.as_ref().ok_or("no dense rows")?;
         let sampling = self.sampling.as_ref().ok_or("no sampled positions")?;
         let chosen = dense.chosen.as_ref().ok_or("no chosen rows")?;
-        memset_zero(&self.stream, &dense.used)?;
-        memset_zero(&self.stream, &store.counts)?;
-        for side in 0..2 {
-            memset_zero(&self.stream, &store.feature_counts[side])?;
-            memset_zero(&self.stream, &dense.factors[side])?;
+        if first {
+            memset_zero(&self.stream, &dense.used)?;
+            memset_zero(&self.stream, &store.counts)?;
+            for side in 0..2 {
+                memset_zero(&self.stream, &store.feature_counts[side])?;
+                memset_zero(&self.stream, &dense.factors[side])?;
+            }
+        }
+        if let Some(window) = &self.ft_interval {
+            if first {
+                memset_zero(&self.stream, &window.rows)?;
+            }
+            self.merge_rows(&window.rows, &self.ws.ft_active_rows)?;
         }
         // SAFETY: the counter hands each kept position its own row below `capacity`, the length of
         // `factors` and `counts`; the other positions get no row.
@@ -282,7 +293,7 @@ impl GpuTrainer {
                 kernel: ft_kept_rows_slots, stream: self.stream, module: self.module, config: cfg_1d(b),
                 args: [slice(sampling.factors), slice(self.gather_counts()), slice(dense.slots),
                        slice(dense.used), slice(store.dropped), slice(store.factors),
-                       slice(store.counts), b as u32, dense.capacity as u32]
+                       slice(store.counts), b as u32, dense.capacity as u32, relative]
             }
         }?;
         self.launch_dense_rows_compact(dense, b)?;
@@ -299,7 +310,8 @@ impl GpuTrainer {
                     args: [slice(indices), slice(self.gather_counts()), slice(chosen.columns),
                            slice(dense.slots), slice(sampling.factors), slice(dense.lists[side]),
                            slice(store.feature_counts[side]), slice(dense.factors[side]), b as u32,
-                           self.ws.max_active as u32, dense.count as u32, self.ws.ft_in as u32]
+                           self.ws.max_active as u32, dense.count as u32, self.ws.ft_in as u32,
+                           relative]
                 }
             }?;
         }
@@ -313,6 +325,9 @@ impl GpuTrainer {
         norm_lr: f32,
         step: FtFusedStep,
     ) -> Result<()> {
+        if let Some(window) = &self.ft_interval {
+            self.merge_rows(&self.ws.ft_active_rows, &window.rows)?;
+        }
         let state = self.ft_update_tiles.as_ref().ok_or("no FT update tiles")?;
         let dense = self.dense_rows.as_ref().ok_or("no dense rows")?;
         let used = state.store.positions.min(dense.capacity);
@@ -443,6 +458,7 @@ mod tests {
         threat_width: usize,
         king_regions: bool,
         columns: usize,
+        interval: u64,
     }
 
     fn options(case: Case, tiled: bool) -> SpeedOptions {
@@ -454,7 +470,7 @@ mod tests {
             fuse_ft_forward_post: true,
             fuse_layerstack_tail: true,
             ft_dense_rows: Some(128),
-            ft_update_interval: None,
+            ft_update_interval: (case.interval > 1).then_some(case.interval),
             ft_update_tile_columns: tiled.then_some(case.columns),
         }
     }
@@ -616,7 +632,9 @@ mod tests {
         Ok(())
     }
 
-    fn compare(expected: &State, actual: &State, before: &State, name: &str) {
+    /// `floor` is the error allowed in a moment relative to the largest one, for sums whose terms
+    /// cancel.
+    fn compare(expected: &State, actual: &State, before: &State, floor: f32, name: &str) {
         for ((field, a), (_, b)) in expected.named.iter().zip(&actual.named) {
             let largest = a.iter().fold(0.0_f32, |m, v| m.max(v.abs()));
             assert_eq!(a.len(), b.len());
@@ -640,10 +658,9 @@ mod tests {
                     FT_OPT_V_SCALE
                 };
                 // Two steps of the smallest FP16 numbers.
-                // Sums whose terms cancel are compared with the largest one instead.
                 let quantum = 2.0 * 2.0_f32.powi(-24) / scale;
                 for (i, (x, y)) in a.iter().zip(b).enumerate() {
-                    let bound = 3e-3 * x.abs() + 1e-6 * largest + quantum;
+                    let bound = 3e-3 * x.abs() + floor * largest + quantum;
                     assert!((x - y).abs() <= bound, "{name} {field}[{i}]: {x} {y}");
                 }
             }
@@ -680,50 +697,66 @@ mod tests {
         assert_eq!(tiled.ft_w_grad.len(), 4);
         assert!(tiled.ft_update_tiles_note().is_some() && whole.ft_update_tiles_note().is_none());
         let mut before = state(&whole)?;
+        let (mut updates, mut shorter) = (0, false);
         for step in 0..15 {
-            // A shorter batch changes the gradient scale.
+            // A window mixes full batches with shorter ones, which change the gradient scale.
             let positions = if step % 4 == 2 { 48 } else { BATCH };
+            shorter |= positions < BATCH;
             let batch = batch(whole.feature_set, positions, step);
             for t in [&mut whole, &mut tiled] {
                 assert!(t.step(&batch.as_ref(), LR, 0.0, LOSS)?.is_finite());
             }
-            if step == 7 {
+            // Superbatch ends: inside a window for the longer intervals, on its last step for 1.
+            if step == 7 || step == 12 {
+                assert_eq!(tiled.ft_window_is_open(), case.interval > 1);
                 whole.finish_clamp_superbatch()?;
                 tiled.finish_clamp_superbatch()?;
             }
+            assert_eq!(whole.ft_window_is_open(), tiled.ft_window_is_open());
             let launches = &mut tiled.ft_update_tiles.as_mut().unwrap().launches;
+            if tiled.ft_interval.as_ref().is_some_and(|w| w.is_open()) {
+                assert_eq!(*launches, 0);
+                assert_eq!(state(&tiled)?.named, before.named);
+                continue;
+            }
             assert_eq!(std::mem::take(launches), tile_launches(case));
             let (expected, actual) = (state(&whole)?, state(&tiled)?);
-            compare(
-                &expected,
-                &actual,
-                &before,
-                &format!("{case:?} step {step}"),
-            );
+            // The store keeps factors relative to the first gradient scale of the window, which
+            // rounds the FP16 factors of the dense rows again when a shorter batch changes it.
+            let mixed = shorter && case.interval > 1;
+            let floor = if mixed { 1e-4 } else { 1e-6 };
+            let name = format!("{case:?} step {step}");
+            compare(&expected, &actual, &before, floor, &name);
+            shorter = false;
             copy_ft(&whole, &mut tiled)?;
             before = expected;
+            updates += 1;
         }
+        assert!(updates >= 5);
         Ok(())
     }
 
     #[test]
     fn tiled_updates_match_the_whole_gradient() -> Result<()> {
         let ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(5)?;
-        for (ft_out, threat_width, king_regions, columns) in [
-            (128, 64, false, 64),
-            // Uneven tiles, one of which spans both perspective halves.
-            (192, 80, true, 128),
-            (192, 192, false, 128),
-        ] {
-            check_updates(
-                &ctx,
-                Case {
-                    ft_out,
-                    threat_width,
-                    king_regions,
-                    columns,
-                },
-            )?;
+        for interval in [1, 3, 6] {
+            for (ft_out, threat_width, king_regions, columns) in [
+                (128, 64, false, 64),
+                // Uneven tiles, one of which spans both perspective halves.
+                (192, 80, true, 128),
+                (192, 192, false, 128),
+            ] {
+                check_updates(
+                    &ctx,
+                    Case {
+                        ft_out,
+                        threat_width,
+                        king_regions,
+                        columns,
+                        interval,
+                    },
+                )?;
+            }
         }
         Ok(())
     }
@@ -733,25 +766,27 @@ mod tests {
         threat_width: 64,
         king_regions: false,
         columns: 64,
+        interval: 3,
     };
 
     #[test]
     fn a_full_store_stops_the_run_at_the_superbatch_end() -> Result<()> {
         let ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(2)?;
         let mut t = trainer(&ctx, SMALL, true)?;
-        for seed in 0..2 {
+        for seed in 0..9 {
             let batch = batch(t.feature_set, BATCH, seed);
             t.step(&batch.as_ref(), LR, 0.0, LOSS)?;
         }
         t.finish_clamp_superbatch()?;
-        t.dense_rows.as_mut().unwrap().capacity = 16;
-        for seed in 2..4 {
+        t.dense_rows.as_mut().unwrap().capacity = BATCH;
+        for seed in 9..12 {
             let batch = batch(t.feature_set, BATCH, seed);
             t.step(&batch.as_ref(), LR, 0.0, LOSS)?;
         }
+        assert!(!t.ft_window_is_open());
         assert!(state(&t)?.named[0].1.iter().all(|w| w.is_finite()));
         let error = t.finish_clamp_superbatch().unwrap_err().to_string();
-        assert!(error.contains("did not fit into the 16 rows"), "{error}");
+        assert!(error.contains("did not fit into the 64 rows"), "{error}");
         Ok(())
     }
 
@@ -781,13 +816,6 @@ mod tests {
                 },
                 "up to --ft-out",
             ),
-            (
-                SpeedOptions {
-                    ft_update_interval: Some(3),
-                    ..options(SMALL, true)
-                },
-                "conflicts with an --ft-update-interval above 1",
-            ),
         ] {
             let error = t.configure_speed(change).unwrap_err().to_string();
             assert!(error.contains(message), "{error}");
@@ -798,13 +826,13 @@ mod tests {
 
     #[test]
     fn the_store_holds_eight_standard_deviations() {
-        for (batch, ratio) in [(65536, 0.5), (65536, 0.01)] {
-            let n = batch as f64;
+        for (batch, ratio, steps) in [(65536, 0.5, 1), (65536, 0.5, 3), (65536, 0.01, 1)] {
+            let n = (batch * steps) as f64;
             let p = f64::from(ratio).max(0.05);
-            let rows = store_rows(batch, ratio) as f64;
+            let rows = store_rows(batch, ratio, steps) as f64;
             assert!(rows >= n * p + 8.0 * (n * p * (1.0 - p)).sqrt());
             assert!(rows < n * p * 1.1 + 64.0 || p < 0.1);
         }
-        assert_eq!(store_rows(64, 0.5), 64);
+        assert_eq!(store_rows(64, 0.5, 1), 64);
     }
 }

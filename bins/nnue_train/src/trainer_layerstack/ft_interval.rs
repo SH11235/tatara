@@ -43,15 +43,22 @@ impl FtUpdateWindow {
 
 pub(super) struct FtInterval {
     interval: u64,
-    /// Steps whose gradients `ft_w_grad` holds.
+    /// Steps of the open window, whose gradients wait in `ft_w_grad` or, with column tiles, as
+    /// stored positions.
     steps: u32,
     rate_sums: [f32; 6],
     weight_scales: [f32; 6],
     /// Rows with a gradient in this window.
-    rows: DeviceBuffer<u32>,
+    pub(super) rows: DeviceBuffer<u32>,
     pub(super) norm_products: DeviceBuffer<f32>,
     /// Scalars of the latest step, reused when a superbatch ends inside a window.
     last_step: Option<(f32, FtFusedStep)>,
+}
+
+impl FtInterval {
+    pub(super) fn is_open(&self) -> bool {
+        self.steps != 0
+    }
 }
 
 impl GpuTrainer {
@@ -112,7 +119,7 @@ impl GpuTrainer {
     }
 
     pub(super) fn ft_window_is_open(&self) -> bool {
-        self.ft_interval.as_ref().is_some_and(|w| w.steps != 0)
+        self.ft_interval.as_ref().is_some_and(FtInterval::is_open)
     }
 
     /// Whether the optimizer updates the FT weights on step `step`.
@@ -165,7 +172,7 @@ impl GpuTrainer {
         Ok(accumulate)
     }
 
-    fn merge_rows(
+    pub(super) fn merge_rows(
         &self,
         target: &DeviceBuffer<u32>,
         source: &DeviceBuffer<u32>,
@@ -253,9 +260,10 @@ impl GpuTrainer {
             }
         }
         if self.ft_update_tiles.is_some() {
-            return self.launch_tiled_ft_update(ft_out, norm_lr, step);
+            self.launch_tiled_ft_update(ft_out, norm_lr, step)?;
+        } else {
+            self.launch_ft_fused_optimizer(ft_out, norm_lr, step)?;
         }
-        self.launch_ft_fused_optimizer(ft_out, norm_lr, step)?;
         self.reset_ft_window();
         Ok(())
     }
@@ -290,16 +298,17 @@ impl GpuTrainer {
         }
         let window = self.ft_interval.as_ref().expect("an open window");
         let (norm_lr, step) = window.last_step.expect("an open window has a step");
-        self.merge_rows(&self.ws.ft_active_rows, &window.rows)?;
-        self.reduce_ft_factor_gradients(true)?;
-        self.launch_ft_fused_optimizer(
-            self.ws.ft_out,
-            norm_lr,
-            FtFusedStep {
-                lookahead: false,
-                ..step
-            },
-        )?;
+        let step = FtFusedStep {
+            lookahead: false,
+            ..step
+        };
+        if self.ft_update_tiles.is_some() {
+            self.launch_tiled_ft_update(self.ws.ft_out, norm_lr, step)?;
+        } else {
+            self.merge_rows(&self.ws.ft_active_rows, &window.rows)?;
+            self.reduce_ft_factor_gradients(true)?;
+            self.launch_ft_fused_optimizer(self.ws.ft_out, norm_lr, step)?;
+        }
         self.reset_ft_window();
         Ok(())
     }

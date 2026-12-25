@@ -101,7 +101,7 @@ backend and can be combined when the requirements of each are met.
 | `--fuse-ft-forward-post` | Computes the FT sums and the L1 inputs in one pass | `--qat dense`, `--ft-i8-clamp` |
 | `--fuse-layerstack-tail` | Computes L2, L3, the loss and their gradients in one kernel | `--qat dense`, `--layerstack-head dense-concat`, 16, 32, 48, 64 or 80 L1 outputs, at most 64 L2 outputs |
 | `--ft-dense-rows N` | Sums the FT gradient of about the N most frequent rows with a matrix product; N is a multiple of 128 up to 4096 | `--ft-grad-keep` below 1, `--ft-fp16-out`, `--ft-out` and `--threat-width` divisible by 8; conflicts with `--freeze-ft`, `--psqt` and `--precision-steps` |
-| `--ft-update-tile-columns N` | Experimental. Sums and applies the FT weight gradient N columns at a time; N is a multiple of 64 up to `--ft-out`. Meant for GPUs with a large L2 cache | `--ft-dense-rows` and its requirements, `--ft-fp16`, `--ft-factorize`, and a Threat profile with a partial `--threat-width`, `--ft-i8-clamp` or `--threat-square-factorize`; conflicts with `--ft-pair-rows` and `--ft-update-interval` above 1 |
+| `--ft-update-tile-columns N` | Experimental. Sums and applies the FT weight gradient N columns at a time; N is a multiple of 64 up to `--ft-out`. Meant for GPUs with a large L2 cache | `--ft-dense-rows` and its requirements, `--ft-fp16`, `--ft-factorize`, and a Threat profile with a partial `--threat-width`, `--ft-i8-clamp` or `--threat-square-factorize`; conflicts with `--ft-pair-rows` |
 
 `--l1-shared-from-buckets` is on by default, and `--all-optim` includes
 `--ft-fp16-out`. Training stops at startup when a requirement is not met. The
