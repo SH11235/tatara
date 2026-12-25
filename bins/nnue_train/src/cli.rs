@@ -2061,7 +2061,14 @@ impl FtPairRows {
     }
 }
 
-/// Native LayerStack options that trade code paths or rounding for training speed.
+fn parse_update_interval(value: &str) -> Result<u64, String> {
+    match value.parse() {
+        Ok(steps @ (1 | 2 | 3 | 6)) => Ok(steps),
+        _ => Err("must be 1, 2, 3 or 6".into()),
+    }
+}
+
+/// Native LayerStack options that trade code paths, rounding or update frequency for training speed.
 #[derive(Args, Debug, Clone, Copy, Default)]
 pub(crate) struct SpeedArgs {
     /// Skip the shared L1 product in the FT gradient while dense QAT holds the shared weights
@@ -2112,6 +2119,16 @@ pub(crate) struct SpeedArgs {
     /// --threat-width divisible by 8. Conflicts with --freeze-ft, --psqt and --precision-steps.
     #[arg(long, default_value_t = 0, value_name = "N")]
     pub(crate) ft_dense_rows: usize,
+
+    /// Update the FT weights only once per K steps (1, 2, 3 or 6; 1 disables), from the sum of
+    /// the K gradients. Learning rates, weight decay and norm-loss of the skipped steps are
+    /// applied together, and the second moment uses the square of the sum. The FT bias and the
+    /// layers after the FT keep their per-step updates. Changes the training result. Requires
+    /// --optimizer ranger, --ft-grad-keep below 1, --ft-fp16, --ft-fp16-out, --ft-factorize, and
+    /// a Threat profile with a partial --threat-width, --ft-i8-clamp or --threat-square-factorize.
+    /// Conflicts with --freeze-ft, --psqt, --precision-steps and --ft-pair-rows.
+    #[arg(long, default_value_t = 1, value_name = "K", value_parser = parse_update_interval)]
+    pub(crate) ft_update_interval: u64,
 }
 
 impl SpeedArgs {
@@ -2125,6 +2142,7 @@ impl SpeedArgs {
             fuse_ft_forward_post: self.fuse_ft_forward_post,
             fuse_layerstack_tail: self.fuse_layerstack_tail,
             ft_dense_rows: (self.ft_dense_rows > 0).then_some(self.ft_dense_rows),
+            ft_update_interval: (self.ft_update_interval > 1).then_some(self.ft_update_interval),
         }
     }
 }

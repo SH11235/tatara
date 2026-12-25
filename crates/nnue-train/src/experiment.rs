@@ -228,7 +228,7 @@ impl SamplingParams {
     }
 }
 
-/// 学習の速さのために計算の順序や精度を変えるオプション。すべて無効が既定で、
+/// 学習の速さのために計算の順序や精度、更新の頻度を変えるオプション。すべて無効が既定で、
 /// 無効な項目は記録に現れない。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
 pub struct SpeedOptions {
@@ -253,6 +253,10 @@ pub struct SpeedOptions {
     /// 行列積で勾配を求める、出現の多い FT 行の数。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ft_dense_rows: Option<usize>,
+    /// FT の重みを、この step 数ごとに勾配の和でまとめて更新する。計算の順序や精度だけを
+    /// 変える他の項目と違い、学習の結果が変わる。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ft_update_interval: Option<u64>,
 }
 
 /// 学習パラメータ。`nnue-lab` が index する key (`architecture` / `lr` 等) と、

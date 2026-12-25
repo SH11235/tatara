@@ -2681,6 +2681,21 @@ __device__ __forceinline__ void ft_optimizer_store4(__half* destination, const f
 // Must match the host FT_FUSED_BLOCK_THREADS so the launch respects this register bound.
 #define FT_FUSED_BLOCK_THREADS 64
 
+// A window of k steps whose gradients g_1..g_k are known only by their sum G. The first moment
+// assumes G was spread evenly: m <- momentum_keep * m + momentum_gain * G, and the weights move
+// by rate * (step_momentum * m + step_gradient * G), the sum of the k first moments. G * G stands
+// for the sum of squares, which holds on average for independent zero-mean gradients.
+struct FtUpdateWindow {
+    float momentum_keep;
+    float momentum_gain;
+    float velocity_keep;
+    float step_momentum;
+    float step_gradient;
+    float rate;
+    float weight_scale;
+};
+static_assert(sizeof(FtUpdateWindow) == 28);
+
 // One pass over FT master weights in `[element_begin, element_end)`: optional norm-loss
 // scaling, the RAdam step, optional Ranger lookahead and an optional forward copy. Each element
 // repeats the arithmetic of `norm_loss_apply`, `radam_step` / `native_radam_step_fp16`,
@@ -2707,30 +2722,25 @@ __device__ __forceinline__ void ft_optimizer_store4(__half* destination, const f
 // 3 FP32 comb), bit 6 = norm accumulation, bit 7 = packed fold,
 // bit 8 = FT QAT, bit 9 = Threat rows for QAT.
 // A 16-block residency target caps register pressure to avoid local-memory spills.
-extern "C" __global__ __launch_bounds__(FT_FUSED_BLOCK_THREADS, 16) void ft_fused_optimizer_step(
+// `kWindowed` treats `gradient` as the sum over a window of steps and applies `window` in
+// place of the single-step norm-loss, decay and moment factors; `norms` then holds the
+// per-column products of the window's norm-loss factors.
+template <bool kWindowed>
+__device__ __forceinline__ void ft_fused_optimizer_body(
     float* weights,
-    unsigned long long,
     void* momentum_storage,
-    unsigned long long,
     void* velocity_storage,
-    unsigned long long,
     const float* gradient,
-    unsigned long long,
     float* slow_weights,
-    unsigned long long,
     const float* norms,
-    unsigned long long,
     double* column_sum_squared,
-    unsigned long long,
     const unsigned int* active_rows,
     unsigned long long active_row_count,
     unsigned int active_row_base,
     void* forward_output,
-    unsigned long long,
     const unsigned int* fold_rows,
     unsigned long long fold_rows_len,
     const unsigned int* extra_partners,
-    unsigned long long,
     unsigned long long extra_base,
     unsigned long long ft_bounds,
     unsigned int ft_out,
@@ -2754,7 +2764,8 @@ extern "C" __global__ __launch_bounds__(FT_FUSED_BLOCK_THREADS, 16) void ft_fuse
     float momentum_scale,
     float velocity_scale,
     float lookahead_alpha,
-    unsigned int flags
+    unsigned int flags,
+    const FtUpdateWindow& window = {}
 ) {
     const bool half_state = (flags & 1U) != 0;
     const unsigned int output_mode = (flags >> 4) & 3U;
@@ -2775,6 +2786,10 @@ extern "C" __global__ __launch_bounds__(FT_FUSED_BLOCK_THREADS, 16) void ft_fuse
     if ((flags & 2U) != 0) {
         #pragma unroll
         for (unsigned int lane = 0; lane < 4; ++lane) {
+            if constexpr (kWindowed) {
+                norm_scale[lane] = norms[norm_column + lane];
+                continue;
+            }
             const float correction = 2.0F * norm_factor *
                 (1.0F - 1.0F / (norms[norm_column + lane] + norm_epsilon));
             norm_scale[lane] = 1.0F - norm_learning_rate * correction;
@@ -2807,15 +2822,22 @@ extern "C" __global__ __launch_bounds__(FT_FUSED_BLOCK_THREADS, 16) void ft_fuse
             }
 
             const float g = g4[lane];
-            const float rate = learning_rate * step_size;
-            float p = w * (1.0F - decay * rate);
+            const float rate = kWindowed ? window.rate : learning_rate * step_size;
+            float p = w * (kWindowed ? window.weight_scale : 1.0F - decay * rate);
+            const float keep1 = kWindowed ? window.momentum_keep : beta1;
+            const float gain1 = kWindowed ? window.momentum_gain : 1.0F - beta1;
+            const float keep2 = kWindowed ? window.velocity_keep : beta2;
             float momentum;
             float velocity;
+            float step_value = 0.0F;
             if (half_state) {
                 const float previous_momentum = m4[lane] / momentum_scale;
                 const float previous_velocity = v4[lane] / velocity_scale;
-                momentum = beta1 * previous_momentum + (1.0F - beta1) * g;
-                velocity = beta2 * previous_velocity + (1.0F - beta2) * g * g;
+                momentum = keep1 * previous_momentum + gain1 * g;
+                velocity = keep2 * previous_velocity + (1.0F - beta2) * g * g;
+                if (kWindowed) {
+                    step_value = window.step_momentum * previous_momentum + window.step_gradient * g;
+                }
                 float stored_momentum = momentum * momentum_scale;
                 stored_momentum = stored_momentum > 65504.0F
                     ? 65504.0F : (stored_momentum < -65504.0F ? -65504.0F : stored_momentum);
@@ -2824,12 +2846,15 @@ extern "C" __global__ __launch_bounds__(FT_FUSED_BLOCK_THREADS, 16) void ft_fuse
                 m4[lane] = stored_momentum;
                 v4[lane] = stored_velocity;
             } else {
-                momentum = beta1 * m4[lane] + (1.0F - beta1) * g;
-                velocity = beta2 * v4[lane] + (1.0F - beta2) * g * g;
+                momentum = keep1 * m4[lane] + gain1 * g;
+                velocity = keep2 * v4[lane] + (1.0F - beta2) * g * g;
+                if (kWindowed) {
+                    step_value = window.step_momentum * m4[lane] + window.step_gradient * g;
+                }
                 m4[lane] = momentum;
                 v4[lane] = velocity;
             }
-            float value = momentum;
+            float value = kWindowed ? step_value : momentum;
             if (use_variance_denom != 0) {
                 value /= sqrtf(velocity) + epsilon;
             }
@@ -2912,6 +2937,146 @@ extern "C" __global__ __launch_bounds__(FT_FUSED_BLOCK_THREADS, 16) void ft_fuse
             atomicAdd(column_sum_squared + norm_column + lane,
                 static_cast<double>(thread_sum_squared[lane]));
         }
+    }
+}
+
+extern "C" __global__ __launch_bounds__(FT_FUSED_BLOCK_THREADS, 16) void ft_fused_optimizer_step(
+    float* weights,
+    unsigned long long,
+    void* momentum_storage,
+    unsigned long long,
+    void* velocity_storage,
+    unsigned long long,
+    const float* gradient,
+    unsigned long long,
+    float* slow_weights,
+    unsigned long long,
+    const float* norms,
+    unsigned long long,
+    double* column_sum_squared,
+    unsigned long long,
+    const unsigned int* active_rows,
+    unsigned long long active_row_count,
+    unsigned int active_row_base,
+    void* forward_output,
+    unsigned long long,
+    const unsigned int* fold_rows,
+    unsigned long long fold_rows_len,
+    const unsigned int* extra_partners,
+    unsigned long long,
+    unsigned long long extra_base,
+    unsigned long long ft_bounds,
+    unsigned int ft_out,
+    unsigned int norm_width,
+    unsigned int piece_inputs,
+    unsigned int effect_bucket_factorize,
+    unsigned long long element_begin,
+    unsigned long long element_end,
+    float norm_learning_rate,
+    float norm_factor,
+    float norm_epsilon,
+    float learning_rate,
+    float step_size,
+    int use_variance_denom,
+    float decay,
+    float beta1,
+    float beta2,
+    float epsilon,
+    float min_weight,
+    float max_weight,
+    float momentum_scale,
+    float velocity_scale,
+    float lookahead_alpha,
+    unsigned int flags
+) {
+    ft_fused_optimizer_body<false>(
+        weights, momentum_storage, velocity_storage, gradient, slow_weights, norms,
+        column_sum_squared, active_rows, active_row_count, active_row_base, forward_output,
+        fold_rows, fold_rows_len, extra_partners, extra_base, ft_bounds, ft_out, norm_width,
+        piece_inputs, effect_bucket_factorize, element_begin, element_end,
+        norm_learning_rate, norm_factor, norm_epsilon, learning_rate, step_size,
+        use_variance_denom, decay, beta1, beta2, epsilon, min_weight, max_weight,
+        momentum_scale, velocity_scale, lookahead_alpha, flags);
+}
+
+// Applies the gradients accumulated over a window of steps.
+extern "C" __global__ __launch_bounds__(FT_FUSED_BLOCK_THREADS, 16) void ft_window_optimizer_step(
+    float* weights,
+    unsigned long long,
+    void* momentum_storage,
+    unsigned long long,
+    void* velocity_storage,
+    unsigned long long,
+    const float* gradient,
+    unsigned long long,
+    float* slow_weights,
+    unsigned long long,
+    const float* norms,
+    unsigned long long,
+    double* column_sum_squared,
+    unsigned long long,
+    const unsigned int* active_rows,
+    unsigned long long active_row_count,
+    unsigned int active_row_base,
+    void* forward_output,
+    unsigned long long,
+    const unsigned int* fold_rows,
+    unsigned long long fold_rows_len,
+    const unsigned int* extra_partners,
+    unsigned long long,
+    unsigned long long extra_base,
+    unsigned long long ft_bounds,
+    unsigned int ft_out,
+    unsigned int norm_width,
+    unsigned int piece_inputs,
+    unsigned int effect_bucket_factorize,
+    unsigned long long element_begin,
+    unsigned long long element_end,
+    float norm_learning_rate,
+    float norm_factor,
+    float norm_epsilon,
+    float learning_rate,
+    float step_size,
+    int use_variance_denom,
+    float decay,
+    float beta1,
+    float beta2,
+    float epsilon,
+    float min_weight,
+    float max_weight,
+    float momentum_scale,
+    float velocity_scale,
+    float lookahead_alpha,
+    unsigned int flags,
+    FtUpdateWindow window
+) {
+    ft_fused_optimizer_body<true>(
+        weights, momentum_storage, velocity_storage, gradient, slow_weights, norms,
+        column_sum_squared, active_rows, active_row_count, active_row_base, forward_output,
+        fold_rows, fold_rows_len, extra_partners, extra_base, ft_bounds, ft_out, norm_width,
+        piece_inputs, effect_bucket_factorize, element_begin, element_end,
+        norm_learning_rate, norm_factor, norm_epsilon, learning_rate, step_size,
+        use_variance_denom, decay, beta1, beta2, epsilon, min_weight, max_weight,
+        momentum_scale, velocity_scale, lookahead_alpha, flags, window);
+}
+
+// Multiplies this step's norm-loss factor into the per-column window product.
+extern "C" __global__ void ft_window_norm_product(
+    const float* norms,
+    unsigned long long,
+    float* products,
+    unsigned long long,
+    float factor,
+    float learning_rate,
+    float epsilon,
+    unsigned int columns,
+    unsigned int first_step
+) {
+    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < columns) {
+        const float correction = 2.0F * factor * (1.0F - 1.0F / (norms[i] + epsilon));
+        const float scale = 1.0F - learning_rate * correction;
+        products[i] = first_step != 0U ? scale : products[i] * scale;
     }
 }
 
@@ -6127,6 +6292,10 @@ __device__ __forceinline__ void partial_ft_gather_fp16_pairs_impl(
             sum.x = __fadd_rn(sum.x, other.x);
             sum.y = __fadd_rn(sum.y, other.y);
         }
+        if (add) {
+            sum.x = __fadd_rn(target[0], sum.x);
+            sum.y = __fadd_rn(target[1], sum.y);
+        }
     } else {
         sum = partial_ft_gather_fp16_pair_sum<Active>(gradient + col, positions, begin, end, rows, scale);
         if (add) {
@@ -6155,6 +6324,48 @@ extern "C" __global__ void ft_sampled_gather_interleaved(
     float scale, const unsigned* active_rows, unsigned long long, const float* factors, unsigned long long) {
     partial_ft_gather_fp16_pairs_impl<true, true, true>(
         stm, sp, so, result, shape, 0, scale, active_rows, nstm, np, no, factors);
+}
+
+// Adds to the rows' existing gradients instead of replacing them.
+extern "C" __global__ void ft_sampled_gather_interleaved_add(
+    const __half* stm, unsigned long long, const unsigned* sp, unsigned long long,
+    const unsigned* so, unsigned long long, const __half* nstm, unsigned long long,
+    const unsigned* np, unsigned long long, const unsigned* no, unsigned long long,
+    float* result, unsigned long long, const unsigned* shape, unsigned long long,
+    float scale, const unsigned* active_rows, unsigned long long, const float* factors, unsigned long long) {
+    partial_ft_gather_fp16_pairs_impl<true, true, true>(
+        stm, sp, so, result, shape, 1, scale, active_rows, nstm, np, no, factors);
+}
+
+// Clears the gradients of rows that appear for the first time in a window of accumulated steps.
+// One block covers up to 256 columns of one row.
+extern "C" __global__ void ft_window_clear_new_rows(
+    float* gradient, unsigned long long, const unsigned* shape, unsigned long long,
+    const unsigned* active_rows, unsigned long long, const unsigned* window_rows, unsigned long long
+) {
+    const unsigned rows = shape[0], base = shape[1], threats = shape[2], width = shape[3];
+    const unsigned span = 4 * blockDim.x;
+    const unsigned piece_tiles = (rows + span - 1) / span;
+    const bool threat = blockIdx.x >= base * piece_tiles;
+    const unsigned block = threat ? blockIdx.x - base * piece_tiles : blockIdx.x;
+    const unsigned row_width = threat ? width : rows;
+    const unsigned tiles = (row_width + span - 1) / span;
+    const unsigned feature = block / tiles;
+    const unsigned c = block % tiles * span + 4 * threadIdx.x;
+    if (c >= row_width || feature >= (threat ? threats : base)) return;
+    const unsigned row = (threat ? base : 0) + feature;
+    if (active_rows[row] == 0 || window_rows[row] != 0) return;
+    const auto start = (threat ? partial_ft_row_offset(base, rows) : 0)
+        + partial_ft_row_offset(feature, row_width);
+    *reinterpret_cast<float4*>(gradient + start + c) = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+}
+
+// Marks in `target` every row marked in `source`.
+extern "C" __global__ void ft_window_merge_rows(
+    unsigned* target, unsigned long long, const unsigned* source, unsigned long long, unsigned rows
+) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < rows && source[i] != 0) target[i] = 1;
 }
 
 extern "C" __global__ void partial_ft_gather_fp16_pairs(

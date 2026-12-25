@@ -571,6 +571,10 @@ impl GpuTrainer {
             &mut unmet,
             self.new_dense_rows(options.ft_dense_rows.unwrap_or(0)),
         )?;
+        self.ft_interval = collect_unmet(
+            &mut unmet,
+            self.new_ft_interval(options.ft_update_interval.unwrap_or(1)),
+        )?;
         if !unmet.is_empty() {
             return Err(UnmetConditions(unmet).into());
         }
@@ -2201,17 +2205,20 @@ mod tests {
                 batch_dense_optimizer: true,
                 fuse_layerstack_tail: true,
                 ft_dense_rows: Some(100),
+                ft_update_interval: Some(4),
                 ..Default::default()
             })
             .unwrap_err()
             .to_string();
         for flag in [
-            "5 unmet conditions",
+            "7 unmet conditions",
             "--l1-skip-zero-shared requires",
             "--ft-grad-keep-norm-in-post requires",
             "--fuse-layerstack-tail requires",
             "--ft-dense-rows requires",
             "--ft-dense-rows must be",
+            "--ft-update-interval must be",
+            "--ft-update-interval requires",
         ] {
             assert!(error.contains(flag), "{flag}: {error}");
         }

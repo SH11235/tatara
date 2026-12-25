@@ -1,0 +1,565 @@
+//! FT weight updates applied once per window of steps.
+//!
+//! Inside a window the gradients of the real rows add up in `ft_w_grad`, and every FT weight,
+//! including the factorizer rows, stays where it is. A window closes on steps that are a multiple
+//! of the interval, which divides `RANGER_K` so that every lookahead falls on such a step, and at
+//! the end of a superbatch. The FT bias keeps its per-step update.
+use super::*;
+
+/// Kernel parameter; must match `FtUpdateWindow` in `native_kernels.cu`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct FtUpdateWindow {
+    momentum_keep: f32,
+    momentum_gain: f32,
+    velocity_keep: f32,
+    step_momentum: f32,
+    step_gradient: f32,
+    rate: f32,
+    weight_scale: f32,
+}
+
+const _: () = assert!(std::mem::size_of::<FtUpdateWindow>() == 28);
+
+impl FtUpdateWindow {
+    /// `rate_sum` and `weight_scale` are the sum of the learning rates and the product of the
+    /// weight-decay factors of the window's `steps` steps.
+    fn new(steps: u32, beta1: f32, beta2: f32, rate_sum: f32, weight_scale: f32) -> Self {
+        let (k, b1, b2) = (f64::from(steps), f64::from(beta1), f64::from(beta2));
+        let keep = b1.powi(steps as i32);
+        // sum of b1^j for j in 1..=k
+        let step_momentum = b1 * (1.0 - keep) / (1.0 - b1);
+        Self {
+            momentum_keep: keep as f32,
+            momentum_gain: ((1.0 - keep) / k) as f32,
+            velocity_keep: b2.powi(steps as i32) as f32,
+            step_momentum: step_momentum as f32,
+            step_gradient: (1.0 - step_momentum / k) as f32,
+            rate: (f64::from(rate_sum) / k) as f32,
+            weight_scale,
+        }
+    }
+}
+
+pub(super) struct FtInterval {
+    interval: u64,
+    /// Steps whose gradients `ft_w_grad` holds.
+    steps: u32,
+    rate_sums: [f32; 6],
+    weight_scales: [f32; 6],
+    /// Rows with a gradient in this window.
+    rows: DeviceBuffer<u32>,
+    pub(super) norm_products: DeviceBuffer<f32>,
+    /// Scalars of the latest step, reused when a superbatch ends inside a window.
+    last_step: Option<(f32, FtFusedStep)>,
+}
+
+impl GpuTrainer {
+    pub(super) fn new_ft_interval(
+        &self,
+        interval: u64,
+    ) -> Result<Option<FtInterval>, Box<dyn std::error::Error>> {
+        if interval <= 1 {
+            return Ok(None);
+        }
+        let packed_output = self.partial_threat()
+            && self.partial_fold == PartialFold::Fused
+            && self.partial_ft_w_h.is_some()
+            && self.partial_ft_virtual_rows.is_some();
+        speed::reject_unmet(&[
+            (
+                RANGER_K.is_multiple_of(interval),
+                "--ft-update-interval must be 1, 2, 3 or 6",
+            ),
+            (
+                self.optimizer == OptimizerKind::Ranger
+                    && packed_output
+                    && self.ft_fp16_out
+                    && self.sampling.is_some()
+                    && self.feature_set.ft_factorize(),
+                "--ft-update-interval requires --optimizer ranger, --ft-grad-keep below 1, --ft-fp16, --ft-fp16-out, --ft-factorize, and a Threat profile with a partial --threat-width, --ft-i8-clamp or --threat-square-factorize",
+            ),
+            (
+                !self.freeze_ft
+                    && self.psqt.is_none()
+                    && self.precision_diagnostic.is_none()
+                    && self.pair_rows.is_none(),
+                "--ft-update-interval conflicts with --freeze-ft, --psqt, --precision-steps and --ft-pair-rows",
+            ),
+            (
+                self.ft_weight_clamp_i8_interval
+                    .is_none_or(|steps| steps == 0),
+                "--ft-update-interval allows FT weight clamping only at superbatch ends (interval 0)",
+            ),
+        ])?;
+        Ok(Some(FtInterval {
+            interval,
+            steps: 0,
+            rate_sums: [0.0; 6],
+            weight_scales: [1.0; 6],
+            rows: DeviceBuffer::zeroed(&self.stream, self.ws.ft_in)?,
+            norm_products: DeviceBuffer::zeroed(&self.stream, self.ws.ft_out)?,
+            last_step: None,
+        }))
+    }
+
+    /// Learning rate of each packed optimizer range, in launch order.
+    pub(super) fn ft_range_rates(&self, lr: f32) -> [f32; 6] {
+        let (piece, threat) = self.optim_groups.ft_row_learning_rates(lr);
+        let (pair, square) = self.optim_groups.threat_virtual_learning_rates(lr);
+        let king = lr * self.optim_groups.king_virtual_lr_mult;
+        [lr, pair, square, king, piece, threat]
+    }
+
+    pub(super) fn ft_window_is_open(&self) -> bool {
+        self.ft_interval.as_ref().is_some_and(|w| w.steps != 0)
+    }
+
+    /// Whether the optimizer updates the FT weights on step `step`.
+    fn ft_window_closes(&self, step: u64) -> bool {
+        self.ft_interval.as_ref().is_none_or(|w| {
+            // Before the variance estimate is usable the update has no denominator, which the
+            // window's constants still express, but those steps are few and large.
+            let (_, denom, ..) = self.optimizer.kernel_scalars(
+                step,
+                self.beta1(),
+                BETA2,
+                N_SMA_THRESHOLD,
+                EPS,
+                self.adam_bias_correction,
+            );
+            step.is_multiple_of(w.interval) || denom == 0
+        })
+    }
+
+    /// Prepares `ft_w_grad` for this step's gradients once `ws.ft_active_rows` is known. Returns
+    /// whether the gather has to add to it.
+    pub(super) fn begin_window_gradient(&self) -> Result<bool, Box<dyn std::error::Error>> {
+        let Some(window) = &self.ft_interval else {
+            return Ok(false);
+        };
+        let accumulate = window.steps != 0;
+        if accumulate {
+            const THREADS: u32 = 64;
+            let ft_out = self.ws.ft_out;
+            let tiles = |width: usize| width.div_ceil(4 * THREADS as usize);
+            let blocks = self.feature_set.base_ft_in() * tiles(ft_out)
+                + self.feature_set.threat_dims() * tiles(self.feature_set.threat_width(ft_out));
+            // SAFETY: each thread owns four columns of one real row; both masks cover all rows.
+            unsafe {
+                cuda_launch! {
+                    kernel: ft_window_clear_new_rows, stream: self.stream, module: self.module,
+                    config: LaunchConfig {
+                        grid_dim: (u32::try_from(blocks)?, 1, 1),
+                        block_dim: (THREADS, 1, 1),
+                        shared_mem_bytes: 0,
+                    },
+                    args: [slice(self.ft_w_grad), slice(self.partial_ft_shape),
+                           slice(self.ws.ft_active_rows), slice(window.rows)]
+                }
+            }?;
+        } else {
+            memset_zero(&self.stream, &window.rows)?;
+        }
+        self.merge_rows(&window.rows, &self.ws.ft_active_rows)?;
+        Ok(accumulate)
+    }
+
+    fn merge_rows(
+        &self,
+        target: &DeviceBuffer<u32>,
+        source: &DeviceBuffer<u32>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let rows = self.ws.ft_in;
+        // SAFETY: both masks have one entry per real row.
+        unsafe {
+            cuda_launch! {
+                kernel: ft_window_merge_rows, stream: self.stream, module: self.module,
+                config: cfg_1d(rows), args: [slice(target), slice(source), rows as u32]
+            }
+        }?;
+        Ok(())
+    }
+
+    /// After the gather, makes `ws.ft_active_rows` cover the whole window if this step closes it.
+    /// Returns false when the window stays open and the factorizer reductions can wait.
+    pub(super) fn end_window_gradient(&self) -> Result<bool, Box<dyn std::error::Error>> {
+        let Some(window) = &self.ft_interval else {
+            return Ok(true);
+        };
+        if !self.ft_window_closes(self.step_count + 1) {
+            return Ok(false);
+        }
+        self.merge_rows(&self.ws.ft_active_rows, &window.rows)?;
+        Ok(true)
+    }
+
+    /// Column norms for this step: the weights only change between windows, so the norms are
+    /// computed at a window's first step and its later steps multiply in their own factor.
+    pub(super) fn prepare_window_norms(
+        &mut self,
+        ft_out: usize,
+        norm_lr: f32,
+        norm_factor: f32,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let first = !self.ft_window_is_open();
+        if first {
+            self.prepare_ft_fused_norms(ft_out)?;
+        }
+        if let Some(window) = &self.ft_interval {
+            // SAFETY: both buffers hold one value per FT column.
+            unsafe {
+                cuda_launch! {
+                    kernel: ft_window_norm_product, stream: self.stream, module: self.module,
+                    config: cfg_1d(ft_out),
+                    args: [slice(self.ft_norms), slice(window.norm_products), norm_factor,
+                           norm_lr, EPS, ft_out as u32, u32::from(first)]
+                }
+            }?;
+        }
+        Ok(())
+    }
+
+    /// The master weights lack the updates of an open window, so they must not be read out.
+    pub(super) fn check_ft_window_closed(&self) -> Result<(), Box<dyn std::error::Error>> {
+        if self.ft_window_is_open() {
+            return Err(
+                "FT weights are inside an update window; close the superbatch before reading them"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Runs the FT update of this step, or only records its rates while the window stays open.
+    pub(super) fn launch_or_defer_ft_update(
+        &mut self,
+        ft_out: usize,
+        norm_lr: f32,
+        step: FtFusedStep,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let rates = self.ft_range_rates(step.lr);
+        let closes = self.ft_window_closes(self.step_count);
+        if let Some(window) = self.ft_interval.as_mut() {
+            window.steps += 1;
+            for (i, rate) in rates.into_iter().enumerate() {
+                let rate = rate * step.step_size;
+                window.rate_sums[i] += rate;
+                window.weight_scales[i] *= (-step.weight_decay).mul_add(rate, 1.0);
+            }
+            window.last_step = Some((norm_lr, step));
+            if !closes {
+                return Ok(());
+            }
+        }
+        self.launch_ft_fused_optimizer(ft_out, norm_lr, step)?;
+        self.reset_ft_window();
+        Ok(())
+    }
+
+    fn reset_ft_window(&mut self) {
+        if let Some(window) = self.ft_interval.as_mut() {
+            window.steps = 0;
+            window.rate_sums = [0.0; 6];
+            window.weight_scales = [1.0; 6];
+        }
+    }
+
+    /// Kernel constants of each packed range for the window being closed.
+    pub(super) fn ft_windows(&self, beta1: f32) -> Option<[FtUpdateWindow; 6]> {
+        let window = self.ft_interval.as_ref()?;
+        let beta2 = self.optimizer.kernel_beta2(BETA2);
+        Some(std::array::from_fn(|i| {
+            FtUpdateWindow::new(
+                window.steps,
+                beta1,
+                beta2,
+                window.rate_sums[i],
+                window.weight_scales[i],
+            )
+        }))
+    }
+
+    /// Closes a window left open by a superbatch whose length is not a multiple of the interval.
+    pub(super) fn finish_ft_window(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        if !self.ft_window_is_open() {
+            return Ok(());
+        }
+        let window = self.ft_interval.as_ref().expect("an open window");
+        let (norm_lr, step) = window.last_step.expect("an open window has a step");
+        self.merge_rows(&self.ws.ft_active_rows, &window.rows)?;
+        self.reduce_ft_factor_gradients(true)?;
+        self.launch_ft_fused_optimizer(
+            self.ws.ft_out,
+            norm_lr,
+            FtFusedStep {
+                lookahead: false,
+                ..step
+            },
+        )?;
+        self.reset_ft_window();
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nnue_train::experiment::SpeedOptions;
+    use shogi_features::{FeatureSet, ThreatProfile};
+
+    const BATCH: usize = 64;
+    const FT_OUT: usize = 128;
+    const LR: f32 = 1e-3;
+    const LOSS: LossKind = LossKind::Sigmoid { scale: 1.0 / 600.0 };
+
+    #[test]
+    fn window_constants_replay_an_even_spread() {
+        let (b1, b2) = (0.99_f64, 0.999_f64);
+        for steps in [1_u32, 2, 3, 6] {
+            let w = FtUpdateWindow::new(steps, b1 as f32, b2 as f32, 0.3, 0.9);
+            let (start, sum) = (0.7_f64, -1.9_f64);
+            let (mut m, mut moved) = (start, 0.0);
+            for _ in 0..steps {
+                m = b1 * m + (1.0 - b1) * sum / f64::from(steps);
+                moved += m * 0.3 / f64::from(steps);
+            }
+            let kept = f64::from(w.momentum_keep) * start + f64::from(w.momentum_gain) * sum;
+            let step = f64::from(w.step_momentum) * start + f64::from(w.step_gradient) * sum;
+            assert!((kept - m).abs() < 1e-6, "{steps}: {kept} {m}");
+            assert!((f64::from(w.rate) * step - moved).abs() < 1e-6, "{steps}");
+            assert!((f64::from(w.velocity_keep) - b2.powi(steps as i32)).abs() < 1e-7);
+        }
+    }
+
+    fn trainer(
+        ctx: &std::sync::Arc<CudaContext>,
+        interval: Option<u64>,
+        gather: PartialGather,
+        dense_rows: Option<usize>,
+    ) -> Result<GpuTrainer, Box<dyn std::error::Error>> {
+        let spec = FeatureSet::HalfKaHmMerged
+            .spec()
+            .with_threat_profile(ThreatProfile::StepAttacker)
+            .with_threat_width(64)
+            .with_ft_factorize()
+            .with_threat_square_factorize();
+        let mut t = GpuTrainer::new(
+            ctx,
+            BATCH,
+            FT_OUT,
+            16,
+            64,
+            LayerStackHead::DenseConcat,
+            4,
+            BucketMode::ProgressKpAbs,
+            PrecisionFlags {
+                tf32: true,
+                ft_fp16: true,
+                ft_fp16_out: true,
+                fp16_opt_state: true,
+                ft_state_host: false,
+            },
+            spec,
+            OptimizerKind::Ranger,
+            OptimGroupConfig::resolve(0.02, None, None, None, None, None, None),
+            Some(1e-4),
+            None,
+            &LayerStackInit::default_uniform(),
+        )?;
+        t.partial_gather = gather;
+        t.stm_index = if gather == PartialGather::Interleaved {
+            Some(StmInverseIndex {
+                offsets: DeviceBuffer::zeroed(&t.stream, spec.ft_in() + 1)?,
+                positions: DeviceBuffer::zeroed(&t.stream, BATCH * spec.max_active())?,
+            })
+        } else {
+            None
+        };
+        // A fresh trainer starts its lookahead weights at zero, which would kill the activations.
+        let weights = t.ft_w.to_host_vec(&t.stream)?;
+        t.ft_w_slow.copy_from_host(&t.stream, &weights)?;
+        t.optim_groups.ft_piece_lr_mult = 0.25;
+        t.optim_groups.threat_lr_mult = 0.5;
+        t.ft_qa = FtQa::Qa255;
+        t.configure_qat(Some(crate::qat::QatMode::Dense))?;
+        t.enable_ft_weight_qat()?;
+        t.configure_ft_sampling(0.5, 91)?;
+        t.configure_speed(SpeedOptions {
+            ft_update_interval: interval,
+            ft_dense_rows: dense_rows,
+            ..Default::default()
+        })?;
+        t.sync_ft_forward_weights()?;
+        Ok(t)
+    }
+
+    fn batch(spec: shogi_features::FeatureSetSpec, seed: i32) -> BatchDataOwned {
+        let mut batch = BatchData::smoke_dummy(BATCH, spec);
+        let rows = spec.ft_in() as i32;
+        for list in [&mut batch.stm_indices, &mut batch.nstm_indices] {
+            for index in list.iter_mut() {
+                *index = (*index % 5000 * 57 + seed * 57 * 1000).rem_euclid(rows);
+            }
+        }
+        for (i, score) in batch.score.iter_mut().enumerate() {
+            *score = i as f32 * 31.0 - 900.0;
+        }
+        batch
+    }
+
+    fn close(a: &[f32], b: &[f64], relative: f64, floor: f64, name: &str) {
+        for (i, (&x, &y)) in a.iter().zip(b).enumerate() {
+            let x = f64::from(x);
+            assert!(
+                (x - y).abs() <= relative * y.abs() + floor,
+                "{name} {i}: {x} {y}"
+            );
+        }
+    }
+
+    /// The window's gradient is the sum of the gradients each step would produce alone, and the
+    /// FT weights and their forward copy move only on the closing step.
+    #[test]
+    fn window_sums_gradients_and_updates_once() -> Result<(), Box<dyn std::error::Error>> {
+        let ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(3)?;
+        for (gather, dense_rows) in [
+            (PartialGather::Row, None),
+            (PartialGather::Tile, None),
+            (PartialGather::Interleaved, None),
+            (PartialGather::Tile, Some(128)),
+            (PartialGather::Interleaved, Some(128)),
+        ] {
+            let mut t = trainer(&ctx, Some(3), gather, dense_rows)?;
+            for seed in 0..9 {
+                t.step(&batch(t.feature_set, seed).as_ref(), LR, 0.0, LOSS)?;
+            }
+            assert!(!t.ft_window_is_open());
+            t.set_skip_optimizer_for_test(true);
+            let real = t.feature_set.ft_weight_len(FT_OUT);
+            let mut expected = vec![0.0_f64; t.ft_w_grad.len()];
+            let interval = t.ft_interval.take();
+            for seed in 20..23 {
+                // The draw depends on the step count, which skipped updates do not advance.
+                t.step_count += (seed - 20) as u64;
+                t.step(&batch(t.feature_set, seed).as_ref(), LR, 0.0, LOSS)?;
+                t.step_count -= (seed - 20) as u64;
+                let (_, gradient) = t.ft_forward_state_to_host_for_test()?;
+                for (sum, g) in expected.iter_mut().zip(gradient) {
+                    *sum += f64::from(g);
+                }
+            }
+            t.ft_interval = interval;
+            t.set_skip_optimizer_for_test(false);
+            let weights = t.ft_w.to_host_vec(&t.stream)?;
+            let dense = t.l1_w.to_host_vec(&t.stream)?;
+            // Only the FT gradient is of interest: keep the layers after the FT in place so that
+            // the three steps see the same network as above.
+            let saved: Vec<Vec<f32>> = dense_state(&t)?;
+            for seed in 20..22 {
+                t.step(&batch(t.feature_set, seed).as_ref(), LR, 0.0, LOSS)?;
+                assert!(t.ft_window_is_open());
+                assert!(t.weights_for_export().is_err());
+                assert_eq!(t.ft_w.to_host_vec(&t.stream)?, weights);
+                assert_ne!(t.l1_w.to_host_vec(&t.stream)?, dense);
+                restore_dense_state(&mut t, &saved)?;
+            }
+            t.step(&batch(t.feature_set, 22).as_ref(), LR, 0.0, LOSS)?;
+            assert!(!t.ft_window_is_open());
+            assert_ne!(t.ft_w.to_host_vec(&t.stream)?, weights);
+            let (forward, gradient) = t.ft_forward_state_to_host_for_test()?;
+            let scale = expected.iter().fold(0.0_f64, |m, g| m.max(g.abs()));
+            assert!(scale > 0.0);
+            close(
+                &gradient[..real],
+                &expected[..real],
+                1e-4,
+                1e-5 * scale,
+                "real",
+            );
+            close(
+                &gradient[real..],
+                &expected[real..],
+                1e-4,
+                1e-5 * scale,
+                "shared",
+            );
+            t.sync_ft_forward_weights()?;
+            assert_eq!(t.ft_forward_state_to_host_for_test()?.0, forward);
+            t.weights_for_export()?;
+        }
+        Ok(())
+    }
+
+    fn dense_buffers(t: &mut GpuTrainer) -> [&mut DeviceBuffer<f32>; 11] {
+        [
+            &mut t.ft_b,
+            &mut t.l1_w,
+            &mut t.l1_b,
+            &mut t.l1_shared_weight,
+            &mut t.l1_shared_bias,
+            &mut t.l2_w,
+            &mut t.l2_b,
+            &mut t.l3_w,
+            &mut t.l3_b,
+            &mut t.ft_b_m,
+            &mut t.l1_w_m,
+        ]
+    }
+
+    fn dense_state(t: &GpuTrainer) -> Result<Vec<Vec<f32>>, Box<dyn std::error::Error>> {
+        [
+            &t.ft_b,
+            &t.l1_w,
+            &t.l1_b,
+            &t.l1_shared_weight,
+            &t.l1_shared_bias,
+            &t.l2_w,
+            &t.l2_b,
+            &t.l3_w,
+            &t.l3_b,
+            &t.ft_b_m,
+            &t.l1_w_m,
+        ]
+        .into_iter()
+        .map(|b| Ok(b.to_host_vec(&t.stream)?))
+        .collect()
+    }
+
+    fn restore_dense_state(
+        t: &mut GpuTrainer,
+        saved: &[Vec<f32>],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let stream = t.stream.clone();
+        for (buffer, values) in dense_buffers(t).into_iter().zip(saved) {
+            buffer.copy_from_host(&stream, values)?;
+        }
+        t.sync_ft_qat_bias()?;
+        t.sync_stack_forward_weights()
+    }
+
+    #[test]
+    fn superbatch_end_closes_a_short_window() -> Result<(), Box<dyn std::error::Error>> {
+        let ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(3)?;
+        let mut t = trainer(&ctx, Some(6), PartialGather::Tile, None)?;
+        for seed in 0..8 {
+            t.step(&batch(t.feature_set, seed).as_ref(), LR, 0.0, LOSS)?;
+        }
+        assert!(t.ft_window_is_open());
+        let before = t.ft_w.to_host_vec(&t.stream)?;
+        t.finish_clamp_superbatch()?;
+        assert!(!t.ft_window_is_open());
+        let after = t.ft_w.to_host_vec(&t.stream)?;
+        assert_ne!(before, after);
+        assert!(after.iter().all(|w| w.is_finite()));
+        // The next window starts from a clean gradient at a step that is not a multiple of six.
+        for seed in 8..13 {
+            assert!(
+                t.step(&batch(t.feature_set, seed).as_ref(), LR, 0.0, LOSS)?
+                    .is_finite()
+            );
+            assert_eq!(t.ft_window_is_open(), !t.step_count.is_multiple_of(6));
+        }
+        Ok(())
+    }
+}
