@@ -15,17 +15,23 @@ struct ChosenRows {
     columns: DeviceBuffer<u32>,
 }
 
+/// A copy of the kept positions' gradients in consecutive rows.
+struct CompactedRows {
+    slots: DeviceBuffer<u32>,
+    used: DeviceBuffer<u32>,
+    gradients: [DeviceBuffer<f16>; 2],
+}
+
 pub(super) struct DenseRows {
     count: usize,
     /// Matrix rows in use, at most as many as allocated. A kept position beyond them stays in the
     /// index.
-    capacity: usize,
+    pub(super) capacity: usize,
     /// `None` until the first training batch of a superbatch has been counted.
     chosen: Option<ChosenRows>,
-    slots: DeviceBuffer<u32>,
-    used: DeviceBuffer<u32>,
-    factors: [DeviceBuffer<f16>; 2],
-    gradients: [DeviceBuffer<f16>; 2],
+    pub(super) factors: [DeviceBuffer<f16>; 2],
+    /// `None` when the FT activation gradients already hold the kept positions in consecutive rows.
+    compacted: Option<CompactedRows>,
     /// Active features of each perspective without the references that moved to `factors`.
     pub(super) lists: [DeviceBuffer<i32>; 2],
     result: DeviceBuffer<f32>,
@@ -65,7 +71,7 @@ fn warp_per_position(b: usize) -> LaunchConfig {
 
 impl GpuTrainer {
     /// The FP16 FT output gradients of the side to move and of the other side.
-    fn half_output_gradients(&self) -> [&DeviceBuffer<f16>; 2] {
+    pub(super) fn half_output_gradients(&self) -> [&DeviceBuffer<f16>; 2] {
         [&self.ws.dft_stm_out_h, &self.ws.dft_nstm_out_h]
             .map(|side| side.as_ref().expect("FP16 gradients allocated"))
     }
@@ -103,16 +109,20 @@ impl GpuTrainer {
             count,
             capacity: self.dense_matrix_rows(sampling.ratio()),
             chosen: None,
-            slots: DeviceBuffer::zeroed(stream, batch)?,
-            used: DeviceBuffer::zeroed(stream, 1)?,
             factors: [
                 DeviceBuffer::zeroed(stream, allocated * count)?,
                 DeviceBuffer::zeroed(stream, allocated * count)?,
             ],
-            gradients: [
-                DeviceBuffer::zeroed(stream, allocated * self.ws.ft_out)?,
-                DeviceBuffer::zeroed(stream, allocated * self.ws.ft_out)?,
-            ],
+            compacted: if self.kept_rows.is_some() {
+                None
+            } else {
+                let zeroed = || DeviceBuffer::zeroed(stream, allocated * self.ws.ft_out);
+                Some(CompactedRows {
+                    slots: DeviceBuffer::zeroed(stream, batch)?,
+                    used: DeviceBuffer::zeroed(stream, 1)?,
+                    gradients: [zeroed()?, zeroed()?],
+                })
+            },
             lists: [
                 DeviceBuffer::zeroed(stream, slots)?,
                 DeviceBuffer::zeroed(stream, slots)?,
@@ -123,7 +133,14 @@ impl GpuTrainer {
 
     /// Rows of the matrix products for a keep ratio.
     fn dense_matrix_rows(&self, ratio: f32) -> usize {
-        matrix_rows(self.ws.len_batch, ratio)
+        let batch = self.ws.len_batch;
+        let rows = matrix_rows(batch, ratio);
+        if self.kept_rows.is_some() {
+            // The FT activation gradients have one row per position of the batch.
+            rows.min(batch)
+        } else {
+            rows
+        }
     }
 
     /// Fits the matrix products to a keep ratio of the schedule that sized the buffers.
@@ -179,21 +196,24 @@ impl GpuTrainer {
         let (Some(dense), Some(sampling)) = (&self.dense_rows, &self.sampling) else {
             return Ok(());
         };
+        let Some(rows) = &dense.compacted else {
+            return Ok(());
+        };
         let [stm, nstm] = self.half_output_gradients();
-        memset_zero(&self.stream, &dense.used)?;
+        memset_zero(&self.stream, &rows.used)?;
         // SAFETY: the counter hands each kept position its own slot, slots beyond `capacity`
         // are replaced by the invalid slot, and each warp copies one row to its slot.
         unsafe {
             cuda_launch! {
                 kernel: ft_dense_rows_slots, stream: self.stream, module: self.module, config: cfg_1d(b),
-                args: [slice(sampling.factors), slice(dense.slots), slice(dense.used), b as u32,
+                args: [slice(sampling.factors), slice(rows.slots), slice(rows.used), b as u32,
                        dense.capacity as u32]
             }?;
             cuda_launch! {
                 kernel: ft_dense_rows_compact, stream: self.stream, module: self.module,
                 config: warp_per_position(b),
-                args: [slice(stm), slice(nstm), slice(dense.gradients[0]), slice(dense.gradients[1]),
-                       slice(dense.slots), b as u32, self.ws.ft_out as u32]
+                args: [slice(stm), slice(nstm), slice(rows.gradients[0]), slice(rows.gradients[1]),
+                       slice(rows.slots), b as u32, self.ws.ft_out as u32]
             }?;
         }
         Ok(())
@@ -212,6 +232,11 @@ impl GpuTrainer {
     ) -> Result<()> {
         let sampling = self.sampling.as_ref().ok_or("no sampled positions")?;
         let chosen = dense.chosen.as_ref().ok_or("no chosen rows")?;
+        let slots = match (&dense.compacted, &self.kept_rows) {
+            (Some(rows), _) => &rows.slots,
+            (None, Some(kept)) => &kept.slots,
+            (None, None) => return Err("the kept positions have no gradient rows".into()),
+        };
         memset_zero(&self.stream, &dense.factors[side])?;
         // SAFETY: each thread writes its own slot of `lists`; the matrix has a row for every
         // valid slot and a column for every chosen feature.
@@ -220,10 +245,11 @@ impl GpuTrainer {
                 kernel: ft_dense_rows_split, stream: self.stream, module: self.module,
                 config: cfg_active_features(b, self.ws.max_active),
                 args: [slice(indices), slice(self.gather_counts()), slice(chosen.columns),
-                       slice(dense.slots), slice(sampling.factors), slice(dense.lists[side]),
+                       slice(slots), slice(sampling.factors), slice(dense.lists[side]),
                        slice(self.ws.feat_counts), slice(dense.factors[side]),
                        slice(self.ws.ft_active_rows), b as u32, self.ws.max_active as u32,
-                       dense.count as u32, self.ws.ft_in as u32, u32::from(mark)]
+                       dense.count as u32, self.ws.ft_in as u32,
+                       dense.capacity as u32, u32::from(mark)]
             }
         }?;
         Ok(())
@@ -240,7 +266,11 @@ impl GpuTrainer {
         let (pieces, threats) = (chosen.pieces, dense.count - chosen.pieces);
         // cuBLAS is slow at products with few columns, so partial-width Threat rows also get the
         // columns they do not use.
-        for (side, (gradient, factors)) in dense.gradients.iter().zip(&dense.factors).enumerate() {
+        let gradients = match &dense.compacted {
+            Some(rows) => rows.gradients.each_ref(),
+            None => self.half_output_gradients(),
+        };
+        for (side, (gradient, factors)) in gradients.into_iter().zip(&dense.factors).enumerate() {
             let gemm = HalfGemm {
                 m: dense.count,
                 n: rows,
@@ -447,7 +477,8 @@ mod tests {
         let placed = dense
             .map(|d| -> Result<_> {
                 let columns = &d.chosen.as_ref().unwrap().columns;
-                Ok((d.slots.to_host_vec(stream)?, columns.to_host_vec(stream)?))
+                let slots = &d.compacted.as_ref().unwrap().slots;
+                Ok((slots.to_host_vec(stream)?, columns.to_host_vec(stream)?))
             })
             .transpose()?;
         let mut active = vec![0_u32; rows];
@@ -564,7 +595,12 @@ mod tests {
                     let features = chosen.features.to_host_vec(&t.stream)?;
                     assert_eq!(features.len(), count);
                     assert!(features.contains(&0));
-                    let used = dense.used.to_host_vec(&t.stream)?[0] as usize;
+                    let used = dense
+                        .compacted
+                        .as_ref()
+                        .unwrap()
+                        .used
+                        .to_host_vec(&t.stream)?[0] as usize;
                     assert_eq!(used > dense.capacity, capacity.is_some());
                     let moved = dense.factors[0].to_host_vec(&t.stream)?;
                     assert!(moved.iter().any(|&f| f != 0.0));
@@ -587,9 +623,15 @@ mod tests {
     #[test]
     fn scheduled_keep_ratio_matches_fixed_runs() -> Result<()> {
         let ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(4)?;
-        for (width, gather) in [(160, PartialGather::Tile), (FT_OUT, PartialGather::Tile)] {
+        for (width, gather, ft_grad_keep_from_l1) in [
+            (160, PartialGather::Tile, false),
+            (FT_OUT, PartialGather::Tile, false),
+            (160, PartialGather::Interleaved, true),
+            (FT_OUT, PartialGather::InterleavedTile, true),
+        ] {
             let options = SpeedOptions {
                 ft_dense_rows: Some(128),
+                ft_grad_keep_from_l1,
                 ..Default::default()
             };
             let mut scheduled = trainer(&ctx, width, gather)?;
@@ -610,7 +652,10 @@ mod tests {
                     fixed.begin_ft_qat_superbatch(sb)?;
                     let dense = scheduled.dense_rows.as_ref().unwrap();
                     assert_eq!(dense.capacity, rows);
-                    assert_eq!(dense.gradients[0].len(), 256 * FT_OUT);
+                    match &dense.compacted {
+                        Some(rows) => assert_eq!(rows.gradients[0].len(), 256 * FT_OUT),
+                        None => assert!(ft_grad_keep_from_l1),
+                    }
                     assert_eq!(scheduled.sampling.as_ref().unwrap().ratio(), ratio);
 
                     for positions in [BATCH, 80] {
@@ -619,7 +664,12 @@ mod tests {
                         for t in [&mut scheduled, &mut fixed] {
                             t.step(&batch.as_ref(), 1e-3, 0.0, LOSS)?;
                             let dense = t.dense_rows.as_ref().unwrap();
-                            assert!(dense.used.to_host_vec(&t.stream)?[0] > 0);
+                            let used = match (&dense.compacted, &t.kept_rows) {
+                                (Some(rows), None) => &rows.used,
+                                (None, Some(kept)) => &kept.used,
+                                _ => panic!("one of them numbers the kept positions"),
+                            };
+                            assert!(used.to_host_vec(&t.stream)?[0] > 0);
                             runs.push((
                                 t.sampling
                                     .as_ref()

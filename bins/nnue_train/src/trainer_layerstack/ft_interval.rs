@@ -439,19 +439,28 @@ pub(super) mod tests {
     #[test]
     fn window_sums_gradients_and_updates_once() -> Result<(), Box<dyn std::error::Error>> {
         let ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(3)?;
-        for (gather, dense_rows, threat_width) in [
-            (PartialGather::Row, None, 64),
-            (PartialGather::Row, Some(256), 64),
-            (PartialGather::Tile, None, FT_OUT),
-            (PartialGather::Tile, Some(256), 64),
-            (PartialGather::Interleaved, None, 64),
-            (PartialGather::Interleaved, Some(256), 64),
-            (PartialGather::Interleaved, Some(256), FT_OUT),
-            (PartialGather::InterleavedTile, None, FT_OUT),
-            (PartialGather::InterleavedTile, Some(256), 64),
-            (PartialGather::InterleavedTile, Some(256), FT_OUT),
+        for (gather, dense_rows, threat_width, ft_grad_keep_from_l1) in [
+            (PartialGather::Row, None, 64, false),
+            (PartialGather::Row, Some(256), 64, false),
+            (PartialGather::Tile, None, FT_OUT, false),
+            (PartialGather::Tile, Some(256), 64, false),
+            (PartialGather::Interleaved, None, 64, false),
+            (PartialGather::Interleaved, Some(256), 64, false),
+            (PartialGather::Interleaved, Some(256), FT_OUT, false),
+            (PartialGather::InterleavedTile, None, FT_OUT, false),
+            (PartialGather::InterleavedTile, Some(256), 64, false),
+            (PartialGather::InterleavedTile, Some(256), FT_OUT, false),
+            (PartialGather::Tile, Some(256), 64, true),
+            (PartialGather::Interleaved, None, 64, true),
+            (PartialGather::Interleaved, Some(256), 64, true),
+            (PartialGather::InterleavedTile, None, FT_OUT, true),
+            (PartialGather::InterleavedTile, Some(256), FT_OUT, true),
         ] {
             let mut t = trainer(&ctx, Some(3), gather, dense_rows, threat_width)?;
+            t.configure_speed(SpeedOptions {
+                ft_grad_keep_from_l1,
+                ..t.speed.clone()
+            })?;
             for seed in 0..9 {
                 t.step(&batch(t.feature_set, seed).as_ref(), LR, 0.0, LOSS)?;
             }

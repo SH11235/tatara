@@ -48,14 +48,15 @@ The training matrix is packed as `[piece real × L, Threat real × T, piece virt
 
 ## Faster training with changed updates
 
-Four options make training faster and also change what the network learns. All
+Five options make training faster and also change what the network learns. All
 are off by default. Compare playing strength before adopting them for a recipe.
 
 - `--ft-grad-keep R` (0.05 to 1) computes FT weight gradients from a random
   subset of each batch, about the fraction R of its positions. Positions with
   larger gradients are kept more often, and each kept contribution is divided
   by its probability, so the expected gradient is unchanged while its variance
-  grows. FT bias gradients still use every position. Start with 0.5. Smaller
+  grows. FT bias gradients still use every position, unless
+  `--ft-grad-keep-from-l1` is given. Start with 0.5. Smaller
   values add much more variance. Values below 1 require native LayerStack
   training, turn `--ft-pair-rows auto` off, and cannot be combined with
   `--freeze-ft` or a positive `--ft-pair-rows`. The default of 1 keeps every
@@ -89,6 +90,15 @@ are off by default. Compare playing strength before adopting them for a recipe.
   by have no FP16 rounding. It requires `--qat dense` and `--ft-i8-clamp`, and
   cannot be combined with a positive `--king-aux-weight`. Steps before both QATs
   start keep FP16.
+- `--ft-grad-keep-from-l1` chooses the positions of `--ft-grad-keep` before the
+  FT gradient is computed, and computes that gradient only for them. A position
+  is kept in proportion to the norm of its gradient at the L1 inputs, which
+  ignores the FT activation, so the FT weight gradient varies more than with the
+  default choice at the same fraction. FT bias gradients then also come only
+  from the kept positions. Both gradients are still unchanged on average. It
+  requires `--ft-grad-keep` below 1, `--ft-fp16-out` and at most 64 L1 outputs,
+  and cannot be combined with a positive `--king-aux-weight`.
+  `--ft-grad-keep-norm-in-post` has no effect with it.
 
 `--ft-grad-keep` and `--ft-update-interval` can change during a run. A list such
 as `--ft-update-interval 6,3@120` starts with 6 and uses 3 from superbatch 120

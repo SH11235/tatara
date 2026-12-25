@@ -3861,6 +3861,27 @@ extern "C" __global__ void prefix_sum_add_block_offset(
     }
 }
 
+// Fills the inverse index with the batch row of each reference, or with its entry in `slots`.
+__device__ __forceinline__ void native_scatter_positions(
+    const int* indices,
+    const int* nonzero_counts,
+    const unsigned int* offsets,
+    unsigned int* write_counters,
+    unsigned int* positions,
+    unsigned int batch,
+    unsigned int max_active,
+    unsigned int columns,
+    const unsigned int* slots
+) {
+    visit_active_slots(nonzero_counts, batch, max_active, [&](unsigned int row, unsigned int i) {
+        const int feature = indices[i];
+        if (feature >= 0 && static_cast<unsigned int>(feature) < columns) {
+            const unsigned int rank = atomicAdd(write_counters + feature, 1U);
+            positions[offsets[feature] + rank] = slots == nullptr ? row : slots[row];
+        }
+    });
+}
+
 extern "C" __global__ void scatter_positions(
     const int* indices,
     unsigned long long,
@@ -3876,13 +3897,25 @@ extern "C" __global__ void scatter_positions(
     unsigned int max_active,
     unsigned int columns
 ) {
-    visit_active_slots(nonzero_counts, batch, max_active, [&](unsigned int row, unsigned int i) {
-        const int feature = indices[i];
-        if (feature >= 0 && static_cast<unsigned int>(feature) < columns) {
-            const unsigned int rank = atomicAdd(write_counters + feature, 1U);
-            positions[offsets[feature] + rank] = row;
-        }
-    });
+    native_scatter_positions(
+        indices, nonzero_counts, offsets, write_counters, positions, batch, max_active, columns,
+        nullptr);
+}
+
+extern "C" __global__ void scatter_slots(
+    const int* indices, unsigned long long,
+    const int* nonzero_counts, unsigned long long,
+    const unsigned int* offsets, unsigned long long,
+    unsigned int* write_counters, unsigned long long,
+    unsigned int* positions, unsigned long long,
+    const unsigned int* slots, unsigned long long,
+    unsigned int batch,
+    unsigned int max_active,
+    unsigned int columns
+) {
+    native_scatter_positions(
+        indices, nonzero_counts, offsets, write_counters, positions, batch, max_active, columns,
+        slots);
 }
 
 __device__ void gather_feature_gradient(
@@ -4648,10 +4681,12 @@ constexpr unsigned int kFtPostL1OutputGroup = 8;
 // the norm when `norm_parts` is null.
 // More than 32 outputs multiply by the sum of the bucket and shared weights, as the kernels that
 // read `l1_compose_buckets` do; keeping two weights per output takes nearly twice the registers.
+// `Kept` computes only the rows with a nonzero `kept_factors` entry, writes each to its row in
+// `kept_slots` and weights its share of the bias gradient by the factor.
 // `padded` rounds the output count up to a whole group with zero gradients, so that the product
 // needs one branch per group instead of a predicate per output.
 template <unsigned int MaxOutputs, bool Shared = true, bool Norm = false, bool General = false,
-          typename Activation, typename Gradient>
+          bool Kept = false, typename Activation, typename Gradient>
 __device__ __forceinline__ void native_ft_post_grad_from_l1(
     const float* l1_output_gradient_sorted,
     const int* permutation,
@@ -4674,13 +4709,17 @@ __device__ __forceinline__ void native_ft_post_grad_from_l1(
     float* norm_parts = nullptr,
     unsigned int norm_stride = 0,
     unsigned int norm_offset = 0,
-    bool padded = false
+    bool padded = false,
+    const float* kept_factors = nullptr,
+    const unsigned int* kept_slots = nullptr
 ) {
     // The block's rows, buckets and L1 output gradients are staged in shared memory so the row
     // loop below only waits on the FT activation loads.
     __shared__ float gradient_tile[kFtPostL1MaxRows][MaxOutputs];
     __shared__ int row_tile[kFtPostL1MaxRows];
     __shared__ int bucket_tile[kFtPostL1MaxRows];
+    __shared__ float factor_tile[Kept ? kFtPostL1MaxRows : 1];
+    __shared__ unsigned int slot_tile[Kept ? kFtPostL1MaxRows : 1];
     const unsigned int first = blockIdx.y * rows_per_block;
     const unsigned int rows = first < padded_batch ? min(rows_per_block, padded_batch - first) : 0U;
     for (unsigned int i = threadIdx.x; i < rows * l1_outputs; i += blockDim.x) {
@@ -4697,6 +4736,16 @@ __device__ __forceinline__ void native_ft_post_grad_from_l1(
     }
     for (unsigned int i = threadIdx.x; i < rows; i += blockDim.x) {
         row_tile[i] = permutation[first + i];
+        if constexpr (Kept) {
+            const int row = permutation[first + i];
+            const float factor = row >= 0 ? kept_factors[row] : 0.0F;
+            if (factor != 0.0F) {
+                factor_tile[i] = factor;
+                slot_tile[i] = kept_slots[row];
+            } else {
+                row_tile[i] = -1;
+            }
+        }
         const int bucket = bucket_sorted[first + i];
         bucket_tile[i] = bucket >= 0 && static_cast<unsigned int>(bucket) < num_buckets ? bucket : -1;
     }
@@ -4769,16 +4818,20 @@ __device__ __forceinline__ void native_ft_post_grad_from_l1(
         const FtActivationPair y = load_ft_activation_pair(ft_output + base, bias, column, half);
         const float grad_a = y.pass_a ? dy * y.b * scale : 0.0F;
         const float grad_b = y.pass_b ? dy * y.a * scale : 0.0F;
+        Gradient* target = ft_gradient + base;
+        if constexpr (Kept) {
+            target = ft_gradient + static_cast<unsigned long long>(slot_tile[local_row]) * ft_dimension;
+        }
         if constexpr (sizeof(Gradient) == sizeof(float)) {
-            ft_gradient[base + column] = grad_a;
-            ft_gradient[base + half + column] = grad_b;
+            target[column] = grad_a;
+            target[half + column] = grad_b;
         } else {
             const float clamped_a = native_clamp_half(grad_a * gradient_scale, clamp_counter);
             const float clamped_b = native_clamp_half(grad_b * gradient_scale, clamp_counter);
             const __half stored_a = __float2half_rn(clamped_a);
             const __half stored_b = __float2half_rn(clamped_b);
-            ft_gradient[base + column] = stored_a;
-            ft_gradient[base + half + column] = stored_b;
+            target[column] = stored_a;
+            target[half + column] = stored_b;
             if (Norm && (!General || norm_parts != nullptr)) {
                 const float a = __half2float(stored_a);
                 const float b = __half2float(stored_b);
@@ -4792,8 +4845,8 @@ __device__ __forceinline__ void native_ft_post_grad_from_l1(
                 }
             }
         }
-        sum_a += grad_a;
-        sum_b += grad_b;
+        sum_a += Kept ? grad_a * factor_tile[local_row] : grad_a;
+        sum_b += Kept ? grad_b * factor_tile[local_row] : grad_b;
     }
     atomicAdd(bias_gradient + column, sum_a);
     atomicAdd(bias_gradient + half + column, sum_b);
@@ -4898,6 +4951,9 @@ struct FtPostGradL1Args {
     unsigned long long* clamp_counter;
     // Null unless the squared norms are wanted.
     float* norm_parts;
+    // Read only by the `_kept` kernels.
+    const float* kept_factors;
+    const unsigned int* kept_slots;
     unsigned int padded_batch;
     unsigned int ft_dimension;
     unsigned int l1_outputs;
@@ -4909,29 +4965,31 @@ struct FtPostGradL1Args {
     unsigned int norm_stride;
     unsigned int norm_offset;
 };
-static_assert(sizeof(FtPostGradL1Args) == 128);
+static_assert(sizeof(FtPostGradL1Args) == 144);
 
-template <unsigned int MaxOutputs, bool Shared, typename Value, typename Activation>
+template <unsigned int MaxOutputs, bool Shared, bool Kept, typename Value, typename Activation>
 __device__ __forceinline__ void ft_post_grad_from_l1_outputs(
     const FtPostGradL1Args& a, unsigned int l1_outputs, bool padded
 ) {
-    native_ft_post_grad_from_l1<MaxOutputs, Shared, sizeof(Value) == 2, true>(
+    native_ft_post_grad_from_l1<MaxOutputs, Shared, !Kept && sizeof(Value) == 2, true, Kept>(
         a.l1_output_gradient_sorted, a.permutation, a.bucket_sorted, a.l1_weights,
         a.shared_weights, static_cast<const Activation*>(a.ft_output), a.bias,
         static_cast<Value*>(a.ft_gradient), a.bias_gradient, a.clamp_counter, a.padded_batch,
         a.ft_dimension, l1_outputs, a.num_buckets, a.combined_offset, a.rows_per_block, a.scale,
-        a.gradient_scale, a.norm_parts, a.norm_stride, a.norm_offset, padded
+        a.gradient_scale, a.norm_parts, a.norm_stride, a.norm_offset, padded,
+        a.kept_factors, a.kept_slots
     );
 }
 
 // Takes up to `MaxOutputs` L1 outputs. The full count gets its own copy of the loops, with the
 // count known to the compiler.
-template <unsigned int MaxOutputs, bool Shared, typename Value, typename Activation = Value>
+template <unsigned int MaxOutputs, bool Shared, typename Value, typename Activation = Value,
+          bool Kept = false>
 __device__ __forceinline__ void ft_post_grad_from_l1_max(const FtPostGradL1Args& a) {
     if (a.l1_outputs == MaxOutputs) {
-        ft_post_grad_from_l1_outputs<MaxOutputs, Shared, Value, Activation>(a, MaxOutputs, false);
+        ft_post_grad_from_l1_outputs<MaxOutputs, Shared, Kept, Value, Activation>(a, MaxOutputs, false);
     } else {
-        ft_post_grad_from_l1_outputs<MaxOutputs, Shared, Value, Activation>(a, a.l1_outputs, (MaxOutputs > 32));
+        ft_post_grad_from_l1_outputs<MaxOutputs, Shared, Kept, Value, Activation>(a, a.l1_outputs, (MaxOutputs > 32));
     }
 }
 
@@ -4991,6 +5049,54 @@ extern "C" __global__ void ft_post_grad_from_l1_max48_u8(const FtPostGradL1Args 
 
 extern "C" __global__ void ft_post_grad_from_l1_max64_u8(const FtPostGradL1Args args) {
     ft_post_grad_from_l1_max<64, false, __half, unsigned char>(args);
+}
+
+extern "C" __global__ void ft_post_grad_from_l1_max16_fp16_kept(const FtPostGradL1Args args) {
+    ft_post_grad_from_l1_max<16, true, __half, __half, true>(args);
+}
+
+extern "C" __global__ void ft_post_grad_from_l1_max32_fp16_kept(const FtPostGradL1Args args) {
+    ft_post_grad_from_l1_max<32, true, __half, __half, true>(args);
+}
+
+extern "C" __global__ void ft_post_grad_from_l1_max48_fp16_kept(const FtPostGradL1Args args) {
+    ft_post_grad_from_l1_max<48, true, __half, __half, true>(args);
+}
+
+extern "C" __global__ void ft_post_grad_from_l1_max64_fp16_kept(const FtPostGradL1Args args) {
+    ft_post_grad_from_l1_max<64, true, __half, __half, true>(args);
+}
+
+extern "C" __global__ void ft_post_grad_from_l1_max16_fp16_bucket_only_kept(const FtPostGradL1Args args) {
+    ft_post_grad_from_l1_max<16, false, __half, __half, true>(args);
+}
+
+extern "C" __global__ void ft_post_grad_from_l1_max32_fp16_bucket_only_kept(const FtPostGradL1Args args) {
+    ft_post_grad_from_l1_max<32, false, __half, __half, true>(args);
+}
+
+extern "C" __global__ void ft_post_grad_from_l1_max48_fp16_bucket_only_kept(const FtPostGradL1Args args) {
+    ft_post_grad_from_l1_max<48, false, __half, __half, true>(args);
+}
+
+extern "C" __global__ void ft_post_grad_from_l1_max64_fp16_bucket_only_kept(const FtPostGradL1Args args) {
+    ft_post_grad_from_l1_max<64, false, __half, __half, true>(args);
+}
+
+extern "C" __global__ void ft_post_grad_from_l1_max16_u8_kept(const FtPostGradL1Args args) {
+    ft_post_grad_from_l1_max<16, false, __half, unsigned char, true>(args);
+}
+
+extern "C" __global__ void ft_post_grad_from_l1_max32_u8_kept(const FtPostGradL1Args args) {
+    ft_post_grad_from_l1_max<32, false, __half, unsigned char, true>(args);
+}
+
+extern "C" __global__ void ft_post_grad_from_l1_max48_u8_kept(const FtPostGradL1Args args) {
+    ft_post_grad_from_l1_max<48, false, __half, unsigned char, true>(args);
+}
+
+extern "C" __global__ void ft_post_grad_from_l1_max64_u8_kept(const FtPostGradL1Args args) {
+    ft_post_grad_from_l1_max<64, false, __half, unsigned char, true>(args);
 }
 
 // The entry points for exactly 16 outputs. Those with a norm need `ft_dimension / 2`
@@ -7629,6 +7735,70 @@ extern "C" __global__ void ft_sampled_gather(
     dst[0] = add ? dst[0] + x : x;
 }
 
+// Row `(slab, o)` of the Gram matrices `W W^T` of the L1 weights over all FT columns, where `W` adds
+// the shared weights to those of bucket `slab`; the last slab holds the shared weights alone. Only
+// `p <= o` is written, with the off-diagonal cells doubled so that a quadratic form needs no more.
+extern "C" __global__ void ft_sampling_l1_gram(
+    const float* l1_weights, unsigned long long, const float* shared_weights, unsigned long long,
+    float* gram, unsigned long long, unsigned rows, unsigned outputs, unsigned buckets) {
+    __shared__ float partial[64][8];
+    const unsigned o = blockIdx.x, slab = blockIdx.y, t = threadIdx.x;
+    const auto weight = [&](unsigned p, unsigned c) {
+        const float shared = shared_weights[static_cast<unsigned long long>(c) * outputs + p];
+        return slab < buckets
+            ? shared + l1_weights[(static_cast<unsigned long long>(slab) * outputs + p) * rows + c]
+            : shared;
+    };
+    for (unsigned p = 0; p <= o; ++p) {
+        float sum = 0;
+        for (unsigned c = t; c < rows; c += blockDim.x) sum = fmaf(weight(o, c), weight(p, c), sum);
+        sum = ft_sampling::warp_sum(sum);
+        if (t % 32 == 0) partial[p][t / 32] = sum;
+    }
+    __syncthreads();
+    if (t > o) return;
+    float sum = 0;
+    for (unsigned warp = 0; warp < blockDim.x / 32; ++warp) sum += partial[t][warp];
+    gram[(static_cast<unsigned long long>(slab) * outputs + o) * outputs + t] = t == o ? sum : 2 * sum;
+}
+
+// The norm of each position's L1 input gradient, `sqrt(g^T W W^T g)` with `g` its L1 output
+// gradient. `scale` keeps the squares of small gradients in range.
+extern "C" __global__ void ft_sampling_norm_from_l1(
+    const float* l1_output_gradient_sorted, unsigned long long, const int* permutation, unsigned long long,
+    const int* bucket_sorted, unsigned long long, const float* gram, unsigned long long,
+    float* norms, unsigned long long, unsigned padded_batch, unsigned outputs, unsigned buckets, float scale) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= padded_batch || permutation[i] < 0) return;
+    const int bucket = bucket_sorted[i];
+    const unsigned slab = bucket >= 0 && static_cast<unsigned>(bucket) < buckets ? bucket : buckets;
+    const float* g = l1_output_gradient_sorted + partial_ft_row_offset(i, outputs);
+    const float* row = gram + static_cast<unsigned long long>(slab) * outputs * outputs;
+    float sum = 0;
+    for (unsigned o = 0; o < outputs; ++o, row += outputs) {
+        float inner = 0;
+        for (unsigned p = 0; p <= o; ++p) inner = fmaf(row[p], g[p] * scale, inner);
+        sum = fmaf(inner, g[o] * scale, sum);
+    }
+    norms[permutation[i]] = sqrtf(fmaxf(sum, 0.f));
+}
+
+// Gives each kept position its own gradient row, in no particular order, and copies its factor
+// there. The caller zeroes `used`.
+extern "C" __global__ void ft_kept_rows_assign(
+    const float* factors, unsigned long long, unsigned* slots, unsigned long long,
+    unsigned* used, unsigned long long, float* row_factors, unsigned long long, unsigned batch) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= batch) return;
+    if (factors[i] == 0) {
+        slots[i] = 0xffffffffU;
+        return;
+    }
+    const unsigned slot = atomicAdd(used, 1U);
+    slots[i] = slot;
+    row_factors[slot] = factors[i];
+}
+
 // Gives each kept position its own row of the dense gradient matrix, in no particular order.
 // Positions that were not kept or find no free row get `UINT_MAX`. The caller zeroes `used`.
 extern "C" __global__ void ft_dense_rows_slots(
@@ -7642,16 +7812,16 @@ extern "C" __global__ void ft_dense_rows_slots(
 
 // Moves the references to `n` chosen rows from the index into a matrix of sampling factors with
 // one row per position, and counts the remaining references per feature. `columns` maps a feature
-// and `slots` a position to its place in the matrix (`UINT_MAX` without one). `mark` also sets
-// `active_rows` for every referenced row, moved or not. `n` is even. The caller zeroes the matrix
-// and `row_counts`.
+// and `slots` a position to its place in the matrix; columns of `UINT_MAX` and slots from `capacity`
+// on have none. `mark` also sets `active_rows` for every referenced row, moved or not. `n` is even.
+// The caller zeroes the matrix and `row_counts`.
 extern "C" __global__ void ft_dense_rows_split(
     const int* indices, unsigned long long, const int* counts, unsigned long long,
     const unsigned* columns, unsigned long long, const unsigned* slots, unsigned long long,
     const float* factors, unsigned long long, int* rest, unsigned long long,
     unsigned* row_counts, unsigned long long, __half* matrix, unsigned long long,
     unsigned* active_rows, unsigned long long,
-    unsigned batch, unsigned max_active, unsigned n, unsigned rows, unsigned mark) {
+    unsigned batch, unsigned max_active, unsigned n, unsigned rows, unsigned capacity, unsigned mark) {
     visit_active_slots(counts, batch, max_active, [&](unsigned position, unsigned i) {
         const int feature = indices[i];
         if (feature < 0 || static_cast<unsigned>(feature) >= rows) {
@@ -7660,7 +7830,7 @@ extern "C" __global__ void ft_dense_rows_split(
         }
         if (mark) mark_feature_row(active_rows, feature);
         const unsigned column = columns[feature], slot = slots[position];
-        bool move = column != 0xffffffffU && slot != 0xffffffffU && factors[position] < 65504.f;
+        bool move = column != 0xffffffffU && slot < capacity && factors[position] < 65504.f;
         if (move) {
             // The matrix holds one reference per position and row, so a repeated one stays in the
             // index. The nonzero factor is the same for the whole matrix row, so OR-ing it in

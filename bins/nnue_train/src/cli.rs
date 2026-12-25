@@ -2196,6 +2196,16 @@ pub(crate) struct SpeedArgs {
     #[arg(long)]
     pub(crate) ft_u8_activation: bool,
 
+    /// Choose the positions kept by --ft-grad-keep from their L1 gradient, before the FT gradient
+    /// is computed, and compute it only for them. Positions are kept in proportion to the norm of
+    /// their L1 input gradient, which ignores the FT activation, so the FT weight gradient varies
+    /// more than with the default choice. The FT bias gradient then also comes from the kept
+    /// positions. Both stay correct on average. Changes the training result. Requires
+    /// --ft-grad-keep below 1, --ft-fp16-out and at most 64 L1 outputs. Conflicts with
+    /// --king-aux-weight above 0.
+    #[arg(long)]
+    pub(crate) ft_grad_keep_from_l1: bool,
+
     /// Put a thread to sleep while it waits for the loss of a step or for an input transfer,
     /// instead of polling, so that other threads can use its CPU core. The training result does
     /// not change. Waking up takes longer, which can slow training down when the GPU steps are
@@ -2218,6 +2228,7 @@ impl SpeedArgs {
             ft_update_interval: (self.ft_update_interval.constant() != Some(1))
                 .then(|| self.ft_update_interval.clone()),
             ft_u8_activation: self.ft_u8_activation,
+            ft_grad_keep_from_l1: self.ft_grad_keep_from_l1,
             blocking_gpu_wait: self.blocking_gpu_wait,
         }
     }

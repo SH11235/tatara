@@ -127,6 +127,16 @@ impl Sampling {
         } else {
             norm!(ws.dft_stm_out, ws.dft_nstm_out);
         }
+        self.select(trainer, b)
+    }
+
+    /// Replaces the norms in `factors` by the factors of the drawn positions.
+    pub(super) fn select(
+        &self,
+        trainer: &GpuTrainer,
+        b: usize,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let ws = &trainer.ws;
         for pass in 0..SEARCH_PASSES {
             // SAFETY: each launch reads the records of earlier passes and writes its own record.
             unsafe {
@@ -200,7 +210,7 @@ impl Sampling {
                         cuda_launch! {
                             kernel: ft_sampled_gather, stream: trainer.stream, module: trainer.module, config: config,
                             args: [slice($gradient), slice(ws.feat_positions), slice(ws.feat_offsets), slice(trainer.ft_w_grad),
-                            slice(ws.ft_active_rows), slice(self.factors), slice(window_rows), first as u32, count as u32, rows as u32, width as u32,
+                            slice(ws.ft_active_rows), slice(trainer.gradient_row_factors(self)), slice(window_rows), first as u32, count as u32, rows as u32, width as u32,
                             add, $scale, u32::from(masked), u32::from(trainer.ft_fp16_out), u32::from(tile)]
                         }
                     }?
