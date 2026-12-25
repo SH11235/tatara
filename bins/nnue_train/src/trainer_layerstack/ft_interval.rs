@@ -252,6 +252,9 @@ impl GpuTrainer {
                 return Ok(());
             }
         }
+        if self.ft_update_tiles.is_some() {
+            return self.launch_tiled_ft_update(ft_out, norm_lr, step);
+        }
         self.launch_ft_fused_optimizer(ft_out, norm_lr, step)?;
         self.reset_ft_window();
         Ok(())

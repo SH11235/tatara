@@ -2122,6 +2122,17 @@ pub(crate) struct SpeedArgs {
     /// an --ft-weight-clamp-i8-interval above 0.
     #[arg(long, default_value_t = 1, value_name = "K", value_parser = parse_update_interval)]
     pub(crate) ft_update_interval: u64,
+
+    /// Experimental: sum and apply the FT weight gradient N columns at a time (a multiple of 64 up
+    /// to --ft-out; 0 disables), so that the gradient of one tile can stay in a large GPU L2
+    /// cache. Only the summation order changes. The buffer for the kept positions leaves room for
+    /// eight standard deviations; if it still overflows, training stops at the end of the
+    /// superbatch.
+    /// Requires --ft-dense-rows and its requirements, --ft-fp16, --ft-factorize, and a Threat
+    /// profile with a partial --threat-width, --ft-i8-clamp or --threat-square-factorize.
+    /// Conflicts with --ft-pair-rows and an --ft-update-interval above 1.
+    #[arg(long, default_value_t = 0, value_name = "N")]
+    pub(crate) ft_update_tile_columns: usize,
 }
 
 impl SpeedArgs {
@@ -2136,6 +2147,8 @@ impl SpeedArgs {
             fuse_layerstack_tail: self.fuse_layerstack_tail,
             ft_dense_rows: (self.ft_dense_rows > 0).then_some(self.ft_dense_rows),
             ft_update_interval: (self.ft_update_interval > 1).then_some(self.ft_update_interval),
+            ft_update_tile_columns: (self.ft_update_tile_columns > 0)
+                .then_some(self.ft_update_tile_columns),
         }
     }
 }

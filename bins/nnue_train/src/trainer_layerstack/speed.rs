@@ -569,14 +569,27 @@ impl GpuTrainer {
             .transpose()?;
         self.dense_rows = collect_unmet(
             &mut unmet,
-            self.new_dense_rows(options.ft_dense_rows.unwrap_or(0)),
+            self.new_dense_rows(
+                options.ft_dense_rows.unwrap_or(0),
+                options.ft_update_tile_columns.is_some(),
+            ),
         )?;
         self.ft_interval = collect_unmet(
             &mut unmet,
             self.new_ft_interval(options.ft_update_interval.unwrap_or(1)),
         )?;
+        self.ft_update_tiles = collect_unmet(
+            &mut unmet,
+            self.new_ft_update_tiles(
+                options.ft_update_tile_columns.unwrap_or(0),
+                options.ft_dense_rows.is_some(),
+            ),
+        )?;
         if !unmet.is_empty() {
             return Err(UnmetConditions(unmet).into());
+        }
+        if self.ft_update_tiles.is_some() {
+            self.ft_w_grad = DeviceBuffer::zeroed(&self.stream, 4)?;
         }
         self.speed = options;
         Ok(())
@@ -586,7 +599,7 @@ impl GpuTrainer {
     /// updates that starts at superbatch `start_superbatch`. Call after FT weight QAT is set up.
     pub(crate) fn speed_option_notes(&self, start_superbatch: u64, steps: u64) -> Vec<String> {
         let o = &self.speed;
-        let mut notes = Vec::new();
+        let mut notes: Vec<String> = self.ft_update_tiles_note().into_iter().collect();
         if self.freeze_ft {
             for (requested, flag) in [
                 (o.l1_skip_zero_shared, "--l1-skip-zero-shared"),

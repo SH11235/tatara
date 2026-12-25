@@ -8,26 +8,27 @@ use nnue_train::packed_indices::active_rows;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 /// Rows chosen for the matrix product, piece rows first.
-struct ChosenRows {
-    pieces: usize,
+pub(super) struct ChosenRows {
+    pub(super) pieces: usize,
     features: DeviceBuffer<u32>,
     /// Matrix column of each feature, `u32::MAX` for the rows left in the index.
-    columns: DeviceBuffer<u32>,
+    pub(super) columns: DeviceBuffer<u32>,
 }
 
 pub(super) struct DenseRows {
-    count: usize,
-    /// Matrix rows. A kept position beyond them stays in the index.
-    capacity: usize,
+    pub(super) count: usize,
+    /// Matrix rows. A kept position beyond them stays in the index, unless the FT is updated in
+    /// column tiles: then it is left out.
+    pub(super) capacity: usize,
     /// `None` until the first training batch of a superbatch has been counted.
-    chosen: Option<ChosenRows>,
-    slots: DeviceBuffer<u32>,
-    used: DeviceBuffer<u32>,
-    factors: [DeviceBuffer<f16>; 2],
-    gradients: [DeviceBuffer<f16>; 2],
+    pub(super) chosen: Option<ChosenRows>,
+    pub(super) slots: DeviceBuffer<u32>,
+    pub(super) used: DeviceBuffer<u32>,
+    pub(super) factors: [DeviceBuffer<f16>; 2],
+    pub(super) gradients: [DeviceBuffer<f16>; 2],
     /// Active features of each perspective without the references that moved to `factors`.
     pub(super) lists: [DeviceBuffer<i32>; 2],
-    result: DeviceBuffer<f32>,
+    pub(super) result: DeviceBuffer<f32>,
 }
 
 /// Matrix rows that hold the kept positions of nearly every batch: the expected number plus six
@@ -84,7 +85,8 @@ impl GpuTrainer {
             && self.ft_fused_optimizer_applies(self.step_count + 1)
     }
 
-    pub(super) fn new_dense_rows(&self, count: usize) -> Result<Option<DenseRows>> {
+    /// With `stored`, the matrix is the store of an FT update in column tiles.
+    pub(super) fn new_dense_rows(&self, count: usize, stored: bool) -> Result<Option<DenseRows>> {
         if count == 0 {
             return Ok(None);
         }
@@ -101,8 +103,14 @@ impl GpuTrainer {
         ])?;
         let sampling = self.sampling.as_ref().expect("sampling is supported");
         let (batch, stream) = (self.ws.len_batch, &self.stream);
-        let capacity = matrix_rows(batch, sampling.ratio());
-        let slots = batch * self.ws.max_active;
+        let ratio = sampling.ratio();
+        let (capacity, listed) = if stored {
+            let rows = ft_update_tiles::store_rows(batch, ratio);
+            (rows, rows)
+        } else {
+            (matrix_rows(batch, ratio), batch)
+        };
+        let slots = listed * self.ws.max_active;
         Ok(Some(DenseRows {
             count,
             capacity,
@@ -170,23 +178,31 @@ impl GpuTrainer {
         let (Some(dense), Some(sampling)) = (&self.dense_rows, &self.sampling) else {
             return Ok(());
         };
-        let [stm, nstm] = self.half_output_gradients();
         memset_zero(&self.stream, &dense.used)?;
-        // SAFETY: the counter hands each kept position its own slot, slots beyond `capacity`
-        // are replaced by the invalid slot, and each warp copies one row to its slot.
+        // SAFETY: the counter hands each kept position its own slot, and slots beyond `capacity`
+        // are replaced by the invalid slot.
         unsafe {
             cuda_launch! {
                 kernel: ft_dense_rows_slots, stream: self.stream, module: self.module, config: cfg_1d(b),
                 args: [slice(sampling.factors), slice(dense.slots), slice(dense.used), b as u32,
                        dense.capacity as u32]
-            }?;
+            }
+        }?;
+        self.launch_dense_rows_compact(dense, b)
+    }
+
+    /// Copies the gradient rows of the first `b` positions to their slots.
+    pub(super) fn launch_dense_rows_compact(&self, dense: &DenseRows, b: usize) -> Result<()> {
+        let [stm, nstm] = self.half_output_gradients();
+        // SAFETY: the valid slots are distinct matrix rows, and each warp copies one row.
+        unsafe {
             cuda_launch! {
                 kernel: ft_dense_rows_compact, stream: self.stream, module: self.module,
                 config: warp_per_position(b),
                 args: [slice(stm), slice(nstm), slice(dense.gradients[0]), slice(dense.gradients[1]),
                        slice(dense.slots), b as u32, self.ws.ft_out as u32]
-            }?;
-        }
+            }
+        }?;
         Ok(())
     }
 
@@ -222,6 +238,33 @@ impl GpuTrainer {
         let Some(dense) = &self.dense_rows else {
             return Ok(());
         };
+        self.launch_dense_products(dense, scale, dense.capacity)?;
+        let chosen = dense.chosen.as_ref().ok_or("no chosen rows")?;
+        let rows = self.ws.ft_out;
+        let width = self.feature_set.threat_width(rows);
+        let pieces = chosen.pieces;
+        let cells = pieces * rows + (dense.count - pieces) * width;
+        // SAFETY: the chosen rows are distinct, so each thread updates its own gradient cell.
+        unsafe {
+            cuda_launch! {
+                kernel: ft_dense_rows_add, stream: self.stream, module: self.module,
+                config: cfg_1d(cells),
+                args: [slice(dense.result), slice(chosen.features), slice(self.ft_w_grad),
+                       slice(self.ws.ft_active_rows), pieces as u32,
+                       self.feature_set.base_ft_in() as u32, rows as u32, width as u32, cells as u64]
+            }
+        }?;
+        Ok(())
+    }
+
+    /// Multiplies the first `k` matrix rows and leaves the gradients of the chosen rows in
+    /// `result`.
+    pub(super) fn launch_dense_products(
+        &self,
+        dense: &DenseRows,
+        scale: f32,
+        k: usize,
+    ) -> Result<()> {
         let chosen = dense.chosen.as_ref().ok_or("no chosen rows")?;
         let rows = self.ws.ft_out;
         let width = self.feature_set.threat_width(rows);
@@ -245,7 +288,7 @@ impl GpuTrainer {
                 let gemm = HalfGemm {
                     m,
                     n,
-                    k: dense.capacity,
+                    k,
                     x: x.wrapping_add(first),
                     x_stride: dense.count,
                     y: y.wrapping_add(column),
@@ -260,17 +303,6 @@ impl GpuTrainer {
                 unsafe { self.cublas.gemm_half_xt_y_rowmajor(&gemm) }?;
             }
         }
-        let cells = pieces * rows + threats * width;
-        // SAFETY: the chosen rows are distinct, so each thread updates its own gradient cell.
-        unsafe {
-            cuda_launch! {
-                kernel: ft_dense_rows_add, stream: self.stream, module: self.module,
-                config: cfg_1d(cells),
-                args: [slice(dense.result), slice(chosen.features), slice(self.ft_w_grad),
-                       slice(self.ws.ft_active_rows), pieces as u32,
-                       self.feature_set.base_ft_in() as u32, rows as u32, width as u32, cells as u64]
-            }
-        }?;
         Ok(())
     }
 }

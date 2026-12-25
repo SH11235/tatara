@@ -257,6 +257,9 @@ pub struct SpeedOptions {
     /// 変える他の項目と違い、学習の結果が変わる。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ft_update_interval: Option<u64>,
+    /// FT の重みの勾配を求めて更新する処理を、この列数ずつに区切って行う。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ft_update_tile_columns: Option<usize>,
 }
 
 /// 学習パラメータ。`nnue-lab` が index する key (`architecture` / `lr` 等) と、

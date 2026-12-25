@@ -1679,6 +1679,19 @@ impl GpuTrainer {
         norm_lr: f32,
         step: FtFusedStep,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        self.launch_ft_ranges(ft_out, norm_lr, step, None)?;
+        Ok(())
+    }
+
+    /// `launch_ft_fused_optimizer`, optionally restricted to one column tile of the piece or
+    /// Threat rows. Returns the number of launches.
+    fn launch_ft_ranges(
+        &mut self,
+        ft_out: usize,
+        norm_lr: f32,
+        step: FtFusedStep,
+        tile: Option<ft_update_tiles::TileUpdate>,
+    ) -> Result<usize, Box<dyn std::error::Error>> {
         let ft_factorize = self.feature_set.ft_factorize();
         let train_n = self.feature_set.train_ft_weight_len(ft_out);
         let real_n = self.feature_set.ft_weight_len(ft_out);
@@ -1771,10 +1784,24 @@ impl GpuTrainer {
                 (0, 0, 0, ft_out, step.lr),
             ]
         };
+        let mut launches = 0;
         for (range, (begin, end, out, row_width, row_lr)) in ranges.into_iter().enumerate() {
             if begin == end {
                 continue;
             }
+            let columns = tile.map(|tile| self.tile_of_range(tile, range));
+            if matches!(columns, Some(None)) {
+                continue;
+            }
+            let columns = columns.flatten();
+            launches += 1;
+            let config = match columns {
+                Some(tile) => {
+                    let columns = tile.columns as usize;
+                    ft_fused_launch_config((end - begin) / row_width * columns, columns)?
+                }
+                None => ft_fused_launch_config(end - begin, row_width)?,
+            };
             let mut launch_flags = flags | out;
             let starts_at_threat = begin == real_piece_end && begin < real_n;
             if out != 0 && self.ft_b_qat.is_some() {
@@ -1827,6 +1854,55 @@ impl GpuTrainer {
                 None
             }
             .unwrap_or((fold_rows, 0));
+            macro_rules! tile_gradient {
+                () => {
+                    self.ft_update_tiles
+                        .as_ref()
+                        .expect("FT update tiles")
+                        .gradient
+                };
+            }
+            // Passes the arguments shared by all variants, then `$extra`, to the launch macro.
+            macro_rules! update {
+                ($launch:ident, $m:expr, $v:expr, $gradient:expr, $forward:expr, $norms:expr $(, $extra:expr)*) => {
+                    $launch!([slice_mut(self.ft_w), slice_mut($m), slice_mut($v),
+                              slice($gradient), slice_mut(self.ft_w_slow),
+                              slice($norms), slice_mut(self.ft_norm_sums),
+                              slice(self.ws.ft_active_rows), active_row_base,
+                              slice_mut($forward),
+                              slice(fold_rows), slice(extra_partners), extra_base,
+                              fold_bounds, row_width as u32, ft_out as u32,
+                              piece_inputs, fold_mode, begin as u64, end as u64,
+                              norm_lr, norm_factor, EPS, row_lr, step.step_size, step.denom,
+                              step.weight_decay, step.beta1, self.optimizer.kernel_beta2(BETA2), step.eps,
+                              W_CLAMP_NONE_MIN, W_CLAMP_NONE_MAX, FT_OPT_M_SCALE,
+                              FT_OPT_V_SCALE, RANGER_ALPHA, launch_flags $(, $extra)*])
+                };
+            }
+            macro_rules! step {
+                ($args:tt) => {
+                    cuda_launch! {
+                        kernel: ft_fused_optimizer_step,
+                        stream: self.stream, module: self.module, config: config, args: $args
+                    }
+                };
+            }
+            macro_rules! window {
+                ($args:tt) => {
+                    cuda_launch! {
+                        kernel: ft_window_optimizer_step,
+                        stream: self.stream, module: self.module, config: config, args: $args
+                    }
+                };
+            }
+            macro_rules! tile_step {
+                ($args:tt) => {
+                    cuda_launch! {
+                        kernel: ft_tile_optimizer_step,
+                        stream: self.stream, module: self.module, config: config, args: $args
+                    }
+                };
+            }
             // Unused pointer slots (`slow` without lookahead, the norm buffers without norm-loss,
             // the active-row mask without `FT_FUSED_ACTIVE_ROWS`, the forward output when
             // `out == 0`) receive a live buffer the kernel never touches.
@@ -1847,42 +1923,15 @@ impl GpuTrainer {
                         // `out != 0` のとき `end` 要素分の容量を持つ (comb は real 行、mirror は train 行)。
                         // norm 系 buffer は `ft_out` 要素。cudaMalloc base pointers と 4 要素境界で
                         // float4 / 4 x f16 が整列し、ft_out % 4 == 0 で vector は行を跨がない。
-                        if let (Some(windows), Some(interval)) = (windows, &self.ft_interval) {
-                            cuda_launch! {
-                                kernel: ft_window_optimizer_step,
-                                stream: self.stream, module: self.module,
-                                config: ft_fused_launch_config(end - begin, row_width)?,
-                                args: [slice_mut(self.ft_w), slice_mut($m), slice_mut($v),
-                                       slice(self.ft_w_grad), slice_mut(self.ft_w_slow),
-                                       slice(interval.norm_products), slice_mut(self.ft_norm_sums),
-                                       slice(self.ws.ft_active_rows), active_row_base,
-                                       slice_mut($forward),
-                                       slice(fold_rows), slice(extra_partners), extra_base,
-                                       fold_bounds, row_width as u32, ft_out as u32,
-                                       piece_inputs, fold_mode, begin as u64, end as u64,
-                                       norm_lr, norm_factor, EPS, row_lr, step.step_size, step.denom,
-                                       step.weight_decay, step.beta1, self.optimizer.kernel_beta2(BETA2), step.eps,
-                                       W_CLAMP_NONE_MIN, W_CLAMP_NONE_MAX, FT_OPT_M_SCALE,
-                                       FT_OPT_V_SCALE, RANGER_ALPHA, launch_flags, windows[range]]
-                            }
-                        } else {
-                            cuda_launch! {
-                                kernel: ft_fused_optimizer_step,
-                                stream: self.stream, module: self.module,
-                                config: ft_fused_launch_config(end - begin, row_width)?,
-                                args: [slice_mut(self.ft_w), slice_mut($m), slice_mut($v),
-                                       slice(self.ft_w_grad), slice_mut(self.ft_w_slow),
-                                       slice(self.ft_norms), slice_mut(self.ft_norm_sums),
-                                       slice(self.ws.ft_active_rows), active_row_base,
-                                       slice_mut($forward),
-                                       slice(fold_rows), slice(extra_partners), extra_base,
-                                       fold_bounds, row_width as u32, ft_out as u32,
-                                       piece_inputs, fold_mode, begin as u64, end as u64,
-                                       norm_lr, norm_factor, EPS, row_lr, step.step_size, step.denom,
-                                       step.weight_decay, step.beta1, self.optimizer.kernel_beta2(BETA2), step.eps,
-                                       W_CLAMP_NONE_MIN, W_CLAMP_NONE_MAX, FT_OPT_M_SCALE,
-                                       FT_OPT_V_SCALE, RANGER_ALPHA, launch_flags]
-                            }
+                        let window = windows.zip(self.ft_interval.as_ref());
+                        match (window, columns) {
+                            (None, None) => update!(step, $m, $v, self.ft_w_grad, $forward, self.ft_norms),
+                            (None, Some(tile)) => update!(
+                                tile_step, $m, $v, tile_gradient!(), $forward, self.ft_norms, tile),
+                            (Some((windows, interval)), None) => update!(
+                                window, $m, $v, self.ft_w_grad, $forward, interval.norm_products,
+                                windows[range]),
+                            (Some(_), Some(_)) => unreachable!("column tiles exclude an update window"),
                         }
                     }?
                 }};
@@ -1913,7 +1962,7 @@ impl GpuTrainer {
         if self.norm_loss_factor.is_some() {
             self.ft_norm_sums_current = true;
         }
-        Ok(())
+        Ok(launches)
     }
 
     pub(crate) fn configure_precision_diagnostic(
@@ -2312,6 +2361,9 @@ pub(crate) struct GpuTrainer {
     #[cfg(feature = "native")]
     /// `--ft-update-interval` の状態。1 なら `None`。
     ft_interval: Option<ft_interval::FtInterval>,
+    #[cfg(feature = "native")]
+    /// `--ft-update-tile-columns` の状態。無効なら `None`。有効なら `ft_w_grad` は使わない。
+    ft_update_tiles: Option<ft_update_tiles::FtUpdateTiles>,
     #[cfg(feature = "native")]
     ft_gradient_tiles_supported: bool,
     pub(crate) qat_mode: crate::qat::QatMode,
@@ -3602,6 +3654,8 @@ impl GpuTrainer {
             dense_rows: None,
             #[cfg(feature = "native")]
             ft_interval: None,
+            #[cfg(feature = "native")]
+            ft_update_tiles: None,
             #[cfg(feature = "native")]
             ft_norm_parts: None,
             #[cfg(feature = "native")]
@@ -5514,6 +5568,7 @@ impl GpuTrainer {
     fn finish_clamp_superbatch(&mut self) -> std::io::Result<()> {
         #[cfg(feature = "native")]
         self.finish_ft_window()
+            .and_then(|()| self.check_dropped_positions())
             .map_err(|e| std::io::Error::other(e.to_string()))?;
         if self.ft_weight_clamp_i8_interval == Some(0) {
             self.clamp_ft_weights_i8()
@@ -8205,6 +8260,77 @@ impl GpuTrainer {
         Ok(())
     }
 
+    /// 特徴ごとの出現回数 `counts` の累積和を `offsets` (長さは 1 つ多い) に書く。
+    fn launch_feature_offsets(
+        &self,
+        counts: &DeviceBuffer<u32>,
+        offsets: &DeviceBuffer<u32>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        // B: counts の exclusive prefix sum (multi-block scan で全 SM を使う)。
+        // 単一 block scan は 1 SM 律速 (ft_in ≈ 73K-138K で大半 idle) のため 3 段に分割。
+        let prefix_blocks = counts.len().div_ceil(1024) as u32;
+        // level 1: 各 block が連続 1024 要素を block-local scan、block 総和を emit。
+        unsafe {
+            // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+            // stream の完了を待つ同期点まで生存する device allocation。
+            cuda_launch! {
+                kernel: prefix_sum_block_local,
+                stream: self.stream, module: self.module,
+                config: LaunchConfig {
+                    grid_dim: (prefix_blocks, 1, 1),
+                    block_dim: (1024, 1, 1),
+                    shared_mem_bytes: 0,
+                },
+                args: [
+                    slice(counts),
+                    slice(offsets),
+                    slice(self.ws.feat_block_sums),
+                    counts.len() as u32
+                ]
+            }
+        }?;
+        // level 2: block 総和列 (prefix_blocks ≲ 135 要素) を単一 block で scan。
+        unsafe {
+            // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+            // stream の完了を待つ同期点まで生存する device allocation。
+            cuda_launch! {
+                kernel: exclusive_prefix_sum_small,
+                stream: self.stream, module: self.module,
+                config: LaunchConfig {
+                    grid_dim: (1, 1, 1),
+                    block_dim: (1024, 1, 1),
+                    shared_mem_bytes: 0,
+                },
+                args: [
+                    slice(self.ws.feat_block_sums),
+                    slice(self.ws.feat_block_offsets),
+                    prefix_blocks
+                ]
+            }
+        }?;
+        // level 3: block-local offsets へ block offset を加算 + offsets[n]=total。
+        unsafe {
+            // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+            // stream の完了を待つ同期点まで生存する device allocation。
+            cuda_launch! {
+                kernel: prefix_sum_add_block_offset,
+                stream: self.stream, module: self.module,
+                config: LaunchConfig {
+                    grid_dim: (prefix_blocks, 1, 1),
+                    block_dim: (1024, 1, 1),
+                    shared_mem_bytes: 0,
+                },
+                args: [
+                    slice(offsets),
+                    slice(self.ws.feat_block_offsets),
+                    counts.len() as u32,
+                    prefix_blocks
+                ]
+            }
+        }?;
+        Ok(())
+    }
+
     fn gather_ft_gradients(
         &mut self,
         b: usize,
@@ -8248,7 +8374,9 @@ impl GpuTrainer {
         #[cfg(feature = "native")]
         if let Some(sampling) = &self.sampling {
             sampling.draw(self, b)?;
-            self.begin_dense_rows(b)?;
+            if self.ft_update_tiles.is_none() {
+                self.begin_dense_rows(b)?;
+            }
         }
         #[cfg(feature = "native")]
         let active_rows_only = self.ft_fused_optimizer_applies(self.step_count + 1);
@@ -8260,6 +8388,10 @@ impl GpuTrainer {
             if active_rows_only {
                 self.mark_ft_active_rows(b)?;
             }
+        }
+        #[cfg(feature = "native")]
+        if self.ft_update_tiles.is_some() {
+            return self.store_kept_positions(b, dft_inv_scale);
         }
         #[cfg(feature = "native")]
         let accumulate = self.begin_window_gradient()?;
@@ -8345,68 +8477,7 @@ impl GpuTrainer {
                 }?;
             }
             prof_tick!("phA_count");
-            // B: feat_counts の exclusive prefix sum (multi-block scan で全 SM を使う)。
-            // 単一 block scan は 1 SM 律速 (ft_in ≈ 73K-138K で大半 idle) のため 3 段に分割。
-            let prefix_blocks = index_rows.div_ceil(1024) as u32;
-            // level 1: 各 block が連続 1024 要素を block-local scan、block 総和を emit。
-            unsafe {
-                // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
-                // stream の完了を待つ同期点まで生存する device allocation。
-                cuda_launch! {
-                    kernel: prefix_sum_block_local,
-                    stream: self.stream, module: self.module,
-                    config: LaunchConfig {
-                        grid_dim: (prefix_blocks, 1, 1),
-                        block_dim: (1024, 1, 1),
-                        shared_mem_bytes: 0,
-                    },
-                    args: [
-                        slice(self.ws.feat_counts),
-                        slice(offsets),
-                        slice(self.ws.feat_block_sums),
-                        index_rows as u32
-                    ]
-                }
-            }?;
-            // level 2: block 総和列 (prefix_blocks ≲ 135 要素) を単一 block で scan。
-            unsafe {
-                // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
-                // stream の完了を待つ同期点まで生存する device allocation。
-                cuda_launch! {
-                    kernel: exclusive_prefix_sum_small,
-                    stream: self.stream, module: self.module,
-                    config: LaunchConfig {
-                        grid_dim: (1, 1, 1),
-                        block_dim: (1024, 1, 1),
-                        shared_mem_bytes: 0,
-                    },
-                    args: [
-                        slice(self.ws.feat_block_sums),
-                        slice(self.ws.feat_block_offsets),
-                        prefix_blocks
-                    ]
-                }
-            }?;
-            // level 3: block-local offsets へ block offset を加算 + offsets[n]=total。
-            unsafe {
-                // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
-                // stream の完了を待つ同期点まで生存する device allocation。
-                cuda_launch! {
-                    kernel: prefix_sum_add_block_offset,
-                    stream: self.stream, module: self.module,
-                    config: LaunchConfig {
-                        grid_dim: (prefix_blocks, 1, 1),
-                        block_dim: (1024, 1, 1),
-                        shared_mem_bytes: 0,
-                    },
-                    args: [
-                        slice(offsets),
-                        slice(self.ws.feat_block_offsets),
-                        index_rows as u32,
-                        prefix_blocks
-                    ]
-                }
-            }?;
+            self.launch_feature_offsets(&self.ws.feat_counts, offsets)?;
             prof_tick!("phB_psum");
             // C: scatter_positions
             unsafe {
@@ -10980,6 +11051,8 @@ mod tests {
 mod dense_rows;
 #[cfg(feature = "native")]
 mod ft_interval;
+#[cfg(feature = "native")]
+mod ft_update_tiles;
 #[cfg(all(test, feature = "native"))]
 mod packed_input_tests;
 #[cfg(feature = "native")]
