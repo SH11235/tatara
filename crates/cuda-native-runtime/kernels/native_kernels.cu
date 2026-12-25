@@ -7521,8 +7521,9 @@ extern "C" __global__ void ft_dense_rows_compact(
     }
 }
 
-// Adds the packed products of the chosen rows, piece rows first, to the gradient. Rows without a
-// reference in the batch hold an old gradient and are skipped.
+// Adds the products of the chosen rows, piece rows first, to the gradient. Every product has `rows`
+// columns, of which Threat rows use the first `width / 2` of each half. Rows without a reference in
+// the batch hold an old gradient and are skipped.
 extern "C" __global__ void ft_dense_rows_add(
     const float* products, unsigned long long, const unsigned* features, unsigned long long,
     float* result, unsigned long long, const unsigned* active, unsigned long long,
@@ -7533,9 +7534,11 @@ extern "C" __global__ void ft_dense_rows_add(
     const bool threat = i >= split;
     const unsigned stride = threat ? width : rows;
     const unsigned long long j = threat ? i - split : i;
-    const unsigned f = features[(threat ? pieces : 0) + j / stride];
+    const unsigned row = (threat ? pieces : 0) + j / stride;
+    const unsigned c = j % stride;
+    const unsigned f = features[row];
     if (!active[f]) return;
     const auto start = threat ? partial_ft_row_offset(base, rows) + partial_ft_row_offset(f - base, width)
                               : partial_ft_row_offset(f, rows);
-    result[start + j % stride] += products[i];
+    result[start + c] += products[partial_ft_row_offset(row, rows) + (c < stride / 2 ? c : c + (rows - stride) / 2)];
 }
