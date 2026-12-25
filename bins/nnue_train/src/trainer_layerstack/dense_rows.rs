@@ -27,7 +27,7 @@ pub(super) struct DenseRows {
     gradients: [DeviceBuffer<f16>; 2],
     /// Active features of each perspective without the references that moved to `factors`.
     pub(super) lists: [DeviceBuffer<i32>; 2],
-    result: DeviceBuffer<f32>,
+    pub(super) result: DeviceBuffer<f32>,
 }
 
 /// Matrix rows that hold the kept positions of nearly every batch: the expected number plus six
@@ -220,6 +220,12 @@ impl GpuTrainer {
         Ok(())
     }
 
+    /// Matrix column of each feature and the number of positions in the matrix.
+    pub(super) fn dense_row_columns(&self) -> Option<(&DeviceBuffer<u32>, &DeviceBuffer<u32>)> {
+        let dense = self.dense_rows.as_ref()?;
+        Some((&dense.chosen.as_ref()?.columns, &dense.used))
+    }
+
     /// Adds the products of the chosen rows to the gradient left by the sparse gathers.
     pub(super) fn add_dense_rows(&self, scale: f32) -> Result<()> {
         let Some(dense) = &self.dense_rows else {
@@ -264,6 +270,19 @@ impl GpuTrainer {
             }
         }
         let cells = pieces * rows + threats * width;
+        if let Some(half) = &self.half_gradient {
+            // SAFETY: as below, with one scale per real row.
+            unsafe {
+                cuda_launch! {
+                    kernel: ft_dense_rows_add_half, stream: self.stream, module: self.module,
+                    config: cfg_1d(cells),
+                    args: [slice(dense.result), slice(chosen.features), slice(half.table),
+                           slice(self.ws.ft_active_rows), slice(half.scales), pieces as u32,
+                           self.feature_set.base_ft_in() as u32, rows as u32, width as u32, cells as u64]
+                }
+            }?;
+            return Ok(());
+        }
         // SAFETY: the chosen rows are distinct, so each thread updates its own gradient cell.
         unsafe {
             cuda_launch! {

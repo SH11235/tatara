@@ -2725,12 +2725,13 @@ static_assert(sizeof(FtUpdateWindow) == 28);
 // `kWindowed` treats `gradient` as the sum over a window of steps and applies `window` in
 // place of the single-step norm-loss, decay and moment factors; `norms` then holds the
 // per-column products of the window's norm-loss factors.
-template <bool kWindowed>
+// An FP16 `gradient` holds real rows only; `gradient_scales` has the value of its unit per row.
+template <bool kWindowed, typename Gradient>
 __device__ __forceinline__ void ft_fused_optimizer_body(
     float* weights,
     void* momentum_storage,
     void* velocity_storage,
-    const float* gradient,
+    const Gradient* gradient,
     float* slow_weights,
     const float* norms,
     double* column_sum_squared,
@@ -2765,7 +2766,8 @@ __device__ __forceinline__ void ft_fused_optimizer_body(
     float velocity_scale,
     float lookahead_alpha,
     unsigned int flags,
-    const FtUpdateWindow& window = {}
+    const FtUpdateWindow& window = {},
+    const float* gradient_scales = nullptr
 ) {
     const bool half_state = (flags & 1U) != 0;
     const unsigned int output_mode = (flags >> 4) & 3U;
@@ -2803,6 +2805,13 @@ __device__ __forceinline__ void ft_fused_optimizer_body(
         ft_forward_load4(weights + i, w4);
         if (gradient_live) {
             ft_forward_load4(gradient + i, g4);
+            if constexpr (sizeof(Gradient) == sizeof(__half)) {
+                const float scale = gradient_scales[row];
+                #pragma unroll
+                for (unsigned int lane = 0; lane < 4; ++lane) {
+                    g4[lane] *= scale;
+                }
+            }
         }
         if (half_state) {
             ft_forward_load4(static_cast<const __half*>(momentum_storage) + i, m4);
@@ -2940,125 +2949,91 @@ __device__ __forceinline__ void ft_fused_optimizer_body(
     }
 }
 
-extern "C" __global__ __launch_bounds__(FT_FUSED_BLOCK_THREADS, 16) void ft_fused_optimizer_step(
-    float* weights,
-    unsigned long long,
-    void* momentum_storage,
-    unsigned long long,
-    void* velocity_storage,
-    unsigned long long,
-    const float* gradient,
-    unsigned long long,
-    float* slow_weights,
-    unsigned long long,
-    const float* norms,
-    unsigned long long,
-    double* column_sum_squared,
-    unsigned long long,
-    const unsigned int* active_rows,
-    unsigned long long active_row_count,
-    unsigned int active_row_base,
-    void* forward_output,
-    unsigned long long,
-    const unsigned int* fold_rows,
-    unsigned long long fold_rows_len,
-    const unsigned int* extra_partners,
-    unsigned long long,
-    unsigned long long extra_base,
-    unsigned long long ft_bounds,
-    unsigned int ft_out,
-    unsigned int norm_width,
-    unsigned int piece_inputs,
-    unsigned int effect_bucket_factorize,
-    unsigned long long element_begin,
-    unsigned long long element_end,
-    float norm_learning_rate,
-    float norm_factor,
-    float norm_epsilon,
-    float learning_rate,
-    float step_size,
-    int use_variance_denom,
-    float decay,
-    float beta1,
-    float beta2,
-    float epsilon,
-    float min_weight,
-    float max_weight,
-    float momentum_scale,
-    float velocity_scale,
-    float lookahead_alpha,
+#define FT_OPTIMIZER_PARAMETERS(GRADIENT) \
+    float* weights, \
+    unsigned long long, \
+    void* momentum_storage, \
+    unsigned long long, \
+    void* velocity_storage, \
+    unsigned long long, \
+    const GRADIENT* gradient, \
+    unsigned long long, \
+    float* slow_weights, \
+    unsigned long long, \
+    const float* norms, \
+    unsigned long long, \
+    double* column_sum_squared, \
+    unsigned long long, \
+    const unsigned int* active_rows, \
+    unsigned long long active_row_count, \
+    unsigned int active_row_base, \
+    void* forward_output, \
+    unsigned long long, \
+    const unsigned int* fold_rows, \
+    unsigned long long fold_rows_len, \
+    const unsigned int* extra_partners, \
+    unsigned long long, \
+    unsigned long long extra_base, \
+    unsigned long long ft_bounds, \
+    unsigned int ft_out, \
+    unsigned int norm_width, \
+    unsigned int piece_inputs, \
+    unsigned int effect_bucket_factorize, \
+    unsigned long long element_begin, \
+    unsigned long long element_end, \
+    float norm_learning_rate, \
+    float norm_factor, \
+    float norm_epsilon, \
+    float learning_rate, \
+    float step_size, \
+    int use_variance_denom, \
+    float decay, \
+    float beta1, \
+    float beta2, \
+    float epsilon, \
+    float min_weight, \
+    float max_weight, \
+    float momentum_scale, \
+    float velocity_scale, \
+    float lookahead_alpha, \
     unsigned int flags
+#define FT_OPTIMIZER_ARGUMENTS \
+    weights, momentum_storage, velocity_storage, gradient, slow_weights, norms, \
+    column_sum_squared, active_rows, active_row_count, active_row_base, forward_output, \
+    fold_rows, fold_rows_len, extra_partners, extra_base, ft_bounds, ft_out, norm_width, \
+    piece_inputs, effect_bucket_factorize, element_begin, element_end, \
+    norm_learning_rate, norm_factor, norm_epsilon, learning_rate, step_size, \
+    use_variance_denom, decay, beta1, beta2, epsilon, min_weight, max_weight, \
+    momentum_scale, velocity_scale, lookahead_alpha, flags
+
+extern "C" __global__ __launch_bounds__(FT_FUSED_BLOCK_THREADS, 16) void ft_fused_optimizer_step(
+    FT_OPTIMIZER_PARAMETERS(float)
 ) {
-    ft_fused_optimizer_body<false>(
-        weights, momentum_storage, velocity_storage, gradient, slow_weights, norms,
-        column_sum_squared, active_rows, active_row_count, active_row_base, forward_output,
-        fold_rows, fold_rows_len, extra_partners, extra_base, ft_bounds, ft_out, norm_width,
-        piece_inputs, effect_bucket_factorize, element_begin, element_end,
-        norm_learning_rate, norm_factor, norm_epsilon, learning_rate, step_size,
-        use_variance_denom, decay, beta1, beta2, epsilon, min_weight, max_weight,
-        momentum_scale, velocity_scale, lookahead_alpha, flags);
+    ft_fused_optimizer_body<false>(FT_OPTIMIZER_ARGUMENTS);
 }
 
 // Applies the gradients accumulated over a window of steps.
 extern "C" __global__ __launch_bounds__(FT_FUSED_BLOCK_THREADS, 16) void ft_window_optimizer_step(
-    float* weights,
-    unsigned long long,
-    void* momentum_storage,
-    unsigned long long,
-    void* velocity_storage,
-    unsigned long long,
-    const float* gradient,
-    unsigned long long,
-    float* slow_weights,
-    unsigned long long,
-    const float* norms,
-    unsigned long long,
-    double* column_sum_squared,
-    unsigned long long,
-    const unsigned int* active_rows,
-    unsigned long long active_row_count,
-    unsigned int active_row_base,
-    void* forward_output,
-    unsigned long long,
-    const unsigned int* fold_rows,
-    unsigned long long fold_rows_len,
-    const unsigned int* extra_partners,
-    unsigned long long,
-    unsigned long long extra_base,
-    unsigned long long ft_bounds,
-    unsigned int ft_out,
-    unsigned int norm_width,
-    unsigned int piece_inputs,
-    unsigned int effect_bucket_factorize,
-    unsigned long long element_begin,
-    unsigned long long element_end,
-    float norm_learning_rate,
-    float norm_factor,
-    float norm_epsilon,
-    float learning_rate,
-    float step_size,
-    int use_variance_denom,
-    float decay,
-    float beta1,
-    float beta2,
-    float epsilon,
-    float min_weight,
-    float max_weight,
-    float momentum_scale,
-    float velocity_scale,
-    float lookahead_alpha,
-    unsigned int flags,
+    FT_OPTIMIZER_PARAMETERS(float), FtUpdateWindow window
+) {
+    ft_fused_optimizer_body<true>(FT_OPTIMIZER_ARGUMENTS, window);
+}
+
+// The same updates of real rows from the scaled FP16 gradient.
+extern "C" __global__ __launch_bounds__(FT_FUSED_BLOCK_THREADS, 16) void ft_fused_optimizer_step_half_gradient(
+    FT_OPTIMIZER_PARAMETERS(__half), const float* gradient_scales, unsigned long long
+) {
+    ft_fused_optimizer_body<false>(FT_OPTIMIZER_ARGUMENTS, FtUpdateWindow{}, gradient_scales);
+}
+
+extern "C" __global__ __launch_bounds__(FT_FUSED_BLOCK_THREADS, 16) void ft_window_optimizer_step_half_gradient(
+    FT_OPTIMIZER_PARAMETERS(__half), const float* gradient_scales, unsigned long long,
     FtUpdateWindow window
 ) {
-    ft_fused_optimizer_body<true>(
-        weights, momentum_storage, velocity_storage, gradient, slow_weights, norms,
-        column_sum_squared, active_rows, active_row_count, active_row_base, forward_output,
-        fold_rows, fold_rows_len, extra_partners, extra_base, ft_bounds, ft_out, norm_width,
-        piece_inputs, effect_bucket_factorize, element_begin, element_end,
-        norm_learning_rate, norm_factor, norm_epsilon, learning_rate, step_size,
-        use_variance_denom, decay, beta1, beta2, epsilon, min_weight, max_weight,
-        momentum_scale, velocity_scale, lookahead_alpha, flags, window);
+    ft_fused_optimizer_body<true>(FT_OPTIMIZER_ARGUMENTS, window, gradient_scales);
 }
+#undef FT_OPTIMIZER_PARAMETERS
+#undef FT_OPTIMIZER_ARGUMENTS
 
 // Multiplies this step's norm-loss factor into the per-column window product.
 extern "C" __global__ void ft_window_norm_product(
@@ -6293,12 +6268,43 @@ __device__ __forceinline__ bool ft_window_adds(const unsigned* window_rows, unsi
     return window_rows[f] != 0;
 }
 
-template <bool Active, bool Interleaved = false, bool Sampled = false>
+// FT weight gradients in FP16 hold `value / scales[f]` for real row `f`. The scale is the power of
+// two that keeps a bound on the row's sum of absolute terms at or below 2^15, so no value can
+// leave the FP16 range. `previous` has the scale that the stored sum of an open window still uses.
+struct FtHalfScales {
+    const float* previous;
+    const float* scales;
+};
+
+__device__ __forceinline__ float2 load_ft_sum(const float* target, unsigned, FtHalfScales) {
+    return make_float2(target[0], target[1]);
+}
+
+__device__ __forceinline__ float2 load_ft_sum(const __half* target, unsigned f, FtHalfScales half) {
+    const unsigned packed = *reinterpret_cast<const unsigned*>(target);
+    const float scale = half.previous[f];
+    return make_float2(
+        __half2float(__ushort_as_half(static_cast<unsigned short>(packed))) * scale,
+        __half2float(__ushort_as_half(static_cast<unsigned short>(packed >> 16))) * scale);
+}
+
+__device__ __forceinline__ void store_ft_sum(float* target, float2 sum, unsigned, FtHalfScales) {
+    *reinterpret_cast<float2*>(target) = sum;
+}
+
+__device__ __forceinline__ void store_ft_sum(__half* target, float2 sum, unsigned f, FtHalfScales half) {
+    const float inverse = 1.0F / half.scales[f];
+    const unsigned x = __half_as_ushort(__float2half_rn(sum.x * inverse));
+    const unsigned y = __half_as_ushort(__float2half_rn(sum.y * inverse));
+    *reinterpret_cast<unsigned*>(target) = x | y << 16;
+}
+
+template <bool Active, bool Interleaved = false, bool Sampled = false, typename Result>
 __device__ __forceinline__ void partial_ft_gather_fp16_pairs_impl(
     const __half* gradient, const unsigned* positions, const unsigned* offsets,
-    float* result, const unsigned* shape, unsigned add, float scale, const unsigned* active_rows,
+    Result* result, const unsigned* shape, unsigned add, float scale, const unsigned* active_rows,
     const __half* nstm = nullptr, const unsigned* np = nullptr, const unsigned* no = nullptr,
-    const float* factors = nullptr, const unsigned* window_rows = nullptr) {
+    const float* factors = nullptr, const unsigned* window_rows = nullptr, FtHalfScales half = {}) {
     const unsigned rows = shape[0], base = shape[1], width = shape[3];
     const unsigned tile_width = 2 * blockDim.x;
     const unsigned piece_tiles = (rows + tile_width - 1) / tile_width;
@@ -6317,7 +6323,7 @@ __device__ __forceinline__ void partial_ft_gather_fp16_pairs_impl(
     const unsigned col = threat && c >= width / 2 ? rows / 2 + c - width / 2 : c;
     const auto start = threat ? partial_ft_row_offset(base, rows) + partial_ft_row_offset(f - base, width)
                               : partial_ft_row_offset(f, rows);
-    float* target = result + start + c;
+    Result* target = result + start + c;
     float2 sum = {};
     if constexpr (Interleaved) {
         const unsigned nb = no[f], ne = no[f + 1];
@@ -6326,8 +6332,9 @@ __device__ __forceinline__ void partial_ft_gather_fp16_pairs_impl(
         sum = gather_ft_perspectives<Sampled>(
             gradient + col, positions, begin, end, nstm + col, np, nb, ne, rows, scale, factors);
         if (add) {
-            sum.x = __fadd_rn(target[0], sum.x);
-            sum.y = __fadd_rn(target[1], sum.y);
+            const float2 earlier = load_ft_sum(target, f, half);
+            sum.x = __fadd_rn(earlier.x, sum.x);
+            sum.y = __fadd_rn(earlier.y, sum.y);
         }
     } else {
         sum = partial_ft_gather_fp16_pair_sum<Active>(gradient + col, positions, begin, end, rows, scale);
@@ -6336,7 +6343,7 @@ __device__ __forceinline__ void partial_ft_gather_fp16_pairs_impl(
             sum.y = target[1] + sum.y;
         }
     }
-    *reinterpret_cast<float2*>(target) = sum;
+    store_ft_sum(target, sum, f, half);
 }
 
 extern "C" __global__ void partial_ft_gather_fp16_pairs_active_interleaved(
@@ -6371,17 +6378,30 @@ extern "C" __global__ void ft_sampled_gather_interleaved_window(
         stm, sp, so, result, shape, 0, scale, active_rows, nstm, np, no, factors, window_rows);
 }
 
-// Both perspectives in one launch, sweeping every feature of a column slab before the next slab.
-// The grid's y dimension walks the slabs and a block holds `blockDim.y` features. With `window` it
-// adds to the rows marked in `window_rows`. `factors` is read only if `sampled`.
-extern "C" __global__ void ft_gather_interleaved_tile(
+// The same, or a plain overwrite without `window`, into the scaled FP16 gradient.
+extern "C" __global__ void ft_sampled_gather_interleaved_half(
     const __half* stm, unsigned long long, const unsigned* sp, unsigned long long,
     const unsigned* so, unsigned long long, const __half* nstm, unsigned long long,
     const unsigned* np, unsigned long long, const unsigned* no, unsigned long long,
-    float* result, unsigned long long, const unsigned* active, unsigned long long,
-    const float* factors, unsigned long long, const unsigned* window_rows, unsigned long long,
+    __half* result, unsigned long long, const unsigned* shape, unsigned long long,
+    float scale, const unsigned* active_rows, unsigned long long, const float* factors, unsigned long long,
+    const unsigned* window_rows, unsigned long long, const float* previous, unsigned long long,
+    const float* scales, unsigned long long, unsigned window) {
+    partial_ft_gather_fp16_pairs_impl<true, true, true>(
+        stm, sp, so, result, shape, 0, scale, active_rows, nstm, np, no, factors,
+        window ? window_rows : nullptr, FtHalfScales{previous, scales});
+}
+
+// Both perspectives in one launch, sweeping every feature of a column slab before the next slab.
+// The grid's y dimension walks the slabs and a block holds `blockDim.y` features. With `window` it
+// adds to the rows marked in `window_rows`. `factors` is read only if `sampled`.
+template <typename Result>
+__device__ __forceinline__ void ft_gather_interleaved_tile_impl(
+    const __half* stm, const unsigned* sp, const unsigned* so,
+    const __half* nstm, const unsigned* np, const unsigned* no,
+    Result* result, const unsigned* active, const float* factors, const unsigned* window_rows,
     unsigned first, unsigned features, unsigned rows, unsigned width, float scale,
-    unsigned sampled, unsigned window
+    bool sampled, bool window, FtHalfScales half = {}
 ) {
     const unsigned feature = blockIdx.x * blockDim.y + threadIdx.y;
     const unsigned c = 2 * (blockIdx.y * blockDim.x + threadIdx.x);
@@ -6394,12 +6414,67 @@ extern "C" __global__ void ft_gather_interleaved_tile(
     float2 sum = sampled
         ? gather_ft_perspectives<true>(stm + col, sp, i, end, nstm + col, np, j, ne, rows, scale, factors)
         : gather_ft_perspectives<false>(stm + col, sp, i, end, nstm + col, np, j, ne, rows, scale, nullptr);
-    float* target = result + partial_ft_row_offset(first, rows) + partial_ft_row_offset(feature, width) + c;
+    Result* target = result + partial_ft_row_offset(first, rows) + partial_ft_row_offset(feature, width) + c;
     if (add) {
-        sum.x = __fadd_rn(target[0], sum.x);
-        sum.y = __fadd_rn(target[1], sum.y);
+        const float2 earlier = load_ft_sum(target, f, half);
+        sum.x = __fadd_rn(earlier.x, sum.x);
+        sum.y = __fadd_rn(earlier.y, sum.y);
     }
-    *reinterpret_cast<float2*>(target) = sum;
+    store_ft_sum(target, sum, f, half);
+}
+
+extern "C" __global__ void ft_gather_interleaved_tile(
+    const __half* stm, unsigned long long, const unsigned* sp, unsigned long long,
+    const unsigned* so, unsigned long long, const __half* nstm, unsigned long long,
+    const unsigned* np, unsigned long long, const unsigned* no, unsigned long long,
+    float* result, unsigned long long, const unsigned* active, unsigned long long,
+    const float* factors, unsigned long long, const unsigned* window_rows, unsigned long long,
+    unsigned first, unsigned features, unsigned rows, unsigned width, float scale,
+    unsigned sampled, unsigned window
+) {
+    ft_gather_interleaved_tile_impl(
+        stm, sp, so, nstm, np, no, result, active, factors, window_rows,
+        first, features, rows, width, scale, sampled != 0, window != 0);
+}
+
+extern "C" __global__ void ft_gather_interleaved_tile_half(
+    const __half* stm, unsigned long long, const unsigned* sp, unsigned long long,
+    const unsigned* so, unsigned long long, const __half* nstm, unsigned long long,
+    const unsigned* np, unsigned long long, const unsigned* no, unsigned long long,
+    __half* result, unsigned long long, const unsigned* active, unsigned long long,
+    const float* factors, unsigned long long, const unsigned* window_rows, unsigned long long,
+    const float* previous, unsigned long long, const float* scales, unsigned long long,
+    unsigned first, unsigned features, unsigned rows, unsigned width, float scale, unsigned window
+) {
+    ft_gather_interleaved_tile_impl(
+        stm, sp, so, nstm, np, no, result, active, factors, window_rows,
+        first, features, rows, width, scale, true, window != 0, FtHalfScales{previous, scales});
+}
+
+// Chooses the scale of every row with a reference in this step, before the gather. `peak` bounds
+// the size of one position's contribution to a cell, so the bound of a row grows by `peak` per
+// reference. Rows marked in `window_rows` continue the bound of the open window. With `dense`, up
+// to `used` positions per perspective moved from the index to the matrix product.
+extern "C" __global__ void ft_half_gradient_scales(
+    const unsigned* so, unsigned long long, const unsigned* no, unsigned long long,
+    const unsigned* active, unsigned long long, const unsigned* window_rows, unsigned long long,
+    const unsigned* columns, unsigned long long, const unsigned* used, unsigned long long,
+    const float* peak, unsigned long long, float* bounds, unsigned long long,
+    float* previous, unsigned long long, float* scales, unsigned long long,
+    unsigned rows, float unit, unsigned window, unsigned dense
+) {
+    const unsigned f = blockIdx.x * blockDim.x + threadIdx.x;
+    if (f >= rows || !active[f]) return;
+    unsigned references = so[f + 1] - so[f] + (no[f + 1] - no[f]);
+    if (dense && columns[f] != 0xffffffffU) references += 2 * used[0];
+    // The constant covers what rounding a gradient up to the FP16 grid adds at the largest factor.
+    float bound = static_cast<float>(references) * (peak[0] + 0x1p-19F) * unit;
+    if (window && ft_window_adds(window_rows, f)) bound += bounds[f];
+    previous[f] = scales[f];
+    bounds[f] = bound;
+    const unsigned exponent = __float_as_uint(bound) >> 23;
+    // `bound` is below 2^(exponent - 126). A bound that is not finite marks the whole row as NaN.
+    scales[f] = __uint_as_float(exponent >= 255 ? 0x7fc00000U : (max(exponent, 15U) - 14U) << 23);
 }
 
 // Marks in `target` every row marked in `source`.
@@ -6488,27 +6563,43 @@ extern "C" __global__ void ft_expand_indices(
     }
 }
 
+__device__ __forceinline__ float ft_real_value(const float* cell, unsigned, const float*) {
+    return *cell;
+}
+
+__device__ __forceinline__ float ft_real_value(const __half* cell, unsigned f, const float* scales) {
+    return __half2float(*cell) * scales[f];
+}
+
+// First gradient cell of the factorizer rows, which follow the real rows.
+__device__ __forceinline__ unsigned long long partial_ft_virtual_start(const unsigned* shape) {
+    return partial_ft_row_offset(shape[1], shape[0]) + partial_ft_row_offset(shape[2], shape[3]);
+}
+
+// `scales` applies to FP16 real rows only.
+template <typename Real>
 __device__ __forceinline__ void partial_ft_reduce_impl(
-    float* grad, const unsigned* pairs, unsigned long long pair_len,
-    const unsigned* shape, const unsigned* active_rows) {
-    unsigned rows = shape[0], base = shape[1], threats = shape[2], width = shape[3], piece = shape[5];
+    const Real* real_grad, float* virtual_grad, const unsigned* pairs, unsigned long long pair_len,
+    const unsigned* shape, const unsigned* active_rows, const float* scales = nullptr) {
+    unsigned rows = shape[0], base = shape[1], width = shape[3], piece = shape[5];
     unsigned long long k = static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;
     unsigned long long base_n = partial_ft_row_offset(base, rows);
     unsigned long long piece_n = partial_ft_row_offset(piece, rows);
     if (k >= piece_n + (pair_len - 1) * width) return;
-    const float* real_grad = grad;
-    float* virtual_grad = grad + base_n + partial_ft_row_offset(threats, width);
     float sum = 0.0F;
     if (k < piece_n) {
         unsigned p = k / rows, c = k % rows;
         for (unsigned f = p; f < base; f += piece) {
-            if (!active_rows || active_rows[f]) sum += real_grad[partial_ft_row_offset(f, rows) + c];
+            if (!active_rows || active_rows[f]) {
+                sum += ft_real_value(real_grad + partial_ft_row_offset(f, rows) + c, f, scales);
+            }
         }
     } else {
         unsigned pair = (k - piece_n) / width, c = (k - piece_n) % width;
         for (unsigned f = pairs[pair]; f < pairs[pair + 1]; ++f) {
             if (!active_rows || active_rows[base + f]) {
-                sum += real_grad[base_n + partial_ft_row_offset(f, width) + c];
+                sum += ft_real_value(
+                    real_grad + base_n + partial_ft_row_offset(f, width) + c, base + f, scales);
             }
         }
     }
@@ -6518,21 +6609,33 @@ __device__ __forceinline__ void partial_ft_reduce_impl(
 extern "C" __global__ void partial_ft_reduce(
     float* grad, unsigned long long, const unsigned* pairs, unsigned long long pair_len,
     const unsigned* shape, unsigned long long) {
-    partial_ft_reduce_impl(grad, pairs, pair_len, shape, nullptr);
+    partial_ft_reduce_impl(
+        grad, grad + partial_ft_virtual_start(shape), pairs, pair_len, shape, nullptr);
 }
 
 extern "C" __global__ void partial_ft_reduce_active(
     float* grad, unsigned long long, const unsigned* pairs, unsigned long long pair_len,
     const unsigned* shape, unsigned long long,
     const unsigned* active_rows, unsigned long long) {
-    partial_ft_reduce_impl(grad, pairs, pair_len, shape, active_rows);
+    partial_ft_reduce_impl(
+        grad, grad + partial_ft_virtual_start(shape), pairs, pair_len, shape, active_rows);
+}
+
+// Reads FP16 real rows. `virtual_grad` holds the factorizer rows alone.
+extern "C" __global__ void partial_ft_reduce_active_half(
+    const __half* grad, unsigned long long, float* virtual_grad, unsigned long long,
+    const unsigned* pairs, unsigned long long pair_len, const unsigned* shape, unsigned long long,
+    const unsigned* active_rows, unsigned long long, const float* scales, unsigned long long) {
+    partial_ft_reduce_impl(grad, virtual_grad, pairs, pair_len, shape, active_rows, scales);
 }
 
 // Gradient of each Threat square factor row: the sum over its member Threat rows
 // (`members[offsets[g]..offsets[g + 1]]`, ascending) of the real-row gradient.
+template <typename Real>
 __device__ __forceinline__ void partial_ft_reduce_squares_impl(
-    float* grad, const unsigned* shape, const unsigned* offsets, const unsigned* members,
-    unsigned long long square_base, unsigned long long n, const unsigned* active_rows) {
+    const Real* grad, float* square_grad, const unsigned* shape, const unsigned* offsets,
+    const unsigned* members, unsigned long long n, const unsigned* active_rows,
+    const float* scales = nullptr) {
     const unsigned long long k = static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (k >= n) return;
     const unsigned rows = shape[0], base = shape[1], width = shape[3];
@@ -6542,17 +6645,18 @@ __device__ __forceinline__ void partial_ft_reduce_squares_impl(
     for (unsigned i = offsets[group]; i < offsets[group + 1]; ++i) {
         const unsigned f = members[i];
         if (!active_rows || active_rows[base + f]) {
-            sum = __fadd_rn(sum, grad[base_n + partial_ft_row_offset(f, width) + column]);
+            sum = __fadd_rn(sum, ft_real_value(
+                grad + base_n + partial_ft_row_offset(f, width) + column, base + f, scales));
         }
     }
-    grad[square_base + k] = sum;
+    square_grad[k] = sum;
 }
 
 extern "C" __global__ void partial_ft_reduce_squares(
     float* grad, unsigned long long, const unsigned* shape, unsigned long long,
     const unsigned* offsets, unsigned long long, const unsigned* members, unsigned long long,
     unsigned long long square_base, unsigned long long n) {
-    partial_ft_reduce_squares_impl(grad, shape, offsets, members, square_base, n, nullptr);
+    partial_ft_reduce_squares_impl(grad, grad + square_base, shape, offsets, members, n, nullptr);
 }
 
 extern "C" __global__ void partial_ft_reduce_squares_active(
@@ -6560,7 +6664,18 @@ extern "C" __global__ void partial_ft_reduce_squares_active(
     const unsigned* offsets, unsigned long long, const unsigned* members, unsigned long long,
     unsigned long long square_base, unsigned long long n,
     const unsigned* active_rows, unsigned long long) {
-    partial_ft_reduce_squares_impl(grad, shape, offsets, members, square_base, n, active_rows);
+    partial_ft_reduce_squares_impl(grad, grad + square_base, shape, offsets, members, n, active_rows);
+}
+
+// Reads FP16 real rows. `square_base` counts from the first factorizer row.
+extern "C" __global__ void partial_ft_reduce_squares_active_half(
+    const __half* grad, unsigned long long, float* virtual_grad, unsigned long long,
+    const unsigned* shape, unsigned long long,
+    const unsigned* offsets, unsigned long long, const unsigned* members, unsigned long long,
+    unsigned long long square_base, unsigned long long n,
+    const unsigned* active_rows, unsigned long long, const float* scales, unsigned long long) {
+    partial_ft_reduce_squares_impl(
+        grad, virtual_grad + square_base, shape, offsets, members, n, active_rows, scales);
 }
 
 extern "C" __global__ void partial_ft_reduce_king_regions(
@@ -7401,6 +7516,24 @@ extern "C" __global__ void ft_sampling_search(
     }
 }
 
+// Raises `peak` to the largest norm of a position times its factor if kept, which bounds every
+// cell of its weighted gradient. Runs before `ft_sampling_draw` replaces the norms; the factors
+// drawn there are at most `1 / probability`. The caller zeroes `peak`.
+extern "C" __global__ void ft_sampling_peak(
+    const float* norms, unsigned long long, const unsigned* state, unsigned long long,
+    float* peak, unsigned long long, unsigned batch, float ratio, unsigned passes) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned bits = 0;
+    if (i < batch) {
+        unsigned lo, hi;
+        ft_sampling::interval(state, passes, ratio * batch, lo, hi);
+        bits = __float_as_uint(norms[i] / ft_sampling::probability(norms[i], __uint_as_float(hi)));
+    }
+    // The bit patterns of non-negative floats are ordered, with NaN on top.
+    for (int d = 16; d; d /= 2) bits = max(bits, __shfl_down_sync(0xffffffff, bits, d));
+    if (threadIdx.x % 32 == 0 && bits != 0) atomicMax(reinterpret_cast<unsigned*>(peak), bits);
+}
+
 extern "C" __global__ void ft_sampling_draw(
     float* norms, unsigned long long, const int* counts, unsigned long long,
     int* selected, unsigned long long, const unsigned* state, unsigned long long,
@@ -7523,10 +7656,11 @@ extern "C" __global__ void ft_dense_rows_compact(
 
 // Adds the packed products of the chosen rows, piece rows first, to the gradient. Rows without a
 // reference in the batch hold an old gradient and are skipped.
-extern "C" __global__ void ft_dense_rows_add(
-    const float* products, unsigned long long, const unsigned* features, unsigned long long,
-    float* result, unsigned long long, const unsigned* active, unsigned long long,
-    unsigned pieces, unsigned base, unsigned rows, unsigned width, unsigned long long cells) {
+template <typename Result>
+__device__ __forceinline__ void ft_dense_rows_add_impl(
+    const float* products, const unsigned* features, Result* result, const unsigned* active,
+    unsigned pieces, unsigned base, unsigned rows, unsigned width, unsigned long long cells,
+    const float* scales = nullptr) {
     const unsigned long long i = static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= cells) return;
     const auto split = partial_ft_row_offset(pieces, rows);
@@ -7537,5 +7671,27 @@ extern "C" __global__ void ft_dense_rows_add(
     if (!active[f]) return;
     const auto start = threat ? partial_ft_row_offset(base, rows) + partial_ft_row_offset(f - base, width)
                               : partial_ft_row_offset(f, rows);
-    result[start + j % stride] += products[i];
+    Result* cell = result + start + j % stride;
+    if constexpr (sizeof(Result) == sizeof(__half)) {
+        const float scale = scales[f];
+        const float sum = __half2float(*cell) * scale + products[i];
+        *cell = __float2half_rn(sum * (1.0F / scale));
+    } else {
+        *cell += products[i];
+    }
+}
+
+extern "C" __global__ void ft_dense_rows_add(
+    const float* products, unsigned long long, const unsigned* features, unsigned long long,
+    float* result, unsigned long long, const unsigned* active, unsigned long long,
+    unsigned pieces, unsigned base, unsigned rows, unsigned width, unsigned long long cells) {
+    ft_dense_rows_add_impl(products, features, result, active, pieces, base, rows, width, cells);
+}
+
+extern "C" __global__ void ft_dense_rows_add_half(
+    const float* products, unsigned long long, const unsigned* features, unsigned long long,
+    __half* result, unsigned long long, const unsigned* active, unsigned long long,
+    const float* scales, unsigned long long,
+    unsigned pieces, unsigned base, unsigned rows, unsigned width, unsigned long long cells) {
+    ft_dense_rows_add_impl(products, features, result, active, pieces, base, rows, width, cells, scales);
 }

@@ -101,6 +101,7 @@ backend and can be combined when the requirements of each are met.
 | `--fuse-ft-forward-post` | Computes the FT sums and the L1 inputs in one pass | `--qat dense`, `--ft-i8-clamp` |
 | `--fuse-layerstack-tail` | Computes L2, L3, the loss and their gradients in one kernel | `--qat dense`, `--layerstack-head dense-concat`, 16, 32, 48, 64 or 80 L1 outputs, at most 64 L2 outputs |
 | `--ft-dense-rows N` | Sums the FT gradient of about the N most frequent rows with a matrix product; N is a multiple of 128 up to 4096 | `--ft-grad-keep` below 1, `--ft-fp16-out`, `--ft-out` and `--threat-width` divisible by 8; conflicts with `--freeze-ft`, `--psqt` and `--precision-steps` |
+| `--ft-weight-grad-fp16` | Stores the FT weight gradient of the feature rows in FP16 with a scale per row that keeps every value in range; factorizer rows stay in FP32 | `--ft-grad-keep` below 1, `--ft-fp16-out`, `--ft-factorize`, a partial `--threat-width`, `--ft-i8-clamp` or `--threat-square-factorize`, a Threat width divisible by 8, and a gather that reads both perspectives at once (automatic with at least 80 MiB of L2 and combined widths below 5120, otherwise `TATARA_PARTIAL_GATHER=interleaved`); conflicts with `--freeze-ft`, `--psqt`, `--precision-steps`, `--ft-pair-rows` and `--king-region-factorize` |
 
 `--l1-shared-from-buckets` is on by default, and `--all-optim` includes
 `--ft-fp16-out`. Training stops at startup when a requirement is not met. The

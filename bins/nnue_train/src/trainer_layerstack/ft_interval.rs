@@ -1,6 +1,6 @@
 //! FT weight updates applied once per window of steps.
 //!
-//! Inside a window the gradients of the real rows add up in `ft_w_grad`, and every FT weight,
+//! Inside a window the gradients of the real rows add up in the gradient table, and every FT weight,
 //! including the factorizer rows, stays where it is. A window closes on steps that are a multiple
 //! of the interval, which divides `RANGER_K` so that every lookahead falls on such a step, on every
 //! step before the variance estimate is usable, and at the end of a superbatch. The FT bias keeps its per-step update.
@@ -43,7 +43,7 @@ impl FtUpdateWindow {
 
 pub(super) struct FtInterval {
     interval: u64,
-    /// Steps whose gradients `ft_w_grad` holds.
+    /// Steps whose gradients the table holds.
     steps: u32,
     rate_sums: [f32; 6],
     weight_scales: [f32; 6],
@@ -157,7 +157,7 @@ impl GpuTrainer {
         Ok(())
     }
 
-    /// Call once every gradient of this step is in `ft_w_grad`. Makes `ws.ft_active_rows` cover
+    /// Call once every gradient of this step is in the table. Makes `ws.ft_active_rows` cover
     /// the whole window if this step closes it, and records the step's rows otherwise. Returns
     /// false when the window stays open and the factorizer reductions can wait.
     pub(super) fn end_window_gradient(&self) -> Result<bool, Box<dyn std::error::Error>> {
@@ -287,24 +287,24 @@ impl GpuTrainer {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use nnue_train::experiment::SpeedOptions;
     use shogi_features::{FeatureSet, ThreatProfile};
 
-    const BATCH: usize = 64;
-    const FT_OUT: usize = 128;
-    const LR: f32 = 1e-3;
+    pub(in crate::trainer_layerstack) const BATCH: usize = 64;
+    pub(in crate::trainer_layerstack) const FT_OUT: usize = 128;
+    pub(in crate::trainer_layerstack) const LR: f32 = 1e-3;
     /// Rate of the checked window. With its decay and norm-loss factors it is large enough for
     /// every part of the update to show in the weights.
     const WINDOW_LR: f32 = 0.3;
-    const LOSS: LossKind = LossKind::Sigmoid { scale: 1.0 / 600.0 };
+    pub(in crate::trainer_layerstack) const LOSS: LossKind =
+        LossKind::Sigmoid { scale: 1.0 / 600.0 };
 
-    fn trainer(
+    pub(in crate::trainer_layerstack) fn trainer(
         ctx: &std::sync::Arc<CudaContext>,
-        interval: Option<u64>,
+        options: SpeedOptions,
         gather: PartialGather,
-        dense_rows: Option<usize>,
         threat_width: usize,
     ) -> Result<GpuTrainer, Box<dyn std::error::Error>> {
         let spec = FeatureSet::HalfKaHmMerged
@@ -349,11 +349,7 @@ mod tests {
         t.configure_qat(Some(crate::qat::QatMode::Dense))?;
         t.enable_ft_weight_qat()?;
         t.configure_ft_sampling(0.5, 91)?;
-        t.configure_speed(SpeedOptions {
-            ft_update_interval: interval,
-            ft_dense_rows: dense_rows,
-            ..Default::default()
-        })?;
+        t.configure_speed(options)?;
         t.sync_ft_forward_weights()?;
         Ok(t)
     }
@@ -365,7 +361,10 @@ mod tests {
         [[1, base + 1], [2, base + 2]]
     }
 
-    fn batch(spec: shogi_features::FeatureSetSpec, seed: i32) -> BatchDataOwned {
+    pub(in crate::trainer_layerstack) fn batch(
+        spec: shogi_features::FeatureSetSpec,
+        seed: i32,
+    ) -> BatchDataOwned {
         let mut batch = BatchData::smoke_dummy(BATCH, spec);
         let rows = spec.ft_in() as i32;
         let late = late_rows(spec);
@@ -406,26 +405,36 @@ mod tests {
     #[test]
     fn window_sums_gradients_and_updates_once() -> Result<(), Box<dyn std::error::Error>> {
         let ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(3)?;
-        for (gather, dense_rows, threat_width) in [
-            (PartialGather::Row, None, 64),
-            (PartialGather::Row, Some(256), 64),
-            (PartialGather::Tile, None, FT_OUT),
-            (PartialGather::Tile, Some(256), 64),
-            (PartialGather::Interleaved, None, 64),
-            (PartialGather::Interleaved, Some(256), 64),
-            (PartialGather::Interleaved, Some(256), FT_OUT),
-            (PartialGather::InterleavedTile, None, FT_OUT),
-            (PartialGather::InterleavedTile, Some(256), 64),
-            (PartialGather::InterleavedTile, Some(256), FT_OUT),
+        for (gather, dense_rows, threat_width, fp16) in [
+            (PartialGather::Row, None, 64, false),
+            (PartialGather::Row, Some(256), 64, false),
+            (PartialGather::Tile, None, FT_OUT, false),
+            (PartialGather::Tile, Some(256), 64, false),
+            (PartialGather::Interleaved, None, 64, false),
+            (PartialGather::Interleaved, Some(256), 64, false),
+            (PartialGather::Interleaved, Some(256), FT_OUT, false),
+            (PartialGather::InterleavedTile, None, FT_OUT, false),
+            (PartialGather::InterleavedTile, Some(256), 64, false),
+            (PartialGather::InterleavedTile, Some(256), FT_OUT, false),
+            (PartialGather::Interleaved, None, 64, true),
+            (PartialGather::Interleaved, Some(256), FT_OUT, true),
+            (PartialGather::InterleavedTile, None, FT_OUT, true),
+            (PartialGather::InterleavedTile, Some(256), 64, true),
         ] {
-            let mut t = trainer(&ctx, Some(3), gather, dense_rows, threat_width)?;
+            let options = SpeedOptions {
+                ft_update_interval: Some(3),
+                ft_dense_rows: dense_rows,
+                ft_weight_grad_fp16: fp16,
+                ..Default::default()
+            };
+            let mut t = trainer(&ctx, options, gather, threat_width)?;
             for seed in 0..9 {
                 t.step(&batch(t.feature_set, seed).as_ref(), LR, 0.0, LOSS)?;
             }
             assert!(!t.ft_window_is_open());
             t.set_skip_optimizer_for_test(true);
             let real = t.feature_set.ft_weight_len(FT_OUT);
-            let mut expected = vec![0.0_f64; t.ft_w_grad.len()];
+            let mut expected = vec![0.0_f64; t.ft_w.len()];
             let interval = t.ft_interval.take();
             for seed in 20..23 {
                 // The draw depends on the step count, which skipped updates do not advance.
@@ -449,6 +458,10 @@ mod tests {
             let saved: Vec<Vec<f32>> = dense_state(&t)?;
             let stale = vec![f32::NAN; t.ft_w_grad.len()];
             t.ft_w_grad.copy_from_host(&t.stream, &stale)?;
+            if let Some(half) = &mut t.half_gradient {
+                let stale = vec![f16::NAN; half.table.len()];
+                half.table.copy_from_host(&t.stream, &stale)?;
+            }
             let late = late_rows(t.feature_set).map(|pair| pair.map(|row| row as usize));
             for seed in 20..22 {
                 t.step(&batch(t.feature_set, seed).as_ref(), WINDOW_LR, 0.0, LOSS)?;
@@ -478,18 +491,20 @@ mod tests {
                 let (start, width) = t.feature_set.ft_row_layout(row, FT_OUT);
                 assert!(expected[start..start + width].iter().any(|&g| g != 0.0));
             }
+            // An FP16 table rounds each partial sum.
+            let (relative, floor) = if fp16 { (2e-3, 1e-3) } else { (1e-4, 1e-5) };
             close(
                 &gradient[..real],
                 &expected[..real],
-                1e-4,
-                1e-5 * scale,
+                relative,
+                floor * scale,
                 "real",
             );
             close(
                 &gradient[real..],
                 &expected[real..],
-                1e-4,
-                1e-5 * scale,
+                relative,
+                floor * scale,
                 "shared",
             );
             t.sync_ft_forward_weights()?;
@@ -658,7 +673,11 @@ mod tests {
     #[test]
     fn superbatch_end_closes_a_short_window() -> Result<(), Box<dyn std::error::Error>> {
         let ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(3)?;
-        let mut t = trainer(&ctx, Some(6), PartialGather::Tile, None, 64)?;
+        let options = SpeedOptions {
+            ft_update_interval: Some(6),
+            ..Default::default()
+        };
+        let mut t = trainer(&ctx, options, PartialGather::Tile, 64)?;
         for seed in 0..8 {
             t.step(&batch(t.feature_set, seed).as_ref(), LR, 0.0, LOSS)?;
         }

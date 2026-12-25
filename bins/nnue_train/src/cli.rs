@@ -2122,6 +2122,18 @@ pub(crate) struct SpeedArgs {
     /// an --ft-weight-clamp-i8-interval above 0.
     #[arg(long, default_value_t = 1, value_name = "K", value_parser = parse_update_interval)]
     pub(crate) ft_update_interval: u64,
+
+    /// Store the FT weight gradient of the feature rows in FP16, with a scale per row that keeps
+    /// every value in range. Factorizer rows stay in FP32. Adds one rounding whenever a sum is
+    /// stored, so results differ slightly. Requires --ft-grad-keep below 1, --ft-fp16-out,
+    /// --ft-factorize, a Threat profile with a partial --threat-width, --ft-i8-clamp or
+    /// --threat-square-factorize, a Threat width divisible by 8, and a gather that reads both
+    /// perspectives at once: the default on GPUs with at least 80 MiB of L2 unless the FT and
+    /// Threat widths add up to 5120 or more, otherwise TATARA_PARTIAL_GATHER=interleaved.
+    /// Conflicts with --freeze-ft, --psqt, --precision-steps, --ft-pair-rows and
+    /// --king-region-factorize.
+    #[arg(long)]
+    pub(crate) ft_weight_grad_fp16: bool,
 }
 
 impl SpeedArgs {
@@ -2136,6 +2148,7 @@ impl SpeedArgs {
             fuse_layerstack_tail: self.fuse_layerstack_tail,
             ft_dense_rows: (self.ft_dense_rows > 0).then_some(self.ft_dense_rows),
             ft_update_interval: (self.ft_update_interval > 1).then_some(self.ft_update_interval),
+            ft_weight_grad_fp16: self.ft_weight_grad_fp16,
         }
     }
 }

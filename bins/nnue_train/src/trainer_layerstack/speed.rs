@@ -575,9 +575,14 @@ impl GpuTrainer {
             &mut unmet,
             self.new_ft_interval(options.ft_update_interval.unwrap_or(1)),
         )?;
+        collect_unmet(
+            &mut unmet,
+            self.check_half_gradient(options.ft_weight_grad_fp16),
+        )?;
         if !unmet.is_empty() {
             return Err(UnmetConditions(unmet).into());
         }
+        self.set_half_gradient(options.ft_weight_grad_fp16)?;
         self.speed = options;
         Ok(())
     }
@@ -1518,8 +1523,8 @@ mod tests {
         Ok(state)
     }
 
-    /// All speed options except --ft-dense-rows and --ft-update-interval together against the
-    /// same run without them. A third run adds --ft-dense-rows.
+    /// All speed options except --ft-dense-rows, --ft-update-interval and --ft-weight-grad-fp16
+    /// together against the same run without them. A third run adds --ft-dense-rows.
     #[test]
     fn speed_options_together_match_the_default_run() -> Result<(), Box<dyn std::error::Error>> {
         let ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(6)?;

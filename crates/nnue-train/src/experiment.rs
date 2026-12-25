@@ -257,6 +257,9 @@ pub struct SpeedOptions {
     /// 変える他の項目と違い、学習の結果が変わる。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ft_update_interval: Option<u64>,
+    /// FT の重みの勾配を、行ごとの倍率をつけた FP16 で持つ。
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ft_weight_grad_fp16: bool,
 }
 
 /// 学習パラメータ。`nnue-lab` が index する key (`architecture` / `lr` 等) と、

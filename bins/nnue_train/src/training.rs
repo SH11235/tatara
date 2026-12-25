@@ -4010,6 +4010,7 @@ mod tests {
             (&["--ft-grad-keep", "0.5"][..], "ft_grad_keep", "0.5"),
             (&["--ft-dense-rows", "256"], "ft_dense_rows", "256"),
             (&["--ft-update-interval", "3"], "ft_update_interval", "3"),
+            (&["--ft-weight-grad-fp16"], "ft_weight_grad_fp16", "true"),
             (&["--ft-qa", "255"], "ft_qa", "255"),
             (&["--ft-weight-qat"], "ft_weight_qat", "true"),
             (&["--ft-weight-clamp-i8"], "ft_weight_clamp_i8", "true"),

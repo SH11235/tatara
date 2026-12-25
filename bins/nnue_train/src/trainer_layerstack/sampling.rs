@@ -113,6 +113,16 @@ impl Sampling {
                 }
             }?;
         }
+        if let Some(half) = &trainer.half_gradient {
+            memset_zero(&trainer.stream, &half.peak)?;
+            // SAFETY: every warp of the grid is full, and the search has finished.
+            unsafe {
+                cuda_launch! {
+                    kernel: ft_sampling_peak, stream: trainer.stream, module: trainer.module, config: cfg_1d(b),
+                    args: [slice(self.factors), slice(self.search), slice(half.peak), b as u32, self.ratio, SEARCH_PASSES]
+                }
+            }?;
+        }
         // SAFETY: each thread replaces the norm of its own position after the search has read it.
         unsafe {
             cuda_launch! {

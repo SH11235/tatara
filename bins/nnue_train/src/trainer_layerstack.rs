@@ -596,8 +596,70 @@ impl GpuTrainer {
         }
     }
 
-    /// Gathers both perspectives into the real block, one column slab at a time. `stm` is the
-    /// index of the side to move and the workspace holds that of the other side.
+    /// Gathers both perspectives into the real block. `stm` is the index of the side to move and
+    /// the workspace holds that of the other side.
+    fn launch_ft_gather_interleaved(
+        &self,
+        stm: &StmInverseIndex,
+        scale: f32,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if self.partial_gather == PartialGather::InterleavedTile {
+            return self.launch_ft_gather_interleaved_tile(stm, scale);
+        }
+        let ws = &self.ws;
+        let config = partial_ft_gather_row_config(
+            self.feature_set.base_ft_in(),
+            self.feature_set.threat_dims(),
+            ws.ft_out,
+            self.feature_set.threat_width(ws.ft_out),
+        )?;
+        let [stm_grad, nstm_grad] = [&ws.dft_stm_out_h, &ws.dft_nstm_out_h]
+            .map(|side| side.as_ref().expect("FP16 gradients allocated"));
+        let window = self.ft_window_rows();
+        // SAFETY: both indices address the same batch. The row grid owns aligned column pairs in
+        // the real block, and the masks and scales cover every real row.
+        unsafe {
+            match (&self.sampling, &self.half_gradient, window) {
+                (Some(sampling), Some(half), _) => cuda_launch! {
+                    kernel: ft_sampled_gather_interleaved_half,
+                    stream: self.stream, module: self.module, config: config,
+                    args: [slice(stm_grad), slice(stm.positions), slice(stm.offsets),
+                           slice(nstm_grad), slice(ws.feat_positions), slice(ws.feat_offsets),
+                           slice(half.table), slice(self.partial_ft_shape), scale,
+                           slice(ws.ft_active_rows), slice(sampling.factors),
+                           slice(window.unwrap_or(&ws.ft_active_rows)), slice(half.previous),
+                           slice(half.scales), u32::from(window.is_some())]
+                },
+                (Some(sampling), None, Some(window_rows)) => cuda_launch! {
+                    kernel: ft_sampled_gather_interleaved_window,
+                    stream: self.stream, module: self.module, config: config,
+                    args: [slice(stm_grad), slice(stm.positions), slice(stm.offsets),
+                           slice(nstm_grad), slice(ws.feat_positions), slice(ws.feat_offsets),
+                           slice(self.ft_w_grad), slice(self.partial_ft_shape), scale,
+                           slice(ws.ft_active_rows), slice(sampling.factors), slice(window_rows)]
+                },
+                (Some(sampling), None, None) => cuda_launch! {
+                    kernel: ft_sampled_gather_interleaved,
+                    stream: self.stream, module: self.module, config: config,
+                    args: [slice(stm_grad), slice(stm.positions), slice(stm.offsets),
+                           slice(nstm_grad), slice(ws.feat_positions), slice(ws.feat_offsets),
+                           slice(self.ft_w_grad), slice(self.partial_ft_shape), scale,
+                           slice(ws.ft_active_rows), slice(sampling.factors)]
+                },
+                (None, ..) => cuda_launch! {
+                    kernel: partial_ft_gather_fp16_pairs_active_interleaved,
+                    stream: self.stream, module: self.module, config: config,
+                    args: [slice(stm_grad), slice(stm.positions), slice(stm.offsets),
+                           slice(nstm_grad), slice(ws.feat_positions), slice(ws.feat_offsets),
+                           slice(self.ft_w_grad), slice(self.partial_ft_shape), scale,
+                           slice(ws.ft_active_rows)]
+                },
+            }
+        }?;
+        Ok(())
+    }
+
+    /// One launch per block of rows of equal width, one column slab at a time.
     fn launch_ft_gather_interleaved_tile(
         &self,
         stm: &StmInverseIndex,
@@ -621,6 +683,23 @@ impl GpuTrainer {
             (base, threats, self.feature_set.threat_width(rows)),
         ] {
             if count == 0 {
+                continue;
+            }
+            if let Some(half) = &self.half_gradient {
+                // SAFETY: as below; the FP16 table has the shape of the real block, and the
+                // scales cover every real row.
+                unsafe {
+                    cuda_launch! {
+                        kernel: ft_gather_interleaved_tile_half, stream: self.stream, module: self.module,
+                        config: partial_ft_gather_tile_config(count, width, self.gather_block),
+                        args: [slice(stm_grad), slice(stm.positions), slice(stm.offsets),
+                               slice(nstm_grad), slice(ws.feat_positions), slice(ws.feat_offsets),
+                               slice(half.table), slice(ws.ft_active_rows), slice(factors),
+                               slice(window_rows), slice(half.previous), slice(half.scales),
+                               first as u32, count as u32, rows as u32, width as u32, scale,
+                               u32::from(window.is_some())]
+                    }
+                }?;
                 continue;
             }
             // SAFETY: both indices address the same batch, each launch owns its section of the
@@ -1825,7 +1904,11 @@ impl GpuTrainer {
         } else {
             None
         };
-        let mut grad = self.ft_w_grad.to_host_vec(&self.stream)?;
+        let mut grad = match &self.half_gradient {
+            Some(half) => half.real_rows_to_host(self)?,
+            None => Vec::new(),
+        };
+        grad.extend(self.ft_w_grad.to_host_vec(&self.stream)?);
         // Rows the last backward skipped hold stale values that the fused step read as zero.
         if self.ft_grad_active_rows_only {
             let active = self.ws.ft_active_rows.to_host_vec(&self.stream)?;
@@ -1998,13 +2081,26 @@ impl GpuTrainer {
                 None
             }
             .unwrap_or((fold_rows, 0));
+            let real_half = self.half_gradient.as_ref().filter(|_| begin < real_n);
+            // The kernels index the gradient like the weights. Next to an FP16 table `ft_w_grad`
+            // starts at element `real_n`, and only launches from there on read it.
+            let missing = if self.half_gradient.is_some() {
+                real_n
+            } else {
+                0
+            };
+            let gradient = self
+                .ft_w_grad
+                .cu_deviceptr()
+                .wrapping_sub((missing * std::mem::size_of::<f32>()) as u64);
+            let gradient_len = (missing + self.ft_w_grad.len()) as u64;
             // Unused pointer slots (`slow` without lookahead, the norm buffers without norm-loss,
             // the active-row mask without `FT_FUSED_ACTIVE_ROWS`, the forward output when
             // `out == 0`) receive a live buffer the kernel never touches.
             macro_rules! launch {
                 ($m:expr, $v:expr, $forward:expr) => {{
                     debug_assert!(self.ft_w.cu_deviceptr().is_multiple_of(16));
-                    debug_assert!(self.ft_w_grad.cu_deviceptr().is_multiple_of(16));
+                    debug_assert!(gradient.is_multiple_of(16));
                     debug_assert!(self.ft_w_slow.cu_deviceptr().is_multiple_of(16));
                     let state_alignment = if flags & FT_FUSED_HALF_STATE != 0 { 8 } else { 16 };
                     debug_assert!($m.cu_deviceptr().is_multiple_of(state_alignment));
@@ -2018,13 +2114,31 @@ impl GpuTrainer {
                         // `out != 0` のとき `end` 要素分の容量を持つ (comb は real 行、mirror は train 行)。
                         // norm 系 buffer は `ft_out` 要素。cudaMalloc base pointers と 4 要素境界で
                         // float4 / 4 x f16 が整列し、ft_out % 4 == 0 で vector は行を跨がない。
-                        if let (Some(windows), Some(interval)) = (windows, &self.ft_interval) {
-                            cuda_launch! {
+                        match (windows.zip(self.ft_interval.as_ref()), real_half) {
+                            (Some((windows, interval)), Some(half)) => cuda_launch! {
+                                kernel: ft_window_optimizer_step_half_gradient,
+                                stream: self.stream, module: self.module,
+                                config: ft_fused_launch_config(end - begin, row_width)?,
+                                args: [slice_mut(self.ft_w), slice_mut($m), slice_mut($v),
+                                       slice(half.table), slice_mut(self.ft_w_slow),
+                                       slice(interval.norm_products), slice_mut(self.ft_norm_sums),
+                                       slice(self.ws.ft_active_rows), active_row_base,
+                                       slice_mut($forward),
+                                       slice(fold_rows), slice(extra_partners), extra_base,
+                                       fold_bounds, row_width as u32, ft_out as u32,
+                                       piece_inputs, fold_mode, begin as u64, end as u64,
+                                       norm_lr, norm_factor, EPS, row_lr, step.step_size, step.denom,
+                                       step.weight_decay, step.beta1, self.optimizer.kernel_beta2(BETA2), step.eps,
+                                       W_CLAMP_NONE_MIN, W_CLAMP_NONE_MAX, FT_OPT_M_SCALE,
+                                       FT_OPT_V_SCALE, RANGER_ALPHA, launch_flags, slice(half.scales),
+                                       windows[range]]
+                            },
+                            (Some((windows, interval)), None) => cuda_launch! {
                                 kernel: ft_window_optimizer_step,
                                 stream: self.stream, module: self.module,
                                 config: ft_fused_launch_config(end - begin, row_width)?,
                                 args: [slice_mut(self.ft_w), slice_mut($m), slice_mut($v),
-                                       slice(self.ft_w_grad), slice_mut(self.ft_w_slow),
+                                       gradient, gradient_len, slice_mut(self.ft_w_slow),
                                        slice(interval.norm_products), slice_mut(self.ft_norm_sums),
                                        slice(self.ws.ft_active_rows), active_row_base,
                                        slice_mut($forward),
@@ -2035,14 +2149,30 @@ impl GpuTrainer {
                                        step.weight_decay, step.beta1, self.optimizer.kernel_beta2(BETA2), step.eps,
                                        W_CLAMP_NONE_MIN, W_CLAMP_NONE_MAX, FT_OPT_M_SCALE,
                                        FT_OPT_V_SCALE, RANGER_ALPHA, launch_flags, windows[range]]
-                            }
-                        } else {
-                            cuda_launch! {
+                            },
+                            (None, Some(half)) => cuda_launch! {
+                                kernel: ft_fused_optimizer_step_half_gradient,
+                                stream: self.stream, module: self.module,
+                                config: ft_fused_launch_config(end - begin, row_width)?,
+                                args: [slice_mut(self.ft_w), slice_mut($m), slice_mut($v),
+                                       slice(half.table), slice_mut(self.ft_w_slow),
+                                       slice(self.ft_norms), slice_mut(self.ft_norm_sums),
+                                       slice(self.ws.ft_active_rows), active_row_base,
+                                       slice_mut($forward),
+                                       slice(fold_rows), slice(extra_partners), extra_base,
+                                       fold_bounds, row_width as u32, ft_out as u32,
+                                       piece_inputs, fold_mode, begin as u64, end as u64,
+                                       norm_lr, norm_factor, EPS, row_lr, step.step_size, step.denom,
+                                       step.weight_decay, step.beta1, self.optimizer.kernel_beta2(BETA2), step.eps,
+                                       W_CLAMP_NONE_MIN, W_CLAMP_NONE_MAX, FT_OPT_M_SCALE,
+                                       FT_OPT_V_SCALE, RANGER_ALPHA, launch_flags, slice(half.scales)]
+                            },
+                            (None, None) => cuda_launch! {
                                 kernel: ft_fused_optimizer_step,
                                 stream: self.stream, module: self.module,
                                 config: ft_fused_launch_config(end - begin, row_width)?,
                                 args: [slice_mut(self.ft_w), slice_mut($m), slice_mut($v),
-                                       slice(self.ft_w_grad), slice_mut(self.ft_w_slow),
+                                       gradient, gradient_len, slice_mut(self.ft_w_slow),
                                        slice(self.ft_norms), slice_mut(self.ft_norm_sums),
                                        slice(self.ws.ft_active_rows), active_row_base,
                                        slice_mut($forward),
@@ -2053,7 +2183,7 @@ impl GpuTrainer {
                                        step.weight_decay, step.beta1, self.optimizer.kernel_beta2(BETA2), step.eps,
                                        W_CLAMP_NONE_MIN, W_CLAMP_NONE_MAX, FT_OPT_M_SCALE,
                                        FT_OPT_V_SCALE, RANGER_ALPHA, launch_flags]
-                            }
+                            },
                         }
                     }?
                 }};
@@ -2483,6 +2613,9 @@ pub(crate) struct GpuTrainer {
     #[cfg(feature = "native")]
     /// `--ft-update-interval` の状態。1 なら `None`。
     ft_interval: Option<ft_interval::FtInterval>,
+    #[cfg(feature = "native")]
+    /// `--ft-weight-grad-fp16` の実際の行の勾配。`Some` の間、`ft_w_grad` は仮想行だけを持つ。
+    half_gradient: Option<half_gradient::HalfGradient>,
     #[cfg(feature = "native")]
     ft_gradient_tiles_supported: bool,
     pub(crate) qat_mode: crate::qat::QatMode,
@@ -3795,6 +3928,8 @@ impl GpuTrainer {
             dense_rows: None,
             #[cfg(feature = "native")]
             ft_interval: None,
+            #[cfg(feature = "native")]
+            half_gradient: None,
             #[cfg(feature = "native")]
             ft_norm_parts: None,
             #[cfg(feature = "native")]
@@ -8453,6 +8588,10 @@ impl GpuTrainer {
         }
         #[cfg(feature = "native")]
         let interleaved = self.stm_index.as_ref().filter(|_| active_rows_only);
+        #[cfg(feature = "native")]
+        if self.half_gradient.is_some() && interleaved.is_none() {
+            return Err("only the interleaved gathers write an FP16 FT weight gradient".into());
+        }
         // The interleaved gather runs once both indices exist, so counting their references can
         // mark the rows. The other gathers need the rows of both sides before the second index.
         #[cfg(feature = "native")]
@@ -8636,63 +8775,9 @@ impl GpuTrainer {
             prof_tick!("phC_scat");
             #[cfg(feature = "native")]
             if let Some(stm) = interleaved {
-                if iter_idx == 1 && self.partial_gather == PartialGather::InterleavedTile {
-                    self.launch_ft_gather_interleaved_tile(stm, dft_inv_scale)?;
-                    prof_tick!("phD_interleaved");
-                } else if iter_idx == 1 {
-                    let config = partial_ft_gather_row_config(
-                        self.feature_set.base_ft_in(),
-                        self.feature_set.threat_dims(),
-                        ft_out,
-                        self.feature_set.threat_width(ft_out),
-                    )?;
-                    let stm_grad = self
-                        .ws
-                        .dft_stm_out_h
-                        .as_ref()
-                        .expect("FP16 gradients allocated");
-                    let nstm_grad = self
-                        .ws
-                        .dft_nstm_out_h
-                        .as_ref()
-                        .expect("FP16 gradients allocated");
-                    // SAFETY: both indices address the same batch. The row grid owns aligned
-                    // column pairs in the real block and the mask covers both perspectives.
-                    if let Some(sampling) = &self.sampling {
-                        unsafe {
-                            if let Some(window_rows) = self.ft_window_rows() {
-                                cuda_launch! {
-                                    kernel: ft_sampled_gather_interleaved_window,
-                                    stream: self.stream, module: self.module, config: config,
-                                    args: [slice(stm_grad), slice(stm.positions), slice(stm.offsets),
-                                           slice(nstm_grad), slice(positions), slice(offsets),
-                                           slice(self.ft_w_grad), slice(self.partial_ft_shape), dft_inv_scale,
-                                           slice(self.ws.ft_active_rows), slice(sampling.factors),
-                                           slice(window_rows)]
-                                }
-                            } else {
-                                cuda_launch! {
-                                    kernel: ft_sampled_gather_interleaved,
-                                    stream: self.stream, module: self.module, config: config,
-                                    args: [slice(stm_grad), slice(stm.positions), slice(stm.offsets),
-                                           slice(nstm_grad), slice(positions), slice(offsets),
-                                           slice(self.ft_w_grad), slice(self.partial_ft_shape), dft_inv_scale,
-                                           slice(self.ws.ft_active_rows), slice(sampling.factors)]
-                                }
-                            }
-                        }?;
-                    } else {
-                        unsafe {
-                            cuda_launch! {
-                                kernel: partial_ft_gather_fp16_pairs_active_interleaved,
-                                stream: self.stream, module: self.module, config: config,
-                                args: [slice(stm_grad), slice(stm.positions), slice(stm.offsets),
-                                       slice(nstm_grad), slice(positions), slice(offsets),
-                                       slice(self.ft_w_grad), slice(self.partial_ft_shape), dft_inv_scale,
-                                       slice(self.ws.ft_active_rows)]
-                            }
-                        }?;
-                    }
+                if iter_idx == 1 {
+                    self.launch_half_gradient_scales(stm, dft_inv_scale)?;
+                    self.launch_ft_gather_interleaved(stm, dft_inv_scale)?;
                     prof_tick!("phD_interleaved");
                 }
                 continue;
@@ -8840,6 +8925,10 @@ impl GpuTrainer {
         active_rows_only: bool,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let ft_out = self.ws.ft_out;
+        #[cfg(feature = "native")]
+        if let Some(half) = &self.half_gradient {
+            return self.reduce_half_factor_gradients(half);
+        }
         if self.feature_set.ft_factorize() {
             if self.partial_threat() {
                 let n = self.feature_set.train_ft_weight_len(ft_out)
@@ -11227,6 +11316,8 @@ mod tests {
 mod dense_rows;
 #[cfg(feature = "native")]
 mod ft_interval;
+#[cfg(feature = "native")]
+mod half_gradient;
 #[cfg(all(test, feature = "native"))]
 mod packed_input_tests;
 #[cfg(feature = "native")]
