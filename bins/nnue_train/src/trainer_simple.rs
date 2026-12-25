@@ -2239,7 +2239,7 @@ impl SimpleGpuTrainer {
                 cuda_launch! {
                     kernel: build_feature_counts,
                     stream: self.stream, module: self.module,
-                    config: cfg_1d(b * self.ws.max_active),
+                    config: cfg_active_features(b, self.ws.max_active),
                     args: [
                         slice(idx_dev),
                         slice(self.ws.nnz_dev),
@@ -2318,7 +2318,7 @@ impl SimpleGpuTrainer {
                 cuda_launch! {
                     kernel: scatter_positions,
                     stream: self.stream, module: self.module,
-                    config: cfg_1d(b * self.ws.max_active),
+                    config: cfg_active_features(b, self.ws.max_active),
                     args: [
                         slice(idx_dev),
                         slice(self.ws.nnz_dev),

@@ -627,6 +627,17 @@ pub(crate) fn cfg_1d(n: usize) -> LaunchConfig {
     }
 }
 
+/// 各局面の有効な特徴を巡る kernel の起動範囲。native の kernel は 1 局面を 1 warp が受け持ち、
+/// cuda-oxide の kernel は 1 枠を 1 thread が受け持つ。後者の範囲は native の kernel にも足りる。
+pub(crate) fn cfg_active_features(batch: usize, max_active: usize) -> LaunchConfig {
+    let threads = if cfg!(feature = "native") {
+        32
+    } else {
+        max_active.max(32)
+    };
+    cfg_1d(batch * threads)
+}
+
 /// `dense_bias_grad_tiled` が扱える out_dim の上限。kernel の shared `PARTIAL` 容量
 /// (= block_dim 上限) と一致させる。`block_dim = R * out_dim <= 256` を保証するため、
 /// caller は out_dim がこれを超える層では generic `bias_grad` に fall back する。

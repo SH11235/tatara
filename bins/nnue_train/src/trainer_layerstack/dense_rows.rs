@@ -191,13 +191,15 @@ impl GpuTrainer {
     }
 
     /// Moves one perspective's references to the chosen rows into the factor matrix, and writes
-    /// the remaining features to `lists` and their occurrences to `ws.feat_counts`.
+    /// the remaining features to `lists` and their occurrences to `ws.feat_counts`. `mark` also
+    /// adds all its rows to `ws.ft_active_rows`.
     pub(super) fn split_dense_rows(
         &self,
         dense: &DenseRows,
         side: usize,
         indices: &DeviceBuffer<i32>,
         b: usize,
+        mark: bool,
     ) -> Result<()> {
         let sampling = self.sampling.as_ref().ok_or("no sampled positions")?;
         let chosen = dense.chosen.as_ref().ok_or("no chosen rows")?;
@@ -207,11 +209,12 @@ impl GpuTrainer {
         unsafe {
             cuda_launch! {
                 kernel: ft_dense_rows_split, stream: self.stream, module: self.module,
-                config: cfg_1d(b * self.ws.max_active),
+                config: cfg_active_features(b, self.ws.max_active),
                 args: [slice(indices), slice(self.gather_counts()), slice(chosen.columns),
                        slice(dense.slots), slice(sampling.factors), slice(dense.lists[side]),
-                       slice(self.ws.feat_counts), slice(dense.factors[side]), b as u32,
-                       self.ws.max_active as u32, dense.count as u32, self.ws.ft_in as u32]
+                       slice(self.ws.feat_counts), slice(dense.factors[side]),
+                       slice(self.ws.ft_active_rows), b as u32, self.ws.max_active as u32,
+                       dense.count as u32, self.ws.ft_in as u32, u32::from(mark)]
             }
         }?;
         Ok(())
@@ -335,9 +338,10 @@ mod tests {
         Ok(t)
     }
 
-    /// Skewed features: some rows appear in most positions, and some twice in one position.
+    /// Skewed features: some rows appear in most positions, and some twice in one position. A
+    /// batch with an odd `seed` is shorter, so that the slots after it keep older features.
     fn batch(spec: shogi_features::FeatureSetSpec, seed: usize) -> BatchDataOwned {
-        let mut batch = BatchData::smoke_dummy(BATCH, spec);
+        let mut batch = BatchData::smoke_dummy(BATCH - seed % 2 * 16, spec);
         let (base, rows, stride) = (spec.base_ft_in(), spec.ft_in(), spec.max_active());
         for (side, list) in [&mut batch.stm_indices, &mut batch.nstm_indices]
             .into_iter()
@@ -357,7 +361,12 @@ mod tests {
             }
         }
         for (i, nnz) in batch.nnz.iter_mut().enumerate() {
-            *nnz = if i == 9 { 0 } else { (4 + i % 21) as i32 };
+            *nnz = match i {
+                9 => 0,
+                11 => stride as i32,
+                _ if i % 16 == 3 => 30 + (i / 16) as i32,
+                _ => (4 + i % 21) as i32,
+            };
         }
         for (i, score) in batch.score.iter_mut().enumerate() {
             *score = i as f32 * 31.0 - 3000.0;
@@ -371,7 +380,7 @@ mod tests {
         let spec = t.feature_set;
         let (base, stride) = (spec.base_ft_in(), spec.max_active());
         let width = spec.threat_width(FT_OUT);
-        let scale = 1.0 / f64::from(FT_DFT_FP16_BASE_SCALE * BATCH as f32);
+        let scale = 1.0 / f64::from(FT_DFT_FP16_BASE_SCALE * batch.n_pos as f32);
         let gradients = t.half_output_gradients();
         let gradients = [
             gradients[0].to_host_vec(&t.stream)?,
@@ -388,7 +397,7 @@ mod tests {
             .iter()
             .zip([&batch.stm_indices, &batch.nstm_indices])
         {
-            for p in (0..BATCH).filter(|&p| factors[p] != 0.0) {
+            for p in (0..batch.n_pos).filter(|&p| factors[p] != 0.0) {
                 let factor = f64::from(factors[p]) * scale;
                 for &f in &list[p * stride..][..batch.nnz[p] as usize] {
                     let f = f as usize;
@@ -436,6 +445,99 @@ mod tests {
         assert!(nonzero > 10_000);
     }
 
+    /// Compares the indices, the factor matrices and the active rows of the last step with a walk
+    /// over the kept positions of `batch`.
+    fn check_index(t: &GpuTrainer, batch: &BatchDataOwned) -> Result<()> {
+        let stream = &t.stream;
+        let (rows, stride) = (t.feature_set.ft_in(), t.feature_set.max_active());
+        let factors = t.sampling.as_ref().unwrap().factors.to_host_vec(stream)?;
+        let dense = t.dense_rows.as_ref();
+        let placed = dense
+            .map(|d| -> Result<_> {
+                let columns = &d.chosen.as_ref().unwrap().columns;
+                Ok((d.slots.to_host_vec(stream)?, columns.to_host_vec(stream)?))
+            })
+            .transpose()?;
+        let mut active = vec![0_u32; rows];
+        for (side, list) in [&batch.stm_indices, &batch.nstm_indices]
+            .into_iter()
+            .enumerate()
+        {
+            let mut index = vec![Vec::new(); rows];
+            let mut matrix = vec![0.0_f16; dense.map_or(0, |d| d.factors[side].len())];
+            for p in (0..batch.n_pos).filter(|&p| factors[p] != 0.0) {
+                for &f in &list[p * stride..][..batch.nnz[p] as usize] {
+                    let f = f as usize;
+                    active[f] = 1;
+                    let cell = placed.as_ref().and_then(|(slots, columns)| {
+                        let place = (slots[p] != u32::MAX && columns[f] != u32::MAX).then(|| {
+                            slots[p] as usize * dense.unwrap().count + columns[f] as usize
+                        });
+                        place.filter(|&cell| matrix[cell] == 0.0)
+                    });
+                    match cell {
+                        Some(cell) => matrix[cell] = factors[p] as f16,
+                        None => index[f].push(p as u32),
+                    }
+                }
+            }
+            if let Some(dense) = dense {
+                assert_eq!(dense.factors[side].to_host_vec(stream)?, matrix);
+            }
+            let (offsets, positions) = match (&t.stm_index, side) {
+                (Some(stm), 0) => (&stm.offsets, &stm.positions),
+                // The other gathers reuse the index of the first side for the second.
+                (None, 0) => continue,
+                _ => (&t.ws.feat_offsets, &t.ws.feat_positions),
+            };
+            let offsets = offsets.to_host_vec(stream)?;
+            let positions = positions.to_host_vec(stream)?;
+            for (f, expected) in index.iter().enumerate() {
+                let mut actual = positions[offsets[f] as usize..offsets[f + 1] as usize].to_vec();
+                actual.sort_unstable();
+                assert_eq!(&actual, expected, "side {side} row {f}");
+            }
+        }
+        assert_eq!(t.ws.ft_active_rows.to_host_vec(stream)?, active);
+        Ok(())
+    }
+
+    /// Counting the references must mark the rows by itself.
+    #[test]
+    fn interleaved_index_marks_active_rows() -> Result<()> {
+        let ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(4)?;
+        for (width, dense_rows) in [(160, None), (160, Some(128)), (FT_OUT, None)] {
+            let mut t = trainer(&ctx, width, PartialGather::Interleaved)?;
+            t.configure_speed(SpeedOptions {
+                ft_dense_rows: dense_rows,
+                ..Default::default()
+            })?;
+            for seed in 0..2 {
+                let batch = batch(t.feature_set, seed);
+                t.step(&batch.as_ref(), 1e-3, 0.0, LOSS)?;
+                check_index(&t, &batch)?;
+                let active = t.ws.ft_active_rows.to_host_vec(&t.stream)?;
+                // The kernels alone, also for a position count that does not fill their last block.
+                for n in [batch.n_pos, batch.n_pos - 19] {
+                    memset_zero(&t.stream, &t.ws.ft_active_rows)?;
+                    t.mark_ft_active_rows(n)?;
+                    let marked = t.ws.ft_active_rows.to_host_vec(&t.stream)?;
+                    assert_eq!(marked == active, n == batch.n_pos);
+                    let Some(dense) = &t.dense_rows else {
+                        continue;
+                    };
+                    memset_zero(&t.stream, &t.ws.ft_active_rows)?;
+                    let lists = [&t.ws.stm_idx_dev, &t.ws.nstm_idx_dev];
+                    for (side, list) in lists.into_iter().enumerate() {
+                        t.split_dense_rows(dense, side, list, n, true)?;
+                    }
+                    assert_eq!(t.ws.ft_active_rows.to_host_vec(&t.stream)?, marked);
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn dense_rows_match_the_reference() -> Result<()> {
         let ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(4)?;
@@ -460,6 +562,7 @@ mod tests {
                     let active = t.ws.ft_active_rows.to_host_vec(&t.stream)?;
                     let actual = t.ft_w_grad.to_host_vec(&t.stream)?;
                     check(&t, &actual, &reference(&t, &batch)?, &active);
+                    check_index(&t, &batch)?;
                     let dense = t.dense_rows.as_ref().unwrap();
                     let chosen = dense.chosen.as_ref().unwrap();
                     let features = chosen.features.to_host_vec(&t.stream)?;
