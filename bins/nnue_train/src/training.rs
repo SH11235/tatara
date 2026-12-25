@@ -1589,6 +1589,7 @@ pub(crate) fn run_training(
         keep_raw_checkpoints: cli.keep_checkpoints,
         loss,
         validation_wdl: cli.validation_wdl,
+        validation_rate: cli.validation_rate,
         wdl_jitter: cli.wdl_jitter(),
         score_drop_abs: cli.score_drop_abs,
         sampling: cli.sampling(),
@@ -2996,6 +2997,7 @@ fn build_experiment_params(
             .map(|_| finite_or_zero(cli.wdl_cycle_warmup_pct)),
         wdl_schedule_superbatch: cli.wdl_schedule_superbatch,
         validation_wdl: cli.validation_wdl.map(finite_or_zero),
+        validation_rate: (cli.validation_rate > 1).then_some(cli.validation_rate),
         wdl_ignore_draws: cli.wdl_ignore_draws,
         wdl_jitter: cli.wdl_jitter(),
         scale: finite_or_zero(cli.scale),
@@ -3714,6 +3716,7 @@ pub(crate) fn run_simple_training(
         keep_raw_checkpoints: cli.keep_checkpoints,
         loss,
         validation_wdl: cli.validation_wdl,
+        validation_rate: cli.validation_rate,
         wdl_jitter: cli.wdl_jitter(),
         score_drop_abs: cli.score_drop_abs,
         sampling: cli.sampling(),
@@ -4041,6 +4044,7 @@ mod tests {
             &["--beta1", "0.99"],
             &["--ft-qa", "127"],
             &["--save-rate", "100", "--latest-checkpoint-rate", "5"],
+            &["--validation-rate", "5"],
         ] {
             assert_eq!(
                 base.recipe_fingerprint(),

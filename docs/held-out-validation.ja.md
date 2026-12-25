@@ -32,6 +32,12 @@ batch が最大 2 つ分加わる (batch 65536 で約 50 MB、Threat 特徴を�
 250 MB)。展開には最大 `--threads` 本の thread を使う。局面数に比例して検証の時間も
 増えるので、大きな検証ファイルを渡すときは `--test-positions` で上限を付ける。
 
+validation は既定で毎 superbatch の末尾に走る。`--validation-rate N` を指定すると、
+N superbatch ごとと最後の superbatch だけにして時間を減らす。学習の結果は変わらない。
+それ以外の superbatch の `test_loss` / `test_accuracy` は `experiment.json` に載らず、
+`best_test_loss` は検証した superbatch の中の最小値になる。2 以上の値は
+`params.validation_rate` に記録する。
+
 ## どちらの source を選ぶか
 
 - **`--test-tail-positions <N>` (推奨)**: `--data` 自身の末尾 N 局面を切り

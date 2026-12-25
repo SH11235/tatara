@@ -35,6 +35,12 @@ a time during evaluation. While evaluating, up to two decoded batches are held a
 uses up to `--threads` threads. Validation time also grows with the number of
 positions, so pass `--test-positions` to cap a large validation file.
 
+Validation runs after every superbatch by default. `--validation-rate N` runs it
+only every N superbatches and at the last one, which shortens the run without
+changing the training. The other superbatches have no `test_loss` /
+`test_accuracy` in `experiment.json`, and `best_test_loss` considers only the
+validated ones. A value above 1 is recorded as `params.validation_rate`.
+
 ## Which source to pick
 
 - **`--test-tail-positions <N>` (recommended)**: reserve the last N positions

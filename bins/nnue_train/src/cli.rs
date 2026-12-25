@@ -661,6 +661,11 @@ pub(crate) struct Cli {
     #[arg(long, global = true)]
     pub(crate) validation_wdl: Option<f32>,
 
+    /// Run held-out validation every N superbatches and at the last one. Training does not
+    /// change. best_test_loss considers only the validated superbatches.
+    #[arg(long, global = true, default_value_t = 1, value_name = "N", value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
+    pub(crate) validation_rate: usize,
+
     /// Score scale for the sigmoid loss (`loss_scale = 1 / scale`). On the
     /// layerstack subcommand this is unused when `--win-rate-model` is set (WRM
     /// loss uses the `--wrm-*` scaling instead). The simple trainer uses it to
