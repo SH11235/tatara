@@ -83,8 +83,16 @@ are off by default. Compare playing strength before adopting them for a recipe.
   `--ft-pair-rows` or an `--ft-weight-clamp-i8-interval` above 0. The default of
   1 updates on every step.
 
+`--ft-grad-keep` and `--ft-update-interval` can change during a run. A list such
+as `--ft-update-interval 6,3@120` starts with 6 and uses 3 from superbatch 120
+on; `--ft-grad-keep 0.35,0.5@81` works the same way. The superbatch numbers must
+increase and start at 2 or later. Every ratio of a list must be below 1. GPU
+memory is allocated for the largest ratio. `experiment.json` records a list as
+text and a single value as a number.
+
 The gain depends on the GPU and is hidden when reading the training data is the
-bottleneck. Use the same values when resuming a run.
+bottleneck. Use the same values when resuming a run. A list needs no other
+setting, because the superbatch number selects the value.
 
 ## Faster training with the same objective
 

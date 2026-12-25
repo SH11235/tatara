@@ -5,6 +5,7 @@ use clap::{Args, Parser, Subcommand};
 #[cfg(feature = "gpu")]
 use nnue_format::ArchKind;
 use nnue_format::LayerStackHead;
+use nnue_train::superbatch_schedule::SuperbatchSchedule;
 
 use crate::arch::*;
 
@@ -1034,9 +1035,10 @@ pub(crate) struct Cli {
     pub(crate) ft_weight_clamp_i8: bool,
     /// Target fraction of positions for native LayerStack FT weight gradients (0.05 to 1).
     /// Samples by gradient norm and divides each kept contribution by its probability.
-    /// Uses the teacher shuffle seed. A value of 1 disables sampling.
-    #[arg(long, global = true, default_value_t = 1.0)]
-    pub(crate) ft_grad_keep: f32,
+    /// Uses the teacher shuffle seed. A value of 1 disables sampling. A list such as 0.35,0.5@81
+    /// starts with 0.35 and uses 0.5 from superbatch 81 on; all its values must be below 1.
+    #[arg(long, global = true, default_value = "1", value_name = "R[,R@SB...]")]
+    pub(crate) ft_grad_keep: SuperbatchSchedule<f32>,
     /// Use export-quantized FT weights and bias in the training forward pass.
     #[arg(long, global = true)]
     pub(crate) ft_weight_qat: bool,
@@ -2108,15 +2110,20 @@ impl FtPairRows {
     }
 }
 
-fn parse_update_interval(value: &str) -> Result<u64, String> {
-    match value.parse() {
-        Ok(steps @ (1 | 2 | 3 | 6)) => Ok(steps),
-        _ => Err("must be 1, 2, 3 or 6".into()),
+fn parse_update_interval(value: &str) -> Result<SuperbatchSchedule<u64>, String> {
+    let schedule: SuperbatchSchedule<u64> = value.parse()?;
+    if schedule
+        .values()
+        .all(|steps| matches!(steps, 1 | 2 | 3 | 6))
+    {
+        Ok(schedule)
+    } else {
+        Err("every interval must be 1, 2, 3 or 6".into())
     }
 }
 
 /// Native LayerStack options that trade code paths, rounding or update frequency for training speed.
-#[derive(Args, Debug, Clone, Copy, Default)]
+#[derive(Args, Debug, Clone, Default)]
 pub(crate) struct SpeedArgs {
     /// Skip the shared L1 product in the FT gradient while dense QAT holds the shared weights
     /// at zero. The gradient bits do not change. Requires --qat dense and --ft-fp16-out; steps
@@ -2176,9 +2183,10 @@ pub(crate) struct SpeedArgs {
     /// --ft-fp16, --ft-fp16-out, --ft-factorize, and a Threat profile with a partial
     /// --threat-width, --ft-i8-clamp or --threat-square-factorize. The Threat width must be
     /// divisible by 8. Conflicts with --freeze-ft, --psqt, --precision-steps, --ft-pair-rows and
-    /// an --ft-weight-clamp-i8-interval above 0.
-    #[arg(long, default_value_t = 1, value_name = "K", value_parser = parse_update_interval)]
-    pub(crate) ft_update_interval: u64,
+    /// an --ft-weight-clamp-i8-interval above 0. A list such as 6,3@120 starts with 6 and uses 3
+    /// from superbatch 120 on.
+    #[arg(long, default_value = "1", value_name = "K[,K@SB...]", value_parser = parse_update_interval)]
+    pub(crate) ft_update_interval: SuperbatchSchedule<u64>,
 
     /// Put a thread to sleep while it waits for the loss of a step or for an input transfer,
     /// instead of polling, so that other threads can use its CPU core. The training result does
@@ -2190,7 +2198,7 @@ pub(crate) struct SpeedArgs {
 
 impl SpeedArgs {
     #[cfg(feature = "gpu")]
-    pub(crate) fn options(self) -> nnue_train::experiment::SpeedOptions {
+    pub(crate) fn options(&self) -> nnue_train::experiment::SpeedOptions {
         nnue_train::experiment::SpeedOptions {
             l1_skip_zero_shared: self.l1_skip_zero_shared,
             ft_grad_keep_norm_in_post: self.ft_grad_keep_norm_in_post,
@@ -2199,7 +2207,8 @@ impl SpeedArgs {
             fuse_ft_forward_post: self.fuse_ft_forward_post,
             fuse_layerstack_tail: self.fuse_layerstack_tail,
             ft_dense_rows: (self.ft_dense_rows > 0).then_some(self.ft_dense_rows),
-            ft_update_interval: (self.ft_update_interval > 1).then_some(self.ft_update_interval),
+            ft_update_interval: (self.ft_update_interval.constant() != Some(1))
+                .then(|| self.ft_update_interval.clone()),
             blocking_gpu_wait: self.blocking_gpu_wait,
         }
     }

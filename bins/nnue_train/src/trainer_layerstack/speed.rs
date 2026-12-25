@@ -571,9 +571,10 @@ impl GpuTrainer {
             &mut unmet,
             self.new_dense_rows(options.ft_dense_rows.unwrap_or(0)),
         )?;
+        self.idle_ft_interval = None;
         self.ft_interval = collect_unmet(
             &mut unmet,
-            self.new_ft_interval(options.ft_update_interval.unwrap_or(1)),
+            self.new_ft_interval(options.ft_update_interval.as_ref()),
         )?;
         if !unmet.is_empty() {
             return Err(UnmetConditions(unmet).into());
@@ -584,6 +585,9 @@ impl GpuTrainer {
                 .set_blocking_waits(ctx, options.blocking_gpu_wait)?;
             self.loss_ring
                 .set_blocking_waits(ctx, options.blocking_gpu_wait)?;
+        }
+        if let Some(schedule) = &options.ft_update_interval {
+            self.set_ft_interval(schedule.at(1));
         }
         self.speed = options;
         Ok(())
@@ -803,7 +807,7 @@ mod tests {
         let mut t = trainer_with(ctx, shape, &init)?;
         t.ft_qa = ft_qa;
         t.configure_qat(Some(crate::qat::QatMode::Dense))?;
-        t.configure_ft_sampling(0.5, 7)?;
+        t.configure_ft_sampling(0.5_f32, 7)?;
         t.enable_l1_shared_from_buckets()?;
         t.sync_ft_forward_weights()?;
         Ok(t)
@@ -988,7 +992,7 @@ mod tests {
             t.ft_weight_clamp_i8_interval = Some(1);
             t.configure_qat(Some(crate::qat::QatMode::Dense))?;
             t.qat_warmup_steps = Some(1);
-            t.configure_ft_sampling(0.5, 7)?;
+            t.configure_ft_sampling(0.5_f32, 7)?;
             t.configure_ft_i8(true)?;
             t.enable_l1_shared_from_buckets()?;
             t.configure_speed(SpeedOptions {
@@ -1251,7 +1255,7 @@ mod tests {
         let mut t = trainer_with(ctx, shape, &LayerStackInit::default_uniform())?;
         t.configure_qat(Some(crate::qat::QatMode::Dense))?;
         t.qat_warmup_steps = Some(1);
-        t.configure_ft_sampling(0.5, 7)?;
+        t.configure_ft_sampling(0.5_f32, 7)?;
         t.sync_ft_forward_weights()?;
         let batch = batch(&t);
         for step in [0, 1] {
@@ -1551,7 +1555,7 @@ mod tests {
         let mut trainers = Vec::new();
         for options in [
             SpeedOptions::default(),
-            together,
+            together.clone(),
             SpeedOptions {
                 ft_dense_rows: Some(128),
                 ..together
