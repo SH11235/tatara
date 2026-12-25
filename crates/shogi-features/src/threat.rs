@@ -23,7 +23,7 @@
 use std::sync::LazyLock;
 
 use shogi_format::ShogiBoard;
-use shogi_format::types::{Color, PieceType, Square};
+use shogi_format::types::{Color, Piece, PieceType, Square};
 
 use crate::halfka_hm::is_hm_mirror;
 pub use crate::threat_exclusion::ThreatProfile;
@@ -725,20 +725,57 @@ pub fn normalize_sq(sq: Square, perspective: Color, hm_mirror: bool) -> Square {
 
 struct AttackTarget {
     to: Square,
-    skip: u8,
     // 逆向きの利きは相手の色込みの移動パターンで決まる。無方向の4種は両色で共有。
     drop_mask: u16,
     offsets: [[u16; 2]; 2],
 }
 
+/// 1 方向の利き。最初の遮蔽駒だけが利きの相手になる。単発の利きは長さ 1 の列とみなす。
+struct AttackRay {
+    /// 番号の減る方向の列は、番号を [`REVERSED_SQUARE`] で反転した座標で持つ。どちらの向きでも
+    /// 最初の遮蔽駒が最下位の bit になる。
+    mask: u128,
+    reversed: bool,
+    /// 上の座標での `from`。
+    origin: u8,
+    /// `targets` 内の先頭。以降は `from` に近い順に並ぶ。
+    first_target: u16,
+    /// 隣のマスとの番号の差の逆数 (`RAY_STEP_SHIFT` bit の固定小数)。
+    step_reciprocal: u16,
+}
+
+const REVERSED_SQUARE: u8 = 127;
+
+const RAY_STEP_SHIFT: u32 = 12;
+
 struct AttackLists {
-    ranges: [[std::ops::Range<u16>; 81]; NUM_ATTACK_PATTERNS],
+    /// 駒の番号 ([`piece_code`]) とマスから `rays` の範囲を引く。玉と空マスは空の範囲。
+    ranges: [[[u16; 2]; 81]; NUM_PIECE_CODES],
+    rays: Vec<AttackRay>,
     targets: Vec<AttackTarget>,
+}
+
+/// `PieceType` の discriminant と色を合わせた番号の総数。
+const NUM_PIECE_CODES: usize = 30;
+
+fn piece_of_code(code: usize) -> Piece {
+    let color = if code & 1 == 0 {
+        Color::Black
+    } else {
+        Color::White
+    };
+    Piece::new(color, PieceType::from_u8((code / 2) as u8))
+}
+
+#[inline]
+fn piece_code(piece: Piece) -> usize {
+    piece.piece_type as usize * 2 + piece.color as usize
 }
 
 static ATTACK_LISTS: LazyLock<AttackLists> = LazyLock::new(|| {
     let mut targets = Vec::new();
-    let ranges = std::array::from_fn(|pattern| {
+    let mut rays: Vec<AttackRay> = Vec::new();
+    let pattern_ranges: [[[u16; 2]; 81]; NUM_ATTACK_PATTERNS] = std::array::from_fn(|pattern| {
         let class = ALL_CLASSES[pattern % NUM_THREAT_CLASSES];
         let color = if pattern < NUM_THREAT_CLASSES {
             Color::Black
@@ -748,7 +785,7 @@ static ATTACK_LISTS: LazyLock<AttackLists> = LazyLock::new(|| {
         let pt = piece_type_for_walk(class);
         std::array::from_fn(|sq| {
             let from = Square(sq as u8);
-            let start = targets.len();
+            let start = rays.len();
             // 遮蔽を常に真にすると、各方向の先頭だけが残る。単発の利きも長さ 1 の列になる。
             let mut first = 0u128;
             walk_attacks::<false, _, _>(pt, color, from, &mut |to| first |= 1 << to.0, |_| true);
@@ -787,27 +824,41 @@ static ATTACK_LISTS: LazyLock<AttackLists> = LazyLock::new(|| {
                             }
                         }
                     }
+                    if first & (1 << to.0) != 0 {
+                        let step = u16::from(to.0.abs_diff(from.0));
+                        let reversed = to.0 < from.0;
+                        rays.push(AttackRay {
+                            mask: 0,
+                            reversed,
+                            origin: from.0 ^ if reversed { REVERSED_SQUARE } else { 0 },
+                            first_target: u16::try_from(targets.len()).unwrap(),
+                            step_reciprocal: (1u16 << RAY_STEP_SHIFT).div_ceil(step),
+                        });
+                    }
+                    let ray = rays.last_mut().unwrap();
+                    ray.mask |= 1 << (to.0 ^ if ray.reversed { REVERSED_SQUARE } else { 0 });
                     targets.push(AttackTarget {
                         drop_mask,
                         to,
-                        skip: 0,
                         offsets,
                     });
                 },
                 |_| false,
             );
-            let mut skip = 0;
-            for target in targets[start..].iter_mut().rev() {
-                skip += 1;
-                target.skip = skip;
-                if first & (1 << target.to.0) != 0 {
-                    skip = 0;
-                }
-            }
-            u16::try_from(start).unwrap()..u16::try_from(targets.len()).unwrap()
+            [start, rays.len()].map(|at| u16::try_from(at).unwrap())
         })
     });
-    AttackLists { ranges, targets }
+    let ranges = std::array::from_fn(|code| {
+        let piece = piece_of_code(code);
+        ThreatClass::from_piece_type(piece.piece_type).map_or([[0; 2]; 81], |class| {
+            pattern_ranges[attack_pattern_id(class, piece.color)]
+        })
+    });
+    AttackLists {
+        ranges,
+        rays,
+        targets,
+    }
 });
 
 /// 単一 threat edge の index 計算パラメータ (正規化済みマスを渡す)。
@@ -848,12 +899,23 @@ fn threat_index(params: &ThreatParams, pair_base: &[usize; NUM_PAIRS]) -> Option
 // ThreatProfile -> dims / 公開 API
 // =============================================================================
 
+/// 攻め手と相手の駒の組ごとの index の先頭と、対称重複除去で落とす条件。
+#[derive(Clone, Copy, Debug)]
+struct PiecePair {
+    /// 先手視点と後手視点の `pair_base`。除外する組と玉を含む組は [`EXCLUDED_PIECE_PAIR`]。
+    base: [u32; 2],
+    /// [`AttackTarget::drop_mask`] と重なれば落とす。
+    drop: u16,
+}
+
+const EXCLUDED_PIECE_PAIR: u32 = u32::MAX;
+
 /// 構築済みの threat indexer。`pair_base` table と dims を 1 度だけ計算して保持
 /// する (`pair_base` は 324 entry × usize で軽量、box せず保持する)。
 #[derive(Clone, Debug)]
 pub struct ThreatIndexer {
     profile: ThreatProfile,
-    drop_patterns: [u16; NUM_THREAT_CLASSES],
+    piece_pairs: Box<[[PiecePair; NUM_PIECE_CODES]; NUM_PIECE_CODES]>,
     pair_base: [usize; NUM_PAIRS],
     threat_dims: usize,
 }
@@ -879,9 +941,37 @@ impl ThreatIndexer {
             _ if profile.drops_canonical_dead() => u16::MAX,
             _ => 0,
         });
+        let piece_pairs = Box::new(std::array::from_fn(|attacker| {
+            let attacker = piece_of_code(attacker);
+            std::array::from_fn(|target| {
+                let target = piece_of_code(target);
+                let (Some(ac), Some(dc)) = (
+                    ThreatClass::from_piece_type(attacker.piece_type),
+                    ThreatClass::from_piece_type(target.piece_type),
+                ) else {
+                    return PiecePair {
+                        base: [EXCLUDED_PIECE_PAIR; 2],
+                        drop: 0,
+                    };
+                };
+                PiecePair {
+                    base: [Color::Black, Color::White].map(|side| {
+                        lookup_pair_base(
+                            &pair_base,
+                            usize::from(attacker.color != side),
+                            ac,
+                            usize::from(target.color != side),
+                            dc,
+                        )
+                        .map_or(EXCLUDED_PIECE_PAIR, |base| u32::try_from(base).unwrap())
+                    }),
+                    drop: drop_patterns[ac as usize] & (1 << attack_pattern_id(dc, target.color)),
+                }
+            })
+        }));
         Self {
             profile,
-            drop_patterns,
+            piece_pairs,
             pair_base,
             threat_dims,
         }
@@ -1132,56 +1222,63 @@ impl ThreatIndexer {
             }
         }
 
+        let occupied = occupied_squares(board);
+        let occupied = [occupied, occupied.reverse_bits()];
         let lists = &*ATTACK_LISTS;
-        for (sq, attacker) in board.board.iter().enumerate() {
-            let Some(ac) = ThreatClass::from_piece_type(attacker.piece_type) else {
-                continue;
-            };
-            let pattern = attack_pattern_id(ac, attacker.color);
-            let range = &lists.ranges[pattern][sq];
-            let mut remaining = &lists.targets[range.start as usize..range.end as usize];
-            while let Some(entry) = remaining.first() {
-                let target = board.piece_on(entry.to);
-                // 玉も射線を遮るが、特徴量の対象には含めない。
-                remaining = &remaining[if target.is_some() {
-                    entry.skip as usize
-                } else {
-                    1
-                }..];
-                let Some(dc) = ThreatClass::from_piece_type(target.piece_type) else {
-                    continue;
-                };
-                let bit = 1u16 << attack_pattern_id(dc, target.color);
-                if entry.drop_mask & self.drop_patterns[ac as usize] & bit != 0 {
-                    continue;
-                }
-                let base = |side| {
-                    lookup_pair_base(
-                        &self.pair_base,
-                        usize::from(attacker.color != side),
-                        ac,
-                        usize::from(target.color != side),
-                        dc,
-                    )
-                };
-                let pair = (base(stm), base(nstm));
-                debug_assert_eq!(pair.0.is_some(), pair.1.is_some());
-                let (Some(s), Some(n)) = pair else {
-                    continue;
-                };
-                let offset =
-                    if DEFENDED && attacks[target.color as usize] & (1u128 << entry.to.0) != 0 {
-                        self.threat_dims
-                    } else {
-                        0
-                    };
-                f(
-                    s + entry.offsets[stm as usize][stm_hm as usize] as usize + offset,
-                    n + entry.offsets[nstm as usize][nstm_hm as usize] as usize + offset,
-                );
+        // 1 マスにつき利きは最大 8 方向。
+        let mut edges = [std::mem::MaybeUninit::<[u16; 2]>::uninit(); 81 * 8 + 1];
+        let mut count = 0;
+        let mut attackers = occupied[0];
+        while attackers != 0 {
+            let from = attackers.trailing_zeros() as usize;
+            attackers &= attackers - 1;
+            let [start, end] = lists.ranges[piece_code(board.board[from])][from];
+            for ray in &lists.rays[start as usize..end as usize] {
+                let hits = ray.mask & occupied[usize::from(ray.reversed)];
+                let distance = (hits.trailing_zeros().wrapping_sub(u32::from(ray.origin)))
+                    .wrapping_mul(u32::from(ray.step_reciprocal))
+                    >> RAY_STEP_SHIFT;
+                let target = u32::from(ray.first_target).wrapping_add(distance.wrapping_sub(1));
+                // 相手のいない方向は次の書き込みで上書きし、分岐を避ける。
+                edges[count].write([from as u16, target as u16]);
+                count += usize::from(hits != 0);
             }
         }
+        for edge in &edges[..count] {
+            // SAFETY: the first `count` entries were written above.
+            let [from, target] = unsafe { edge.assume_init() };
+            let entry = &lists.targets[target as usize];
+            let target = board.piece_on(entry.to);
+            // 玉も射線を遮るが、特徴量の対象には含めない。
+            let pair =
+                &self.piece_pairs[piece_code(board.board[from as usize])][piece_code(target)];
+            if pair.base[0] == EXCLUDED_PIECE_PAIR || entry.drop_mask & pair.drop != 0 {
+                continue;
+            }
+            let offset = if DEFENDED && attacks[target.color as usize] & (1u128 << entry.to.0) != 0
+            {
+                self.threat_dims
+            } else {
+                0
+            };
+            let index = |side: Color, hm: bool| {
+                pair.base[side as usize] as usize
+                    + entry.offsets[side as usize][hm as usize] as usize
+                    + offset
+            };
+            f(index(stm, stm_hm), index(nstm, nstm_hm));
+        }
     }
+}
+
+/// 駒のあるマスの bit。
+#[inline]
+fn occupied_squares(board: &ShogiBoard) -> u128 {
+    let mut occupied = 0;
+    for (sq, piece) in board.board.iter().enumerate() {
+        occupied |= u128::from(piece.is_some()) << sq;
+    }
+    occupied
 }
 
 // =============================================================================
@@ -1600,9 +1697,14 @@ mod tests {
             let indexer = ThreatIndexer::shared(profile);
             for ac in ALL_CLASSES {
                 for attacker_color in [Color::Black, Color::White] {
-                    let ranges = &lists.ranges[attack_pattern_id(ac, attacker_color)];
-                    for (sq, range) in ranges.iter().enumerate() {
-                        for entry in &lists.targets[range.start as usize..range.end as usize] {
+                    let attacker = piece_code(Piece::new(attacker_color, piece_type_for_walk(ac)));
+                    for (sq, range) in lists.ranges[attacker].iter().enumerate() {
+                        let rays = &lists.rays[range[0] as usize..range[1] as usize];
+                        let targets = rays.iter().flat_map(|ray| {
+                            let first = ray.first_target as usize;
+                            &lists.targets[first..first + ray.mask.count_ones() as usize]
+                        });
+                        for entry in targets {
                             for dc in ALL_CLASSES {
                                 for target_color in [Color::Black, Color::White] {
                                     let edge = RawThreatEdge {
@@ -1613,10 +1715,10 @@ mod tests {
                                         target_color,
                                         to_sq: entry.to,
                                     };
-                                    let bit = 1u16 << attack_pattern_id(dc, target_color);
+                                    let target = Piece::new(target_color, piece_type_for_walk(dc));
+                                    let pair = &indexer.piece_pairs[attacker][piece_code(target)];
                                     assert_eq!(
-                                        entry.drop_mask & indexer.drop_patterns[ac as usize] & bit
-                                            != 0,
+                                        entry.drop_mask & pair.drop != 0,
                                         profile.drops_edge(&edge),
                                         "{profile:?} {edge:?}"
                                     );
