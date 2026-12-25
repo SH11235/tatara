@@ -973,8 +973,8 @@ where
     Bits: std::fmt::Debug + PartialEq,
 {
     use crate::trainer_layerstack::{
-        FT_FUSED_ACCUMULATE_NORMS, FT_FUSED_ACTIVE_ROWS, FT_FUSED_LOOKAHEAD, FT_FUSED_NORM_LOSS,
-        FT_FUSED_OUT_COMB_F16, FT_FUSED_OUT_PACKED, ft_fused_launch_config,
+        FT_FUSED_ACCUMULATE_NORMS, FT_FUSED_ACTIVE_ROWS, FT_FUSED_KEEP_SLOW, FT_FUSED_LOOKAHEAD,
+        FT_FUSED_NORM_LOSS, FT_FUSED_OUT_COMB_F16, FT_FUSED_OUT_PACKED, ft_fused_launch_config,
         partial_ft_virtual_rows,
     };
     use gpu_runtime::LaunchConfig;
@@ -1061,7 +1061,10 @@ where
         })
     };
     let (mut separate, mut fused) = (new_state()?, new_state()?);
-    for step in 0..7 {
+    // The fused state writes one buffer on a lookahead step and reads the slow weights from it.
+    let mut slow_in_master = false;
+    for step in 0..8 {
+        let lookahead = matches!(step, 2 | 5 | 6);
         let active = (0..base + threats)
             .map(|row| u32::from((row + step) % 3 != 0))
             .collect::<Vec<_>>();
@@ -1081,9 +1084,19 @@ where
             grad.copy_from_host(stream, &gradient)?;
             sums.copy_from_host(stream, &vec![0.0_f64; rows])?;
             let mut flags = state_flag | FT_FUSED_NORM_LOSS | FT_FUSED_ACCUMULATE_NORMS;
-            if step == 5 {
+            if lookahead {
                 flags |= FT_FUSED_LOOKAHEAD;
+                if fold_fused {
+                    flags |= FT_FUSED_KEEP_SLOW;
+                }
             }
+            let shared = fold_fused && slow_in_master;
+            // The outdated buffer may only be overwritten.
+            if shared {
+                slow.copy_from_host(stream, &vec![f32::NAN; train_n])?;
+            }
+            let slow_input = if shared { &*w } else { &*slow };
+            let output = if shared && !lookahead { &*slow } else { &*w };
             for (begin, end, row_width, row_base, partner_base) in [
                 (real_n, piece_end, rows, 0, 0),
                 (piece_end, train_n, width, 0, 0),
@@ -1106,8 +1119,8 @@ where
                     cuda_launch! {
                         kernel: ft_fused_optimizer_step, stream: stream, module: module,
                         config: ft_fused_launch_config(end - begin, row_width)?,
-                        args: [slice_mut(*w), slice_mut(*m), slice_mut(*v), slice_mut(*grad),
-                               slice_mut(*slow), slice(*norms), slice_mut(*sums), slice(active_rows),
+                        args: [slice(*w), slice_mut(*m), slice_mut(*v), slice_mut(*grad),
+                               slice(slow_input), slice(output), slice(*norms), slice_mut(*sums), slice(active_rows),
                                row_base, slice_mut(*comb), slice(virtual_rows),
                                slice(virtual_rows), 0_u64, partner_base as u64,
                                row_width as u32, rows as u32, (usize::from(factorized) * pieces) as u32,
@@ -1118,6 +1131,12 @@ where
                                launch_flags]
                     }
                 }?;
+            }
+            if fold_fused {
+                if shared && !lookahead {
+                    std::mem::swap(w, slow);
+                }
+                slow_in_master = lookahead;
             }
             // SAFETY: the fold covers all real rows, and the norm buffers have one slot per column.
             unsafe {
@@ -1154,7 +1173,9 @@ where
         compare!(w, "master", f32::to_bits);
         compare!(m, "momentum", &moment_bits);
         compare!(v, "velocity", &moment_bits);
-        compare!(slow, "slow", f32::to_bits);
+        if !slow_in_master {
+            compare!(slow, "slow", f32::to_bits);
+        }
         compare!(grad, "gradient", f32::to_bits);
         compare!(comb, "comb", f16::to_bits);
         compare!(norms, "norms", f32::to_bits);

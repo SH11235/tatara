@@ -958,7 +958,7 @@ fn ft_state_host_training_matches_device_state() -> Result<(), Box<dyn std::erro
         *bucket = (row % 2) as i32;
     }
     batch.score.fill(120.0);
-    for step in 1..=3 {
+    for step in 1..=7 {
         let a = control.step(&batch.as_ref(), 1.0e-3, 0.0, SMOKE_LOSS_WRM)?;
         let b = host.step(&batch.as_ref(), 1.0e-3, 0.0, SMOKE_LOSS_WRM)?;
         assert!(
@@ -2240,7 +2240,7 @@ fn fused_ft_norm_and_radam_match_separate_launches() -> Result<(), Box<dyn std::
                 kernel: ft_fused_optimizer_step, stream: stream, module: module,
                 config: ft_fused_launch_config(n, width)?,
                 args: [slice(w), slice(m), slice(v), slice(grad), slice(unused),
-                       slice(norms), slice(sums), slice(unused), 0_u32, slice(unused),
+                       slice(w), slice(norms), slice(sums), slice(unused), 0_u32, slice(unused),
                        slice(unused), slice(unused), 0_u64, 0_u64, width as u32, width as u32, 0_u32, 0_u32,
                        0_u64, n as u64, 0.012_f32, 0.017_f32, 1.0e-8_f32,
                        0.003_f32, 0.9_f32, 1_i32, 0.006_f32, 0.9_f32, 0.999_f32,

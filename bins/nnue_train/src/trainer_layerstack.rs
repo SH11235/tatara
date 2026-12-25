@@ -105,6 +105,8 @@ const FT_FUSED_THREAT: u32 = 1 << 9;
 const FT_FUSED_QA_255: u32 = 1 << 10;
 #[cfg(feature = "native")]
 const FT_FUSED_I8_CLAMP: u32 = 1 << 11;
+#[cfg(feature = "native")]
+pub(super) const FT_FUSED_KEEP_SLOW: u32 = 1 << 12;
 /// A few row visits per column keep enough blocks in flight for memory parallelism.
 #[cfg(feature = "native")]
 const FT_FUSED_ELEMENTS_PER_THREAD: usize = 4;
@@ -1885,8 +1887,18 @@ impl GpuTrainer {
         if self.norm_loss_factor.is_some() {
             flags |= FT_FUSED_NORM_LOSS | FT_FUSED_ACCUMULATE_NORMS;
         }
+        // A lookahead leaves equal master and slow weights, so only the master is written and
+        // `ft_slow_in_master` records that the slow buffer is outdated. The next other update
+        // then writes its result over that buffer and leaves the slow weights where they are.
+        // Host-resident slow weights cannot take the master's place.
+        let slow_in_master = self.ft_slow_in_master;
+        let move_master = slow_in_master && !step.lookahead;
+        let keep_slow = step.lookahead && !self.ft_w_slow.is_mapped();
         if step.lookahead {
             flags |= FT_FUSED_LOOKAHEAD;
+        }
+        if keep_slow {
+            flags |= FT_FUSED_KEEP_SLOW;
         }
         if self.ft_grad_active_rows_only {
             flags |= FT_FUSED_ACTIVE_ROWS;
@@ -2007,6 +2019,16 @@ impl GpuTrainer {
                 None
             }
             .unwrap_or((fold_rows, 0));
+            let slow = if slow_in_master {
+                &self.ft_w
+            } else {
+                &self.ft_w_slow
+            };
+            let output = if move_master {
+                &self.ft_w_slow
+            } else {
+                &self.ft_w
+            };
             // Unused pointer slots (`slow` without lookahead, the norm buffers without norm-loss,
             // the active-row mask without `FT_FUSED_ACTIVE_ROWS`, the forward output when
             // `out == 0`) receive a live buffer the kernel never touches.
@@ -2023,7 +2045,8 @@ impl GpuTrainer {
                     unsafe {
                         // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
                         // stream の完了を待つ同期点まで生存する device allocation。`[begin, end)` は
-                        // train 形状の `ft_w` / moment / grad / slow の範囲内で、forward output は
+                        // train 形状の `ft_w` / moment / grad / slow / output の範囲内で、output と
+                        // slow は `ft_w` と同じ buffer でも各 thread が自分の要素を読んでから書く。forward output は
                         // `out != 0` のとき `end` 要素分の容量を持つ (comb は real 行、mirror は train 行)。
                         // norm 系 buffer は `ft_out` 要素。cudaMalloc base pointers と 4 要素境界で
                         // float4 / 4 x f16 が整列し、ft_out % 4 == 0 で vector は行を跨がない。
@@ -2032,8 +2055,8 @@ impl GpuTrainer {
                                 kernel: ft_window_optimizer_step,
                                 stream: self.stream, module: self.module,
                                 config: ft_fused_launch_config(end - begin, row_width)?,
-                                args: [slice_mut(self.ft_w), slice_mut($m), slice_mut($v),
-                                       slice(self.ft_w_grad), slice_mut(self.ft_w_slow),
+                                args: [slice(self.ft_w), slice_mut($m), slice_mut($v),
+                                       slice(self.ft_w_grad), slice(slow), slice(output),
                                        slice(interval.norm_products), slice_mut(self.ft_norm_sums),
                                        slice(self.ws.ft_active_rows), active_row_base,
                                        slice_mut($forward),
@@ -2050,8 +2073,8 @@ impl GpuTrainer {
                                 kernel: ft_fused_optimizer_step,
                                 stream: self.stream, module: self.module,
                                 config: ft_fused_launch_config(end - begin, row_width)?,
-                                args: [slice_mut(self.ft_w), slice_mut($m), slice_mut($v),
-                                       slice(self.ft_w_grad), slice_mut(self.ft_w_slow),
+                                args: [slice(self.ft_w), slice_mut($m), slice_mut($v),
+                                       slice(self.ft_w_grad), slice(slow), slice(output),
                                        slice(self.ft_norms), slice_mut(self.ft_norm_sums),
                                        slice(self.ws.ft_active_rows), active_row_base,
                                        slice_mut($forward),
@@ -2090,8 +2113,22 @@ impl GpuTrainer {
                 _ => unreachable!("ft_w m and v moment buffers always share precision"),
             }
         }
+        if move_master {
+            std::mem::swap(&mut self.ft_w, &mut self.ft_w_slow);
+        }
+        self.ft_slow_in_master = keep_slow;
         if self.norm_loss_factor.is_some() {
             self.ft_norm_sums_current = true;
+        }
+        Ok(())
+    }
+
+    /// Writes the slow FT weights back to their own buffer, for code that updates `ft_w` in place.
+    fn restore_ft_slow(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        if self.ft_slow_in_master {
+            let master = self.ft_w.to_host_vec(&self.stream)?;
+            self.ft_w_slow.copy_from_host(&self.stream, &master)?;
+            self.ft_slow_in_master = false;
         }
         Ok(())
     }
@@ -2521,7 +2558,12 @@ pub(crate) struct GpuTrainer {
     /// 1st/2nd moment。既定 `f32`、`--fp16-opt-state` で `f16` ([`MomentBuf`])。
     ft_w_m: MomentBuf,
     ft_w_v: MomentBuf,
+    /// Ranger の slow weight。`ft_slow_in_master` が true の間は古い値なので、読む側は
+    /// [`Self::ft_slow`] を使う。
     ft_w_slow: DeviceBuffer<f32>,
+    /// lookahead の直後で slow weight が `ft_w` と等しく、`ft_w` だけに書かれている。`ft_w` を
+    /// その場で書き換えてよいのは、slow にも同じ変更を加えるときだけ。
+    ft_slow_in_master: bool,
     ft_w_grad: DeviceBuffer<f32>,
     /// forward (`sparse_ft_forward_fp16` 系) が読む f16 weight。`ft_fp16` が true の
     /// ときだけ確保される。factorizer 無効時は `ft_w` (FP32 master) の cast mirror
@@ -3745,6 +3787,7 @@ impl GpuTrainer {
                 precision.ft_state_host,
             )?,
             ft_w_slow: ft_slow(&stream, opt_len(ft_w_n), precision.ft_state_host)?,
+            ft_slow_in_master: false,
             ft_w_grad: DeviceBuffer::<f32>::zeroed(&stream, opt_len(ft_w_n))?,
             // factorizer 有効時の `ft_w_h` / `ft_w_fold32` は forward 用 comb
             // (base 形状)、無効時の `ft_w_h` は master の cast mirror (train 形状
@@ -4011,6 +4054,7 @@ impl GpuTrainer {
             Ok(())
         };
         copy(&self.ft_w, &mut self.ft_w_slow)?;
+        self.ft_slow_in_master = false;
         copy(&self.ft_b, &mut self.ft_b_slow)?;
         copy(&self.l1_w, &mut self.l1_w_slow)?;
         copy(&self.l1_b, &mut self.l1_b_slow)?;
@@ -4118,6 +4162,8 @@ impl GpuTrainer {
                 return Ok(());
             }
         };
+        #[cfg(feature = "native")]
+        self.restore_ft_slow()?;
         let mut host = self.ft_w.to_host_vec(&self.stream)?;
         for value in &mut host[row_start * ft_out..row_end * ft_out] {
             *value = 0.0;
@@ -4418,6 +4464,7 @@ impl GpuTrainer {
             _ => {}
         }
         self.ft_w = DeviceBuffer::from_host(&self.stream, &w.ft_w)?;
+        self.ft_slow_in_master = false;
         self.ft_b = DeviceBuffer::from_host(&self.stream, &w.ft_b)?;
         #[cfg(feature = "native")]
         {
@@ -4565,6 +4612,15 @@ impl GpuTrainer {
         Ok(weights)
     }
 
+    /// Ranger の slow FT weight の現在の値を持つ buffer。
+    fn ft_slow(&self) -> &DeviceBuffer<f32> {
+        if self.ft_slow_in_master {
+            &self.ft_w
+        } else {
+            &self.ft_w_slow
+        }
+    }
+
     /// raw checkpoint format の全 weight group を format の group 順 (= ft_w, ft_b,
     /// l1_w, l1_b, l1_shared_weight, l1_shared_bias, l2_w, l2_b, l3_w, l3_b, PSQT 有効時は末尾に psqt_w)
     /// で返す (save / load / roundtrip 比較で iterate する immutable view)。`grad` は
@@ -4611,7 +4667,7 @@ impl GpuTrainer {
                     w: &self.ft_w,
                     m: &self.ft_w_m,
                     v: &self.ft_w_v,
-                    slow: &self.ft_w_slow,
+                    slow: self.ft_slow(),
                 },
             },
             uniform!("ft_b", ft_b_n, ft_b, ft_b_m, ft_b_v, ft_b_slow),
@@ -4866,6 +4922,7 @@ impl GpuTrainer {
         // state は 0-byte のまま維持する (file 側は全 group を読了・検証済み)。
         let (ftw_w, ftw_m, ftw_v, ftw_slow) = &loaded[0];
         upload_into(&self.stream, &mut self.ft_w, ftw_w)?;
+        self.ft_slow_in_master = false;
         #[cfg(feature = "native")]
         {
             self.ft_norm_sums_current = false;
@@ -5418,7 +5475,9 @@ impl GpuTrainer {
             let piece_rows = self.feature_set.ft_in() - self.feature_set.threat_dims();
             let piece_elements = piece_rows * ft_out;
             let real_end = self.feature_set.ft_weight_len(ft_out);
-            let clamp_slow = self.optimizer.uses_lookahead() && !self.forward_only;
+            // Slow weights that share the master's buffer are clamped with it.
+            let clamp_slow =
+                self.optimizer.uses_lookahead() && !self.forward_only && !self.ft_slow_in_master;
             let bound = self.ft_qa.i8_bound();
             if self.ft_weight_clamp_i8 {
                 let (_, piece_inputs, fold_mode) = if self.feature_set.ft_factorize() {
@@ -8977,6 +9036,7 @@ impl GpuTrainer {
         #[cfg(feature = "native")]
         if !self.freeze_ft && !ft_fused {
             validate_unfused_ft_optimizer_len(ft_w_n)?;
+            self.restore_ft_slow()?;
             self.ft_norm_sums_current = false;
         }
         self.step_count += 1;
