@@ -515,6 +515,22 @@ mod tests {
         assert_eq!(fs::read(&output_path).unwrap(), input);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlink_output_without_touching_link_or_target() {
+        let temp = TestDir::new();
+        let input_path = temp.path.join("input.bin");
+        let target_path = temp.path.join("model.bin");
+        let output_path = temp.path.join("current.nnue");
+        fs::write(&input_path, layerstack_file(ARCH_WITHOUT_SCALE)).unwrap();
+        fs::write(&target_path, b"original model").unwrap();
+        std::os::unix::fs::symlink(&target_path, &output_path).unwrap();
+
+        assert!(rewrite_file(&input_path, &output_path, Rewrite::Set(37)).is_err());
+        assert_eq!(fs::read_link(&output_path).unwrap(), target_path);
+        assert_eq!(fs::read(&target_path).unwrap(), b"original model");
+    }
+
     #[test]
     fn rewrite_file_creates_and_overwrites_regular_output() {
         let temp = TestDir::new();

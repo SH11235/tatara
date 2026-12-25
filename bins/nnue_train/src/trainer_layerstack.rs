@@ -9134,8 +9134,7 @@ impl GpuTrainer {
             }),
             None => None,
         };
-        // launch 順 / param-group / clamp が layout 表 (test が gold と照合) と一致する
-        // ことを保証。
+        // launch 順 / param-group / clamp が layout 表と一致することを保証。
         debug_assert!(
             uniform_groups
                 .iter()

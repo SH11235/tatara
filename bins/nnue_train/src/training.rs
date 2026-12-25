@@ -96,7 +96,7 @@ pub(crate) fn simple_export_fv_scale(override_value: Option<i32>, score_scale: f
     override_value.unwrap_or_else(|| nnue_format::simple_weights::simple_fv_scale(score_scale))
 }
 
-#[cfg(feature = "gpu")]
+#[cfg(any(feature = "gpu", test))]
 fn simple_fv_scale_after_load(
     override_value: Option<i32>,
     checkpoint_value: Option<i32>,
@@ -3847,6 +3847,13 @@ mod shared_cli_tests {
             .map(|arg| arg.to_string())
             .collect();
         assert_eq!(crate::cli::path_arg_indices(&invalid), None);
+    }
+
+    #[test]
+    fn simple_fv_scale_prefers_override_then_checkpoint_then_loaded_value() {
+        assert_eq!(simple_fv_scale_after_load(Some(21), Some(14), 7), 21);
+        assert_eq!(simple_fv_scale_after_load(None, Some(14), 7), 14);
+        assert_eq!(simple_fv_scale_after_load(None, None, 7), 7);
     }
 
     #[test]

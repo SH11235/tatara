@@ -847,6 +847,10 @@ fn standard_layerstack_runs_one_native_training_step() -> Result<(), Box<dyn std
         loss.is_finite(),
         "native LayerStack loss is not finite: {loss}"
     );
+    assert!(
+        trainer.l3_b_m_to_host()?.iter().any(|&m| m != 0.0),
+        "no gradient reached the output layer optimizer"
+    );
     trainer.assert_all_weights_finite()?;
     let state = trainer.raw_checkpoint_state_to_host()?;
     let mut fingerprint = 0xcbf29ce484222325_u64;
@@ -1470,6 +1474,10 @@ fn standard_simple_crelu_runs_one_native_training_step() -> Result<(), Box<dyn s
     let _lagged_loss = trainer.step(&batch.as_ref(), 1.0e-3, 0.0, SMOKE_LOSS_WRM)?;
     let loss = trainer.forward(&batch.as_ref(), 0.0, SMOKE_LOSS_WRM)?;
     assert!(loss.is_finite(), "native Simple loss is not finite: {loss}");
+    assert!(
+        trainer.l1_w_m_to_host()?.iter().any(|&m| m != 0.0),
+        "no gradient reached the L1 optimizer"
+    );
     trainer.assert_all_weights_finite()?;
     let weights = trainer.to_simple_weights()?;
     let mut fingerprint = 0xcbf29ce484222325_u64;
@@ -3652,6 +3660,10 @@ fn full_feature_native_configurations_run_one_step() -> Result<(), Box<dyn std::
                 .loss
                 .is_finite()
         );
+        assert!(
+            trainer.l3_b_m_to_host()?.iter().any(|&m| m != 0.0),
+            "no gradient reached the output layer optimizer"
+        );
         trainer.assert_all_weights_finite()?;
     }
 
@@ -3678,5 +3690,9 @@ fn full_feature_native_configurations_run_one_step() -> Result<(), Box<dyn std::
     batch.wdl.fill(0.8);
     let _ = trainer.step(&batch.as_ref(), 1.0e-3, 0.0, sigmoid)?;
     assert!(trainer.forward(&batch.as_ref(), 0.0, sigmoid)?.is_finite());
+    assert!(
+        trainer.l1_w_m_to_host()?.iter().any(|&m| m != 0.0),
+        "no gradient reached the L1 optimizer"
+    );
     trainer.assert_all_weights_finite()
 }

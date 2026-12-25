@@ -3968,6 +3968,32 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn latest_checkpoint_keeps_old_files_when_an_ancestor_sync_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut latest = LatestCheckpoints::new(dir.path(), "team/net");
+        latest.create_directory().unwrap();
+        let files = ["ckpt", "loader.json"].map(|extension| {
+            [1, 2, 3].map(|sb| latest.directory.join(format!("net-{sb}.{extension}")))
+        });
+        for file in files.iter().flatten() {
+            std::fs::write(file, b"").unwrap();
+        }
+        let parent = latest.directory.parent().unwrap().to_path_buf();
+        let error = latest
+            .prune_after_sync(|directory| {
+                if directory == parent {
+                    Err(ErrorKind::PermissionDenied.into())
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+        assert!(files.iter().flatten().all(|file| file.is_file()));
+    }
+
     #[test]
     fn keep_raw_checkpoints_prunes_oldest() {
         // 文字列順では 10 < 11 < 8 < 9 になるので、番号順でないと 10 と 11 が消える。

@@ -3,9 +3,9 @@ use std::process::Command;
 
 struct Scratch(PathBuf);
 impl Scratch {
-    fn new() -> Self {
+    fn new(name: &str) -> Self {
         let path = std::env::temp_dir().join(format!(
-            "tatara-build-identity-{}-{}",
+            "tatara-build-identity-{name}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -96,7 +96,7 @@ fn fixture(root: &Path) {
 
 #[test]
 fn cargo_refreshes_worktree_commit_refs_and_dirty_state() {
-    let scratch = Scratch::new();
+    let scratch = Scratch::new("refresh");
     let repo = scratch.0.join("repo");
     std::fs::create_dir(&repo).unwrap();
     fixture(&repo);
@@ -118,4 +118,20 @@ fn cargo_refreshes_worktree_commit_refs_and_dirty_state() {
     let dirty = build(&worktree, &target);
     assert!(dirty.starts_with(&format!("{second}|true|")), "{dirty}");
     assert!(dirty.ends_with("-dirty"));
+}
+
+#[test]
+fn source_archive_inside_another_repository_has_unknown_identity() {
+    let scratch = Scratch::new("archive");
+    let repo = scratch.0.join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    init(&repo);
+    std::fs::write(repo.join("unrelated"), "other repository").unwrap();
+    commit(&repo);
+    let archive = repo.join("archive");
+    fixture(&archive);
+    assert_eq!(
+        build(&archive, &scratch.0.join("target")),
+        "unknown|unknown|unknown"
+    );
 }

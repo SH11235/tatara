@@ -746,23 +746,27 @@ mod tests {
     }
 
     #[test]
-    fn fingerprint_changes_with_the_network_configuration() {
+    fn fingerprint_changes_with_each_score_setting() {
         let dir = temp_dir("configuration");
         let input = dir.join("in.psv");
         std::fs::write(&input, [0_u8; 40]).unwrap();
         let net_path = dir.join("net.bin");
         std::fs::write(&net_path, b"net").unwrap();
-        let pairs = |edit: fn(&mut RescoreConfig<'_>)| {
+        let coeff_path = dir.join("progress.bin");
+        std::fs::write(&coeff_path, b"coeff-a").unwrap();
+        let pairs = |coeff: &[u8], edit: fn(&mut RescoreConfig<'_>)| {
             let net = LoadedArtifact::hash_file(&net_path).unwrap();
-            let mut cfg = test_config(&input, &dir, net, None);
+            let coeff = LoadedArtifact::from_loaded_bytes(&coeff_path, coeff).unwrap();
+            let mut cfg = test_config(&input, &dir, net, Some(coeff));
             edit(&mut cfg);
             let mut pairs = Fingerprint::build(&cfg, 1).unwrap().pairs;
             pairs.retain(|(key, _)| *key != "build_nonce");
             pairs
         };
-        let baseline = pairs(|_| {});
-        assert_eq!(pairs(|_| {}), baseline);
-        let edits: [fn(&mut RescoreConfig<'_>); 9] = [
+        let baseline = pairs(b"coeff-a", |_| {});
+        assert_eq!(pairs(b"coeff-a", |_| {}), baseline);
+        assert_ne!(pairs(b"coeff-b", |_| {}), baseline);
+        let edits: [fn(&mut RescoreConfig<'_>); 10] = [
             |cfg| cfg.arch = "LayerStack-128-16-64-8bucket".into(),
             |cfg| cfg.feature_set = FeatureSet::HalfKaHmMerged.spec(),
             |cfg| cfg.threat_profile = "full".into(),
@@ -772,9 +776,10 @@ mod tests {
             |cfg| cfg.stack_shared_delta = true,
             |cfg| cfg.bucket_mode = BucketMode::KingRank9,
             |cfg| cfg.num_buckets = 9,
+            |cfg| cfg.score_clip = 9_999,
         ];
         for (index, edit) in edits.into_iter().enumerate() {
-            assert_ne!(pairs(edit), baseline, "edit {index}");
+            assert_ne!(pairs(b"coeff-a", edit), baseline, "edit {index}");
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }
