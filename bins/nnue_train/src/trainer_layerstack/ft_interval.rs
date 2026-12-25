@@ -439,27 +439,46 @@ pub(super) mod tests {
     #[test]
     fn window_sums_gradients_and_updates_once() -> Result<(), Box<dyn std::error::Error>> {
         let ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(3)?;
-        for (gather, dense_rows, threat_width, ft_grad_keep_from_l1) in [
-            (PartialGather::Row, None, 64, false),
-            (PartialGather::Row, Some(256), 64, false),
-            (PartialGather::Tile, None, FT_OUT, false),
-            (PartialGather::Tile, Some(256), 64, false),
-            (PartialGather::Interleaved, None, 64, false),
-            (PartialGather::Interleaved, Some(256), 64, false),
-            (PartialGather::Interleaved, Some(256), FT_OUT, false),
-            (PartialGather::InterleavedTile, None, FT_OUT, false),
-            (PartialGather::InterleavedTile, Some(256), 64, false),
-            (PartialGather::InterleavedTile, Some(256), FT_OUT, false),
-            (PartialGather::Tile, Some(256), 64, true),
-            (PartialGather::Interleaved, None, 64, true),
-            (PartialGather::Interleaved, Some(256), 64, true),
-            (PartialGather::InterleavedTile, None, FT_OUT, true),
-            (PartialGather::InterleavedTile, Some(256), FT_OUT, true),
+        let plain = SpeedOptions::default();
+        let kept = SpeedOptions {
+            ft_grad_keep_from_l1: true,
+            ..Default::default()
+        };
+        let together = SpeedOptions {
+            ft_u8_activation: true,
+            ft_lazy_moments: true,
+            ..kept.clone()
+        };
+        for (gather, dense_rows, threat_width, options) in [
+            (PartialGather::Row, None, 64, &plain),
+            (PartialGather::Row, Some(256), 64, &plain),
+            (PartialGather::Tile, None, FT_OUT, &plain),
+            (PartialGather::Tile, Some(256), 64, &plain),
+            (PartialGather::Interleaved, None, 64, &plain),
+            (PartialGather::Interleaved, Some(256), 64, &plain),
+            (PartialGather::Interleaved, Some(256), FT_OUT, &plain),
+            (PartialGather::InterleavedTile, None, FT_OUT, &plain),
+            (PartialGather::InterleavedTile, Some(256), 64, &plain),
+            (PartialGather::InterleavedTile, Some(256), FT_OUT, &plain),
+            (PartialGather::Tile, Some(256), 64, &kept),
+            (PartialGather::Interleaved, None, 64, &kept),
+            (PartialGather::Interleaved, Some(256), 64, &kept),
+            (PartialGather::InterleavedTile, None, FT_OUT, &kept),
+            (PartialGather::InterleavedTile, Some(256), FT_OUT, &kept),
+            (PartialGather::Tile, Some(256), 64, &together),
+            (PartialGather::Interleaved, None, 64, &together),
+            (PartialGather::InterleavedTile, Some(256), FT_OUT, &together),
         ] {
             let mut t = trainer(&ctx, Some(3), gather, dense_rows, threat_width)?;
+            if options.ft_u8_activation {
+                t.configure_ft_i8(true)?;
+                t.enable_ft_weight_qat()?;
+                t.sync_ft_forward_weights()?;
+            }
             t.configure_speed(SpeedOptions {
-                ft_grad_keep_from_l1,
-                ..t.speed.clone()
+                ft_update_interval: Some(3.into()),
+                ft_dense_rows: dense_rows,
+                ..options.clone()
             })?;
             for seed in 0..9 {
                 t.step(&batch(t.feature_set, seed).as_ref(), LR, 0.0, LOSS)?;
@@ -484,6 +503,7 @@ pub(super) mod tests {
             t.norm_loss_factor = Some(1.0);
             t.set_skip_optimizer_for_test(false);
             let weights = t.ft_w.to_host_vec(&t.stream)?;
+            t.store_ft_idle_moments()?;
             let before = FtState::read(&t)?;
             let dense = t.l1_w.to_host_vec(&t.stream)?;
             // Only the FT gradient is of interest: keep the layers after the FT in place so that
@@ -535,9 +555,15 @@ pub(super) mod tests {
                 "shared",
             );
             t.sync_ft_forward_weights()?;
-            assert_eq!(t.ft_forward_state_to_host_for_test()?.0, forward);
+            // Packed signed bytes read as FP16 can be NaN.
+            let bits = |values: Vec<f32>| values.into_iter().map(f32::to_bits).collect::<Vec<_>>();
+            let synced = t.ft_forward_state_to_host_for_test()?.0;
+            assert!(synced.map(bits) == forward.map(bits));
             t.weights_for_export()?;
             assert_eq!(t.partial_gather, gather);
+            assert_eq!(t.u8_activation(), options.ft_u8_activation);
+            assert_eq!(t.kept_rows.is_some(), options.ft_grad_keep_from_l1);
+            assert_eq!(t.lazy_moments.is_some(), options.ft_lazy_moments);
         }
         Ok(())
     }

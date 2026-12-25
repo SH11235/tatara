@@ -11564,6 +11564,8 @@ mod kept_rows;
 mod lazy_moments;
 #[cfg(feature = "native")]
 mod optimizer_rows;
+#[cfg(all(test, feature = "native"))]
+mod option_combination_tests;
 #[cfg(feature = "native")]
 pub(crate) use optimizer_rows::OptimizerRows;
 #[cfg(all(test, feature = "native"))]
