@@ -255,6 +255,15 @@ impl TeacherRecord {
             Self::Hcpe(hcpe) => hcpe.decode(),
         }
     }
+
+    /// 手番側の玉に王手がかかっているか。HCPE は [`Self::decode`] と同じ検査をする。
+    fn is_in_check(&self) -> io::Result<bool> {
+        let board = match self {
+            Self::Psv(psv) => psv.decode_without_hands(),
+            Self::Hcpe(hcpe) => hcpe.decode()?,
+        };
+        Ok(shogi_features::threat::is_in_check(&board))
+    }
 }
 
 /// 40-byte PSV record 内の二つの score label から学習用 score を選ぶ方式。
@@ -1865,11 +1874,7 @@ impl Drop for CheckPool {
 
 impl CheckPool {
     fn new(threads: usize, stop: Arc<AtomicBool>) -> io::Result<Self> {
-        Self::with_checker(threads, stop, |record| {
-            record
-                .decode()
-                .map(|board| shogi_features::threat::is_in_check(&board))
-        })
+        Self::with_checker(threads, stop, TeacherRecord::is_in_check)
     }
 
     fn with_checker(
@@ -2335,7 +2340,7 @@ impl PsvEpochReader {
                     if self.sampling.skip_in_check
                         && match in_check {
                             Some(result) => result,
-                            None => shogi_features::threat::is_in_check(&record.decode()?),
+                            None => record.is_in_check()?,
                         }
                     {
                         self.sampling_counts

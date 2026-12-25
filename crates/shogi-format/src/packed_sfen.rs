@@ -79,8 +79,95 @@ const fn build_lut<const N: usize>(hand: bool) -> [Entry; N] {
     table
 }
 
-const BOARD: [Entry; 256] = build_lut(false);
+static BOARD: [Entry; 256] = build_lut(false);
 const HAND: [Entry; 128] = build_lut(true);
+
+const RUN_BITS: u32 = 12;
+const RUN_SQUARES: usize = 4;
+
+/// `RUN_BITS` bit に収まる連続したマス。
+#[derive(Clone, Copy)]
+struct Run {
+    pieces: [Piece; RUN_SQUARES],
+    squares: u8,
+    bits: u8,
+}
+
+static BOARD_RUNS: [Run; 1 << RUN_BITS] = {
+    let mut table = [Run {
+        pieces: [Piece::NONE; RUN_SQUARES],
+        squares: 0,
+        bits: 0,
+    }; 1 << RUN_BITS];
+    let mut v = 0;
+    while v < table.len() {
+        let run = &mut table[v];
+        while (run.squares as usize) < RUN_SQUARES {
+            let entry = BOARD[(v >> run.bits) & 255];
+            // 符号の途中で切れたマスは次の参照で読む。
+            if (run.bits + entry.bits) as u32 > RUN_BITS {
+                break;
+            }
+            run.pieces[run.squares as usize] = entry.piece;
+            run.squares += 1;
+            run.bits += entry.bits;
+        }
+        v += 1;
+    }
+    table
+};
+
+/// 手駒の符号。`slot` は 色 × 7 + 駒種で、駒箱の駒は `count` が 0。
+#[derive(Clone, Copy)]
+struct HandEntry {
+    slot: u8,
+    count: u8,
+    bits: u8,
+}
+
+static HAND_COUNTS: [HandEntry; 128] = {
+    let mut table = [HandEntry {
+        slot: 0,
+        count: 0,
+        bits: 0,
+    }; 128];
+    let mut v = 0;
+    while v < table.len() {
+        let entry = HAND[v];
+        let index = Hand::piece_index(entry.piece.piece_type).unwrap();
+        table[v] = HandEntry {
+            slot: (entry.piece.color as usize * 7 + index) as u8,
+            count: !entry.piecebox as u8,
+            bits: entry.bits,
+        };
+        v += 1;
+    }
+    table
+};
+
+/// 局面データを、末尾を越えた bit を 0 として読む。
+struct PackedBits {
+    data: [u8; 64],
+    cursor: usize,
+}
+
+impl PackedBits {
+    /// 1 回の `window` で得られる bit 数の下限。
+    const WINDOW: u32 = 57;
+
+    fn new(sfen: &PackedSfen, cursor: usize) -> Self {
+        let mut data = [0; 64];
+        data[..32].copy_from_slice(&sfen.data);
+        Self { data, cursor }
+    }
+
+    #[inline(always)]
+    fn window(&self) -> u64 {
+        let at = self.cursor / 8;
+        let word = u64::from_le_bytes(self.data[at..at + 8].try_into().unwrap());
+        word >> (self.cursor % 8)
+    }
+}
 
 /// LSB-first ビットストリーム
 pub struct BitStream<'a> {
@@ -283,6 +370,11 @@ impl PackedSfenValue {
     pub fn decode(&self) -> ShogiBoard {
         ShogiBoard::from_packed_sfen(self)
     }
+
+    /// 手駒を空のままにして、盤面・玉・手番などだけをデコードする
+    pub fn decode_without_hands(&self) -> ShogiBoard {
+        ShogiBoard::unpack::<false>(self)
+    }
 }
 
 // =============================================================================
@@ -334,6 +426,10 @@ impl Default for ShogiBoard {
 impl ShogiBoard {
     /// PackedSfenValue からデコード
     pub fn from_packed_sfen(psv: &PackedSfenValue) -> Self {
+        Self::unpack::<true>(psv)
+    }
+
+    fn unpack<const HANDS: bool>(psv: &PackedSfenValue) -> Self {
         let mut board = ShogiBoard {
             score: psv.score(),
             result: psv.game_result(),
@@ -352,7 +448,45 @@ impl ShogiBoard {
         board.black_king_sq = Square(black_king_idx);
         board.white_king_sq = Square(white_king_idx);
 
-        // 玉を盤面に配置
+        // 記録は玉のマスを飛ばして詰めてある。盤の末尾に寄せて展開し、玉より前のマスを戻す。
+        let first_king = usize::from(black_king_idx.min(white_king_idx)).min(81);
+        let last_king = usize::from(black_king_idx.max(white_king_idx)).min(81);
+        let kings =
+            usize::from(first_king < 81) + usize::from(last_king < 81 && last_king != first_king);
+        let mut bits = PackedBits::new(psv.sfen(), 15);
+        let mut sq = kings;
+        const RUNS_PER_WINDOW: usize = (PackedBits::WINDOW / RUN_BITS) as usize;
+        while sq + RUNS_PER_WINDOW * RUN_SQUARES <= 81 {
+            let mut window = bits.window();
+            for _ in 0..RUNS_PER_WINDOW {
+                let run = &BOARD_RUNS[(window as usize) & ((1 << RUN_BITS) - 1)];
+                board.board[sq..sq + RUN_SQUARES].copy_from_slice(&run.pieces);
+                window >>= run.bits;
+                bits.cursor += usize::from(run.bits);
+                sq += usize::from(run.squares);
+            }
+        }
+        while sq + RUN_SQUARES <= 81 {
+            let run = &BOARD_RUNS[(bits.window() as usize) & ((1 << RUN_BITS) - 1)];
+            board.board[sq..sq + RUN_SQUARES].copy_from_slice(&run.pieces);
+            bits.cursor += usize::from(run.bits);
+            sq += usize::from(run.squares);
+        }
+        // 続く手駒の符号を盤のマスとして読まないよう、残りは 1 マスずつ読む。
+        while sq < 81 {
+            let entry = &BOARD[(bits.window() as usize) & 255];
+            board.board[sq] = entry.piece;
+            bits.cursor += usize::from(entry.bits);
+            sq += 1;
+        }
+        if kings > 0 {
+            board.board.copy_within(kings..first_king + kings, 0);
+        }
+        if kings == 2 {
+            board
+                .board
+                .copy_within(first_king + 2..last_king + 1, first_king + 1);
+        }
         if black_king_idx < 81 {
             board.board[black_king_idx as usize] = Piece::new(Color::Black, PieceType::King);
         }
@@ -360,48 +494,22 @@ impl ShogiBoard {
             board.board[white_king_idx as usize] = Piece::new(Color::White, PieceType::King);
         }
 
-        let mut words = data
-            .chunks_exact(4)
-            .map(|w| u32::from_le_bytes(w.try_into().unwrap()) as u64);
-        let mut bits = words.next().unwrap() >> 15;
-        let mut available = 32 - 15;
-        let mut cursor = 15;
-        for sq_idx in 0..81u8 {
-            // 玉位置はスキップ
-            if sq_idx == black_king_idx || sq_idx == white_king_idx {
-                continue;
+        if HANDS {
+            let mut counts = [0u8; 16];
+            while bits.cursor < 256 {
+                let mut window = bits.window();
+                for _ in 0..PackedBits::WINDOW / 7 {
+                    if bits.cursor >= 256 {
+                        break;
+                    }
+                    let entry = &HAND_COUNTS[(window & 127) as usize];
+                    counts[usize::from(entry.slot & 15)] += entry.count;
+                    window >>= entry.bits;
+                    bits.cursor += usize::from(entry.bits);
+                }
             }
-
-            if available < 8 {
-                // 不完全な符号の残りと盤面末尾の空マスは 0 で補う。
-                bits |= words.next().unwrap_or(0) << available;
-                available += 32;
-            }
-            let entry = BOARD[bits as u8 as usize];
-            board.board[sq_idx as usize] = entry.piece;
-            bits >>= entry.bits;
-            available -= entry.bits;
-            cursor += usize::from(entry.bits);
-        }
-
-        while cursor < 256 {
-            if available < 7 {
-                bits |= words.next().unwrap_or(0) << available;
-                available += 32;
-            }
-            let entry = HAND[(bits & 127) as usize];
-            bits >>= entry.bits;
-            available -= entry.bits;
-            cursor += usize::from(entry.bits);
-            if entry.piecebox {
-                continue;
-            }
-            let piece = entry.piece;
-            let pt = piece.piece_type;
-            match piece.color {
-                Color::Black => board.black_hand.add(pt, 1),
-                Color::White => board.white_hand.add(pt, 1),
-            }
+            board.black_hand.counts.copy_from_slice(&counts[..7]);
+            board.white_hand.counts.copy_from_slice(&counts[7..14]);
         }
 
         board
@@ -619,6 +727,60 @@ mod tests {
             (fast.score, fast.result, fast.ply),
             (slow.score, slow.result, slow.ply)
         );
+
+        let board_only = psv.decode_without_hands();
+        assert_eq!(board_only.board, slow.board);
+        assert_eq!(board_only.black_hand.counts, [0; 7]);
+        assert_eq!(board_only.white_hand.counts, [0; 7]);
+        assert_eq!(board_only.side_to_move, slow.side_to_move);
+        assert_eq!(board_only.black_king_sq, slow.black_king_sq);
+        assert_eq!(board_only.white_king_sq, slow.white_king_sq);
+    }
+
+    #[test]
+    fn every_run_at_every_bit_offset_matches_reference() {
+        // 盤の両端・隣どうし・同じマス・盤外。
+        const KINGS: [(u8, u8); 10] = [
+            (0, 80),
+            (80, 0),
+            (0, 1),
+            (80, 79),
+            (40, 41),
+            (44, 44),
+            (0, 0),
+            (80, 80),
+            (127, 30),
+            (81, 127),
+        ];
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut random = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut case = 0;
+        for run in 0..1u64 << RUN_BITS {
+            for offset in 0..8 {
+                let mut psv = PackedSfenValue::default();
+                for word in psv.data.chunks_exact_mut(8) {
+                    // 半分は 0 の bit を増やし、空マスの多い盤にする。
+                    let bits = random() & if case % 2 == 0 { u64::MAX } else { random() };
+                    word.copy_from_slice(&bits.to_le_bytes());
+                }
+                let (black, white) = KINGS[case % KINGS.len()];
+                psv.data[0] = black << 1 | case as u8 & 1;
+                psv.data[1] = white | psv.data[1] & 128;
+                let at = 15 + offset + (random() % 200) as usize / 8 * 8;
+                for bit in 0..RUN_BITS as usize {
+                    let (byte, mask) = ((at + bit) / 8, 1 << ((at + bit) % 8));
+                    psv.data[byte] &= !mask;
+                    psv.data[byte] |= if run >> bit & 1 != 0 { mask } else { 0 };
+                }
+                assert_decode_matches_reference(&psv);
+                case += 1;
+            }
+        }
     }
 
     #[test]
