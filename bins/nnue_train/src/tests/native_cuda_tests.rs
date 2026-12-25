@@ -3657,7 +3657,7 @@ fn full_feature_native_configurations_run_one_step() -> Result<(), Box<dyn std::
         let _ = trainer.step(&batch.as_ref(), 1.0e-3, 0.0, loss)?;
         let after = trainer.validate(&batch.as_ref(), 0.0, loss)?;
         assert!(after.loss.is_finite());
-        // The first Ranger step is too small to move the f32 loss, so compare the outputs.
+        // The first Ranger step can change the output without changing the f32 sigmoid prediction.
         assert_ne!(
             before.net_output, after.net_output,
             "the step left the weights unchanged"
