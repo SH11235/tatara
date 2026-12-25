@@ -6237,12 +6237,18 @@ __device__ __forceinline__ float2 partial_ft_gather_fp16_pair_sum(
     return sum;
 }
 
+// Whether the gradient of row `f` already holds a sum of this window of accumulated steps. The
+// gather overwrites the other rows, whose old values belong to an earlier window.
+__device__ __forceinline__ bool ft_window_adds(const unsigned* window_rows, unsigned f) {
+    return window_rows[f] != 0;
+}
+
 template <bool Active, bool Interleaved = false, bool Sampled = false>
 __device__ __forceinline__ void partial_ft_gather_fp16_pairs_impl(
     const __half* gradient, const unsigned* positions, const unsigned* offsets,
     float* result, const unsigned* shape, unsigned add, float scale, const unsigned* active_rows,
     const __half* nstm = nullptr, const unsigned* np = nullptr, const unsigned* no = nullptr,
-    const float* factors = nullptr) {
+    const float* factors = nullptr, const unsigned* window_rows = nullptr) {
     const unsigned rows = shape[0], base = shape[1], width = shape[3];
     const unsigned tile_width = 2 * blockDim.x;
     const unsigned piece_tiles = (rows + tile_width - 1) / tile_width;
@@ -6267,7 +6273,8 @@ __device__ __forceinline__ void partial_ft_gather_fp16_pairs_impl(
         float2 other = {};
         unsigned i = begin, j = no[f];
         const unsigned ne = no[f + 1];
-        if (i == end && j == ne && !active_rows[f]) return;
+        if (window_rows) add = ft_window_adds(window_rows, f);
+        if (i == end && j == ne && (add || !active_rows[f])) return;
         auto load = [&](const __half* input, unsigned position) {
             return load_ft_pair<Sampled>(input + col, position, rows, factors);
         };
@@ -6326,38 +6333,16 @@ extern "C" __global__ void ft_sampled_gather_interleaved(
         stm, sp, so, result, shape, 0, scale, active_rows, nstm, np, no, factors);
 }
 
-// Adds to the rows' existing gradients instead of replacing them.
-extern "C" __global__ void ft_sampled_gather_interleaved_add(
+// Adds to the gradients of the rows marked in `window_rows` and replaces those of the others.
+extern "C" __global__ void ft_sampled_gather_interleaved_window(
     const __half* stm, unsigned long long, const unsigned* sp, unsigned long long,
     const unsigned* so, unsigned long long, const __half* nstm, unsigned long long,
     const unsigned* np, unsigned long long, const unsigned* no, unsigned long long,
     float* result, unsigned long long, const unsigned* shape, unsigned long long,
-    float scale, const unsigned* active_rows, unsigned long long, const float* factors, unsigned long long) {
+    float scale, const unsigned* active_rows, unsigned long long, const float* factors, unsigned long long,
+    const unsigned* window_rows, unsigned long long) {
     partial_ft_gather_fp16_pairs_impl<true, true, true>(
-        stm, sp, so, result, shape, 1, scale, active_rows, nstm, np, no, factors);
-}
-
-// Clears the gradients of rows that appear for the first time in a window of accumulated steps.
-// One block covers up to 256 columns of one row.
-extern "C" __global__ void ft_window_clear_new_rows(
-    float* gradient, unsigned long long, const unsigned* shape, unsigned long long,
-    const unsigned* active_rows, unsigned long long, const unsigned* window_rows, unsigned long long
-) {
-    const unsigned rows = shape[0], base = shape[1], threats = shape[2], width = shape[3];
-    const unsigned span = 4 * blockDim.x;
-    const unsigned piece_tiles = (rows + span - 1) / span;
-    const bool threat = blockIdx.x >= base * piece_tiles;
-    const unsigned block = threat ? blockIdx.x - base * piece_tiles : blockIdx.x;
-    const unsigned row_width = threat ? width : rows;
-    const unsigned tiles = (row_width + span - 1) / span;
-    const unsigned feature = block / tiles;
-    const unsigned c = block % tiles * span + 4 * threadIdx.x;
-    if (c >= row_width || feature >= (threat ? threats : base)) return;
-    const unsigned row = (threat ? base : 0) + feature;
-    if (active_rows[row] == 0 || window_rows[row] != 0) return;
-    const auto start = (threat ? partial_ft_row_offset(base, rows) : 0)
-        + partial_ft_row_offset(feature, row_width);
-    *reinterpret_cast<float4*>(gradient + start + c) = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+        stm, sp, so, result, shape, 0, scale, active_rows, nstm, np, no, factors, window_rows);
 }
 
 // Marks in `target` every row marked in `source`.
@@ -7377,10 +7362,12 @@ extern "C" __global__ void ft_sampling_draw(
     norms[i] = keep ? 0x1p24f / threshold : 0.f;
 }
 
+// `add` 0 overwrites every row, 1 adds to every row and 2 adds only to the rows of `window_rows`.
 extern "C" __global__ void ft_sampled_gather(
     const void* gradient, unsigned long long, const unsigned* positions, unsigned long long,
     const unsigned* offsets, unsigned long long, float* result, unsigned long long,
     const unsigned* active, unsigned long long, const float* factors, unsigned long long,
+    const unsigned* window_rows, unsigned long long,
     unsigned first, unsigned features, unsigned rows, unsigned width, unsigned add,
     float scale, unsigned masked, unsigned fp16, unsigned tile) {
     const bool pair = fp16 && !(rows % 4 || width % 4);
@@ -7391,6 +7378,7 @@ extern "C" __global__ void ft_sampled_gather(
     const unsigned c = (tile ? blockIdx.y : blockIdx.x % tiles) * span + stride * threadIdx.x;
     if (feature >= features || c >= width) return;
     const unsigned f = first + feature;
+    if (add == 2) add = ft_window_adds(window_rows, f);
     unsigned p = offsets[f], end = offsets[f + 1];
     if (p == end && (add || (masked && !active[f]))) return;
     const unsigned col = c >= width / 2 ? c + (rows - width) / 2 : c;

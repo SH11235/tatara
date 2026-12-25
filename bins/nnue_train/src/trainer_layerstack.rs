@@ -8263,8 +8263,6 @@ impl GpuTrainer {
             }
         }
         #[cfg(feature = "native")]
-        let accumulate = self.begin_window_gradient()?;
-        #[cfg(feature = "native")]
         let tiled = self.sampling.is_none()
             && self.ft_gradient_tiles_supported
             && ft_gradient_tiles_dispatch(
@@ -8450,35 +8448,27 @@ impl GpuTrainer {
                     // SAFETY: both indices address the same batch. The row grid owns aligned
                     // column pairs in the real block and the mask covers both perspectives.
                     if let Some(sampling) = &self.sampling {
-                        macro_rules! gather {
-                            ($args:tt) => {
-                                if accumulate {
-                                    cuda_launch! {
-                                        kernel: ft_sampled_gather_interleaved_add,
-                                        stream: self.stream, module: self.module, config: config, args: $args
-                                    }
-                                } else {
-                                    cuda_launch! {
-                                        kernel: ft_sampled_gather_interleaved,
-                                        stream: self.stream, module: self.module, config: config, args: $args
-                                    }
-                                }
-                            };
-                        }
                         unsafe {
-                            gather!([
-                                slice(stm_grad),
-                                slice(stm.positions),
-                                slice(stm.offsets),
-                                slice(nstm_grad),
-                                slice(positions),
-                                slice(offsets),
-                                slice(self.ft_w_grad),
-                                slice(self.partial_ft_shape),
-                                dft_inv_scale,
-                                slice(self.ws.ft_active_rows),
-                                slice(sampling.factors)
-                            ])
+                            if let Some(window_rows) = self.ft_window_rows() {
+                                cuda_launch! {
+                                    kernel: ft_sampled_gather_interleaved_window,
+                                    stream: self.stream, module: self.module, config: config,
+                                    args: [slice(stm_grad), slice(stm.positions), slice(stm.offsets),
+                                           slice(nstm_grad), slice(positions), slice(offsets),
+                                           slice(self.ft_w_grad), slice(self.partial_ft_shape), dft_inv_scale,
+                                           slice(self.ws.ft_active_rows), slice(sampling.factors),
+                                           slice(window_rows)]
+                                }
+                            } else {
+                                cuda_launch! {
+                                    kernel: ft_sampled_gather_interleaved,
+                                    stream: self.stream, module: self.module, config: config,
+                                    args: [slice(stm_grad), slice(stm.positions), slice(stm.offsets),
+                                           slice(nstm_grad), slice(positions), slice(offsets),
+                                           slice(self.ft_w_grad), slice(self.partial_ft_shape), dft_inv_scale,
+                                           slice(self.ws.ft_active_rows), slice(sampling.factors)]
+                                }
+                            }
                         }?;
                     } else {
                         unsafe {
@@ -8503,7 +8493,13 @@ impl GpuTrainer {
             // 書き切るため grad_w の host 事前 memset は不要。nstm 側が足す行は必ず active。
             #[cfg(feature = "native")]
             if let Some(sampling) = &self.sampling {
-                sampling.gather(self, iter_idx, dft_inv_scale, active_rows_only, accumulate)?;
+                sampling.gather(
+                    self,
+                    iter_idx,
+                    dft_inv_scale,
+                    active_rows_only,
+                    self.ft_window_rows(),
+                )?;
                 if iter_idx == 0 {
                     prof_tick!("phD_stm");
                 } else {

@@ -47,7 +47,7 @@ pub(super) struct FtInterval {
     steps: u32,
     rate_sums: [f32; 6],
     weight_scales: [f32; 6],
-    /// Rows with a gradient in this window.
+    /// Rows with a gradient from the earlier steps of the open window.
     rows: DeviceBuffer<u32>,
     pub(super) norm_products: DeviceBuffer<f32>,
     /// Scalars of the latest step, reused when a superbatch ends inside a window.
@@ -132,37 +132,13 @@ impl GpuTrainer {
         })
     }
 
-    /// Prepares `ft_w_grad` for this step's gradients once `ws.ft_active_rows` is known. Returns
-    /// whether the gather has to add to it.
-    pub(super) fn begin_window_gradient(&self) -> Result<bool, Box<dyn std::error::Error>> {
-        let Some(window) = &self.ft_interval else {
-            return Ok(false);
-        };
-        let accumulate = window.steps != 0;
-        if accumulate {
-            const THREADS: u32 = 64;
-            let ft_out = self.ws.ft_out;
-            let tiles = |width: usize| width.div_ceil(4 * THREADS as usize);
-            let blocks = self.feature_set.base_ft_in() * tiles(ft_out)
-                + self.feature_set.threat_dims() * tiles(self.feature_set.threat_width(ft_out));
-            // SAFETY: each thread owns four columns of one real row; both masks cover all rows.
-            unsafe {
-                cuda_launch! {
-                    kernel: ft_window_clear_new_rows, stream: self.stream, module: self.module,
-                    config: LaunchConfig {
-                        grid_dim: (u32::try_from(blocks)?, 1, 1),
-                        block_dim: (THREADS, 1, 1),
-                        shared_mem_bytes: 0,
-                    },
-                    args: [slice(self.ft_w_grad), slice(self.partial_ft_shape),
-                           slice(self.ws.ft_active_rows), slice(window.rows)]
-                }
-            }?;
-        } else {
-            memset_zero(&self.stream, &window.rows)?;
-        }
-        self.merge_rows(&window.rows, &self.ws.ft_active_rows)?;
-        Ok(accumulate)
+    /// Rows whose gradients of the open window this step's gather has to keep. `None` when no
+    /// row holds one, so that the gather overwrites.
+    pub(super) fn ft_window_rows(&self) -> Option<&DeviceBuffer<u32>> {
+        self.ft_interval
+            .as_ref()
+            .filter(|w| w.steps != 0)
+            .map(|w| &w.rows)
     }
 
     fn merge_rows(
@@ -181,17 +157,25 @@ impl GpuTrainer {
         Ok(())
     }
 
-    /// After the gather, makes `ws.ft_active_rows` cover the whole window if this step closes it.
-    /// Returns false when the window stays open and the factorizer reductions can wait.
+    /// Call once every gradient of this step is in `ft_w_grad`. Makes `ws.ft_active_rows` cover
+    /// the whole window if this step closes it, and records the step's rows otherwise. Returns
+    /// false when the window stays open and the factorizer reductions can wait.
     pub(super) fn end_window_gradient(&self) -> Result<bool, Box<dyn std::error::Error>> {
         let Some(window) = &self.ft_interval else {
             return Ok(true);
         };
-        if !self.ft_window_closes(self.step_count + 1) {
-            return Ok(false);
+        let first = window.steps == 0;
+        if self.ft_window_closes(self.step_count + 1) {
+            if !first {
+                self.merge_rows(&self.ws.ft_active_rows, &window.rows)?;
+            }
+            return Ok(true);
         }
-        self.merge_rows(&self.ws.ft_active_rows, &window.rows)?;
-        Ok(true)
+        if first {
+            memset_zero(&self.stream, &window.rows)?;
+        }
+        self.merge_rows(&window.rows, &self.ws.ft_active_rows)?;
+        Ok(false)
     }
 
     /// Column norms for this step: the weights only change between windows, so the norms are
@@ -321,11 +305,13 @@ mod tests {
         interval: Option<u64>,
         gather: PartialGather,
         dense_rows: Option<usize>,
+        threat_width: usize,
     ) -> Result<GpuTrainer, Box<dyn std::error::Error>> {
         let spec = FeatureSet::HalfKaHmMerged
             .spec()
             .with_threat_profile(ThreatProfile::StepAttacker)
-            .with_threat_width(64)
+            .with_threat_width(threat_width)
+            .with_packed_threat()
             .with_ft_factorize()
             .with_threat_square_factorize();
         let mut t = GpuTrainer::new(
@@ -380,12 +366,30 @@ mod tests {
         Ok(t)
     }
 
+    /// A piece row and a Threat row that every position uses before `seed` 20 and then only at
+    /// 21, and another pair used again only at 22.
+    fn late_rows(spec: shogi_features::FeatureSetSpec) -> [[i32; 2]; 2] {
+        let base = spec.base_ft_in() as i32;
+        [[1, base + 1], [2, base + 2]]
+    }
+
     fn batch(spec: shogi_features::FeatureSetSpec, seed: i32) -> BatchDataOwned {
         let mut batch = BatchData::smoke_dummy(BATCH, spec);
         let rows = spec.ft_in() as i32;
+        let late = late_rows(spec);
         for list in [&mut batch.stm_indices, &mut batch.nstm_indices] {
             for index in list.iter_mut() {
                 *index = (*index % 5000 * 57 + seed * 57 * 1000).rem_euclid(rows);
+                if late.as_flattened().contains(index) {
+                    *index += late.len() as i32;
+                }
+            }
+        }
+        for (i, pair) in late.into_iter().enumerate() {
+            if seed < 20 || seed == 21 + i as i32 {
+                for position in batch.stm_indices.chunks_exact_mut(spec.max_active()) {
+                    position[2 * i..][..2].copy_from_slice(&pair);
+                }
             }
         }
         for (i, score) in batch.score.iter_mut().enumerate() {
@@ -405,16 +409,21 @@ mod tests {
     }
 
     /// The window's gradient is the sum of the gradients each step would produce alone, and the
-    /// FT weights and their forward copy move only on the closing step.
+    /// FT weights and their forward copy move only on the closing step. The gradient left by an
+    /// earlier window must not show up in rows that appear on a later step of the window.
     #[test]
     fn window_sums_gradients_and_updates_once() -> Result<(), Box<dyn std::error::Error>> {
         let ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(3)?;
-        for (gather, dense_rows) in [
-            (PartialGather::Row, None),
-            (PartialGather::Tile, None),
-            (PartialGather::Interleaved, Some(128)),
+        for (gather, dense_rows, threat_width) in [
+            (PartialGather::Row, None, 64),
+            (PartialGather::Row, Some(256), 64),
+            (PartialGather::Tile, None, FT_OUT),
+            (PartialGather::Tile, Some(256), 64),
+            (PartialGather::Interleaved, None, 64),
+            (PartialGather::Interleaved, Some(256), 64),
+            (PartialGather::Interleaved, Some(256), FT_OUT),
         ] {
-            let mut t = trainer(&ctx, Some(3), gather, dense_rows)?;
+            let mut t = trainer(&ctx, Some(3), gather, dense_rows, threat_width)?;
             for seed in 0..9 {
                 t.step(&batch(t.feature_set, seed).as_ref(), LR, 0.0, LOSS)?;
             }
@@ -443,6 +452,9 @@ mod tests {
             // Only the FT gradient is of interest: keep the layers after the FT in place so that
             // the three steps see the same network as above.
             let saved: Vec<Vec<f32>> = dense_state(&t)?;
+            let stale = vec![f32::NAN; t.ft_w_grad.len()];
+            t.ft_w_grad.copy_from_host(&t.stream, &stale)?;
+            let late = late_rows(t.feature_set).map(|pair| pair.map(|row| row as usize));
             for seed in 20..22 {
                 t.step(&batch(t.feature_set, seed).as_ref(), WINDOW_LR, 0.0, LOSS)?;
                 assert!(t.ft_window_is_open());
@@ -450,13 +462,27 @@ mod tests {
                 assert_eq!(t.ft_w.to_host_vec(&t.stream)?, weights);
                 assert_ne!(t.l1_w.to_host_vec(&t.stream)?, dense);
                 restore_dense_state(&mut t, &saved)?;
+                let window_rows = t.ft_window_rows().ok_or("a window with gradients")?;
+                let window_rows = window_rows.to_host_vec(&t.stream)?;
+                let marks = late.map(|pair| pair.map(|row| window_rows[row]));
+                assert_eq!(marks, [[seed as u32 - 20; 2], [0; 2]]);
             }
             t.step(&batch(t.feature_set, 22).as_ref(), WINDOW_LR, 0.0, LOSS)?;
             assert!(!t.ft_window_is_open());
+            let index = t.stm_index.as_ref().map(|stm| &stm.offsets);
+            if let (Some(_), Some(offsets)) = (dense_rows, index) {
+                // The piece row has no reference in the index, so only the gather can initialize it.
+                let offsets = offsets.to_host_vec(&t.stream)?;
+                assert_eq!(offsets[late[1][0]], offsets[late[1][0] + 1]);
+            }
             let (forward, gradient) = t.ft_forward_state_to_host_for_test()?;
             check_replayed_update(&t, &before, &gradient)?;
             let scale = expected.iter().fold(0.0_f64, |m, g| m.max(g.abs()));
             assert!(scale > 0.0);
+            for &row in late.as_flattened() {
+                let (start, width) = t.feature_set.ft_row_layout(row, FT_OUT);
+                assert!(expected[start..start + width].iter().any(|&g| g != 0.0));
+            }
             close(
                 &gradient[..real],
                 &expected[..real],
@@ -636,7 +662,7 @@ mod tests {
     #[test]
     fn superbatch_end_closes_a_short_window() -> Result<(), Box<dyn std::error::Error>> {
         let ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(3)?;
-        let mut t = trainer(&ctx, Some(6), PartialGather::Tile, None)?;
+        let mut t = trainer(&ctx, Some(6), PartialGather::Tile, None, 64)?;
         for seed in 0..8 {
             t.step(&batch(t.feature_set, seed).as_ref(), LR, 0.0, LOSS)?;
         }
