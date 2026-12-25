@@ -6426,7 +6426,10 @@ impl GpuTrainer {
     ) -> Option<std::sync::Arc<dyn nnue_train::packed_indices::IndexAllocator>> {
         self.ws.compact_inputs.as_ref()?;
         Some(std::sync::Arc::new(
-            crate::pinned_indices::PinnedIndexAllocator::new(&self.input_ring.copy_stream),
+            crate::pinned_indices::PinnedIndexAllocator::new(
+                &self.input_ring.copy_stream,
+                self.input_ring.waits_block(),
+            ),
         ))
     }
 

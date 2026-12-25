@@ -102,6 +102,11 @@ backend and can be combined when the requirements of each are met.
 | `--fuse-layerstack-tail` | Computes L2, L3, the loss and their gradients in one kernel | `--qat dense`, `--layerstack-head dense-concat`, 16, 32, 48, 64 or 80 L1 outputs, at most 64 L2 outputs |
 | `--ft-dense-rows N` | Sums the FT gradient of about the N most frequent rows with a matrix product; N is a multiple of 128 up to 4096 | `--ft-grad-keep` below 1, `--ft-fp16-out`, `--ft-out` and `--threat-width` divisible by 8; conflicts with `--freeze-ft`, `--psqt` and `--precision-steps` |
 
+`--blocking-gpu-wait` changes no computation. The threads that wait for the loss
+of a step or for an input transfer sleep instead of polling, which frees up to
+one CPU core for the data loader or other programs. Try it when the CPU limits
+the training speed.
+
 `--l1-shared-from-buckets` is on by default, and `--all-optim` includes
 `--ft-fp16-out`. Training stops at startup when a requirement is not met. The
 startup log also names requested options that stay inactive for the whole run

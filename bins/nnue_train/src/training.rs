@@ -4045,6 +4045,7 @@ mod tests {
             &["--ft-qa", "127"],
             &["--save-rate", "100", "--latest-checkpoint-rate", "5"],
             &["--validation-rate", "5"],
+            &["--blocking-gpu-wait"],
         ] {
             assert_eq!(
                 base.recipe_fingerprint(),
