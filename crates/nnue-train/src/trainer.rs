@@ -3972,6 +3972,9 @@ pub(crate) mod tests {
     #[test]
     fn latest_checkpoint_keeps_old_files_when_an_ancestor_sync_fails() {
         let dir = tempfile::tempdir().unwrap();
+        let reserved = dir.path().join(LATEST_CHECKPOINTS_DIR);
+        let leaf = reserved.join("team");
+        std::fs::create_dir_all(&leaf).unwrap();
         let mut latest = LatestCheckpoints::new(dir.path(), "team/net");
         latest.create_directory().unwrap();
         let files = ["ckpt", "loader.json"].map(|extension| {
@@ -3980,10 +3983,11 @@ pub(crate) mod tests {
         for file in files.iter().flatten() {
             std::fs::write(file, b"").unwrap();
         }
-        let parent = latest.directory.parent().unwrap().to_path_buf();
+        let mut synced = Vec::new();
         let error = latest
             .prune_after_sync(|directory| {
-                if directory == parent {
+                synced.push(directory.to_path_buf());
+                if directory == dir.path() {
                     Err(ErrorKind::PermissionDenied.into())
                 } else {
                     Ok(())
@@ -3991,6 +3995,7 @@ pub(crate) mod tests {
             })
             .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+        assert_eq!(synced, [leaf, reserved, dir.path().to_path_buf()]);
         assert!(files.iter().flatten().all(|file| file.is_file()));
     }
 

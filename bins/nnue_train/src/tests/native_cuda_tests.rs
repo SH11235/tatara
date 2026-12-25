@@ -3653,13 +3653,11 @@ fn full_feature_native_configurations_run_one_step() -> Result<(), Box<dyn std::
         }
         batch.score.fill(200.0);
         batch.wdl.fill(0.8);
+        let before = trainer.validate(&batch.as_ref(), 0.0, loss)?.loss;
         let _ = trainer.step(&batch.as_ref(), 1.0e-3, 0.0, loss)?;
-        assert!(
-            trainer
-                .validate(&batch.as_ref(), 0.0, loss)?
-                .loss
-                .is_finite()
-        );
+        let after = trainer.validate(&batch.as_ref(), 0.0, loss)?.loss;
+        assert!(after.is_finite());
+        assert_ne!(before, after, "the step left the weights unchanged");
         assert!(
             trainer.l3_b_m_to_host()?.iter().any(|&m| m != 0.0),
             "no gradient reached the output layer optimizer"
@@ -3688,8 +3686,11 @@ fn full_feature_native_configurations_run_one_step() -> Result<(), Box<dyn std::
     let mut batch = BatchData::smoke_dummy(SMOKE_BATCH, id.feature_set);
     batch.score.fill(200.0);
     batch.wdl.fill(0.8);
+    let before = trainer.forward(&batch.as_ref(), 0.0, sigmoid)?;
     let _ = trainer.step(&batch.as_ref(), 1.0e-3, 0.0, sigmoid)?;
-    assert!(trainer.forward(&batch.as_ref(), 0.0, sigmoid)?.is_finite());
+    let after = trainer.forward(&batch.as_ref(), 0.0, sigmoid)?;
+    assert!(after.is_finite());
+    assert_ne!(before, after, "the step left the weights unchanged");
     assert!(
         trainer.l1_w_m_to_host()?.iter().any(|&m| m != 0.0),
         "no gradient reached the L1 optimizer"
