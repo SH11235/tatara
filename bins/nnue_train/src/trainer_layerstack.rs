@@ -327,6 +327,36 @@ pub(crate) enum PartialGather {
     Row,
     Interleaved,
     Tile,
+    /// Both perspectives in one launch like [`Self::Interleaved`], one column slab at a time like
+    /// [`Self::Tile`].
+    InterleavedTile,
+}
+
+/// Block of the gathers that walk column slabs. Its threads split evenly over `rows` feature rows
+/// and each handles two columns.
+#[cfg(feature = "native")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GatherBlock {
+    pub(crate) threads: usize,
+    pub(crate) rows: usize,
+}
+
+#[cfg(feature = "native")]
+impl GatherBlock {
+    /// Shape of a block written as `THREADSxROWS`.
+    fn parse(shape: &str) -> Option<Self> {
+        let (threads, rows) = shape.split_once('x')?;
+        let (threads, rows): (usize, usize) = (threads.parse().ok()?, rows.parse().ok()?);
+        let valid = (32..=1024).contains(&threads)
+            && threads.is_multiple_of(32)
+            && rows > 0
+            && threads.is_multiple_of(rows);
+        valid.then_some(Self { threads, rows })
+    }
+
+    const fn columns(self) -> usize {
+        2 * self.threads / self.rows
+    }
 }
 
 #[cfg(feature = "native")]
@@ -337,10 +367,50 @@ struct StmInverseIndex {
 
 #[cfg(feature = "native")]
 impl PartialGather {
-    const TILE_COLUMNS: usize = 128;
+    const TILE_BLOCK: GatherBlock = GatherBlock {
+        threads: 128,
+        rows: 2,
+    };
+    const INTERLEAVED_TILE_BLOCK: GatherBlock = GatherBlock {
+        threads: 128,
+        rows: 1,
+    };
+
+    fn default_block(self) -> GatherBlock {
+        match self {
+            Self::InterleavedTile => Self::INTERLEAVED_TILE_BLOCK,
+            _ => Self::TILE_BLOCK,
+        }
+    }
+
+    /// Whether one launch reads both perspectives and needs an index for each.
+    fn is_interleaved(self) -> bool {
+        matches!(self, Self::Interleaved | Self::InterleavedTile)
+    }
+
+    /// The interleaved gathers skip rows without gradients, which only the fused optimizer allows.
+    fn or_row_without_fused_optimizer(self, width: usize, psqt: bool) -> Self {
+        if self.is_interleaved() && (!width.is_multiple_of(8) || psqt) {
+            Self::Row
+        } else {
+            self
+        }
+    }
 
     fn tile_bytes(batch: usize) -> usize {
-        batch.saturating_mul(Self::TILE_COLUMNS * 2)
+        batch.saturating_mul(Self::TILE_BLOCK.columns() * 2)
+    }
+
+    /// The interleaved gather for a GPU with a large L2. Going through all rows once per column
+    /// slab pays when the FP16 gradients of the `kept` positions exceed L2 but a slab of them fits.
+    fn interleaved_for(l2_bytes: usize, kept: usize, rows: usize, width: usize) -> Self {
+        let bytes = |columns: usize| kept.saturating_mul(2 * columns * 2);
+        let slab = bytes(Self::INTERLEAVED_TILE_BLOCK.columns());
+        if width == rows && bytes(rows) > l2_bytes && slab <= l2_bytes {
+            Self::InterleavedTile
+        } else {
+            Self::Interleaved
+        }
     }
 
     fn cache_limited(l2_bytes: usize, batch: usize) -> bool {
@@ -348,24 +418,48 @@ impl PartialGather {
         (1..LARGE_L2_BYTES).contains(&l2_bytes) && Self::tile_bytes(batch) > l2_bytes / 2
     }
 
+    /// The layout that `request` names, its block, and whether L2 pressure chose it.
     fn select(
         request: &str,
         l2_bytes: usize,
         batch: usize,
         rows: usize,
         width: usize,
-    ) -> Result<(Self, bool), &'static str> {
+    ) -> Result<(Self, GatherBlock, bool), &'static str> {
         const TILE_MIN_COMBINED_WIDTH: usize = 5120;
-        match request {
-            "row" => Ok((Self::Row, false)),
-            "interleaved" => Ok((Self::Interleaved, false)),
-            "tile" => Ok((Self::Tile, false)),
-            "auto" if Self::cache_limited(l2_bytes, batch) => Ok((Self::Tile, true)),
-            "auto" if rows + width >= TILE_MIN_COMBINED_WIDTH => Ok((Self::Tile, false)),
-            "auto" if l2_bytes >= LARGE_L2_BYTES => Ok((Self::Interleaved, false)),
-            "auto" => Ok((Self::Row, false)),
-            _ => Err("TATARA_PARTIAL_GATHER must be auto, row, tile, or interleaved"),
-        }
+        let (name, shape) = match request.split_once(':') {
+            Some((name, shape)) => (name, Some(shape)),
+            None => (request, None),
+        };
+        let (layout, cache_limited) = match name {
+            "row" => (Self::Row, false),
+            "interleaved" => (Self::Interleaved, false),
+            "tile" => (Self::Tile, false),
+            "interleaved-tile" => (Self::InterleavedTile, false),
+            "auto" if Self::cache_limited(l2_bytes, batch) => (Self::Tile, true),
+            "auto" if rows + width >= TILE_MIN_COMBINED_WIDTH => (Self::Tile, false),
+            "auto" if l2_bytes >= LARGE_L2_BYTES => {
+                (Self::interleaved_for(l2_bytes, batch, rows, width), false)
+            }
+            "auto" => (Self::Row, false),
+            _ => {
+                return Err(
+                    "TATARA_PARTIAL_GATHER must be auto, row, interleaved, tile, or interleaved-tile",
+                );
+            }
+        };
+        let block = match shape {
+            None => layout.default_block(),
+            Some(shape) if matches!(name, "tile" | "interleaved-tile") => {
+                GatherBlock::parse(shape).ok_or(
+                    "the block of TATARA_PARTIAL_GATHER must be THREADSxROWS, with threads a multiple of 32 up to 1024 that rows divides",
+                )?
+            }
+            Some(_) => {
+                return Err("only tile and interleaved-tile take a block in TATARA_PARTIAL_GATHER");
+            }
+        };
+        Ok((layout, block, cache_limited))
     }
 }
 
@@ -433,14 +527,18 @@ pub(crate) fn partial_ft_gather_row_config(
 }
 
 #[cfg(feature = "native")]
-pub(crate) fn partial_ft_gather_tile_config(features: usize, width: usize) -> LaunchConfig {
+pub(crate) fn partial_ft_gather_tile_config(
+    features: usize,
+    width: usize,
+    block: GatherBlock,
+) -> LaunchConfig {
     LaunchConfig {
         grid_dim: (
-            features.div_ceil(2) as u32,
-            width.div_ceil(PartialGather::TILE_COLUMNS) as u32,
+            features.div_ceil(block.rows) as u32,
+            width.div_ceil(block.columns()) as u32,
             1,
         ),
-        block_dim: (64, 2, 1),
+        block_dim: ((block.threads / block.rows) as u32, block.rows as u32, 1),
         shared_mem_bytes: 0,
     }
 }
@@ -488,6 +586,89 @@ impl GpuTrainer {
     /// optimizer, which skips rows without gradients.
     pub(crate) fn gathers_tiles_for_cache(&self) -> bool {
         self.cache_tile && self.ft_fused_optimizer_applies(self.step_count + 1)
+    }
+
+    /// Chooses again between the interleaved gathers for the expected number of positions in the
+    /// FT gradient. A layout chosen by name or for other reasons stays.
+    fn refresh_auto_interleaved_gather(&mut self, keep_ratio: f32) {
+        let Some(l2_bytes) = self.auto_interleaved_l2_bytes else {
+            return;
+        };
+        let rows = self.ws.ft_out;
+        let kept = (self.ws.len_batch as f64 * f64::from(keep_ratio)).ceil() as usize;
+        let width = self.feature_set.threat_width(rows);
+        let layout = PartialGather::interleaved_for(l2_bytes, kept, rows, width);
+        if layout != self.partial_gather {
+            println!("[threat] partial-width gather: {layout:?} (about {kept} kept positions)");
+            self.partial_gather = layout;
+            self.gather_block = layout.default_block();
+        }
+    }
+
+    /// Gathers both perspectives into the real block, one column slab at a time. `stm` is the
+    /// index of the side to move and the workspace holds that of the other side.
+    fn launch_ft_gather_interleaved_tile(
+        &self,
+        stm: &StmInverseIndex,
+        scale: f32,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let ws = &self.ws;
+        let rows = ws.ft_out;
+        let [stm_grad, nstm_grad] = [&ws.dft_stm_out_h, &ws.dft_nstm_out_h]
+            .map(|side| side.as_ref().expect("FP16 gradients allocated"));
+        // The kernel reads the factors and the window's mask only when they exist.
+        let factors = self
+            .sampling
+            .as_ref()
+            .map_or(&self.ft_w_grad, |s| &s.factors);
+        let window = self.ft_window_rows();
+        let window_rows = window.unwrap_or(&ws.ft_active_rows);
+        let base = self.feature_set.base_ft_in();
+        let threats = self.feature_set.threat_dims();
+        for (first, count, width) in [
+            (0, base, rows),
+            (base, threats, self.feature_set.threat_width(rows)),
+        ] {
+            if count == 0 {
+                continue;
+            }
+            // SAFETY: both indices address the same batch, each launch owns its section of the
+            // packed real block in aligned column pairs, and the masks cover every real row.
+            unsafe {
+                cuda_launch! {
+                    kernel: ft_gather_interleaved_tile, stream: self.stream, module: self.module,
+                    config: partial_ft_gather_tile_config(count, width, self.gather_block),
+                    args: [slice(stm_grad), slice(stm.positions), slice(stm.offsets),
+                           slice(nstm_grad), slice(ws.feat_positions), slice(ws.feat_offsets),
+                           slice(self.ft_w_grad), slice(ws.ft_active_rows), slice(factors),
+                           slice(window_rows), first as u32, count as u32, rows as u32,
+                           width as u32, scale, u32::from(self.sampling.is_some()),
+                           u32::from(window.is_some())]
+                }
+            }?;
+        }
+        Ok(())
+    }
+
+    /// Replaces the automatically chosen gather. Call before configuring anything that uses it.
+    #[cfg(test)]
+    fn force_gather_for_test(
+        &mut self,
+        layout: PartialGather,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        self.auto_interleaved_l2_bytes = None;
+        self.partial_gather = layout;
+        self.gather_block = layout.default_block();
+        self.stm_index = if layout.is_interleaved() {
+            let slots = self.ws.len_batch * self.ws.max_active;
+            Some(StmInverseIndex {
+                offsets: DeviceBuffer::zeroed(&self.stream, self.ws.ft_in + 1)?,
+                positions: DeviceBuffer::zeroed(&self.stream, slots)?,
+            })
+        } else {
+            None
+        };
+        Ok(())
     }
 
     fn partial_fused_output(&self) -> u32 {
@@ -2365,6 +2546,11 @@ pub(crate) struct GpuTrainer {
     #[cfg(feature = "native")]
     partial_gather: PartialGather,
     #[cfg(feature = "native")]
+    gather_block: GatherBlock,
+    /// L2 size of the GPU if it made the automatic choice an interleaved gather.
+    #[cfg(feature = "native")]
+    auto_interleaved_l2_bytes: Option<usize>,
+    #[cfg(feature = "native")]
     cache_tile: bool,
     #[cfg(feature = "native")]
     stm_index: Option<StmInverseIndex>,
@@ -3249,7 +3435,7 @@ impl GpuTrainer {
         #[cfg(feature = "native")]
         let l2_bytes = ctx.l2_cache_bytes().unwrap_or_default();
         #[cfg(feature = "native")]
-        let (partial_gather, cache_tile) = if !forward_only
+        let (partial_gather, gather_block, cache_tile, auto_interleaved_l2_bytes) = if !forward_only
             && precision.ft_fp16_out
             && packed
             && ft_out.is_multiple_of(4)
@@ -3258,16 +3444,27 @@ impl GpuTrainer {
             let request =
                 std::env::var_os("TATARA_PARTIAL_GATHER").unwrap_or_else(|| "auto".into());
             let request = request.to_str().unwrap_or_default();
-            let (mode, cache_tile) =
+            let (mode, block, cache_tile) =
                 PartialGather::select(request, l2_bytes, batch_size, ft_out, width)?;
+            let mode = mode.or_row_without_fused_optimizer(width, psqt_init.is_some());
+            let shape = match mode {
+                PartialGather::Tile | PartialGather::InterleavedTile => {
+                    format!(", block={}x{}", block.threads, block.rows)
+                }
+                PartialGather::Row | PartialGather::Interleaved => String::new(),
+            };
             println!(
-                "[threat] partial-width gather: {mode:?} (request={request}, l2_bytes={l2_bytes}, tile_bytes={}, combined_width={})",
+                "[threat] partial-width gather: {mode:?} (request={request}, l2_bytes={l2_bytes}, tile_bytes={}, combined_width={}{shape})",
                 PartialGather::tile_bytes(batch_size),
                 ft_out + width
             );
-            (mode, cache_tile)
+            let automatic = request == "auto" && mode.is_interleaved();
+            (mode, block, cache_tile, automatic.then_some(l2_bytes))
         } else {
-            (PartialGather::Row, false)
+            if !forward_only && std::env::var_os("TATARA_PARTIAL_GATHER").is_some() {
+                println!("[threat] TATARA_PARTIAL_GATHER has no effect with these options");
+            }
+            (PartialGather::Row, PartialGather::TILE_BLOCK, false, None)
         };
         #[cfg(feature = "native")]
         let partial_fold =
@@ -3592,6 +3789,10 @@ impl GpuTrainer {
             #[cfg(feature = "native")]
             partial_gather,
             #[cfg(feature = "native")]
+            gather_block,
+            #[cfg(feature = "native")]
+            auto_interleaved_l2_bytes,
+            #[cfg(feature = "native")]
             sampling: None,
             #[cfg(feature = "native")]
             speed: Default::default(),
@@ -3606,10 +3807,7 @@ impl GpuTrainer {
             #[cfg(feature = "native")]
             cache_tile,
             #[cfg(feature = "native")]
-            stm_index: if partial_gather == PartialGather::Interleaved
-                && width.is_multiple_of(8)
-                && psqt_init.is_none()
-            {
+            stm_index: if partial_gather.is_interleaved() {
                 Some(StmInverseIndex {
                     offsets: DeviceBuffer::zeroed(&stream, feature_set.ft_in() + 1)?,
                     positions: DeviceBuffer::zeroed(
@@ -5134,7 +5332,7 @@ impl GpuTrainer {
                         unsafe {
                             cuda_launch! {
                                 kernel: partial_ft_gather_fp16_pairs_active_tile, stream: self.stream, module: self.module,
-                                config: partial_ft_gather_tile_config(count, packed_width),
+                                config: partial_ft_gather_tile_config(count, packed_width, self.gather_block),
                                 args: [slice(gradient), slice(self.ws.feat_positions), slice(self.ws.feat_offsets),
                                        slice(self.ft_w_grad), slice(self.ws.ft_active_rows), first as u32,
                                        count as u32, rows as u32, packed_width as u32, perspective as u32, scale]
@@ -8446,7 +8644,10 @@ impl GpuTrainer {
             prof_tick!("phC_scat");
             #[cfg(feature = "native")]
             if let Some(stm) = interleaved {
-                if iter_idx == 1 {
+                if iter_idx == 1 && self.partial_gather == PartialGather::InterleavedTile {
+                    self.launch_ft_gather_interleaved_tile(stm, dft_inv_scale)?;
+                    prof_tick!("phD_interleaved");
+                } else if iter_idx == 1 {
                     let config = partial_ft_gather_row_config(
                         self.feature_set.base_ft_in(),
                         self.feature_set.threat_dims(),
@@ -9434,6 +9635,60 @@ trainer_backend_impl! {
 #[cfg(all(test, feature = "native"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gather_selection_follows_l2_and_width() -> Result<(), &'static str> {
+        const BATCH: usize = 65536;
+        const LARGE: usize = 96 << 20;
+        let auto = |l2, width| PartialGather::select("auto", l2, BATCH, 1536, width);
+        let block = |threads, rows| GatherBlock { threads, rows };
+        let (tile, slabs) = (PartialGather::Tile, PartialGather::InterleavedTile);
+        assert_eq!(auto(6 << 20, 1536)?, (tile, block(128, 2), true));
+        assert_eq!(auto(LARGE, 1536)?, (slabs, block(128, 1), false));
+        assert_eq!(auto(LARGE, 512)?.0, PartialGather::Interleaved);
+        // Without L2 pressure from the kept gradients, or when not even a slab fits, the slabs
+        // cannot save memory traffic.
+        for (kept, expected) in [
+            (BATCH / 2, slabs),
+            (BATCH / 8, PartialGather::Interleaved),
+            (BATCH * 4, PartialGather::Interleaved),
+        ] {
+            let layout = PartialGather::interleaved_for(LARGE, kept, 1536, 1536);
+            assert_eq!(layout, expected, "{kept}");
+        }
+        let select = |request| PartialGather::select(request, LARGE, BATCH, 1536, 512);
+        assert_eq!(select("interleaved")?.0, PartialGather::Interleaved);
+        assert_eq!(select("interleaved-tile")?, (slabs, block(128, 1), false));
+        assert_eq!(select("interleaved-tile:512x4")?.1, block(512, 4));
+        assert_eq!(select("tile:512x8")?, (tile, block(512, 8), false));
+        for request in ["auto", "interleaved", "interleaved-tile"] {
+            for (width, psqt, falls_back) in
+                [(512, false, false), (500, false, true), (512, true, true)]
+            {
+                let chosen = PartialGather::select(request, LARGE, BATCH, 1536, width)?.0;
+                assert!(chosen.is_interleaved());
+                let expected = if falls_back {
+                    PartialGather::Row
+                } else {
+                    chosen
+                };
+                let runs = chosen.or_row_without_fused_optimizer(width, psqt);
+                assert_eq!(runs, expected, "{request} {width} {psqt}");
+            }
+        }
+        for request in [
+            "row:64x1",
+            "auto:64x1",
+            "tile:",
+            "tile:100x2",
+            "tile:128x3",
+            "tile:128x0",
+            "slab",
+        ] {
+            assert!(select(request).is_err(), "{request}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn ft_sampling_identity_mask_and_bias() -> Result<(), Box<dyn std::error::Error>> {

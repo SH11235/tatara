@@ -115,7 +115,7 @@ Usually you can leave `--ft-pair-rows` and `--l1-shared-from-buckets` at their d
 pairs only when the trainer automatically chooses tile gather because a column
 tile takes more than half of the GPU's L2 cache (known L2 below 80 MiB).
 The limit is zero otherwise, including when width alone selects tile,
-`TATARA_PARTIAL_GATHER` forces `row`, `interleaved` or `tile`, the Threat width
+`TATARA_PARTIAL_GATHER` forces a gather, the Threat width
 is not divisible by eight, or the run only evaluates or rescores positions. The startup log gives the limit and reason.
 
 Pairing requires native CUDA training with trainable FT weights, FP16 FT output
@@ -132,11 +132,25 @@ These recommendations are for FT 1536, Threat 512, 16 buckets and batch size 655
 | RTX 5090 (about 96 MiB L2) | Interleaved | `auto` (resolves to 0) |
 | Other GPUs | Depends on L2 size | `auto`, then compare 0 and 1000 with the steps below |
 
-Leave pairing off when the automatic gather is interleaved, because pairing
-switches it to row gather. Tile gather keeps its layout for real rows and uses
+With full-width Threat and `--ft-i8-clamp` or `--threat-square-factorize`, a GPU with a large L2 uses interleaved tile gather when
+the kept FT gradients exceed L2 but 256 columns of them fit.
+
+Leave pairing off when the automatic gather is interleaved or interleaved tile,
+because pairing switches it to row gather. Tile gather keeps its layout for real rows and uses
 row gather for pairs. Pairing needs about 60 MiB more GPU memory in this
 configuration. With `auto`, training continues without pairs if that memory is
 not available.
+
+To compare gathers, set `TATARA_PARTIAL_GATHER` to `row`, `interleaved`, `tile`
+or `interleaved-tile`; the default is `auto`. The last two accept the threads
+and feature rows of a GPU block, for example `interleaved-tile:512x4`. A block
+covers `2 * threads / rows` columns. The variable applies to native CUDA training
+with FP16 FT output and a partial `--threat-width`, `--ft-i8-clamp` or
+`--threat-square-factorize`, when both widths are divisible by four. The
+interleaved gathers also need a Threat width divisible by eight, and so does tile
+gather without `--ft-grad-keep`; otherwise row gather runs. The startup log names
+the gather chosen before feature pairing is set up, or says that the variable has
+no effect.
 
 To check your GPU, run four short training jobs with the same data and settings
 and separate output directories. Run `--ft-pair-rows 0` then
