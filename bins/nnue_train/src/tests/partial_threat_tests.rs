@@ -550,6 +550,131 @@ fn check_partial_threat_active_gather_bits(
     Ok(())
 }
 
+/// The gathers of an update window overwrite the rows that are new in it. The reference clears
+/// those rows first and then adds to every row.
+#[cfg(feature = "native")]
+#[test]
+fn window_gathers_match_clearing_new_rows() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::trainer_layerstack::{partial_ft_gather_row_config, partial_ft_gather_tile_config};
+
+    const BATCH: usize = 61;
+    const PIECES: usize = 5;
+    const THREATS: usize = 3;
+    // (active, already in the window, references of each side)
+    const FEATURES: [(u32, u32, [usize; 2]); PIECES + THREATS] = [
+        (1, 1, [29, 14]),
+        (1, 0, [13, 33]),
+        (1, 0, [0, 7]),
+        (1, 0, [0, 0]),
+        (0, 0, [0, 0]),
+        (1, 0, [27, 0]),
+        (1, 1, [0, 0]),
+        (0, 1, [0, 0]),
+    ];
+    let ctx = test_cuda_context()?;
+    let stream = gpu_runtime::create_compute_stream(&ctx)?;
+    let module = load_kernel_module_with_fallback(&ctx, "nnue_train")?;
+    let active = DeviceBuffer::from_host(&stream, &FEATURES.map(|f| f.0))?;
+    let window = DeviceBuffer::from_host(&stream, &FEATURES.map(|f| f.1))?;
+    let every_row = DeviceBuffer::from_host(&stream, &[1_u32; PIECES + THREATS])?;
+    let factors: Vec<f32> = (0..BATCH).map(|p| 1.0 + (p % 7) as f32 * 0.37).collect();
+    let factors = DeviceBuffer::from_host(&stream, &factors)?;
+    let index = |side: usize| -> Result<_, Box<dyn std::error::Error>> {
+        let (mut positions, mut offsets) = (Vec::new(), vec![0_u32]);
+        for (f, feature) in FEATURES.iter().enumerate() {
+            positions
+                .extend((0..feature.2[side]).map(|i| ((i * 23 + f * 5 + side) % BATCH) as u32));
+            offsets.push(positions.len() as u32);
+        }
+        Ok((
+            DeviceBuffer::from_host(&stream, &positions)?,
+            DeviceBuffer::from_host(&stream, &offsets)?,
+        ))
+    };
+    let index = [index(0)?, index(1)?];
+    for (rows, width) in [(1536_usize, 512_usize), (1536, 1536), (520, 168)] {
+        let gradients = [0, 1].map(|side| {
+            let values: Vec<f16> = (0..BATCH * rows)
+                .map(|i| (((i * 277 + side * 91) % 4099) as f32 * 0.03 - 61.0) as f16)
+                .collect();
+            DeviceBuffer::from_host(&stream, &values)
+        });
+        let [stm, nstm] = gradients;
+        let gradients = [stm?, nstm?];
+        let shape = [rows, PIECES, THREATS, width].map(|n| n as u32);
+        let shape = DeviceBuffer::from_host(&stream, &shape)?;
+        let (mut stale, mut cleared) = (Vec::new(), Vec::new());
+        for (f, &(live, old, _)) in FEATURES.iter().enumerate() {
+            for c in 0..if f < PIECES { rows } else { width } {
+                let sum = (f * 31 + c) as f32 * 0.01 - 3.0;
+                stale.push(if old == 1 { sum } else { f32::NAN });
+                cleared.push(match (live, old) {
+                    (_, 1) => sum,
+                    (1, _) => 0.0,
+                    _ => f32::NAN,
+                });
+            }
+        }
+        for layout in ["row", "tile", "interleaved"] {
+            let run = |clear_first: bool| -> Result<_, Box<dyn std::error::Error>> {
+                let start = if clear_first { &cleared } else { &stale };
+                let result = DeviceBuffer::from_host(&stream, start)?;
+                let mask = if clear_first { &every_row } else { &window };
+                if layout == "interleaved" {
+                    let config = partial_ft_gather_row_config(PIECES, THREATS, rows, width)?;
+                    // SAFETY: the indices and the grid match the packed shape.
+                    unsafe {
+                        cuda_launch! {
+                            kernel: ft_sampled_gather_interleaved_window,
+                            stream: stream, module: module, config: config,
+                            args: [slice(gradients[0]), slice(index[0].0), slice(index[0].1),
+                                   slice(gradients[1]), slice(index[1].0), slice(index[1].1),
+                                   slice(result), slice(shape), 0.013_f32, slice(active),
+                                   slice(factors), slice(mask)]
+                        }
+                    }?;
+                    return Ok(result.to_host_vec(&stream)?);
+                }
+                for side in 0..2 {
+                    let add = if side == 0 && !clear_first { 2_u32 } else { 1 };
+                    for (first, count, width) in [(0, PIECES, rows), (PIECES, THREATS, width)] {
+                        let tile = layout == "tile";
+                        let config = if tile {
+                            partial_ft_gather_tile_config(count, width)
+                        } else {
+                            partial_ft_gather_row_config(0, count, rows, width)?
+                        };
+                        // SAFETY: each launch covers one section of the packed shape.
+                        unsafe {
+                            cuda_launch! {
+                                kernel: ft_sampled_gather, stream: stream, module: module, config: config,
+                                args: [slice(gradients[side]), slice(index[side].0), slice(index[side].1),
+                                       slice(result), slice(active), slice(factors), slice(mask),
+                                       first as u32, count as u32, rows as u32, width as u32, add,
+                                       0.013_f32, 1_u32, 1_u32, u32::from(tile)]
+                            }
+                        }?;
+                    }
+                }
+                Ok(result.to_host_vec(&stream)?)
+            };
+            let (actual, expected) = (run(false)?, run(true)?);
+            let mut changed = 0;
+            for (i, (&a, &e)) in actual.iter().zip(&expected).enumerate() {
+                assert!(
+                    a == e || (a.is_nan() && e.is_nan() && stale[i].is_nan()),
+                    "{layout} {rows}/{width} element {i}: {a} {e}"
+                );
+                changed += usize::from(stale[i].is_nan() && a != 0.0 && !a.is_nan());
+            }
+            assert!(changed > rows, "{layout} {rows}/{width}");
+            // Only the unused row outside the window keeps its old value.
+            assert_eq!(actual.iter().filter(|a| a.is_nan()).count(), rows);
+        }
+    }
+    Ok(())
+}
+
 #[cfg(feature = "native")]
 #[test]
 fn partial_threat_expand_indices_and_forward_piece_limits() -> Result<(), Box<dyn std::error::Error>>
@@ -1662,7 +1787,7 @@ fn ft_sampling_unbiased_zero_and_replay() -> Result<(), Box<dyn std::error::Erro
             unsafe {
                 cuda_launch! {kernel:ft_sampled_gather,stream:stream,module:module,config:config,
                 args:[slice(g),slice(positions),slice(offsets),slice(result),slice(active),slice(factors),
-                0_u32,4_u32,8_u32,4_u32,side as u32,1.0_f32,1_u32,1_u32,tile]}?;
+                slice(active),0_u32,4_u32,8_u32,4_u32,side as u32,1.0_f32,1_u32,1_u32,tile]}?;
             }
         }
         for (j, x) in result.to_host_vec(&stream)?.into_iter().enumerate() {
@@ -1687,10 +1812,10 @@ fn ft_sampling_unbiased_zero_and_replay() -> Result<(), Box<dyn std::error::Erro
     unsafe {
         cuda_launch! {kernel:ft_sampled_gather,stream:stream,module:module,config:row,
         args:[slice(a),slice(positions),slice(offsets),slice(result),slice(active),slice(factors),
-        0_u32,4_u32,8_u32,4_u32,0_u32,1.0_f32,1_u32,1_u32,0_u32]}?;
+        slice(active),0_u32,4_u32,8_u32,4_u32,0_u32,1.0_f32,1_u32,1_u32,0_u32]}?;
         cuda_launch! {kernel:ft_sampled_gather,stream:stream,module:module,config:row,
         args:[slice(b),slice(np),slice(no),slice(result),slice(active),slice(factors),
-        0_u32,4_u32,8_u32,4_u32,1_u32,1.0_f32,1_u32,1_u32,0_u32]}?;
+        slice(active),0_u32,4_u32,8_u32,4_u32,1_u32,1.0_f32,1_u32,1_u32,0_u32]}?;
         cuda_launch! {kernel:ft_sampled_gather_interleaved,stream:stream,module:module,config:row,
         args:[slice(a),slice(positions),slice(offsets),slice(b),slice(np),slice(no),
         slice(combined),slice(shape),1.0_f32,slice(active),slice(factors)]}?;
