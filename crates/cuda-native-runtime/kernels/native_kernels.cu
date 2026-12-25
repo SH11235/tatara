@@ -391,6 +391,13 @@ __device__ __forceinline__ int ft_pairwise_qa255_level(float a, float b) {
     return (qa * qb) >> 9;
 }
 
+// The FT activation `clamp(x, 0, 1)` in units of 1/255, from the integer sum of the weight levels
+// and a bias already rounded to a multiple of 1/255.
+__device__ __forceinline__ unsigned int ft_activation_level_qa255(int sum, float bias) {
+    const int level = sum + __float2int_rn(bias * 255.0F);
+    return static_cast<unsigned int>(min(255, max(0, level)));
+}
+
 // `floor(clamp(x * 127, 0, 127))` evaluated in single precision without rounding the
 // product first. While `x * 127` is finite, `product` is its nearest float and `error`, from
 // `fmaf`, the exact remainder. Inside the unsaturated range, a `product` that is not an integer
@@ -2018,6 +2025,42 @@ extern "C" __global__ void ft_post_perspective_fwd_fp16_sorted(
     float scale
 ) {
     ft_post_perspective_fwd_fp16_sorted_impl<false>(stm_output, nstm_output, bias, inverse_permutation, combined, batch, ft_dimension, scale);
+}
+
+// `ft_post_perspective_fwd_fp16_qat_qa255_sorted` for activations stored as levels of 1/255.
+// Each thread writes four columns, so half of `ft_dimension` must be a multiple of four.
+extern "C" __global__ void ft_post_perspective_fwd_u8_sorted(
+    const unsigned char* stm_output, unsigned long long,
+    const unsigned char* nstm_output, unsigned long long,
+    const int* inverse_permutation, unsigned long long,
+    float* combined, unsigned long long,
+    signed char* levels, unsigned long long,
+    unsigned int batch,
+    unsigned int ft_dimension,
+    unsigned int write_combined
+) {
+    const unsigned int index = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned int stride = ft_dimension / 4;
+    const unsigned int batch_index = index / stride;
+    if (batch_index >= batch) {
+        return;
+    }
+    const unsigned int row = (index % stride) * 4;
+    const unsigned int half = ft_dimension / 2;
+    const unsigned char* source = (row < half ? stm_output : nstm_output) +
+        static_cast<unsigned long long>(batch_index) * ft_dimension + row % half;
+    const uchar4 first = *reinterpret_cast<const uchar4*>(source);
+    const uchar4 second = *reinterpret_cast<const uchar4*>(source + half);
+    const uchar4 level = make_uchar4(
+        (first.x * second.x) >> 9, (first.y * second.y) >> 9,
+        (first.z * second.z) >> 9, (first.w * second.w) >> 9);
+    const unsigned long long dst =
+        static_cast<unsigned long long>(inverse_permutation[batch_index]) * ft_dimension + row;
+    *reinterpret_cast<uchar4*>(levels + dst) = level;
+    if (write_combined) {
+        *reinterpret_cast<float4*>(combined + dst) = make_float4(
+            level.x / 127.0F, level.y / 127.0F, level.z / 127.0F, level.w / 127.0F);
+    }
 }
 
 extern "C" __global__ void ft_post_perspective_fwd_fp16_qat_sorted(
@@ -4424,13 +4467,46 @@ extern "C" __global__ void psqt_diff_sparse_bwd(
     }
 }
 
+// Clamped activations of columns `column` and `half + column`, and whether the clamp passes gradient.
+struct FtActivationPair {
+    float a;
+    float b;
+    bool pass_a;
+    bool pass_b;
+};
+
+// Byte activations hold `clamp(x, 0, 1)` in units of 1/255 with the bias included; the clamp then
+// passes gradient strictly between its end levels.
 template <typename Activation>
+__device__ __forceinline__ FtActivationPair load_ft_activation_pair(
+    const Activation* output, const float* bias, unsigned int column, unsigned int half
+) {
+    if constexpr (sizeof(Activation) == 1) {
+        const unsigned int a = output[column];
+        const unsigned int b = output[half + column];
+        return {static_cast<float>(a) * (1.0F / 255.0F), static_cast<float>(b) * (1.0F / 255.0F),
+                a > 0U && a < 255U, b > 0U && b < 255U};
+    } else {
+        float a;
+        float b;
+        if constexpr (sizeof(Activation) == sizeof(float)) {
+            a = output[column] + bias[column];
+            b = output[half + column] + bias[half + column];
+        } else {
+            a = __half2float(output[column]) + bias[column];
+            b = __half2float(output[half + column]) + bias[half + column];
+        }
+        return {native_clamp_unit(a), native_clamp_unit(b), a > 0.0F && a < 1.0F, b > 0.0F && b < 1.0F};
+    }
+}
+
+template <typename Activation, typename Gradient>
 __device__ __forceinline__ void native_ft_post_perspective_grad_fused(
     const float* combined_gradient_a,
     const float* combined_gradient_b,
     const Activation* ft_output,
     const float* bias,
-    Activation* ft_gradient,
+    Gradient* ft_gradient,
     float* bias_gradient,
     unsigned long long* clamp_counter,
     unsigned int batch,
@@ -4453,20 +4529,10 @@ __device__ __forceinline__ void native_ft_post_perspective_grad_fused(
         static_cast<unsigned long long>(row) * combined_stride + combined_offset + column;
     const float dy = combined_gradient_a[combined_index] + combined_gradient_b[combined_index];
     const unsigned long long base = static_cast<unsigned long long>(row) * ft_dimension;
-    float xa;
-    float xb;
-    if constexpr (sizeof(Activation) == sizeof(float)) {
-        xa = ft_output[base + column] + bias[column];
-        xb = ft_output[base + half + column] + bias[half + column];
-    } else {
-        xa = __half2float(ft_output[base + column]) + bias[column];
-        xb = __half2float(ft_output[base + half + column]) + bias[half + column];
-    }
-    const float ya = native_clamp_unit(xa);
-    const float yb = native_clamp_unit(xb);
-    const float grad_a = xa > 0.0F && xa < 1.0F ? dy * yb * scale : 0.0F;
-    const float grad_b = xb > 0.0F && xb < 1.0F ? dy * ya * scale : 0.0F;
-    if constexpr (sizeof(Activation) == sizeof(float)) {
+    const FtActivationPair y = load_ft_activation_pair(ft_output + base, bias, column, half);
+    const float grad_a = y.pass_a ? dy * y.b * scale : 0.0F;
+    const float grad_b = y.pass_b ? dy * y.a * scale : 0.0F;
+    if constexpr (sizeof(Gradient) == sizeof(float)) {
         ft_gradient[base + column] = grad_a;
         ft_gradient[base + half + column] = grad_b;
     } else {
@@ -4535,6 +4601,27 @@ extern "C" __global__ void ft_post_perspective_grad_fused_fp16(
     );
 }
 
+extern "C" __global__ void ft_post_perspective_grad_fused_u8(
+    const float* combined_gradient_a, unsigned long long,
+    const float* combined_gradient_b, unsigned long long,
+    const unsigned char* ft_output, unsigned long long,
+    __half* ft_gradient, unsigned long long,
+    float* bias_gradient, unsigned long long,
+    unsigned long long* clamp_counter, unsigned long long,
+    unsigned int batch,
+    unsigned int ft_dimension,
+    unsigned int combined_offset,
+    unsigned int combined_stride,
+    float scale,
+    float gradient_scale
+) {
+    native_ft_post_perspective_grad_fused(
+        combined_gradient_a, combined_gradient_b, ft_output, nullptr, ft_gradient,
+        bias_gradient, clamp_counter, batch, ft_dimension, combined_offset, combined_stride, scale,
+        gradient_scale
+    );
+}
+
 // FT activation backward with the L1 input gradient recomputed in place instead of read from
 // materialized `dcombined` buffers. For FT column `c = combined_offset + column`:
 //   dy = sum_o dl1_sorted[j][o] * l1_w[bucket][o][c]  +  sum_o dl1_sorted[j][o] * shared_w[c][o]
@@ -4564,7 +4651,7 @@ constexpr unsigned int kFtPostL1OutputGroup = 8;
 // `padded` rounds the output count up to a whole group with zero gradients, so that the product
 // needs one branch per group instead of a predicate per output.
 template <unsigned int MaxOutputs, bool Shared = true, bool Norm = false, bool General = false,
-          typename Activation>
+          typename Activation, typename Gradient>
 __device__ __forceinline__ void native_ft_post_grad_from_l1(
     const float* l1_output_gradient_sorted,
     const int* permutation,
@@ -4573,7 +4660,7 @@ __device__ __forceinline__ void native_ft_post_grad_from_l1(
     const float* shared_weights,
     const Activation* ft_output,
     const float* bias,
-    Activation* ft_gradient,
+    Gradient* ft_gradient,
     float* bias_gradient,
     unsigned long long* clamp_counter,
     unsigned int padded_batch,
@@ -4679,20 +4766,10 @@ __device__ __forceinline__ void native_ft_post_grad_from_l1(
         }
         const float dy = from_bucket + from_shared;
         const unsigned long long base = static_cast<unsigned long long>(row) * ft_dimension;
-        float xa;
-        float xb;
-        if constexpr (sizeof(Activation) == sizeof(float)) {
-            xa = ft_output[base + column] + bias[column];
-            xb = ft_output[base + half + column] + bias[half + column];
-        } else {
-            xa = __half2float(ft_output[base + column]) + bias[column];
-            xb = __half2float(ft_output[base + half + column]) + bias[half + column];
-        }
-        const float ya = native_clamp_unit(xa);
-        const float yb = native_clamp_unit(xb);
-        const float grad_a = xa > 0.0F && xa < 1.0F ? dy * yb * scale : 0.0F;
-        const float grad_b = xb > 0.0F && xb < 1.0F ? dy * ya * scale : 0.0F;
-        if constexpr (sizeof(Activation) == sizeof(float)) {
+        const FtActivationPair y = load_ft_activation_pair(ft_output + base, bias, column, half);
+        const float grad_a = y.pass_a ? dy * y.b * scale : 0.0F;
+        const float grad_b = y.pass_b ? dy * y.a * scale : 0.0F;
+        if constexpr (sizeof(Gradient) == sizeof(float)) {
             ft_gradient[base + column] = grad_a;
             ft_gradient[base + half + column] = grad_b;
         } else {
@@ -4834,13 +4911,13 @@ struct FtPostGradL1Args {
 };
 static_assert(sizeof(FtPostGradL1Args) == 128);
 
-template <unsigned int MaxOutputs, bool Shared, typename Value>
+template <unsigned int MaxOutputs, bool Shared, typename Value, typename Activation>
 __device__ __forceinline__ void ft_post_grad_from_l1_outputs(
     const FtPostGradL1Args& a, unsigned int l1_outputs, bool padded
 ) {
     native_ft_post_grad_from_l1<MaxOutputs, Shared, sizeof(Value) == 2, true>(
         a.l1_output_gradient_sorted, a.permutation, a.bucket_sorted, a.l1_weights,
-        a.shared_weights, static_cast<const Value*>(a.ft_output), a.bias,
+        a.shared_weights, static_cast<const Activation*>(a.ft_output), a.bias,
         static_cast<Value*>(a.ft_gradient), a.bias_gradient, a.clamp_counter, a.padded_batch,
         a.ft_dimension, l1_outputs, a.num_buckets, a.combined_offset, a.rows_per_block, a.scale,
         a.gradient_scale, a.norm_parts, a.norm_stride, a.norm_offset, padded
@@ -4849,12 +4926,12 @@ __device__ __forceinline__ void ft_post_grad_from_l1_outputs(
 
 // Takes up to `MaxOutputs` L1 outputs. The full count gets its own copy of the loops, with the
 // count known to the compiler.
-template <unsigned int MaxOutputs, bool Shared, typename Value>
+template <unsigned int MaxOutputs, bool Shared, typename Value, typename Activation = Value>
 __device__ __forceinline__ void ft_post_grad_from_l1_max(const FtPostGradL1Args& a) {
     if (a.l1_outputs == MaxOutputs) {
-        ft_post_grad_from_l1_outputs<MaxOutputs, Shared, Value>(a, MaxOutputs, false);
+        ft_post_grad_from_l1_outputs<MaxOutputs, Shared, Value, Activation>(a, MaxOutputs, false);
     } else {
-        ft_post_grad_from_l1_outputs<MaxOutputs, Shared, Value>(a, a.l1_outputs, (MaxOutputs > 32));
+        ft_post_grad_from_l1_outputs<MaxOutputs, Shared, Value, Activation>(a, a.l1_outputs, (MaxOutputs > 32));
     }
 }
 
@@ -4896,6 +4973,24 @@ extern "C" __global__ void ft_post_grad_from_l1_max48_fp16_bucket_only(const FtP
 
 extern "C" __global__ void ft_post_grad_from_l1_max64_fp16_bucket_only(const FtPostGradL1Args args) {
     ft_post_grad_from_l1_max<64, false, __half>(args);
+}
+
+// Byte activations exist only on steps where the shared weights are folded into the buckets and
+// zeroed, so these leave the shared weights out.
+extern "C" __global__ void ft_post_grad_from_l1_max16_u8(const FtPostGradL1Args args) {
+    ft_post_grad_from_l1_max<16, false, __half, unsigned char>(args);
+}
+
+extern "C" __global__ void ft_post_grad_from_l1_max32_u8(const FtPostGradL1Args args) {
+    ft_post_grad_from_l1_max<32, false, __half, unsigned char>(args);
+}
+
+extern "C" __global__ void ft_post_grad_from_l1_max48_u8(const FtPostGradL1Args args) {
+    ft_post_grad_from_l1_max<48, false, __half, unsigned char>(args);
+}
+
+extern "C" __global__ void ft_post_grad_from_l1_max64_u8(const FtPostGradL1Args args) {
+    ft_post_grad_from_l1_max<64, false, __half, unsigned char>(args);
 }
 
 // The entry points for exactly 16 outputs. Those with a norm need `ft_dimension / 2`
@@ -5948,10 +6043,23 @@ __device__ __forceinline__ int ft_i8_sum(const unsigned* packed, unsigned bias, 
     return static_cast<int>((pair >> ((j & 2) * 8)) & 0xffffU) - static_cast<int>(bias);
 }
 
+// Stores eight activation levels, bias included.
+__device__ __forceinline__ void ft_i8_store_levels8(
+    unsigned char* destination, const unsigned* packed, unsigned bias, const float* ft_bias) {
+    unsigned words[2] = {};
+#pragma unroll
+    for (unsigned j = 0; j < 8; ++j) {
+        words[j / 4] |= ft_activation_level_qa255(ft_i8_sum(packed, bias, j), ft_bias[j]) << (8 * (j % 4));
+    }
+    *reinterpret_cast<uint2*>(destination) = make_uint2(words[0], words[1]);
+}
+
+// Byte outputs include `ft_bias` and are clamped; the other outputs leave both to the reader.
 template <unsigned Lanes, bool ColumnTile = false, typename Weight, typename Output>
 __device__ __forceinline__ void native_partial_ft_forward_columns(
     const Weight* weight, const int* indices, const int* nnz, bool has_piece_limits, Output* out,
-    const unsigned* shape, unsigned batch, const int* order, unsigned order_base
+    const unsigned* shape, unsigned batch, const int* order, unsigned order_base,
+    const float* ft_bias = nullptr
 ) {
     const unsigned rows = shape[0], base = shape[1], threats = shape[2], width = shape[3];
     const unsigned stride = rows / Lanes;
@@ -6009,19 +6117,23 @@ __device__ __forceinline__ void native_partial_ft_forward_columns(
             sums[0] += value;
         }
     }
-    if constexpr (sizeof(Weight) == 1) {
-        #pragma unroll
-        for (unsigned j = 0; j < 8; ++j) {
-            sums[j] = __fdiv_rn(static_cast<float>(ft_i8_sum(packed, bias, j)), 255.0F);
-        }
-    }
     auto destination = out + partial_ft_row_offset(b, rows) + col;
-    if constexpr (Lanes == 8) {
-        ft_forward_store8(destination, sums);
+    if constexpr (sizeof(Output) == 1) {
+        ft_i8_store_levels8(destination, packed, bias, ft_bias + col);
     } else {
-        #pragma unroll
-        for (unsigned lane = 0; lane < Lanes; ++lane) {
-            ft_forward_store(destination + lane, sums[lane]);
+        if constexpr (sizeof(Weight) == 1) {
+            #pragma unroll
+            for (unsigned j = 0; j < 8; ++j) {
+                sums[j] = __fdiv_rn(static_cast<float>(ft_i8_sum(packed, bias, j)), 255.0F);
+            }
+        }
+        if constexpr (Lanes == 8) {
+            ft_forward_store8(destination, sums);
+        } else {
+            #pragma unroll
+            for (unsigned lane = 0; lane < Lanes; ++lane) {
+                ft_forward_store(destination + lane, sums[lane]);
+            }
         }
     }
 }
@@ -6029,7 +6141,8 @@ __device__ __forceinline__ void native_partial_ft_forward_columns(
 template <bool Wide = false, bool ColumnTile = false, typename Weight, typename Output>
 __device__ __forceinline__ void native_partial_ft_forward(
     const Weight* weight, const int* indices, const int* nnz, Output* out,
-    const unsigned* shape, unsigned long long batch_order, const int* order
+    const unsigned* shape, unsigned long long batch_order, const int* order,
+    const float* ft_bias = nullptr
 ) {
     constexpr unsigned piece_limits_bit = 1U << 31;
     const unsigned batch_flags = static_cast<unsigned>(batch_order);
@@ -6037,7 +6150,7 @@ __device__ __forceinline__ void native_partial_ft_forward(
     const unsigned order_base = static_cast<unsigned>(batch_order >> 32);
     const bool has_piece_limits = (batch_flags & piece_limits_bit) != 0 && order_base != ~0U;
     if constexpr (Wide)
-        native_partial_ft_forward_columns<8, ColumnTile>(weight, indices, nnz, has_piece_limits, out, shape, batch, order, order_base);
+        native_partial_ft_forward_columns<8, ColumnTile>(weight, indices, nnz, has_piece_limits, out, shape, batch, order, order_base, ft_bias);
     else if (shape[0] % 8 == 0 && shape[3] % 8 == 0)
         native_partial_ft_forward_columns<4>(weight, indices, nnz, has_piece_limits, out, shape, batch, order, order_base);
     else
@@ -6098,17 +6211,26 @@ extern "C" __global__ void partial_ft_forward_column_tile_i8(
     native_partial_ft_forward<true, true>(weight, indices, nnz, out, shape, batch_order, order);
 }
 
+// Stores the clamped activation, bias included, as bytes in units of 1/255.
+extern "C" __global__ void partial_ft_forward_column_tile_i8_u8(
+    const signed char* weight, unsigned long long, const int* indices, unsigned long long,
+    const int* nnz, unsigned long long, unsigned char* out, unsigned long long,
+    const unsigned* shape, unsigned long long, unsigned long long batch_order,
+    const int* order, unsigned long long, const float* bias, unsigned long long) {
+    native_partial_ft_forward<true, true>(weight, indices, nnz, out, shape, batch_order, order, bias);
+}
+
 // `partial_ft_forward_column_tile_i8` and the matching `ft_post_perspective_fwd_*_sorted` in one
 // pass over a perspective, with the same bits in `out`, `levels` and `combined`. The post step
 // multiplies columns `c` and `rows / 2 + c`, so each thread sums eight columns of both halves.
 // FP16 outputs are rounded before the bias is added because the backward pass reads them back.
-extern "C" __global__ void partial_ft_forward_post_column_tile_i8(
-    const signed char* weight, unsigned long long, const int* indices, unsigned long long,
-    const int* nnz, unsigned long long, __half* out, unsigned long long,
-    const unsigned* shape, unsigned long long, unsigned long long batch_order,
-    const int* order, unsigned long long, const float* ft_bias, unsigned long long,
-    const int* inverse_permutation, unsigned long long, float* combined, unsigned long long,
-    signed char* levels, unsigned long long, unsigned combined_offset, unsigned write_combined) {
+// Byte outputs hold the clamped levels, bias included.
+template <typename Output>
+__device__ __forceinline__ void native_partial_ft_forward_post(
+    const signed char* weight, const int* indices, const int* nnz, Output* out,
+    const unsigned* shape, unsigned long long batch_order, const int* order, const float* ft_bias,
+    const int* inverse_permutation, float* combined, signed char* levels,
+    unsigned combined_offset, unsigned write_combined) {
     constexpr unsigned piece_limits_bit = 1U << 31;
     const unsigned batch_flags = static_cast<unsigned>(batch_order);
     const unsigned batch = batch_flags & ~piece_limits_bit;
@@ -6144,22 +6266,37 @@ extern "C" __global__ void partial_ft_forward_post_column_tile_i8(
         bias += 128;
     }
     unsigned level_words[2] = {};
+    unsigned words_a[2] = {}, words_b[2] = {};
     float sums_a[8], sums_b[8], values[8];
 #pragma unroll
     for (unsigned j = 0; j < 8; ++j) {
         const int sum_a = ft_i8_sum(packed_a, bias, j);
         const int sum_b = ft_i8_sum(packed_b, bias, j);
-        sums_a[j] = __fdiv_rn(static_cast<float>(sum_a), 255.0F);
-        sums_b[j] = __fdiv_rn(static_cast<float>(sum_b), 255.0F);
-        const unsigned level = static_cast<unsigned>(ft_pairwise_qa255_level(
-            __half2float(__float2half_rn(sums_a[j])) + ft_bias[col + j],
-            __half2float(__float2half_rn(sums_b[j])) + ft_bias[half + col + j]));
+        unsigned level;
+        if constexpr (sizeof(Output) == 1) {
+            const unsigned a = ft_activation_level_qa255(sum_a, ft_bias[col + j]);
+            const unsigned b = ft_activation_level_qa255(sum_b, ft_bias[half + col + j]);
+            words_a[j / 4] |= a << (8 * (j % 4));
+            words_b[j / 4] |= b << (8 * (j % 4));
+            level = (a * b) >> 9;
+        } else {
+            sums_a[j] = __fdiv_rn(static_cast<float>(sum_a), 255.0F);
+            sums_b[j] = __fdiv_rn(static_cast<float>(sum_b), 255.0F);
+            level = static_cast<unsigned>(ft_pairwise_qa255_level(
+                __half2float(__float2half_rn(sums_a[j])) + ft_bias[col + j],
+                __half2float(__float2half_rn(sums_b[j])) + ft_bias[half + col + j]));
+        }
         level_words[j / 4] |= level << (8 * (j % 4));
         values[j] = static_cast<float>(level) / 127.0F;
     }
-    __half* destination = out + partial_ft_row_offset(b, rows) + col;
-    ft_forward_store8(destination, sums_a);
-    ft_forward_store8(destination + half, sums_b);
+    Output* destination = out + partial_ft_row_offset(b, rows) + col;
+    if constexpr (sizeof(Output) == 1) {
+        *reinterpret_cast<uint2*>(destination) = make_uint2(words_a[0], words_a[1]);
+        *reinterpret_cast<uint2*>(destination + half) = make_uint2(words_b[0], words_b[1]);
+    } else {
+        ft_forward_store8(destination, sums_a);
+        ft_forward_store8(destination + half, sums_b);
+    }
     const auto sorted = partial_ft_row_offset(static_cast<unsigned>(inverse_permutation[b]), rows)
         + combined_offset + col;
     *reinterpret_cast<uint2*>(levels + sorted) = make_uint2(level_words[0], level_words[1]);
@@ -6168,6 +6305,30 @@ extern "C" __global__ void partial_ft_forward_post_column_tile_i8(
         target[0] = make_float4(values[0], values[1], values[2], values[3]);
         target[1] = make_float4(values[4], values[5], values[6], values[7]);
     }
+}
+
+extern "C" __global__ void partial_ft_forward_post_column_tile_i8(
+    const signed char* weight, unsigned long long, const int* indices, unsigned long long,
+    const int* nnz, unsigned long long, __half* out, unsigned long long,
+    const unsigned* shape, unsigned long long, unsigned long long batch_order,
+    const int* order, unsigned long long, const float* ft_bias, unsigned long long,
+    const int* inverse_permutation, unsigned long long, float* combined, unsigned long long,
+    signed char* levels, unsigned long long, unsigned combined_offset, unsigned write_combined) {
+    native_partial_ft_forward_post(
+        weight, indices, nnz, out, shape, batch_order, order, ft_bias, inverse_permutation,
+        combined, levels, combined_offset, write_combined);
+}
+
+extern "C" __global__ void partial_ft_forward_post_column_tile_i8_u8(
+    const signed char* weight, unsigned long long, const int* indices, unsigned long long,
+    const int* nnz, unsigned long long, unsigned char* out, unsigned long long,
+    const unsigned* shape, unsigned long long, unsigned long long batch_order,
+    const int* order, unsigned long long, const float* ft_bias, unsigned long long,
+    const int* inverse_permutation, unsigned long long, float* combined, unsigned long long,
+    signed char* levels, unsigned long long, unsigned combined_offset, unsigned write_combined) {
+    native_partial_ft_forward_post(
+        weight, indices, nnz, out, shape, batch_order, order, ft_bias, inverse_permutation,
+        combined, levels, combined_offset, write_combined);
 }
 
 __device__ __forceinline__ void partial_ft_gather_impl(

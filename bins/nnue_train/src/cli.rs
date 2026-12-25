@@ -2188,6 +2188,14 @@ pub(crate) struct SpeedArgs {
     #[arg(long, default_value = "1", value_name = "K[,K@SB...]", value_parser = parse_update_interval)]
     pub(crate) ft_update_interval: SuperbatchSchedule<u64>,
 
+    /// Store the clamped FT activation as one byte in units of 1/255 instead of FP16. The
+    /// gradient then stops exactly at the levels 0 and 255 of the exported network, and the
+    /// activations it is multiplied by have no FP16 rounding, so the training result changes
+    /// slightly. Requires --qat dense and --ft-i8-clamp; steps before both QATs start keep FP16.
+    /// Conflicts with --king-aux-weight above 0.
+    #[arg(long)]
+    pub(crate) ft_u8_activation: bool,
+
     /// Put a thread to sleep while it waits for the loss of a step or for an input transfer,
     /// instead of polling, so that other threads can use its CPU core. The training result does
     /// not change. Waking up takes longer, which can slow training down when the GPU steps are
@@ -2209,6 +2217,7 @@ impl SpeedArgs {
             ft_dense_rows: (self.ft_dense_rows > 0).then_some(self.ft_dense_rows),
             ft_update_interval: (self.ft_update_interval.constant() != Some(1))
                 .then(|| self.ft_update_interval.clone()),
+            ft_u8_activation: self.ft_u8_activation,
             blocking_gpu_wait: self.blocking_gpu_wait,
         }
     }

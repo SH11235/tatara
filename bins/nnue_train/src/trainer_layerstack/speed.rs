@@ -431,6 +431,45 @@ impl GpuTrainer {
         self.speed.fuse_ft_forward_post && self.integer_ft_post()
     }
 
+    /// Whether `ft_*_out_h` hold byte activations, bias included, in this step.
+    pub(super) fn u8_activation(&self) -> bool {
+        self.speed.ft_u8_activation && self.integer_ft_post()
+    }
+
+    /// FT activation backward for byte activations and an L1 input gradient held in
+    /// `dcombined_from_l1*`.
+    pub(super) fn launch_ft_post_grad_u8(
+        &mut self,
+        b: usize,
+        dft_scale: f32,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let ws = &self.ws;
+        let rows = ws.ft_out;
+        for (offset, output, gradient) in [
+            (0, &ws.ft_stm_out_h, &ws.dft_stm_out_h),
+            (rows / 2, &ws.ft_nstm_out_h, &ws.dft_nstm_out_h),
+        ] {
+            let output = output.as_ref().expect("FP16 FT output");
+            let gradient = gradient.as_ref().expect("FP16 FT gradient");
+            // SAFETY: the byte activations of this step fill half of the FP16 output, and each
+            // thread owns two cells of the gradient.
+            unsafe {
+                cuda_launch! {
+                    kernel: ft_post_perspective_grad_fused_u8, stream: self.stream, module: self.module,
+                    config: cfg_1d(b * rows / 2),
+                    args: [slice(ws.dcombined_from_l1), slice(ws.dcombined_from_l1_shared),
+                           slice(output), slice(gradient), slice(self.ft_b_grad),
+                           slice(self.fp16_clamp_counter), b as u32, rows as u32, offset as u32,
+                           rows as u32, self.ft_post_scale(), dft_scale]
+                }
+            }?;
+        }
+        self.fp16_clamp_elems_written = self
+            .fp16_clamp_elems_written
+            .saturating_add(2 * b as u64 * rows as u64);
+        Ok(())
+    }
+
     /// FT forward and activation product of both perspectives. The forward order and the bucket
     /// sort of this batch must be built.
     pub(super) fn launch_ft_forward_post(
@@ -450,19 +489,40 @@ impl GpuTrainer {
             let batch_order =
                 batch as u64 | (((perspective * batch) as u64) << 32) | self.ft_piece_limits(batch);
             let combined_offset = (perspective * rows / 2) as u32;
+            macro_rules! launch {
+                ($args:tt) => {
+                    if self.u8_activation() {
+                        cuda_launch! {
+                            kernel: partial_ft_forward_post_column_tile_i8_u8,
+                            stream: self.stream, module: self.module, config: config, args: $args
+                        }
+                    } else {
+                        cuda_launch! {
+                            kernel: partial_ft_forward_post_column_tile_i8,
+                            stream: self.stream, module: self.module, config: config, args: $args
+                        }
+                    }
+                };
+            }
             // SAFETY: the integer forward requires half widths divisible by eight, so no thread
             // crosses a half. The order and the inverse permutation map each position to its
-            // own output and sorted row.
+            // own output and sorted row. Byte activations fill half of the FP16 output.
             unsafe {
-                cuda_launch! {
-                    kernel: partial_ft_forward_post_column_tile_i8,
-                    stream: self.stream, module: self.module, config: config,
-                    args: [slice(weights), slice(indices), slice(self.ws.nnz_dev), slice(output),
-                           slice(self.partial_ft_shape), batch_order, slice(self.ws.ft_order),
-                           slice(bias), slice(self.ws.bucket_inverse_perm_dev),
-                           slice(self.ws.combined_sorted), slice(self.qat_workspace().l1_inputs),
-                           combined_offset, u32::from(write_combined)]
-                }
+                launch!([
+                    slice(weights),
+                    slice(indices),
+                    slice(self.ws.nnz_dev),
+                    slice(output),
+                    slice(self.partial_ft_shape),
+                    batch_order,
+                    slice(self.ws.ft_order),
+                    slice(bias),
+                    slice(self.ws.bucket_inverse_perm_dev),
+                    slice(self.ws.combined_sorted),
+                    slice(self.qat_workspace().l1_inputs),
+                    combined_offset,
+                    u32::from(write_combined)
+                ])
             }?;
         }
         Ok(())
@@ -536,6 +596,11 @@ impl GpuTrainer {
         }
         if options.fuse_ft_forward_post && !(dense_qat && self.ft_i8_clamp) {
             unmet.push("--fuse-ft-forward-post requires --qat dense and --ft-i8-clamp".into());
+        }
+        if options.ft_u8_activation
+            && !(dense_qat && self.ft_i8_clamp && self.king_aux_weight == 0.0)
+        {
+            unmet.push("--ft-u8-activation requires --qat dense and --ft-i8-clamp, and conflicts with --king-aux-weight above 0".into());
         }
         if options.l1_grad_from_levels
             && !(dense_qat && self.ft_fp16_out && self.l1_effective_params.is_some())
@@ -637,6 +702,7 @@ impl GpuTrainer {
             (o.l1_grad_from_levels, "--l1-grad-from-levels", false),
             (o.fuse_layerstack_tail, "--fuse-layerstack-tail", false),
             (o.fuse_ft_forward_post, "--fuse-ft-forward-post", true),
+            (o.ft_u8_activation, "--ft-u8-activation", true),
         ] {
             if !requested {
                 continue;
@@ -872,6 +938,179 @@ mod tests {
         ))
     }
 
+    /// `ft_output` read as the byte activations of the same allocations.
+    fn ft_output_bytes(t: &GpuTrainer) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        let len = BATCH * t.ws.ft_out;
+        Ok(ft_output(t)?
+            .chunks_exact(len)
+            .flat_map(|side| {
+                side[..len / 2]
+                    .iter()
+                    .flat_map(|v| v.to_bits().to_le_bytes())
+            })
+            .collect())
+    }
+
+    /// The first `positions` positions of `batch`.
+    fn shortened(mut batch: BatchDataOwned, positions: usize) -> BatchDataOwned {
+        let stride = batch.stm_indices.len() / batch.n_pos;
+        batch.n_pos = positions;
+        batch.stm_indices.truncate(positions * stride);
+        batch.nstm_indices.truncate(positions * stride);
+        batch.nnz.truncate(positions);
+        batch.bucket_idx.truncate(positions);
+        batch.score.truncate(positions);
+        batch.wdl.truncate(positions);
+        batch
+    }
+
+    #[test]
+    fn u8_activation_matches_integer_reference() -> Result<(), Box<dyn std::error::Error>> {
+        let ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(6)?;
+        for shape in [
+            shape(1536, 16, 512),
+            shape(512, 16, 512),
+            shape(640, 8, 64),
+            shape(512, 32, 64),
+            shape(640, 48, 64),
+            shape(512, 64, 64),
+            shape(512, 80, 64),
+        ] {
+            let mut t = integer_trainer(&ctx, shape)?;
+            for positions in [BATCH, 48] {
+                let batch = shortened(uneven_batch(&t), positions);
+                check_u8_activation(&mut t, &batch)
+                    .map_err(|e| format!("{shape:?} {positions}: {e}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn check_u8_activation(
+        t: &mut GpuTrainer,
+        batch: &BatchDataOwned,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (rows, l1_out) = (t.ws.ft_out, t.ws.l1_out);
+        let positions = batch.n_pos;
+        // Cells of a position in the batch, among the `BATCH` rows that the buffers hold.
+        let real = |i: usize| i / rows % BATCH < positions;
+        let l1_inputs = |t: &GpuTrainer| -> Result<_, Box<dyn std::error::Error>> {
+            let inverse = t.ws.bucket_inverse_perm_dev.to_host_vec(&t.stream)?;
+            let levels = t.qat_workspace().l1_inputs.to_host_vec(&t.stream)?;
+            let floats = t.ws.combined_sorted.to_host_vec(&t.stream)?;
+            let at = |p: usize| inverse[p] as usize * rows..(inverse[p] as usize + 1) * rows;
+            let of = |p| (levels[at(p)].to_vec(), floats[at(p)].to_vec());
+            Ok((0..positions).map(of).collect::<Vec<_>>())
+        };
+        t.configure_speed(SpeedOptions::default())?;
+        t.step(&batch.as_ref(), 1e-3, 0.0, LOSS)?;
+        assert!(!t.u8_activation());
+        let bias = t.ft_b_qat.as_ref().unwrap().to_host_vec(&t.stream)?;
+        // The sums are small enough for f16 to identify them.
+        let sums: Vec<i32> = ft_output(t)?
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                let bias = (bias[i % rows] * 255.0).round_ties_even();
+                (((*v as f32) * 255.0).round_ties_even() + bias) as i32
+            })
+            .collect();
+        for level in [-1, 0, 1, 254, 255, 256] {
+            assert!(sums.contains(&level), "no activation at {level}");
+        }
+        let q: Vec<i32> = sums.iter().map(|&s| s.clamp(0, 255)).collect();
+        let inputs = l1_inputs(t)?;
+        let output = t.validate(&batch.as_ref(), 0.0, LOSS)?.net_output;
+        let fused = l1_input_gradient_fused(l1_out);
+        let bytes = SpeedOptions {
+            ft_u8_activation: true,
+            ..Default::default()
+        };
+        let mut bits: Option<Vec<u16>> = None;
+        for options in [
+            bytes.clone(),
+            SpeedOptions {
+                fuse_ft_forward_post: true,
+                l1_skip_zero_shared: true,
+                ..bytes.clone()
+            },
+            SpeedOptions {
+                ft_grad_keep_norm_in_post: fused,
+                l1_grad_from_levels: true,
+                ft_dense_rows: Some(128),
+                ..bytes.clone()
+            },
+            SpeedOptions {
+                l1_skip_zero_shared: true,
+                ft_grad_keep_norm_in_post: fused,
+                l1_grad_from_levels: true,
+                fuse_ft_forward_post: true,
+                ft_dense_rows: Some(128),
+                ft_update_interval: Some(3.into()),
+                ..bytes.clone()
+            },
+        ] {
+            t.configure_speed(options.clone())?;
+            t.step(&batch.as_ref(), 1e-3, 0.0, LOSS)?;
+            assert!(t.u8_activation());
+            assert_eq!(t.fused_ft_post(), options.fuse_ft_forward_post);
+            let got = ft_output_bytes(t)?;
+            assert!((0..q.len()).all(|i| !real(i) || i32::from(got[i]) == q[i]));
+            for ((got, got_floats), (want, want_floats)) in l1_inputs(t)?.iter().zip(&inputs) {
+                assert!(got == want);
+                assert!(options.l1_grad_from_levels || got_floats == want_floats);
+            }
+            let got = gradient_bits(t)?;
+            assert!(bits.get_or_insert(got.clone()) == &got);
+            if options.ft_grad_keep_norm_in_post && positions == BATCH {
+                assert!(check_inline_norm(t)?);
+            }
+            assert_eq!(t.validate(&batch.as_ref(), 0.0, LOSS)?.net_output, output);
+            t.step(&batch.as_ref(), 1e-3, 0.0, LOSS)?;
+        }
+
+        t.qat_prepare()?;
+        let dy = t.l1_input_gradient_for_test(positions);
+        t.qat_swap();
+        let dy = dy?;
+        let scale = t.ft_post_scale();
+        let gradient_scale = FT_DFT_FP16_BASE_SCALE * positions as f32;
+        let half = rows / 2;
+        let mut expected_bias = vec![0.0_f64; rows];
+        let mut nonzero = 0;
+        for (i, &got) in bits.unwrap().iter().enumerate().filter(|(i, _)| real(*i)) {
+            let (side, column) = (i / (BATCH * rows), i % rows);
+            let partner = if column < half { i + half } else { i - half };
+            let dy = dy[i / rows % BATCH * rows + side * half + column % half];
+            let gradient = if (1..255).contains(&q[i]) {
+                dy * (q[partner] as f32 / 255.0) * scale
+            } else {
+                0.0
+            };
+            expected_bias[column] += f64::from(gradient);
+            let expected = (gradient * gradient_scale) as f16;
+            nonzero += usize::from(expected != 0.0);
+            assert!(
+                expected.to_bits().abs_diff(got) <= 1,
+                "gradient {i}: {expected:?} {:?}",
+                f16::from_bits(got)
+            );
+        }
+        assert!(nonzero > rows);
+        let actual = t.ft_b_grad.to_host_vec(&t.stream)?;
+        for (a, b) in actual.iter().zip(expected_bias) {
+            assert!((f64::from(*a) - b).abs() <= 1e-6, "bias {a} {b}");
+        }
+
+        t.set_freeze_ft(true);
+        t.configure_speed(bytes)?;
+        t.step(&batch.as_ref(), 1e-3, 0.0, LOSS)?;
+        t.set_freeze_ft(false);
+        let got = ft_output_bytes(t)?;
+        assert!((0..q.len()).all(|i| !real(i) || i32::from(got[i]) == q[i]));
+        Ok(())
+    }
+
     fn gradient_bits(t: &GpuTrainer) -> Result<Vec<u16>, Box<dyn std::error::Error>> {
         let mut bits = Vec::new();
         for side in [&t.ws.dft_stm_out_h, &t.ws.dft_nstm_out_h] {
@@ -1002,6 +1241,7 @@ mod tests {
                 fuse_ft_forward_post: true,
                 fuse_layerstack_tail: true,
                 batch_dense_optimizer: true,
+                ft_u8_activation: true,
                 ..Default::default()
             })?;
             t.ft_weight_qat_start_sb = Some(2);
@@ -1023,7 +1263,7 @@ mod tests {
         t.begin_ft_qat_superbatch(1)?;
         for (qat, step) in [(false, 0), (true, 1)] {
             assert_eq!((t.qat_active(), t.step_count), (qat, step));
-            assert!(!t.fused_ft_post());
+            assert!(!t.fused_ft_post() && !t.u8_activation());
             assert_eq!(t.skips_zero_shared(), qat);
             assert!(t.step(&batch.as_ref(), 1e-3, 0.0, LOSS)?.is_finite());
         }
@@ -1041,7 +1281,7 @@ mod tests {
         );
         let finish = |t: &mut GpuTrainer| -> Result<State, Box<dyn std::error::Error>> {
             t.begin_ft_qat_superbatch(2)?;
-            assert!(t.fused_ft_post());
+            assert!(t.fused_ft_post() && t.u8_activation());
             for _ in 0..2 {
                 assert!(t.step(&batch.as_ref(), 1e-3, 0.0, LOSS)?.is_finite());
             }
@@ -1586,15 +1826,7 @@ mod tests {
             other.score[i] = 700.0 - i as f32 * 23.0;
         }
         // The buffers after the first 48 rows keep the values of the preceding batch.
-        let mut short = uneven_batch(&trainers[0]);
-        let stride = trainers[0].feature_set.max_active();
-        short.n_pos = 48;
-        short.stm_indices.truncate(48 * stride);
-        short.nstm_indices.truncate(48 * stride);
-        short.nnz.truncate(48);
-        short.bucket_idx.truncate(48);
-        short.score.truncate(48);
-        short.wdl.truncate(48);
+        let short = shortened(uneven_batch(&trainers[0]), 48);
         let loss = crate::arch::SMOKE_LOSS_WRM;
         for (step, batch) in [&full, &other, &short].into_iter().enumerate() {
             let mut results = Vec::new();
