@@ -6452,6 +6452,124 @@ extern "C" __global__ void partial_ft_gather_fp16_pairs_active_tile(
     }
     *reinterpret_cast<float2*>(target) = sum;
 }
+// Lists the rows of the real block that a gather has to write, piece rows first and Threat rows
+// from `base` on, both numbered from the start of their section. Those are the rows with a reference
+// in either index and the active rows that the gather overwrites. `add` has the meaning it has in
+// `ft_sampled_gather`. The caller zeroes the two `counts`. Blocks have 1024 threads.
+extern "C" __global__ void ft_gather_row_list(
+    const unsigned* offsets, unsigned long long, const unsigned* other_offsets, unsigned long long,
+    const unsigned* active, unsigned long long, const unsigned* window_rows, unsigned long long,
+    unsigned* list, unsigned long long, unsigned* counts, unsigned long long,
+    unsigned base, unsigned threats, unsigned add
+) {
+    __shared__ unsigned warp_counts[32];
+    __shared__ unsigned start;
+    const unsigned piece_blocks = (base + blockDim.x - 1) / blockDim.x;
+    const bool threat = blockIdx.x >= piece_blocks;
+    const unsigned first = threat ? base : 0;
+    const unsigned row = (blockIdx.x - (threat ? piece_blocks : 0)) * blockDim.x + threadIdx.x;
+    bool listed = false;
+    if (row < (threat ? threats : base)) {
+        const unsigned f = first + row;
+        listed = offsets[f] != offsets[f + 1] || other_offsets[f] != other_offsets[f + 1]
+            || (active[f] && add != 1 && !(add == 2 && ft_window_adds(window_rows, f)));
+    }
+    const unsigned lanes = __ballot_sync(0xffffffffU, listed);
+    const unsigned warp = threadIdx.x / warpSize, lane = threadIdx.x % warpSize;
+    if (lane == 0) warp_counts[warp] = __popc(lanes);
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        unsigned total = 0;
+        for (unsigned w = 0; w < blockDim.x / warpSize; ++w) total += warp_counts[w];
+        start = total == 0 ? 0 : atomicAdd(counts + (threat ? 1 : 0), total);
+    }
+    __syncthreads();
+    if (!listed) return;
+    unsigned place = start + __popc(lanes & ((1U << lane) - 1U));
+    for (unsigned w = 0; w < warp; ++w) place += warp_counts[w];
+    list[first + place] = row;
+}
+
+// Gathers one or both perspectives into the rows of one section listed by `ft_gather_row_list`.
+// With `by_row` the grid is linear and the column tiles of a list entry are neighbors, otherwise
+// its y dimension walks the tiles and a block holds `blockDim.y` entries. Entries beyond the grid
+// wrap around to its first blocks, so the grid may be smaller than the list. `reported` is
+// host-mapped and receives the length of the list. `factors` is read only if `sampled`.
+template <bool Both>
+__device__ __forceinline__ void ft_gather_listed_impl(
+    const __half* gradient, const unsigned* positions, const unsigned* offsets,
+    const __half* nstm, const unsigned* np, const unsigned* no,
+    float* result, const float* factors, const unsigned* window_rows,
+    const unsigned* list, const unsigned* counts, unsigned* reported,
+    unsigned first, unsigned section, unsigned slot, unsigned rows, unsigned width, unsigned add,
+    float scale, unsigned sampled, unsigned by_row
+) {
+    const unsigned span = 2 * blockDim.x;
+    const unsigned tiles = (width + span - 1) / span;
+    const unsigned entries = by_row ? gridDim.x / tiles : gridDim.x * blockDim.y;
+    unsigned entry = by_row ? blockIdx.x / tiles : blockIdx.x * blockDim.y + threadIdx.y;
+    const unsigned c = (by_row ? blockIdx.x % tiles : blockIdx.y) * span + 2 * threadIdx.x;
+    const unsigned count = counts[section];
+    if (entry == 0 && c == 0) reported[slot] = count;
+    if (c >= width) return;
+    const unsigned col = c >= width / 2 ? c + (rows - width) / 2 : c;
+    float* const section_result = result + partial_ft_row_offset(first, rows) + c;
+    for (; entry < count; entry += entries) {
+        const unsigned row = list[first + entry];
+        const unsigned f = first + row;
+        const unsigned i = offsets[f], end = offsets[f + 1];
+        float2 sum;
+        if constexpr (Both) {
+            const unsigned j = no[f], ne = no[f + 1];
+            sum = sampled
+                ? gather_ft_perspectives<true>(
+                    gradient + col, positions, i, end, nstm + col, np, j, ne, rows, scale, factors)
+                : gather_ft_perspectives<false>(
+                    gradient + col, positions, i, end, nstm + col, np, j, ne, rows, scale, nullptr);
+        } else {
+            sum = sampled
+                ? partial_ft_gather_fp16_pair_sum<true, true>(
+                    gradient + col, positions, i, end, rows, scale, {}, factors)
+                : partial_ft_gather_fp16_pair_sum<true>(gradient + col, positions, i, end, rows, scale);
+        }
+        float* target = section_result + partial_ft_row_offset(row, width);
+        if (add == 1 || (add == 2 && ft_window_adds(window_rows, f))) {
+            sum.x = __fadd_rn(target[0], sum.x);
+            sum.y = __fadd_rn(target[1], sum.y);
+        }
+        *reinterpret_cast<float2*>(target) = sum;
+    }
+}
+
+extern "C" __global__ void ft_gather_listed_side(
+    const __half* gradient, unsigned long long, const unsigned* positions, unsigned long long,
+    const unsigned* offsets, unsigned long long,
+    float* result, unsigned long long, const float* factors, unsigned long long,
+    const unsigned* window_rows, unsigned long long, const unsigned* list, unsigned long long,
+    const unsigned* counts, unsigned long long, unsigned* reported, unsigned long long,
+    unsigned first, unsigned section, unsigned slot, unsigned rows, unsigned width, unsigned add,
+    float scale, unsigned sampled, unsigned by_row
+) {
+    ft_gather_listed_impl<false>(
+        gradient, positions, offsets, nullptr, nullptr, nullptr, result, factors, window_rows, list,
+        counts, reported, first, section, slot, rows, width, add, scale, sampled, by_row);
+}
+
+extern "C" __global__ void ft_gather_listed_interleaved(
+    const __half* stm, unsigned long long, const unsigned* sp, unsigned long long,
+    const unsigned* so, unsigned long long, const __half* nstm, unsigned long long,
+    const unsigned* np, unsigned long long, const unsigned* no, unsigned long long,
+    float* result, unsigned long long, const float* factors, unsigned long long,
+    const unsigned* window_rows, unsigned long long, const unsigned* list, unsigned long long,
+    const unsigned* counts, unsigned long long, unsigned* reported, unsigned long long,
+    unsigned first, unsigned section, unsigned slot, unsigned rows, unsigned width, unsigned add,
+    float scale, unsigned sampled, unsigned by_row
+) {
+    ft_gather_listed_impl<true>(
+        stm, sp, so, nstm, np, no, result, factors, window_rows, list,
+        counts, reported, first, section, slot, rows, width, add, scale, sampled, by_row);
+}
+
 extern "C" __global__ void ft_expand_indices(
     const int* packed_stm, unsigned long long, const int* packed_nstm, unsigned long long,
     int* nnz, unsigned long long, int* stm, unsigned long long, int* nstm, unsigned long long,

@@ -215,6 +215,11 @@ impl<T: native::DeviceElement> DeviceBuffer<T> {
         self.inner.is_mapped()
     }
 
+    /// Element `index` of host-mapped storage, without waiting for launches that write it.
+    pub fn peek_mapped(&self, index: usize) -> Option<T> {
+        self.inner.peek_mapped(index)
+    }
+
     pub fn copy_from_host(&mut self, stream: &CudaStream, values: &[T]) -> Result<()> {
         stream.synchronize()?;
         self.inner.copy_from(values)?;

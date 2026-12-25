@@ -150,6 +150,13 @@ with FP16 FT output and a partial `--threat-width`, `--ft-i8-clamp` or
 Threat width divisible by eight; otherwise row gather runs. The startup log names
 the gather in use, or says that the variable has no effect.
 
+`TATARA_GATHER_ROWS=list` lists the feature rows that receive a gradient in the
+batch and launches the gather for them alone instead of for every row. The
+gradients stay the same bit for bit; only the speed can differ. The default is
+`all`. `list:N` launches blocks for N list entries, which share longer lists. The
+conditions are those of `TATARA_PARTIAL_GATHER`, and the startup log confirms the
+choice.
+
 To check your GPU, run four short training jobs with the same data and settings
 and separate output directories. Run `--ft-pair-rows 0` then
 `--ft-pair-rows 1000`, then repeat in reverse order. Compare pos/s from

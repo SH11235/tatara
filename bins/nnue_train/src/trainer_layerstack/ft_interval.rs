@@ -264,6 +264,18 @@ impl GpuTrainer {
         }))
     }
 
+    /// Marks a window as open whose earlier steps left gradients in the rows marked in `rows`.
+    #[cfg(test)]
+    pub(super) fn open_ft_window_for_test(
+        &mut self,
+        rows: &[u32],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let window = self.ft_interval.as_mut().ok_or("no update interval")?;
+        window.steps = window.steps.max(1);
+        window.rows.copy_from_host(&self.stream, rows)?;
+        Ok(())
+    }
+
     /// Closes a window left open by a superbatch whose length is not a multiple of the interval.
     pub(super) fn finish_ft_window(&mut self) -> Result<(), Box<dyn std::error::Error>> {
         if !self.ft_window_is_open() {
@@ -406,19 +418,23 @@ mod tests {
     #[test]
     fn window_sums_gradients_and_updates_once() -> Result<(), Box<dyn std::error::Error>> {
         let ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(3)?;
-        for (gather, dense_rows, threat_width) in [
-            (PartialGather::Row, None, 64),
-            (PartialGather::Row, Some(256), 64),
-            (PartialGather::Tile, None, FT_OUT),
-            (PartialGather::Tile, Some(256), 64),
-            (PartialGather::Interleaved, None, 64),
-            (PartialGather::Interleaved, Some(256), 64),
-            (PartialGather::Interleaved, Some(256), FT_OUT),
-            (PartialGather::InterleavedTile, None, FT_OUT),
-            (PartialGather::InterleavedTile, Some(256), 64),
-            (PartialGather::InterleavedTile, Some(256), FT_OUT),
+        for (gather, dense_rows, threat_width, listed) in [
+            (PartialGather::Row, None, 64, false),
+            (PartialGather::Row, Some(256), 64, false),
+            (PartialGather::Tile, None, FT_OUT, false),
+            (PartialGather::Tile, Some(256), 64, false),
+            (PartialGather::Interleaved, None, 64, false),
+            (PartialGather::Interleaved, Some(256), 64, false),
+            (PartialGather::Interleaved, Some(256), FT_OUT, false),
+            (PartialGather::InterleavedTile, None, FT_OUT, false),
+            (PartialGather::InterleavedTile, Some(256), 64, false),
+            (PartialGather::InterleavedTile, Some(256), FT_OUT, false),
+            (PartialGather::Tile, Some(256), 64, true),
+            (PartialGather::Interleaved, Some(256), 64, true),
+            (PartialGather::InterleavedTile, Some(256), FT_OUT, true),
         ] {
             let mut t = trainer(&ctx, Some(3), gather, dense_rows, threat_width)?;
+            t.list_gather_rows_for_test(listed.then_some(None))?;
             for seed in 0..9 {
                 t.step(&batch(t.feature_set, seed).as_ref(), LR, 0.0, LOSS)?;
             }

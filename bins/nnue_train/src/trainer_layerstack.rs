@@ -596,6 +596,75 @@ impl GpuTrainer {
         }
     }
 
+    /// Gathers both perspectives into the real block with one launch per grid. `stm` is the index of
+    /// the side to move and the workspace holds that of the other side.
+    fn launch_ft_gather_interleaved(
+        &self,
+        stm: &StmInverseIndex,
+        scale: f32,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if let Some(list) = &self.gather_row_list {
+            return list.gather_both(self, stm, scale);
+        }
+        if self.partial_gather == PartialGather::InterleavedTile {
+            return self.launch_ft_gather_interleaved_tile(stm, scale);
+        }
+        let config = partial_ft_gather_row_config(
+            self.feature_set.base_ft_in(),
+            self.feature_set.threat_dims(),
+            self.ws.ft_out,
+            self.feature_set.threat_width(self.ws.ft_out),
+        )?;
+        let stm_grad = self
+            .ws
+            .dft_stm_out_h
+            .as_ref()
+            .expect("FP16 gradients allocated");
+        let nstm_grad = self
+            .ws
+            .dft_nstm_out_h
+            .as_ref()
+            .expect("FP16 gradients allocated");
+        // SAFETY: both indices address the same batch. The row grid owns aligned
+        // column pairs in the real block and the mask covers both perspectives.
+        if let Some(sampling) = &self.sampling {
+            unsafe {
+                if let Some(window_rows) = self.ft_window_rows() {
+                    cuda_launch! {
+                        kernel: ft_sampled_gather_interleaved_window,
+                        stream: self.stream, module: self.module, config: config,
+                        args: [slice(stm_grad), slice(stm.positions), slice(stm.offsets),
+                               slice(nstm_grad), slice(self.ws.feat_positions), slice(self.ws.feat_offsets),
+                               slice(self.ft_w_grad), slice(self.partial_ft_shape), scale,
+                               slice(self.ws.ft_active_rows), slice(sampling.factors),
+                               slice(window_rows)]
+                    }
+                } else {
+                    cuda_launch! {
+                        kernel: ft_sampled_gather_interleaved,
+                        stream: self.stream, module: self.module, config: config,
+                        args: [slice(stm_grad), slice(stm.positions), slice(stm.offsets),
+                               slice(nstm_grad), slice(self.ws.feat_positions), slice(self.ws.feat_offsets),
+                               slice(self.ft_w_grad), slice(self.partial_ft_shape), scale,
+                               slice(self.ws.ft_active_rows), slice(sampling.factors)]
+                    }
+                }
+            }?;
+        } else {
+            unsafe {
+                cuda_launch! {
+                    kernel: partial_ft_gather_fp16_pairs_active_interleaved,
+                    stream: self.stream, module: self.module, config: config,
+                    args: [slice(stm_grad), slice(stm.positions), slice(stm.offsets),
+                           slice(nstm_grad), slice(self.ws.feat_positions), slice(self.ws.feat_offsets),
+                           slice(self.ft_w_grad), slice(self.partial_ft_shape), scale,
+                           slice(self.ws.ft_active_rows)]
+                }
+            }?;
+        }
+        Ok(())
+    }
+
     /// Gathers both perspectives into the real block, one column slab at a time. `stm` is the
     /// index of the side to move and the workspace holds that of the other side.
     fn launch_ft_gather_interleaved_tile(
@@ -2538,6 +2607,9 @@ pub(crate) struct GpuTrainer {
     partial_gather: PartialGather,
     #[cfg(feature = "native")]
     gather_block: GatherBlock,
+    /// Limits the sparse FT gather to the rows it writes.
+    #[cfg(feature = "native")]
+    gather_row_list: Option<row_list::GatherRowList>,
     /// L2 size of the GPU if it made the automatic choice an interleaved gather.
     #[cfg(feature = "native")]
     auto_interleaved_l2_bytes: Option<usize>,
@@ -3426,12 +3498,13 @@ impl GpuTrainer {
         #[cfg(feature = "native")]
         let l2_bytes = ctx.l2_cache_bytes().unwrap_or_default();
         #[cfg(feature = "native")]
-        let (partial_gather, gather_block, cache_tile, auto_interleaved_l2_bytes) = if !forward_only
+        let pair_gather = !forward_only
             && precision.ft_fp16_out
             && packed
             && ft_out.is_multiple_of(4)
-            && width.is_multiple_of(4)
-        {
+            && width.is_multiple_of(4);
+        #[cfg(feature = "native")]
+        let (partial_gather, gather_block, cache_tile, auto_interleaved_l2_bytes) = if pair_gather {
             let request =
                 std::env::var_os("TATARA_PARTIAL_GATHER").unwrap_or_else(|| "auto".into());
             let request = request.to_str().unwrap_or_default();
@@ -3459,6 +3532,8 @@ impl GpuTrainer {
             }
             (PartialGather::Row, PartialGather::TILE_BLOCK, false, None)
         };
+        #[cfg(feature = "native")]
+        let gather_rows = row_list::GatherRows::at_start(pair_gather, forward_only)?;
         #[cfg(feature = "native")]
         let partial_fold =
             if !forward_only && packed && (precision.ft_fp16 || feature_set.ft_factorize()) {
@@ -3783,6 +3858,15 @@ impl GpuTrainer {
             partial_gather,
             #[cfg(feature = "native")]
             gather_block,
+            #[cfg(feature = "native")]
+            gather_row_list: match gather_rows {
+                row_list::GatherRows::All => None,
+                row_list::GatherRows::Listed(entries) => Some(row_list::GatherRowList::new(
+                    &stream,
+                    feature_set.ft_in(),
+                    entries,
+                )?),
+            },
             #[cfg(feature = "native")]
             auto_interleaved_l2_bytes,
             #[cfg(feature = "native")]
@@ -5314,6 +5398,9 @@ impl GpuTrainer {
                 let base = spec.base_ft_in();
                 let threats = spec.threat_dims();
                 let width = spec.threat_width(rows);
+                if let (true, Some(list)) = (active_rows_only, &self.gather_row_list) {
+                    return list.gather_side(self, perspective, scale);
+                }
                 if active_rows_only && self.partial_gather == PartialGather::Tile {
                     // Separate the widths so the grid needs no empty Threat column tiles.
                     for (first, count, packed_width) in [(0, base, rows), (base, threats, width)] {
@@ -8636,63 +8723,8 @@ impl GpuTrainer {
             prof_tick!("phC_scat");
             #[cfg(feature = "native")]
             if let Some(stm) = interleaved {
-                if iter_idx == 1 && self.partial_gather == PartialGather::InterleavedTile {
-                    self.launch_ft_gather_interleaved_tile(stm, dft_inv_scale)?;
-                    prof_tick!("phD_interleaved");
-                } else if iter_idx == 1 {
-                    let config = partial_ft_gather_row_config(
-                        self.feature_set.base_ft_in(),
-                        self.feature_set.threat_dims(),
-                        ft_out,
-                        self.feature_set.threat_width(ft_out),
-                    )?;
-                    let stm_grad = self
-                        .ws
-                        .dft_stm_out_h
-                        .as_ref()
-                        .expect("FP16 gradients allocated");
-                    let nstm_grad = self
-                        .ws
-                        .dft_nstm_out_h
-                        .as_ref()
-                        .expect("FP16 gradients allocated");
-                    // SAFETY: both indices address the same batch. The row grid owns aligned
-                    // column pairs in the real block and the mask covers both perspectives.
-                    if let Some(sampling) = &self.sampling {
-                        unsafe {
-                            if let Some(window_rows) = self.ft_window_rows() {
-                                cuda_launch! {
-                                    kernel: ft_sampled_gather_interleaved_window,
-                                    stream: self.stream, module: self.module, config: config,
-                                    args: [slice(stm_grad), slice(stm.positions), slice(stm.offsets),
-                                           slice(nstm_grad), slice(positions), slice(offsets),
-                                           slice(self.ft_w_grad), slice(self.partial_ft_shape), dft_inv_scale,
-                                           slice(self.ws.ft_active_rows), slice(sampling.factors),
-                                           slice(window_rows)]
-                                }
-                            } else {
-                                cuda_launch! {
-                                    kernel: ft_sampled_gather_interleaved,
-                                    stream: self.stream, module: self.module, config: config,
-                                    args: [slice(stm_grad), slice(stm.positions), slice(stm.offsets),
-                                           slice(nstm_grad), slice(positions), slice(offsets),
-                                           slice(self.ft_w_grad), slice(self.partial_ft_shape), dft_inv_scale,
-                                           slice(self.ws.ft_active_rows), slice(sampling.factors)]
-                                }
-                            }
-                        }?;
-                    } else {
-                        unsafe {
-                            cuda_launch! {
-                                kernel: partial_ft_gather_fp16_pairs_active_interleaved,
-                                stream: self.stream, module: self.module, config: config,
-                                args: [slice(stm_grad), slice(stm.positions), slice(stm.offsets),
-                                       slice(nstm_grad), slice(positions), slice(offsets),
-                                       slice(self.ft_w_grad), slice(self.partial_ft_shape), dft_inv_scale,
-                                       slice(self.ws.ft_active_rows)]
-                            }
-                        }?;
-                    }
+                if iter_idx == 1 {
+                    self.launch_ft_gather_interleaved(stm, dft_inv_scale)?;
                     prof_tick!("phD_interleaved");
                 }
                 continue;
@@ -11229,6 +11261,8 @@ mod dense_rows;
 mod ft_interval;
 #[cfg(all(test, feature = "native"))]
 mod packed_input_tests;
+#[cfg(feature = "native")]
+mod row_list;
 #[cfg(feature = "native")]
 pub(crate) mod sampling;
 #[cfg(feature = "native")]

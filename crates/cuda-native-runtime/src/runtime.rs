@@ -546,6 +546,15 @@ impl<T: DeviceElement> DeviceBuffer<T> {
         self.host != 0
     }
 
+    /// Element `index` of host-mapped storage as the host sees it now, without waiting for launches
+    /// that write it. `None` if the storage is not mapped or `index` is out of range.
+    pub fn peek_mapped(&self, index: usize) -> Option<T> {
+        // SAFETY: the index is in bounds of a live allocation, whose bytes are always a valid `T`.
+        // The volatile read keeps the compiler from assuming that the device leaves it alone.
+        (self.is_mapped() && index < self.len)
+            .then(|| unsafe { ptr::read_volatile((self.host as *const T).add(index)) })
+    }
+
     /// Returns after the upload is complete, including for non-blocking consumers.
     pub fn from_slice(context: &Context, values: &[T]) -> Result<Self> {
         let buffer = Self::allocate(context, values.len())?;

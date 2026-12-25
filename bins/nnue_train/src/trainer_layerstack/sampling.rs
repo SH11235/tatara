@@ -131,6 +131,9 @@ impl Sampling {
         masked: bool,
         window_rows: Option<&DeviceBuffer<u32>>,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        if let (true, Some(list)) = (masked, &trainer.gather_row_list) {
+            return list.gather_side(trainer, side, scale);
+        }
         let ws = &trainer.ws;
         // The first side decides for each row whether to add to the window's sum, and leaves
         // every row that the other side adds to initialized.

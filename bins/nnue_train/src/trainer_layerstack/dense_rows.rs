@@ -279,16 +279,16 @@ impl GpuTrainer {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use nnue_train::experiment::SpeedOptions;
     use shogi_features::{FeatureSet, ThreatProfile};
 
     const BATCH: usize = 256;
-    const FT_OUT: usize = 512;
-    const LOSS: LossKind = LossKind::Sigmoid { scale: 1.0 / 600.0 };
+    pub(crate) const FT_OUT: usize = 512;
+    pub(crate) const LOSS: LossKind = LossKind::Sigmoid { scale: 1.0 / 600.0 };
 
-    fn trainer(
+    pub(crate) fn trainer(
         ctx: &std::sync::Arc<CudaContext>,
         threat_width: usize,
         gather: PartialGather,
@@ -332,7 +332,7 @@ mod tests {
 
     /// Skewed features: some rows appear in most positions, and some twice in one position. A
     /// batch with an odd `seed` is shorter, so that the slots after it keep older features.
-    fn batch(spec: shogi_features::FeatureSetSpec, seed: usize) -> BatchDataOwned {
+    pub(crate) fn batch(spec: shogi_features::FeatureSetSpec, seed: usize) -> BatchDataOwned {
         let mut batch = BatchData::smoke_dummy(BATCH - seed % 2 * 16, spec);
         let (base, rows, stride) = (spec.base_ft_in(), spec.ft_in(), spec.max_active());
         for (side, list) in [&mut batch.stm_indices, &mut batch.nstm_indices]
@@ -533,14 +533,17 @@ mod tests {
     #[test]
     fn dense_rows_match_the_reference() -> Result<()> {
         let ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(4)?;
-        for (width, gather) in [
-            (160, PartialGather::Tile),
-            (160, PartialGather::Row),
-            (FT_OUT, PartialGather::Interleaved),
-            (160, PartialGather::InterleavedTile),
-            (FT_OUT, PartialGather::InterleavedTile),
+        for (width, gather, listed) in [
+            (160, PartialGather::Tile, false),
+            (160, PartialGather::Tile, true),
+            (160, PartialGather::Row, false),
+            (FT_OUT, PartialGather::Interleaved, false),
+            (160, PartialGather::InterleavedTile, false),
+            (FT_OUT, PartialGather::InterleavedTile, false),
+            (FT_OUT, PartialGather::InterleavedTile, true),
         ] {
             let mut t = trainer(&ctx, width, gather)?;
+            t.list_gather_rows_for_test(listed.then_some(None))?;
             let base = t.feature_set.base_ft_in() as u32;
             for (count, capacity) in [(128, None), (256, Some(64))] {
                 t.configure_speed(SpeedOptions {
