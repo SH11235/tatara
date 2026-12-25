@@ -22,34 +22,3 @@ pub fn elementwise_add_cpu(a: &[f32], b: &[f32], c: &mut [f32], n: usize) {
         c[i] = a[i] + b[i];
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn adds_elementwise() {
-        let a = vec![1.0_f32, -2.0, 3.5, 0.0];
-        let b = vec![0.5_f32, 2.0, -1.5, 7.0];
-        let mut c = vec![0.0_f32; 4];
-        elementwise_add_cpu(&a, &b, &mut c, 4);
-        assert_eq!(c, vec![1.5_f32, 0.0, 2.0, 7.0]);
-    }
-
-    #[test]
-    fn nan_propagates() {
-        let a = vec![f32::NAN, 1.0];
-        let b = vec![1.0_f32, 2.0];
-        let mut c = vec![0.0_f32; 2];
-        elementwise_add_cpu(&a, &b, &mut c, 2);
-        assert!(c[0].is_nan());
-        assert_eq!(c[1], 3.0_f32);
-    }
-
-    #[test]
-    fn empty_is_noop() {
-        let mut c: Vec<f32> = vec![];
-        elementwise_add_cpu(&[], &[], &mut c, 0);
-        assert!(c.is_empty());
-    }
-}

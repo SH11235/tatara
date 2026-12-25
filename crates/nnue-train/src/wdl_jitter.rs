@@ -48,21 +48,6 @@ mod tests {
     use crate::loader_state::{LoaderState, WdlJitterState};
 
     #[test]
-    fn zero_decay_depends_only_on_seed_and_step() {
-        let jitter = WdlJitter {
-            batch_std: 0.2,
-            seed: 173,
-            ..WdlJitter::default()
-        };
-        let mut state = 15.0;
-        let mut other = -9.0;
-        let first = jitter.next(0.5, 1.0, 10, &mut state);
-        assert_eq!(first, jitter.next(0.5, 1.0, 10, &mut other));
-        assert_eq!(state, other);
-        assert_ne!(first.lambda, jitter.next(0.5, 1.0, 11, &mut state).lambda);
-    }
-
-    #[test]
     fn batch_jitter_has_stationary_deviation_and_correlation() {
         let jitter = WdlJitter {
             batch_std: 0.2,

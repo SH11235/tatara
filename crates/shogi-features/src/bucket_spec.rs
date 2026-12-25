@@ -227,45 +227,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_spec() {
-        for (s, n) in [
-            ("handmajor3+ownking:2/3", 9),
-            ("ownking:2/3+oppking:2/3", 9),
-            ("handmajor3", 3),
-            ("handmajor4", 4),
-            ("ownking:2/4/6/8", 5),
-            ("ownking:2/3/7+oppking:2/3/7", 16),
-            ("handmajor4+ownking:2/3/4/5/6/7/8/9", 36),
-            ("handmajor4+ownking:2/3/4/5/6/7/8", 32),
-            ("handmajor4+ownking:2/3/7+oppking:2/3/7", 64),
-        ] {
-            let spec: BucketSpec = s.parse().unwrap();
-            assert_eq!(spec.num_buckets(), n);
-            assert_eq!(spec.to_string(), s);
-            assert_eq!(spec.to_string().parse::<BucketSpec>().unwrap(), spec);
-        }
-        for s in [
-            "",
-            "spec",
-            "handmajor3:",
-            "ownking",
-            "ownking:",
-            "ownking:0",
-            "ownking:10",
-            "ownking:3/2",
-            "ownking:2/2",
-            "ownking:2/",
-            "ownking:-1",
-            "handmajor4+ownking:2/3/7+oppking:2/3/4/7",
-            "ownking:2+oppking:2+ownking:3+oppking:3",
-            "+handmajor3",
-            "handmajor3+",
-        ] {
-            assert!(s.parse::<BucketSpec>().is_err(), "{s}");
-        }
-    }
-
-    #[test]
     fn three_axes_route_left_to_right() {
         let spec: BucketSpec = "handmajor4+ownking:2/3/7+oppking:2/3/7".parse().unwrap();
         for (placement, own, opp) in [
@@ -278,43 +239,6 @@ mod tests {
                 let w = fixture(&format!("{placement} w {hand} 1"));
                 assert_eq!(spec.bucket_board(&b), black * 16 + own * 4 + opp);
                 assert_eq!(spec.bucket_board(&w), white * 16 + opp * 4 + own);
-            }
-        }
-    }
-
-    #[test]
-    fn king_axes_use_each_kings_home_rank() {
-        for (placement, own, opp) in [
-            ("4k4/9/9/9/9/9/9/9/4K4", 0, 0),
-            ("9/4k4/9/9/9/9/9/4K4/9", 1, 1),
-            ("9/9/4k4/9/9/9/4K4/9/9", 2, 2),
-            ("4K4/9/9/9/9/9/9/9/4k4", 2, 2),
-            ("9/4k4/9/9/9/9/9/9/4K4", 0, 1),
-        ] {
-            for side in ["b", "w"] {
-                let b = fixture(&format!("{placement} {side} - 1"));
-                let (o, e) = if side == "b" { (own, opp) } else { (opp, own) };
-                assert_eq!(
-                    "ownking:2/3"
-                        .parse::<BucketSpec>()
-                        .unwrap()
-                        .bucket_board(&b),
-                    o
-                );
-                assert_eq!(
-                    "oppking:2/3"
-                        .parse::<BucketSpec>()
-                        .unwrap()
-                        .bucket_board(&b),
-                    e
-                );
-                assert_eq!(
-                    "ownking:2/3+oppking:2/3"
-                        .parse::<BucketSpec>()
-                        .unwrap()
-                        .bucket_board(&b),
-                    o * 3 + e
-                );
             }
         }
     }

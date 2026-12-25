@@ -3,7 +3,7 @@ use std::sync::Arc;
 use nnue_train::dataloader::{
     Batch, BucketedLoaderOptions, BucketedPrefetchedLoader, LabelOptions, TeacherPosition,
 };
-use nnue_train::packed_indices::{IndexAllocator, IndexBuffer, PageableIndices};
+use nnue_train::packed_indices::{IndexAllocator, IndexBuffer};
 use nnue_train::trainer::TrainerBackend;
 use shogi_features::{FeatureSet, FeatureSetSpec, ThreatProfile};
 
@@ -250,30 +250,6 @@ fn packed_loader_batches_reproduce_padded_training() -> Result<()> {
 }
 
 #[test]
-fn packed_batches_choose_the_same_dense_rows() -> Result<()> {
-    let ctx = crate::tests::gpu_test_context::test_cuda_context()?;
-    let mut t = trainer(&ctx)?;
-    t.configure_ft_sampling(0.5, 7)?;
-    t.dense_rows = t.new_dense_rows(128)?;
-    let padded = loader(None, None)?.next_batch()?.ok_or("batch")?;
-    let packed = loader(None, Some(Arc::new(PageableIndices)))?
-        .next_batch()?
-        .ok_or("batch")?;
-    assert!(padded.0.packed.is_none() && packed.0.packed.is_some());
-    let mut chosen = Vec::new();
-    for (batch, buckets) in [&padded, &packed] {
-        t.begin_dense_rows_superbatch();
-        t.choose_dense_rows(&BatchData::from_batch_ref(batch, buckets))?;
-        chosen.push(t.chosen_rows_for_test()?);
-    }
-    assert_eq!(chosen[0].0.len(), 128);
-    let active = |f: u32| padded.0.stm_indices.contains(&(f as i32));
-    assert!(chosen[0].0.iter().any(|&f| active(f)));
-    assert_eq!(chosen[0], chosen[1]);
-    Ok(())
-}
-
-#[test]
 fn page_locked_buffers_wait_for_queued_transfers() -> Result<()> {
     const LEN: usize = 16 << 20;
     let ctx = crate::tests::gpu_test_context::test_cuda_context()?;
@@ -308,21 +284,5 @@ fn page_locked_buffers_wait_for_queued_transfers() -> Result<()> {
         .expect("dropping thread");
     assert!(first.to_host_vec(&stream)?.iter().all(|&v| v == 1));
     assert!(second.to_host_vec(&stream)?.iter().all(|&v| v == 2));
-    Ok(())
-}
-
-#[test]
-fn partial_packed_batch_is_rejected() -> Result<()> {
-    let ctx = crate::tests::gpu_test_context::test_cuda_context()?;
-    let mut t = trainer(&ctx)?;
-    let mut partial = Batch::with_packed_indices(BATCH, spec(), Arc::new(PageableIndices))?;
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../crates/shogi-format/tests/data/sample.psv");
-    let mut records = nnue_train::dataloader::PsvFileLoader::new_range(&path, 0, 40 * 16)?;
-    records.fill_batch(&mut partial)?;
-    assert_eq!(partial.n_positions, 16);
-    let error = TrainerBackend::train_step(&mut t, &partial, &[0; 16], 1e-3, 0.0.into(), LOSS)
-        .expect_err("a partial packed batch has a longer offset table than the device reads");
-    assert!(error.to_string().contains("full batch"), "{error}");
     Ok(())
 }

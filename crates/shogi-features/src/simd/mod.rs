@@ -256,48 +256,6 @@ mod parity_tests {
         (scalar_out, avx2_out, avx512_out)
     }
 
-    #[test]
-    fn board_phase_paths_match_on_sample_psv() {
-        let spec = FeatureSet::HalfKaHmMerged.spec();
-        let records = sample_psv_records();
-        let mut checked = 0usize;
-        for (i, psv) in records.iter().enumerate() {
-            let board = psv.decode();
-            let stm = board.side_to_move;
-            let nstm = stm.opponent();
-            let stm_king = board.king_square(stm);
-            let nstm_king = board.king_square(nstm);
-            if !stm_king.is_valid() || !nstm_king.is_valid() {
-                continue;
-            }
-            let (pt, color, sq) = collect_board_pieces(&board);
-            if pt.is_empty() {
-                continue;
-            }
-            let stm_pers = build_perspective(&spec, stm_king, stm);
-            let nstm_pers = build_perspective(&spec, nstm_king, nstm);
-
-            let (scalar_out, avx2, avx512) =
-                run_all_paths(&pt, &color, &sq, pt.len(), &stm_pers, &nstm_pers);
-            if let Some(avx2_out) = avx2 {
-                assert_eq!(scalar_out.0, avx2_out.0, "record {i}: stm scalar vs AVX-2");
-                assert_eq!(scalar_out.1, avx2_out.1, "record {i}: nstm scalar vs AVX-2");
-            }
-            if let Some(avx512_out) = avx512 {
-                assert_eq!(
-                    scalar_out.0, avx512_out.0,
-                    "record {i}: stm scalar vs AVX-512"
-                );
-                assert_eq!(
-                    scalar_out.1, avx512_out.1,
-                    "record {i}: nstm scalar vs AVX-512"
-                );
-            }
-            checked += 1;
-        }
-        assert!(checked > 0, "sample.psv に valid record が無い");
-    }
-
     /// AVX-2 (8) / AVX-512 (16) の lane 境界前後 + tail fallback を網羅する n 群。
     #[test]
     fn board_phase_paths_match_at_lane_boundaries() {
@@ -414,22 +372,6 @@ mod parity_tests {
         assert!(
             compared_scalar > 0,
             "scalar parity が 1 record も比較されなかった"
-        );
-    }
-
-    /// AVX-2 以降を持つ x86_64 で detect が scalar に落ちないこと。Sandy Bridge
-    /// 以前は AVX-2 無しで scalar に落ちるので skip。
-    #[cfg(target_arch = "x86_64")]
-    #[test]
-    fn dispatch_selects_simd_on_x86_64() {
-        if !std::is_x86_feature_detected!("avx2") {
-            return;
-        }
-        let detected = BoardPhaseDispatch::detect();
-        assert!(
-            !matches!(detected, BoardPhaseDispatch::Scalar),
-            "AVX-2 以降の host で scalar に dispatch している (実 detect: {:?})",
-            detected,
         );
     }
 

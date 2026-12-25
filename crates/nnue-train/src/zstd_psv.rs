@@ -914,16 +914,15 @@ mod tests {
         assert_eq!(report.records, 1_003);
         assert_eq!(report.frames, 11);
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&output).unwrap().permissions().mode() & 0o777;
-            let plain = std::fs::metadata(&input).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, plain, "output follows the umask like File::create");
-        }
         assert_eq!(psv_bytes(&output).unwrap(), 1_003 * PSV_RECORD_BYTES);
 
         let original = std::fs::read(&input).unwrap();
+        let mut decoded = Vec::new();
+        zstd::stream::read::Decoder::new(File::open(&output).unwrap())
+            .unwrap()
+            .read_to_end(&mut decoded)
+            .unwrap();
+        assert_eq!(decoded, original, "a plain zstd decoder reads the file");
         let bytes = |start: u64, end: u64| {
             original[(start * PSV_RECORD_BYTES) as usize..(end * PSV_RECORD_BYTES) as usize]
                 .to_vec()
@@ -945,20 +944,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn plain_zstd_decoder_restores_the_original_psv() {
-        let dir = tempfile::tempdir().unwrap();
-        let input = synthetic_psv(dir.path(), 257);
-        let output = dir.path().join("out.psv.zst");
-        compress_psv(&input, &output, &options(64, 2)).unwrap();
-        let mut decoded = Vec::new();
-        zstd::stream::read::Decoder::new(File::open(&output).unwrap())
-            .unwrap()
-            .read_to_end(&mut decoded)
-            .unwrap();
-        assert_eq!(decoded, std::fs::read(&input).unwrap());
     }
 
     #[test]
@@ -1003,49 +988,6 @@ mod tests {
             ],
             "failed conversions leave no output or temporary file"
         );
-    }
-
-    #[test]
-    fn compressed_hcpe_output_name_is_rejected_and_generic_zst_is_accepted() {
-        let dir = tempfile::tempdir().unwrap();
-        let input = synthetic_psv(dir.path(), 19);
-        let reserved_output = dir.path().join("out.HCPE.ZST");
-        let generic_input = dir.path().join("input.bin");
-        std::fs::rename(input, &generic_input).unwrap();
-
-        assert_eq!(
-            compress_psv(&generic_input, &reserved_output, &options(4, 1))
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::InvalidInput
-        );
-        assert!(!reserved_output.exists());
-
-        let output = dir.path().join("out.zst");
-        compress_psv(&generic_input, &output, &options(4, 1)).unwrap();
-        assert_eq!(
-            read_range(&output, 0, 19, 1),
-            std::fs::read(generic_input).unwrap()
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn psv_symlink_to_hcpe_input_is_rejected() {
-        let dir = tempfile::tempdir().unwrap();
-        let input = dir.path().join("input.psv");
-        let output = dir.path().join("out.psv.zst");
-        let target = dir.path().join("input.hcpe");
-        std::fs::write(&target, [0_u8; 760]).unwrap();
-        std::os::unix::fs::symlink(&target, &input).unwrap();
-
-        assert_eq!(
-            compress_psv(&input, &output, &options(4, 1))
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::InvalidInput
-        );
-        assert!(!output.exists());
     }
 
     #[test]

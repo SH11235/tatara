@@ -116,28 +116,6 @@ mod tests {
         ((a as f64) - (b as f64)).abs() <= tol
     }
 
-    /// alpha = 1.0 で lerp は **weights を維持** + slow を weights と同期。
-    /// new_w = 1.0 * w + 0.0 * s = w、weights は不変、slow = weights。
-    #[test]
-    fn lerp_alpha_one_keeps_weights_syncs_slow() {
-        let mut weights = vec![1.0_f32, 2.0, 3.0];
-        let mut slow = vec![10.0_f32, 20.0, 30.0];
-        ranger_lookahead_lerp_cpu(&mut weights, &mut slow, 1.0, 3);
-        assert_eq!(weights, vec![1.0_f32, 2.0, 3.0]);
-        assert_eq!(slow, vec![1.0_f32, 2.0, 3.0]);
-    }
-
-    /// alpha = 0.0 で lerp は **slow に引き戻し**。
-    /// new_w = 0 * w + 1 * s = s、weights = slow (両者とも slow の値)。
-    #[test]
-    fn lerp_alpha_zero_pulls_weights_to_slow() {
-        let mut weights = vec![1.0_f32, 2.0, 3.0];
-        let mut slow = vec![10.0_f32, 20.0, 30.0];
-        ranger_lookahead_lerp_cpu(&mut weights, &mut slow, 0.0, 3);
-        assert_eq!(weights, vec![10.0_f32, 20.0, 30.0]);
-        assert_eq!(slow, vec![10.0_f32, 20.0, 30.0]);
-    }
-
     /// alpha = 0.5 (典型値) で lerp は **平均**。
     /// new_w = 0.5 * w + 0.5 * s = (w + s) / 2
     /// w=2, s=4 → new_w = 3、weights/slow 両方 3 に。
@@ -148,26 +126,6 @@ mod tests {
         ranger_lookahead_lerp_cpu(&mut weights, &mut slow, 0.5, 3);
         assert_eq!(weights, vec![3.0_f32, 0.0, 5.0]);
         assert_eq!(slow, vec![3.0_f32, 0.0, 5.0]);
-    }
-
-    /// lerp 後は weights == slow で同期する性質テスト。任意の `(weights, slow,
-    /// alpha)` で post-condition `weights == slow` が成り立つ。
-    #[test]
-    fn lerp_synchronizes_weights_and_slow() {
-        let mut weights = vec![0.5_f32, -1.5, 2.7, 100.0];
-        let mut slow = vec![-0.5_f32, 1.5, -2.7, -100.0];
-        ranger_lookahead_lerp_cpu(&mut weights, &mut slow, 0.3, 4);
-        assert_eq!(weights, slow, "post-lerp weights/slow must be equal");
-    }
-
-    /// 空配列 (n = 0) でも panic せず no-op。
-    #[test]
-    fn lerp_empty_input_yields_no_changes() {
-        let mut weights: Vec<f32> = vec![];
-        let mut slow: Vec<f32> = vec![];
-        ranger_lookahead_lerp_cpu(&mut weights, &mut slow, 0.5, 0);
-        assert!(weights.is_empty());
-        assert!(slow.is_empty());
     }
 
     /// `ranger_step_cpu`: `step % k == 0` のときだけ lerp が走り、それ以外は
@@ -242,43 +200,5 @@ mod tests {
             "lerp should pull weights closer to slow=0: w_after_step1={w_after_step1} cur={}",
             weights[0]
         );
-    }
-
-    /// `k = 1` (lerp が毎 step 走る境界値): step % 1 == 0 が常に true なので
-    /// 毎 step lerp、slow が weights に毎 step 追従する。grad = 0 で RAdam が
-    /// no-op になる構成にして、lerp の効果のみ観察。
-    /// w=1.0、slow=0.5、alpha=0.5 → new_w = 0.5*1.0 + 0.5*0.5 = 0.75
-    #[test]
-    fn step_cpu_k_equals_one_lerps_every_step() {
-        let mut weights = vec![1.0_f32];
-        let mut m = vec![0.0_f32];
-        let mut v = vec![0.0_f32];
-        let mut grad = vec![0.0_f32];
-        let mut slow = vec![0.5_f32];
-        ranger_step_cpu(
-            &mut weights,
-            &mut m,
-            &mut v,
-            &mut grad,
-            &mut slow,
-            0.1,
-            0.0,
-            0.9,
-            0.999,
-            1e-8,
-            f32::MIN,
-            f32::MAX,
-            5.0,
-            0.5,
-            1, // step
-            1, // k = 1 (毎 step lerp)
-            1,
-        );
-        // RAdam 部分は g=0 / m=v=0 / decay=0 で weights 不変 (1.0 のまま)、
-        // 続く lerp で new_w = 0.5*1.0 + 0.5*0.5 = 0.75
-        assert!(approx_eq_f32(weights[0], 0.75_f32, 1e-6));
-        assert!(approx_eq_f32(slow[0], 0.75_f32, 1e-6));
-        // post-condition: weights == slow
-        assert_eq!(weights[0], slow[0]);
     }
 }

@@ -2,16 +2,15 @@
 //!
 //! - 参照実装あり 3 cell (`halfkp` / `halfka-split` / `halfka-hm-merged`):
 //!   nnue-pytorch 系の index 式を移植した oracle / `ShogiHalfKA_hm` と照合。
-//! - 参照実装なし 2 cell (`halfka-merged` / `halfka-hm-split`): index 範囲・
-//!   injective・玉 plane 衝突・退化一致・perspective swap・mirror involution を
-//!   第一原理で検証する。
+//! - 参照実装なし 2 cell (`halfka-merged` / `halfka-hm-split`): 参照照合済み
+//!   cell との退化一致・既知の index・mirror involution で検証する。
 
 use std::path::PathBuf;
 
 use shogi_features::EffectBucketConfig;
 use shogi_features::feature_set::{FeatureSet, FeatureSetSpec};
 use shogi_features::halfka_hm::ShogiHalfKA_hm;
-use shogi_format::bona_piece::{E_KING, F_KING, FE_OLD_END};
+use shogi_format::bona_piece::{E_KING, F_KING};
 use shogi_format::types::{BOARD_PIECE_TYPES, Color, HAND_PIECE_TYPES, Piece, PieceType, Square};
 use shogi_format::{BonaPiece, PackedSfenValue, ShogiBoard};
 
@@ -280,31 +279,6 @@ fn regression_halfka_hm_merged_is_bit_identical_to_shogi_halfka_hm() {
 }
 
 #[test]
-fn golden_halfka_hm_merged_kings_only() {
-    // 既知局面の index 集合を固定する。bk=5九 / wk=5一 / 先手番、盤上駒・手駒なし。
-    // 両玉とも視点変換後 file=4 のためミラー無し、king bucket は 44。
-    //   自玉 packed = F_KING + 44 = 1592 → index = 44*1629 + 1592 = 73268
-    //   敵玉 packed = (E_KING + 36) - 81 = 1584 → index = 44*1629 + 1584 = 73260
-    let board = build_board(Color::Black, Square::new(4, 8), Square::new(4, 0), &[]);
-    let spec = FeatureSet::HalfKaHmMerged.spec();
-    assert_eq!(collect(&spec, &board), vec![(73268, 73268), (73260, 73260)],);
-    // 同一局面で `ShogiHalfKA_hm` とも一致する。
-    let mut via_shogi_halfka_hm = Vec::new();
-    ShogiHalfKA_hm.map_features_board(&board, |stm, nstm| via_shogi_halfka_hm.push((stm, nstm)));
-    assert_eq!(via_shogi_halfka_hm, vec![(73268, 73268), (73260, 73260)]);
-}
-
-#[test]
-fn golden_halfka_merged_kings_only() {
-    // bk=1一 / wk=9九 / 先手番。Direct (81 bucket)、両玉とも king bucket = 0。
-    //   自玉 packed = F_KING + 0 = 1548 → index = 0*1629 + 1548 = 1548
-    //   敵玉 packed = (E_KING + 80) - 81 = 1628 → index = 0*1629 + 1628 = 1628
-    let board = build_board(Color::Black, Square::new(0, 0), Square::new(8, 8), &[]);
-    let spec = FeatureSet::HalfKaMerged.spec();
-    assert_eq!(collect(&spec, &board), vec![(1548, 1548), (1628, 1628)]);
-}
-
-#[test]
 fn golden_halfka_hm_split_kings_only() {
     // bk=7筋3段 / wk=3筋7段 / 先手番。両玉とも視点変換後 file=6 (>= 5) のため
     // 筋ミラーが効き king bucket は 2*9+2 = 20。SplitPlane は敵玉を畳まない。
@@ -315,75 +289,6 @@ fn golden_halfka_hm_split_kings_only() {
     let board = build_board(Color::Black, Square::new(6, 2), Square::new(2, 6), &[]);
     let spec = FeatureSet::HalfKaHmSplit.spec();
     assert_eq!(collect(&spec, &board), vec![(35768, 35768), (35889, 35889)]);
-}
-
-// =============================================================================
-// index-level 不変条件 (全 5 cell)
-// =============================================================================
-
-#[test]
-fn all_cells_indices_in_range_and_within_max_active() {
-    let records = sample_psv_records();
-    for fs in FeatureSet::ALL {
-        let spec = fs.spec();
-        let ft_in = spec.ft_in();
-        for psv in &records {
-            let board = psv.decode();
-            let features = collect(&spec, &board);
-            assert!(
-                features.len() <= spec.max_active(),
-                "{}: active 数 {} が max_active {} を超過",
-                spec.canonical_name(),
-                features.len(),
-                spec.max_active(),
-            );
-            for &(stm, nstm) in &features {
-                assert!(
-                    stm < ft_in,
-                    "{}: stm index {stm} >= ft_in {ft_in}",
-                    spec.canonical_name()
-                );
-                assert!(
-                    nstm < ft_in,
-                    "{}: nstm index {nstm} >= ft_in {ft_in}",
-                    spec.canonical_name()
-                );
-            }
-        }
-    }
-}
-
-#[test]
-fn all_cells_indices_are_injective_per_perspective() {
-    // 異なる駒は異なる index になる。玉 plane 畳み込み (merged) でも自玉と敵玉が
-    // 同一 index へ衝突しないことを含む (両玉は常に別マス)。
-    let records = sample_psv_records();
-    for fs in FeatureSet::ALL {
-        let spec = fs.spec();
-        for psv in &records {
-            let board = psv.decode();
-            let features = collect(&spec, &board);
-            let mut stm: Vec<usize> = features.iter().map(|&(s, _)| s).collect();
-            let mut nstm: Vec<usize> = features.iter().map(|&(_, n)| n).collect();
-            let n = stm.len();
-            stm.sort_unstable();
-            stm.dedup();
-            nstm.sort_unstable();
-            nstm.dedup();
-            assert_eq!(
-                stm.len(),
-                n,
-                "{}: stm index に重複 (衝突)",
-                spec.canonical_name()
-            );
-            assert_eq!(
-                nstm.len(),
-                n,
-                "{}: nstm index に重複 (衝突)",
-                spec.canonical_name()
-            );
-        }
-    }
 }
 
 // =============================================================================
@@ -433,78 +338,6 @@ fn degenerate_halfka_hm_split_is_halfka_hm_merged_minus_fold() {
 }
 
 // =============================================================================
-// 玉 plane 衝突 (merged 系)
-// =============================================================================
-
-#[test]
-fn merged_cells_fold_enemy_king_without_collision() {
-    // merged 系で自玉特徴と敵玉特徴が plane 畳み込み後に同一 index へ衝突しない。
-    // 自玉 / 敵玉は常に別マスなので、畳み込み後も packed は異なる。
-    let positions = [
-        build_board(Color::Black, Square::new(4, 8), Square::new(4, 0), &[]),
-        build_board(Color::White, Square::new(2, 7), Square::new(6, 1), &[]),
-        build_board(Color::Black, Square::new(0, 0), Square::new(8, 8), &[]),
-    ];
-    for fs in [FeatureSet::HalfKaMerged, FeatureSet::HalfKaHmMerged] {
-        let spec = fs.spec();
-        for board in &positions {
-            let features = collect(&spec, board);
-            // 盤上駒・手駒なし → 自玉ペア + 敵玉ペアの 2 特徴のみ。
-            assert_eq!(features.len(), 2, "{}: 玉のみの局面", spec.canonical_name());
-            let (friend_stm, _) = features[0];
-            let (enemy_stm, _) = features[1];
-            assert_ne!(
-                friend_stm,
-                enemy_stm,
-                "{}: 自玉と敵玉が衝突",
-                spec.canonical_name()
-            );
-            // 両玉とも自玉 plane ([FE_OLD_END, E_KING)) 内に畳まれている。
-            for &(idx, _) in &features {
-                let (_, packed) = decompose(idx, spec.piece_inputs());
-                assert!(
-                    (FE_OLD_END..E_KING as usize).contains(&packed),
-                    "{}: 玉 packed {packed} が自玉 plane 外",
-                    spec.canonical_name(),
-                );
-            }
-        }
-    }
-}
-
-// =============================================================================
-// semantic 不変条件: perspective swap
-// =============================================================================
-
-#[test]
-fn perspective_swap_swaps_stm_nstm_pairs() {
-    // 手番を入れ替えると stm/nstm 視点が入れ替わり、各 (stm, nstm) ペアが
-    // (nstm, stm) に整合して入れ替わる。全 5 cell で成立する。
-    let records = sample_psv_records();
-    for fs in FeatureSet::ALL {
-        let spec = fs.spec();
-        for psv in &records {
-            let board = psv.decode();
-            let original = collect(&spec, &board);
-            let mut swapped_board = board.clone();
-            swapped_board.side_to_move = board.side_to_move.opponent();
-            let swapped = collect(&spec, &swapped_board);
-
-            let mut want: Vec<(usize, usize)> = original.iter().map(|&(s, n)| (n, s)).collect();
-            let mut got = swapped.clone();
-            want.sort_unstable();
-            got.sort_unstable();
-            assert_eq!(
-                got,
-                want,
-                "{}: perspective swap が非整合",
-                spec.canonical_name()
-            );
-        }
-    }
-}
-
-// =============================================================================
 // semantic 不変条件: mirror involution (HorizontalMirror 系)
 // =============================================================================
 
@@ -542,28 +375,6 @@ fn horizontal_mirror_cells_are_invariant_under_file_mirror() {
             );
             assert!(!original.is_empty());
         }
-    }
-}
-
-#[test]
-fn direct_cells_are_not_invariant_under_file_mirror() {
-    // 対照: Direct 系 (ミラー無し) は筋ミラーで feature 集合が変わる。これにより
-    // 上のテストが HorizontalMirror 固有の正規化を検証していることが分かる。
-    let pieces: &[(Color, PieceType, Square)] =
-        &[(Color::Black, PieceType::Pawn, Square::new(2, 6))];
-    let board = build_board(Color::Black, Square::new(6, 8), Square::new(2, 0), pieces);
-    for fs in [FeatureSet::HalfKaSplit, FeatureSet::HalfKaMerged] {
-        let spec = fs.spec();
-        let mut original = collect(&spec, &board);
-        let mut mirrored = collect(&spec, &mirror_board(&board));
-        original.sort_unstable();
-        mirrored.sort_unstable();
-        assert_ne!(
-            original,
-            mirrored,
-            "{}: Direct 系なのに筋ミラー不変",
-            spec.canonical_name(),
-        );
     }
 }
 

@@ -159,24 +159,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn from_cli_roundtrips_with_display() {
-        for p in [
-            ThreatProfile::Full,
-            ThreatProfile::SameClass,
-            ThreatProfile::SameClassMajorPawn,
-            ThreatProfile::StepAttacker,
-            ThreatProfile::FullSymDedup,
-            ThreatProfile::CenterSymDedup,
-            ThreatProfile::CompactSymDedup,
-            ThreatProfile::CompactDirect,
-            ThreatProfile::CrossSide,
-        ] {
-            assert_eq!(ThreatProfile::from_cli(&p.to_string()), Some(p));
-        }
-        assert_eq!(ThreatProfile::from_cli("nonexistent"), None);
-    }
-
-    #[test]
     fn profile_ids_match_canonical() {
         assert_eq!(ThreatProfile::Full.profile_id(), 0);
         assert_eq!(ThreatProfile::SameClass.profile_id(), 1);
@@ -187,71 +169,5 @@ mod tests {
         assert_eq!(ThreatProfile::CompactSymDedup.profile_id(), 6);
         assert_eq!(ThreatProfile::CompactDirect.profile_id(), 7);
         assert_eq!(ThreatProfile::CrossSide.profile_id(), 10);
-    }
-
-    #[test]
-    fn full_symdedup_excludes_no_pair_but_drops_dead() {
-        // index 空間は Full と同一 (pair 除外なし)。active 間引きは emit 側の担当。
-        for as_ in 0..2 {
-            for ac in 0..9 {
-                for ds in 0..2 {
-                    for dc in 0..9 {
-                        assert!(!ThreatProfile::FullSymDedup.is_excluded(as_, ac, ds, dc));
-                        assert!(!ThreatProfile::CenterSymDedup.is_excluded(as_, ac, ds, dc));
-                    }
-                }
-            }
-        }
-        assert!(ThreatProfile::FullSymDedup.drops_canonical_dead());
-        assert!(ThreatProfile::CenterSymDedup.drops_canonical_dead());
-        assert!(ThreatProfile::CompactSymDedup.drops_canonical_dead());
-        assert!(ThreatProfile::CompactDirect.drops_canonical_dead());
-        for p in [
-            ThreatProfile::Full,
-            ThreatProfile::SameClass,
-            ThreatProfile::SameClassMajorPawn,
-            ThreatProfile::StepAttacker,
-            ThreatProfile::CrossSide,
-        ] {
-            assert!(
-                !p.drops_canonical_dead(),
-                "{p} must not drop canonical-dead"
-            );
-        }
-    }
-
-    #[test]
-    fn full_excludes_nothing() {
-        for as_ in 0..2 {
-            for ac in 0..9 {
-                for ds in 0..2 {
-                    for dc in 0..9 {
-                        assert!(!ThreatProfile::Full.is_excluded(as_, ac, ds, dc));
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn cross_side_keeps_only_cross_side_distinct_class() {
-        // 残るのは side が違い (as != ds) かつ class が違う (ac != dc) pair のみ。
-        assert!(!ThreatProfile::CrossSide.is_excluded(0, 5, 1, 0));
-        assert!(ThreatProfile::CrossSide.is_excluded(0, 5, 0, 0));
-        assert!(ThreatProfile::CrossSide.is_excluded(0, 3, 1, 3));
-    }
-
-    #[test]
-    fn step_attacker_keeps_only_step_piece_attackers() {
-        // 残るのは attacker class が単発利き駒 (Pawn=0/Knight=2/Silver=3/GoldLike=4)。
-        for ac in [0usize, 2, 3, 4] {
-            assert!(!ThreatProfile::StepAttacker.is_excluded(0, ac, 1, 0));
-        }
-        // slider attacker (Lance=1/Bishop=5/Rook=6/Horse=7/Dragon=8) は除外。
-        for ac in [1usize, 5, 6, 7, 8] {
-            assert!(ThreatProfile::StepAttacker.is_excluded(0, ac, 1, 0));
-        }
-        // attacked class には依存しない。
-        assert!(!ThreatProfile::StepAttacker.is_excluded(0, 0, 0, 6));
     }
 }

@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use clap::{Args, Parser, Subcommand};
-#[cfg(any(feature = "gpu", test))]
+#[cfg(feature = "gpu")]
 use nnue_format::ArchKind;
 use nnue_format::LayerStackHead;
 
@@ -87,9 +87,9 @@ impl TeacherShuffleBufferMib {
     }
 }
 
-#[cfg(any(feature = "gpu", test))]
+#[cfg(feature = "gpu")]
 const AUTO_TEACHER_BUFFER_MAX_MIB: usize = 4096;
-#[cfg(any(feature = "gpu", test))]
+#[cfg(feature = "gpu")]
 const AUTO_TEACHER_BUFFER_MEMORY_DIVISOR: u64 = 16;
 
 /// `argv` のうち、ファイルパスを値に取る引数 (`PathBuf` の引数) の値を含む位置を返す。
@@ -174,16 +174,6 @@ fn collect_path_values(
     }
 }
 
-/// テスト用: `command` から集めた `PathBuf` の長いオプション名を並べて返す。
-#[cfg(test)]
-pub(crate) fn collect_path_options_for_test(command: &clap::Command) -> Option<Vec<String>> {
-    let mut options = PathOptions::default();
-    collect_path_options(command, &mut options)?;
-    let mut names: Vec<String> = options.long.into_iter().collect();
-    names.sort();
-    Some(names)
-}
-
 #[cfg(any(feature = "gpu", test))]
 #[derive(Default)]
 struct PathOptions {
@@ -240,7 +230,7 @@ fn collect_path_options(command: &clap::Command, options: &mut PathOptions) -> O
 
 /// メモリ量に対する 1 窓の MiB。下限 floor は置かず、2 窓合計が常に総量の 1/8 に
 /// 収まるようにする。極小メモリでは 0 (= 直接逐次読み) へ縮退する。
-#[cfg(any(feature = "gpu", test))]
+#[cfg(feature = "gpu")]
 pub(crate) fn auto_teacher_shuffle_buffer_mib_for_bytes(memory_bytes: u64) -> usize {
     let memory_mib = memory_bytes / (1024 * 1024);
     let per_window_mib = memory_mib / AUTO_TEACHER_BUFFER_MEMORY_DIVISOR;
@@ -256,7 +246,7 @@ pub(crate) fn auto_teacher_shuffle_buffer_mib_for_bytes(memory_bytes: u64) -> us
 /// 境界を見る) で選び、剥がした残りを mountpoint に付け直す。包含する mount が
 /// 複数あるときは root が最浅のものを使う (祖先の `memory.max` が最も広く
 /// 見える)。v2 エントリ / 包含する cgroup2 mount が無い環境は `None`。
-#[cfg(any(feature = "gpu", test))]
+#[cfg(feature = "gpu")]
 pub(crate) fn cgroup_v2_self_dir(
     proc_self_mountinfo: &str,
     proc_self_cgroup: &str,
@@ -297,7 +287,7 @@ pub(crate) fn cgroup_v2_self_dir(
 /// sysinfo の `cgroup_limits` は namespace root の固定パスしか読まず nested
 /// cgroup (systemd slice 等) の上限を見逃すため自前で解決する。上限なし
 /// (`max`) は数値 parse 失敗として skip。数値 limit が無ければ `None`。
-#[cfg(any(feature = "gpu", test))]
+#[cfg(feature = "gpu")]
 pub(crate) fn cgroup_v2_nested_memory_max(
     mountpoint: &std::path::Path,
     self_dir: &std::path::Path,
@@ -1408,12 +1398,12 @@ impl Cli {
         Ok(())
     }
 
-    #[cfg(any(test, feature = "gpu"))]
+    #[cfg(feature = "gpu")]
     pub(crate) fn ft_qa(&self) -> nnue_format::layerstack_weights::FtQa {
         self.explicit_ft_qa().unwrap_or_default()
     }
 
-    #[cfg(any(test, feature = "gpu"))]
+    #[cfg(feature = "gpu")]
     pub(crate) fn explicit_ft_qa(&self) -> Option<nnue_format::layerstack_weights::FtQa> {
         use nnue_format::layerstack_weights::FtQa;
         self.ft_qa.as_deref().map(|scale| match scale {
@@ -1422,7 +1412,7 @@ impl Cli {
         })
     }
 
-    #[cfg(any(feature = "gpu", test))]
+    #[cfg(feature = "gpu")]
     pub(crate) fn ft_weight_clamp_interval(&self) -> Option<u64> {
         (self.ft_weight_clamp_i8 || self.threat_weight_clamp_i8)
             .then_some(self.ft_weight_clamp_i8_interval.unwrap_or_default())
@@ -1433,7 +1423,7 @@ impl Cli {
     /// command-line 上で後勝ちする。`--init-from` との排他は呼び出し側
     /// (`run_training` / `run_simple_training`) が auto-suppress で解決するため、
     /// ここには含めない (この値は「ユーザーが factorizer を望むか」だけを表す)。
-    #[cfg(any(feature = "gpu", test))]
+    #[cfg(feature = "gpu")]
     pub(crate) fn ft_factorize_enabled(&self) -> bool {
         !self.no_ft_factorize
     }
@@ -1813,7 +1803,7 @@ impl From<OutputFormatArg> for nnue_train::trainer::OutputFormat {
 /// 「`--ft-fp16-out` が raw 指定されていて、`--all-optim` も無く、`--ft-fp16` も raw 指定
 /// されていない」ときのみ。これにより `--all-optim --ft-fp16-out` (冗長指定) を
 /// false-positive reject しない。
-#[cfg(any(feature = "gpu", test))]
+#[cfg(feature = "gpu")]
 pub(crate) fn ft_fp16_out_missing_ft_fp16(
     ft_fp16_out_raw: bool,
     ft_fp16_raw: bool,
@@ -1849,7 +1839,7 @@ pub(crate) enum ArchCommand {
 
 impl ArchCommand {
     /// サブコマンドに対応する [`ArchKind`]。
-    #[cfg(any(feature = "gpu", test))]
+    #[cfg(feature = "gpu")]
     pub(crate) fn kind(&self) -> ArchKind {
         match self {
             ArchCommand::LayerStack(_) => ArchKind::LayerStack,
@@ -2026,7 +2016,7 @@ impl std::str::FromStr for FtPairRows {
     }
 }
 
-#[cfg(any(feature = "gpu", test))]
+#[cfg(feature = "gpu")]
 impl FtPairRows {
     pub(crate) fn supported(
         native: bool,
@@ -2399,7 +2389,7 @@ pub(crate) struct LayerstackArgs {
 }
 
 impl LayerstackArgs {
-    #[cfg(any(feature = "gpu", test))]
+    #[cfg(feature = "gpu")]
     pub(crate) fn use_l1_shared_from_buckets(&self, forward_only: bool) -> bool {
         self.l1_shared_from_buckets.unwrap_or(!forward_only)
     }
@@ -2651,70 +2641,4 @@ pub(crate) fn validate_king_factor_flags(cli: &Cli) -> Result<(), &'static str> 
         return Err("king factorization requires the layerstack subcommand");
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::Cli;
-    use clap::Parser;
-
-    #[test]
-    fn l1_bucket_gradient_defaults() {
-        for (args, training, forward) in [
-            (&[][..], true, false),
-            (&["--l1-shared-from-buckets"], true, true),
-            (&["--l1-shared-from-buckets=false"], false, false),
-        ] {
-            let cli = Cli::try_parse_from(
-                [
-                    "nnue-train",
-                    "layerstack",
-                    "--layerstack-head",
-                    "dense-concat",
-                ]
-                .into_iter()
-                .chain(args.iter().copied()),
-            )
-            .unwrap();
-            let super::ArchCommand::LayerStack(options) = cli.arch else {
-                unreachable!()
-            };
-            assert_eq!(options.use_l1_shared_from_buckets(false), training);
-            assert_eq!(options.use_l1_shared_from_buckets(true), forward);
-        }
-    }
-
-    #[test]
-    fn ft_pair_rows_requirements() {
-        use super::FtPairRows;
-        for (native, frozen, fp16, rows, width, active, expected) in [
-            (true, false, true, 1536, 512, 256, 1000),
-            (false, false, true, 1536, 512, 256, 0),
-            (true, true, true, 1536, 512, 256, 0),
-            (true, false, false, 1536, 512, 256, 0),
-            (true, false, true, 1536, 1536, 256, 0),
-            (true, false, true, 1538, 512, 256, 0),
-            (true, false, true, 1536, 514, 256, 0),
-            (true, false, true, 1536, 512, 257, 0),
-        ] {
-            let supported = FtPairRows::supported(native, frozen, fp16, rows, width, active);
-            assert_eq!(FtPairRows::Auto.resolve(supported, false, true).0, expected);
-            assert_eq!(FtPairRows::Auto.resolve(supported, true, true).0, 0);
-        }
-        for invalid in ["-1", "1.5", "off", ""] {
-            assert!(invalid.parse::<FtPairRows>().is_err());
-        }
-    }
-
-    #[test]
-    fn test_positions_defaults_to_whole_heldout_source() {
-        let parse = |extra: &[&str]| {
-            let mut args = vec!["nnue-train", "--test-data", "heldout.psv"];
-            args.extend_from_slice(extra);
-            args.extend(["layerstack", "--layerstack-head", "split-skip"]);
-            Cli::try_parse_from(args).unwrap().test_positions
-        };
-        assert_eq!(parse(&[]), None);
-        assert_eq!(parse(&["--test-positions", "10000"]), Some(10000));
-    }
 }

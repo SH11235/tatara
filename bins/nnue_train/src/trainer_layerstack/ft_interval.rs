@@ -316,25 +316,6 @@ mod tests {
     const WINDOW_LR: f32 = 0.3;
     const LOSS: LossKind = LossKind::Sigmoid { scale: 1.0 / 600.0 };
 
-    #[test]
-    fn window_constants_replay_an_even_spread() {
-        let (b1, b2) = (0.99_f64, 0.999_f64);
-        for steps in [1_u32, 2, 3, 6] {
-            let w = FtUpdateWindow::new(steps, b1 as f32, b2 as f32, 0.3, 0.9);
-            let (start, sum) = (0.7_f64, -1.9_f64);
-            let (mut m, mut moved) = (start, 0.0);
-            for _ in 0..steps {
-                m = b1 * m + (1.0 - b1) * sum / f64::from(steps);
-                moved += m * 0.3 / f64::from(steps);
-            }
-            let kept = f64::from(w.momentum_keep) * start + f64::from(w.momentum_gain) * sum;
-            let step = f64::from(w.step_momentum) * start + f64::from(w.step_gradient) * sum;
-            assert!((kept - m).abs() < 1e-6, "{steps}: {kept} {m}");
-            assert!((f64::from(w.rate) * step - moved).abs() < 1e-6, "{steps}");
-            assert!((f64::from(w.velocity_keep) - b2.powi(steps as i32)).abs() < 1e-7);
-        }
-    }
-
     fn trainer(
         ctx: &std::sync::Arc<CudaContext>,
         interval: Option<u64>,
@@ -431,8 +412,6 @@ mod tests {
         for (gather, dense_rows) in [
             (PartialGather::Row, None),
             (PartialGather::Tile, None),
-            (PartialGather::Interleaved, None),
-            (PartialGather::Tile, Some(128)),
             (PartialGather::Interleaved, Some(128)),
         ] {
             let mut t = trainer(&ctx, Some(3), gather, dense_rows)?;

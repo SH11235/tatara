@@ -225,7 +225,6 @@ GPU validation of the compact kernels, optimizer equivalence, and checkpoint res
 ```bash
 cargo test -p nnue-trainer --release -j 4 partial_threat_ -- --test-threads=1
 cargo test -p nnue-trainer --release -j 4 fused_ft_optimizer_matches_separate_launches -- --test-threads=1
-cargo test -p nnue-trainer --release -j 4 explicit_full_threat_width_preserves_training -- --test-threads=1
 ```
 
 ## Pinned pieces

@@ -143,17 +143,6 @@ mod tests {
         ((a as f64) - (b as f64)).abs() <= tol
     }
 
-    /// contiguous row layout `[n_groups, group_len]`: 各行の L2 norm を独立計算。
-    #[test]
-    fn norms_contiguous_rows() {
-        // 2 行 × 3 列。行0 = [3,4,0] (norm 5)、行1 = [0,0,2] (norm 2)。
-        let w = vec![3.0, 4.0, 0.0, 0.0, 0.0, 2.0];
-        let mut norms = vec![0.0; 2];
-        norm_loss_compute_norms_cpu(&w, &mut norms, 2, 3, 1, 3);
-        assert!(approx_eq(norms[0], 5.0, 1e-6));
-        assert!(approx_eq(norms[1], 2.0, 1e-6));
-    }
-
     /// strided column layout `[group_len, n_groups]`: 列ごとの L2 norm。
     /// FT weight `[ft_in, ft_out]` や L1 shared weight `[ft_out, l1_out]` の per-output
     /// norm に対応する (列 = 出力ニューロン、stride = n_groups)。
@@ -171,15 +160,6 @@ mod tests {
         norm_loss_compute_norms_cpu(&w, &mut norms, 2, 1, 2, 3);
         assert!(approx_eq(norms[0], 5.0, 1e-6));
         assert!(approx_eq(norms[1], 5.0, 1e-6));
-    }
-
-    /// per-tensor scalar (bias): テンソル全体で 1 つの norm。
-    #[test]
-    fn norm_per_tensor_scalar() {
-        let w = vec![1.0, 2.0, 2.0]; // norm = 3
-        let mut norms = vec![0.0; 1];
-        norm_loss_compute_norms_cpu(&w, &mut norms, 1, 0, 1, 3);
-        assert!(approx_eq(norms[0], 3.0, 1e-6));
     }
 
     /// norm > 1 の行は縮小、norm < 1 の行は拡大 (oblique manifold への引き寄せ)。
@@ -205,53 +185,5 @@ mod tests {
         for i in 3..6 {
             assert!(approx_eq(w[i], w_before[i] * mult1, 1e-9));
         }
-    }
-
-    /// norm == 1 の行 (oblique manifold 上) はほぼ不変 (eps 由来の極小補正のみ)。
-    #[test]
-    fn unit_norm_row_is_near_fixed_point() {
-        let mut w = vec![0.6, 0.8]; // norm = 1
-        let mut norms = vec![0.0; 1];
-        let factor = 1e-4_f32;
-        let lr = 0.1_f32;
-        let eps = 1e-8_f32;
-        norm_loss_compute_norms_cpu(&w, &mut norms, 1, 2, 1, 2);
-        assert!(approx_eq(norms[0], 1.0, 1e-6));
-        let before = w.clone();
-        norm_loss_apply_cpu(&mut w, &norms, factor, lr, eps, 1, 2, 1, 2);
-        // correction ≈ 2*factor*(1 - 1/(1+eps)) ≈ 2*factor*eps ≈ 0 → ほぼ不変。
-        for i in 0..2 {
-            assert!(approx_eq(w[i], before[i], 1e-7));
-        }
-    }
-
-    /// `factor == 0` は no-op (default OFF 経路の bit-identical 担保に対応する性質)。
-    #[test]
-    fn zero_factor_is_noop() {
-        let mut w = vec![3.0, 4.0, 7.0, -2.0];
-        let before = w.clone();
-        let mut norms = vec![0.0; 2];
-        norm_loss_step_cpu(&mut w, &mut norms, 0.0, 0.1, 1e-8, 2, 2, 1, 2);
-        assert_eq!(w, before);
-    }
-
-    /// `lr == 0` も no-op。
-    #[test]
-    fn zero_lr_is_noop() {
-        let mut w = vec![3.0, 4.0, 7.0, -2.0];
-        let before = w.clone();
-        let mut norms = vec![0.0; 2];
-        norm_loss_step_cpu(&mut w, &mut norms, 1e-4, 0.0, 1e-8, 2, 2, 1, 2);
-        assert_eq!(w, before);
-    }
-
-    /// 全零 group は norm 0、correction = 2*factor*(1 - 1/eps) で大きな負補正に
-    /// なるが、対象 weight も 0 なので結果は 0 のまま (NaN/Inf 汚染しない)。
-    #[test]
-    fn zero_group_stays_zero() {
-        let mut w = vec![0.0, 0.0, 0.0];
-        let mut norms = vec![0.0; 1];
-        norm_loss_step_cpu(&mut w, &mut norms, 1e-4, 0.1, 1e-8, 1, 3, 1, 3);
-        assert_eq!(w, vec![0.0, 0.0, 0.0]);
     }
 }

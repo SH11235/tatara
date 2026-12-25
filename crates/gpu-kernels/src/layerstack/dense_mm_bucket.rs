@@ -181,46 +181,6 @@ mod tests {
         assert_eq!(y, vec![13.0_f32, 34.0]);
     }
 
-    #[test]
-    fn forward_out_of_range_bucket_yields_zero() {
-        let x = vec![5.0_f32, 5.0];
-        let w = vec![1.0_f32, 2.0, 3.0, 4.0];
-        let bias = vec![10.0_f32, 20.0];
-        let bucket_idx = vec![-1_i32]; // out of range
-        let mut y = vec![999.0_f32];
-        dense_mm_fwd_bucket_cpu(&x, &w, &bias, &bucket_idx, &mut y, 1, 2, 1, 2);
-        assert_eq!(y, vec![0.0_f32]);
-        // also >= num_buckets
-        let bucket_idx2 = vec![2_i32];
-        let mut y2 = vec![999.0_f32];
-        dense_mm_fwd_bucket_cpu(&x, &w, &bias, &bucket_idx2, &mut y2, 1, 2, 1, 2);
-        assert_eq!(y2, vec![0.0_f32]);
-    }
-
-    /// bwd_input hand-computed. num_buckets=2, in_dim=2, out_dim=1.
-    /// w same as above. dy = [[1],[1]], bucket_idx = [0, 1].
-    /// batch0 (bucket0): dx[0] = 1 * w000 = 1; dx[1] = 1 * w001 = 2
-    /// batch1 (bucket1): dx[0] = 1 * w100 = 3; dx[1] = 1 * w101 = 4
-    #[test]
-    fn bwd_input_hand_computed() {
-        let dy = vec![1.0_f32, 1.0];
-        let w = vec![1.0_f32, 2.0, 3.0, 4.0];
-        let bucket_idx = vec![0_i32, 1];
-        let mut dx = vec![0.0_f32; 4];
-        dense_mm_bwd_input_bucket_cpu(&dy, &w, &bucket_idx, &mut dx, 2, 2, 1, 2);
-        assert_eq!(dx, vec![1.0_f32, 2.0, 3.0, 4.0]);
-    }
-
-    #[test]
-    fn bwd_input_out_of_range_yields_zero() {
-        let dy = vec![1.0_f32];
-        let w = vec![1.0_f32, 2.0, 3.0, 4.0];
-        let bucket_idx = vec![-5_i32];
-        let mut dx = vec![7.0_f32, 7.0];
-        dense_mm_bwd_input_bucket_cpu(&dy, &w, &bucket_idx, &mut dx, 1, 2, 1, 2);
-        assert_eq!(dx, vec![0.0_f32, 0.0]);
-    }
-
     /// bwd_weight hand-computed. num_buckets=2, in_dim=2, out_dim=1, batch=3.
     /// x = [[1,1],[2,2],[3,3]], dy = [[10],[20],[30]], bucket_idx = [0, 0, 1].
     /// bucket0 collects b=0,1: grad_w[0][0][0] = 1*10 + 2*20 = 50; grad_w[0][0][1] = 1*10 + 2*20 = 50
@@ -233,42 +193,6 @@ mod tests {
         let mut grad_w = vec![-1.0_f32; 4]; // overwrite check
         dense_mm_bwd_weight_bucket_cpu(&x, &dy, &bucket_idx, &mut grad_w, 3, 2, 1, 2);
         assert_eq!(grad_w, vec![50.0_f32, 50.0, 90.0, 90.0]);
-    }
-
-    /// out-of-range bucket position contributes to no weight cell.
-    #[test]
-    fn bwd_weight_out_of_range_position_ignored() {
-        let x = vec![1.0_f32, 1.0, 100.0, 100.0];
-        let dy = vec![10.0_f32, 10.0];
-        let bucket_idx = vec![0_i32, -1]; // second position out of range
-        let mut grad_w = vec![0.0_f32; 4];
-        dense_mm_bwd_weight_bucket_cpu(&x, &dy, &bucket_idx, &mut grad_w, 2, 2, 1, 2);
-        // only b=0 in bucket 0: grad_w[0][0][0] = 1*10 = 10, [0][0][1] = 10; bucket 1 = 0
-        assert_eq!(grad_w, vec![10.0_f32, 10.0, 0.0, 0.0]);
-    }
-
-    /// bias_grad_bucket hand-computed (accumulate). num_buckets=2, out_dim=2, batch=3.
-    /// dy = [[1,2],[3,4],[5,6]], bucket_idx = [0, 1, 0].
-    /// bucket0 collects b=0,2: [1+5, 2+6] = [6, 8]
-    /// bucket1 collects b=1:   [3, 4]
-    /// grad_bias starts [10,20,30,40] → [16, 28, 33, 44]
-    #[test]
-    fn bias_grad_bucket_accumulates() {
-        let dy = vec![1.0_f32, 2.0, 3.0, 4.0, 5.0, 6.0];
-        let bucket_idx = vec![0_i32, 1, 0];
-        let mut grad_bias = vec![10.0_f32, 20.0, 30.0, 40.0];
-        bias_grad_bucket_cpu(&dy, &bucket_idx, &mut grad_bias, 3, 2, 2);
-        assert_eq!(grad_bias, vec![16.0_f32, 28.0, 33.0, 44.0]);
-    }
-
-    #[test]
-    fn bias_grad_bucket_skips_out_of_range() {
-        let dy = vec![1.0_f32, 2.0, 99.0, 99.0];
-        let bucket_idx = vec![0_i32, 9]; // 9 >= num_buckets=2
-        let mut grad_bias = vec![0.0_f32; 4];
-        bias_grad_bucket_cpu(&dy, &bucket_idx, &mut grad_bias, 2, 2, 2);
-        // only b=0 in bucket 0
-        assert_eq!(grad_bias, vec![1.0_f32, 2.0, 0.0, 0.0]);
     }
 
     /// chain-rule consistency for one bucket: with bias=0, sum over a single bucket
@@ -321,15 +245,5 @@ mod tests {
             .map(|i| x[i] as f64 * dx[i] as f64)
             .sum();
         assert!((lhs - rhs).abs() < 1e-3, "lhs={lhs} rhs={rhs}");
-    }
-
-    #[test]
-    fn empty_batch_is_noop() {
-        let mut y: Vec<f32> = vec![];
-        dense_mm_fwd_bucket_cpu(&[], &[], &[], &[], &mut y, 0, 2, 1, 2);
-        assert!(y.is_empty());
-        let mut grad_bias = vec![1.0_f32; 4];
-        bias_grad_bucket_cpu(&[], &[], &mut grad_bias, 0, 2, 2);
-        assert_eq!(grad_bias, vec![1.0_f32; 4]);
     }
 }

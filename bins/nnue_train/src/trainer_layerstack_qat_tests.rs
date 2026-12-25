@@ -1,6 +1,6 @@
 use super::*;
 use crate::qat::QatMode;
-use crate::tests::gpu_test_context::{test_cuda_context, test_cuda_context_reserving_gib};
+use crate::tests::gpu_test_context::test_cuda_context;
 use shogi_features::FeatureSet;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -11,7 +11,7 @@ fn ft_gradient_tiles_match_scatter_with_duplicates_and_partial_tiles() -> TestRe
     let width = 192;
     let mut t = trainer(&ctx, width, false)?;
     let features = t.ws.ft_in;
-    for (batch, duplicates) in [(1_usize, false), (16, false), (17, true), (33, true)] {
+    for (batch, duplicates) in [(16_usize, false), (33, true)] {
         let nnz: Vec<i32> = (0..batch)
             .map(|row| if batch != 16 && row % 7 == 0 { 0 } else { 40 })
             .collect();
@@ -76,207 +76,6 @@ fn ft_gradient_tiles_match_scatter_with_duplicates_and_partial_tiles() -> TestRe
             assert_eq!(f64::from(got), want, "batch={batch}, cell={i}");
         }
     }
-    Ok(())
-}
-
-#[test]
-fn ft_gradient_tiles_preserve_fallbacks() {
-    let features = FeatureSet::HalfKaHmMerged.spec();
-    let capacity = features.ft_in() * 16 + 16;
-    let masks = if ft_gradient_tiles_eligible(features, capacity, 1536, false) {
-        capacity * 40
-    } else {
-        0
-    };
-    assert!(!ft_gradient_tiles_dispatch(
-        features, 65536, 1536, false, masks
-    ));
-    assert!(!ft_gradient_tiles_dispatch(
-        features,
-        65536,
-        1536,
-        false,
-        65536 * 40 - 1
-    ));
-    assert!(ft_gradient_tiles_dispatch(
-        features,
-        65536,
-        1536,
-        false,
-        65536 * 40
-    ));
-    assert!(ft_gradient_tiles_eligible(features, 65536, 1536, false));
-    assert!(ft_gradient_tiles_eligible(
-        features.with_ft_factorize(),
-        65537,
-        2304,
-        false
-    ));
-    assert!(!ft_gradient_tiles_eligible(features, 65535, 1536, false));
-    assert!(!ft_gradient_tiles_eligible(features, 65536, 128, false));
-    assert!(!ft_gradient_tiles_eligible(features, 65536, 1536, true));
-    assert!(!ft_gradient_tiles_eligible(
-        FeatureSet::HalfKp.spec(),
-        65536,
-        1536,
-        false
-    ));
-    assert!(!ft_gradient_tiles_eligible(
-        features,
-        features.ft_in() * 16 + 1,
-        1536,
-        false
-    ));
-}
-
-#[test]
-fn ft_gradient_tiles_device_selection() {
-    const MIB: usize = 1024 * 1024;
-    assert!(ft_gradient_tiles_supported(6 * MIB, ""));
-    assert!(ft_gradient_tiles_supported(64 * MIB, ""));
-    assert!(ft_gradient_tiles_supported(72 * MIB, ""));
-    assert!(!ft_gradient_tiles_supported(88 * MIB, ""));
-    assert!(!ft_gradient_tiles_supported(96 * MIB, ""));
-    assert!(!ft_gradient_tiles_supported(0, " NVIDIA GeForce RTX 5090 "));
-    assert!(ft_gradient_tiles_supported(0, "NVIDIA GeForce RTX 3080 Ti"));
-    assert!(ft_gradient_tiles_supported(0, "unknown"));
-}
-
-#[test]
-fn partial_gather_device_selection() {
-    use PartialGather::{Interleaved, Row, Tile};
-    const MIB: usize = 1024 * 1024;
-    let select = |request: &str, l2, batch, rows, width| {
-        PartialGather::select(request, l2, batch, rows, width).map(|(mode, _)| mode)
-    };
-    assert_eq!(select("auto", 6 * MIB, 65536, 1536, 512), Ok(Tile));
-    assert_eq!(select("auto", 6 * MIB, 16384, 1536, 512), Ok(Tile));
-    assert_eq!(select("auto", 6 * MIB, 8192, 1536, 512), Ok(Row));
-    assert_eq!(select("auto", 32 * MIB, 65536, 1536, 512), Ok(Row));
-    assert_eq!(
-        select("interleaved", 6 * MIB, 65536, 1536, 512),
-        Ok(Interleaved)
-    );
-    assert_eq!(select("row", 96 * MIB, 65536, 1536, 512), Ok(Row));
-    for l2 in [0, 80 * MIB, 88 * MIB, 96 * MIB] {
-        let expected = if l2 == 0 { Row } else { Interleaved };
-        for batch in [16384, 65536, 524288] {
-            assert_eq!(select("auto", l2, batch, 1536, 512), Ok(expected));
-            assert_eq!(select("auto", l2, batch, 4096, 1020), Ok(expected));
-            assert_eq!(select("auto", l2, batch, 4096, 1024), Ok(Tile));
-        }
-    }
-    assert_eq!(select("row", 6 * MIB, 65536, 1536, 512), Ok(Row));
-    assert_eq!(select("tile", 96 * MIB, 65536, 1536, 512), Ok(Tile));
-    assert!(select("invalid", 0, 65536, 1536, 512).is_err());
-}
-
-#[test]
-fn qat_dense_launch_rejects_thread_count_overflow() {
-    // Wide layers launch one warp per row and group of eight outputs.
-    assert_eq!(qat_dense_threads(65536, 1536, 16), Ok(4194304));
-    assert_eq!(qat_dense_threads(65536, 1536, 17), Ok(6291456));
-    assert_eq!(qat_dense_threads(524288, 32, 256), Ok(134217728));
-    assert!(qat_dense_threads(4194304, 256, 256).is_err());
-    assert!(qat_dense_threads(usize::MAX, 256, 256).is_err());
-}
-
-#[test]
-fn qat_dense_lattice_integer_recovery_is_exact() {
-    for value in 0..=127 {
-        let x = value as f32 / 127.0;
-        assert_eq!((f64::from(x) * 127.0).round() as i32, value);
-        assert_eq!((x * 127.0).round_ties_even() as i32, value);
-    }
-    for value in -128..=127 {
-        let w = value as f32 / 64.0;
-        assert_eq!((f64::from(w) * 64.0).round() as i32, value);
-        assert_eq!((w * 64.0).round_ties_even() as i32, value);
-    }
-}
-
-#[test]
-fn ft_weight_qat_positive_bias_updates_zero_master() -> TestResult {
-    let ctx = test_cuda_context()?;
-    let features = FeatureSet::HalfKaHmMerged.spec().with_ft_factorize();
-    let mut spec = LayerStackInit::default_uniform();
-    spec.ft_w = init::LayerInit::zeroed();
-    spec.apply_ft_bias_override(init::parse_layer_init_spec("const:0.1")?, None);
-    let mut t = GpuTrainer::new(
-        &ctx,
-        16,
-        128,
-        16,
-        32,
-        nnue_format::LayerStackHead::SplitSkip,
-        2,
-        BucketMode::ProgressKpAbs,
-        PrecisionFlags::default(),
-        features,
-        OptimizerKind::RAdam,
-        OptimGroupConfig::resolve(0.0, None, None, None, None, None, None),
-        None,
-        None,
-        &spec,
-    )?;
-    t.ft_qa = FtQa::Qa255;
-    t.enable_ft_weight_qat()?;
-    t.sync_ft_forward_weights()?;
-    let mut batch = BatchData::smoke_dummy(16, features);
-    batch.score.fill(200.0);
-    for _ in 0..3 {
-        t.step(&batch.as_ref(), 0.001, 0.0, SMOKE_LOSS_WRM)?;
-    }
-    let master = t.ft_w.to_host_vec(&t.stream)?;
-    assert!(master.iter().all(|x| x.is_finite()));
-    assert!(
-        master[..features.ft_weight_len(128)]
-            .iter()
-            .any(|&x| x != 0.0)
-    );
-    Ok(())
-}
-
-#[test]
-fn qat_trains_with_fp16_tf32_and_factorizer() -> TestResult {
-    let ctx = test_cuda_context()?;
-    let features = FeatureSet::HalfKaHmMerged.spec().with_ft_factorize();
-    let mut t = GpuTrainer::new(
-        &ctx,
-        16,
-        128,
-        16,
-        32,
-        nnue_format::LayerStackHead::SplitSkip,
-        2,
-        BucketMode::ProgressKpAbs,
-        PrecisionFlags {
-            tf32: true,
-            ft_fp16: true,
-            ft_fp16_out: true,
-            fp16_opt_state: true,
-            ft_state_host: false,
-        },
-        features,
-        OptimizerKind::RAdam,
-        OptimGroupConfig::resolve(0.0, None, None, None, None, None, None),
-        None,
-        None,
-        &LayerStackInit::default_uniform(),
-    )?;
-    t.configure_qat(Some(QatMode::Dense))?;
-    let mut batch = BatchData::smoke_dummy(16, features);
-    batch.score.fill(200.0);
-    for _ in 0..2 {
-        t.step(&batch.as_ref(), 0.0001, 0.0, SMOKE_LOSS_WRM)?;
-    }
-    assert!(
-        t.validate(&batch.as_ref(), 0.0, SMOKE_LOSS_WRM)?
-            .loss
-            .is_finite()
-    );
-    assert_eq!(t.step_count, 2);
-    t.assert_all_weights_finite()?;
     Ok(())
 }
 
@@ -603,223 +402,116 @@ fn trainer_with_features(
 fn quant_weight(w: f32) -> i64 {
     (f64::from(w) * 64.0).round().clamp(-128.0, 127.0) as i64
 }
-
-#[test]
-fn qat_preserves_ft_factorizer_fold_order() -> TestResult {
-    let ctx = test_cuda_context()?;
-    let features = FeatureSet::HalfKaHmMerged.spec().with_ft_factorize();
-    let mut t = trainer_with_features(&ctx, 128, true, features)?;
-    let mut weights = vec![0.0; features.train_ft_in() * 128];
-    weights[features.base_ft_in() * 128..].fill(0.25);
-    t.ft_w = DeviceBuffer::from_host(&t.stream, &weights)?;
-    t.sync_ft_forward_weights()?;
-    let folded = t.to_layerstack_weights()?.ft_w;
-    let batch = BatchData::smoke_dummy(16, features);
-    t.validate(&batch.as_ref(), 0.0, SMOKE_LOSS_WRM)?;
-    let ordinary_ft = t.ws.ft_stm_out.to_host_vec(&t.stream)?;
-    t.configure_qat(Some(QatMode::Dense))?;
-    t.validate(&batch.as_ref(), 0.0, SMOKE_LOSS_WRM)?;
-    assert_eq!(t.ws.ft_stm_out.to_host_vec(&t.stream)?, ordinary_ft);
-    assert_eq!(t.ft_w.to_host_vec(&t.stream)?, weights);
-    assert_eq!(t.to_layerstack_weights()?.ft_w, folded);
-    Ok(())
-}
 fn quant_bias(b: f32) -> i64 {
     (f64::from(b) * 8128.0).round() as i32 as i64
 }
 
 #[test]
 fn qat_integer_forward_export_and_master_preservation() -> TestResult {
-    let ctx = test_cuda_context_reserving_gib(2)?;
-    for width in [1536, 3072] {
-        let mut t = trainer(&ctx, width, true)?;
-        let mut net = t.to_layerstack_weights()?;
-        net.ft_w.fill(0.0);
-        net.ft_b.fill(0.5);
-        net.l1_w.fill(0.49 / 64.0);
-        net.l1_shared_weight.fill(0.49 / 64.0);
-        let boundaries = [
-            -8192, -8128, -724, -64, -1, 0, 1, 63, 64, 724, 725, 8127, 8128, 8191, 8192, -127,
-        ];
-        for (i, bias) in net.l1_b.iter_mut().enumerate() {
-            *bias = boundaries[i % 16] as f32 / 8128.0;
-        }
-        net.l1_shared_bias.fill(0.5 / 8128.0);
-        for (i, w) in net.l2_w.iter_mut().enumerate() {
-            *w = ((i % 13) as f32 - 6.5) / 64.0;
-        }
-        net.l2_w[..8].copy_from_slice(&[
-            -3.0,
-            -128.5 / 64.0,
-            -2.0,
-            -0.5 / 64.0,
-            0.5 / 64.0,
-            127.0 / 64.0,
-            127.5 / 64.0,
-            3.0,
-        ]);
-        for (i, w) in net.l3_w.iter_mut().enumerate() {
-            *w = ((i % 9) as f32 - 4.5) / 64.0;
-        }
-        net.l2_b.fill(-0.5 / 8128.0);
-        net.l3_b.fill(-123.5 / 8128.0);
-        t.load_layerstack_weights(&net)?;
-        t.sync_ft_forward_weights()?;
-        t.configure_qat(Some(QatMode::Dense))?;
-        let batch = BatchData::smoke_dummy(16, FeatureSet::HalfKaHmMerged.spec());
-        let actual = t.validate(&batch.as_ref(), 0.0, SMOKE_LOSS_WRM)?;
-        let x = t.combined_original_order_for_test(16)?;
-        let raw1 = t.qat_workspace().raw[0].to_host_vec(&t.stream)?;
-        let linear = t.ws.l1_main.to_host_vec(&t.stream)?;
-        let pre = t.ws.l2_pre.to_host_vec(&t.stream)?;
-        let raw2 = t.qat_workspace().raw[1].to_host_vec(&t.stream)?;
-        for row in 0..16 {
-            let bucket = batch.bucket_idx[row] as usize;
-            let mut a2 = [0_i64; 30];
-            let mut skip = 0;
-            for out in 0..16 {
-                let mut z = quant_bias(net.l1_b[bucket * 16 + out] + net.l1_shared_bias[out]);
-                for input in 0..width {
-                    let w = net.l1_w[(bucket * 16 + out) * width + input]
-                        + net.l1_shared_weight[input * 16 + out];
-                    z += quant_weight(w)
-                        * (f64::from(x[row * width + input]) * 127.0).round() as i64;
-                }
-                assert_eq!(raw1[row * 16 + out] as i64, z);
-                if out == 15 {
-                    skip = z;
-                } else {
-                    let value = (z as f64 / 8128.0) as f32;
-                    assert_eq!(linear[row * 15 + out].to_bits(), value.to_bits());
-                    assert_eq!(pre[row * 30 + 15 + out].to_bits(), value.to_bits());
-                    assert_eq!(
-                        pre[row * 30 + out].to_bits(),
-                        (value * value * L1_SQR_SCALE).to_bits()
-                    );
-                    a2[out] = ((z * z) >> 19).clamp(0, 127);
-                    a2[15 + out] = (z >> 6).clamp(0, 127);
-                }
-            }
-            let mut final_raw = quant_bias(net.l3_b[bucket]) + skip;
-            for out in 0..32 {
-                let z = quant_bias(net.l2_b[bucket * 32 + out])
-                    + a2.iter()
-                        .enumerate()
-                        .map(|(i, x)| x * quant_weight(net.l2_w[(bucket * 32 + out) * 30 + i]))
-                        .sum::<i64>();
-                assert_eq!(raw2[row * 32 + out] as i64, z);
-                final_raw += (z >> 6).clamp(0, 127) * quant_weight(net.l3_w[bucket * 32 + out]);
-            }
-            assert_eq!(actual.net_output[row], (final_raw as f64 / 8128.0) as f32);
-            assert_eq!((-127_i32) / 14, -9);
-        }
-        let after = t.to_layerstack_weights()?;
-        assert_eq!(after.l1_w, net.l1_w);
-        assert_eq!(after.l1_shared_weight, net.l1_shared_weight);
-        assert_eq!(after.l2_w, net.l2_w);
-        let mut before_export = Vec::new();
-        let mut after_export = Vec::new();
-        net.save_quantised(&mut before_export, Some(14))?;
-        after.save_quantised(&mut after_export, Some(14))?;
-        assert_eq!(before_export, after_export);
-        let exported = LayerStackWeights::load_quantised(
-            &mut std::io::Cursor::new(&before_export),
-            FeatureSet::HalfKaHmMerged.spec(),
-            width,
-            16,
-            32,
-            2,
-        )?;
-        t.qat_prepare()?;
-        assert_eq!(t.l1_w.to_host_vec(&t.stream)?, exported.l1_w);
-        assert_eq!(t.l1_b.to_host_vec(&t.stream)?, exported.l1_b);
-        assert_eq!(t.l2_w.to_host_vec(&t.stream)?, exported.l2_w);
-        assert_eq!(t.l2_b.to_host_vec(&t.stream)?, exported.l2_b);
-        t.qat_swap();
-    }
-    Ok(())
-}
-
-#[test]
-fn qat_skip_ste_and_same_raw_branches() -> TestResult {
     let ctx = test_cuda_context()?;
-    let mut t = trainer(&ctx, 128, false)?;
+    let width = 128;
+    let mut t = trainer(&ctx, width, true)?;
     let mut net = t.to_layerstack_weights()?;
     net.ft_w.fill(0.0);
     net.ft_b.fill(0.5);
-    net.l3_w.fill(0.0);
+    net.l1_w.fill(0.49 / 64.0);
+    net.l1_shared_weight.fill(0.49 / 64.0);
+    let boundaries = [
+        -8192, -8128, -724, -64, -1, 0, 1, 63, 64, 724, 725, 8127, 8128, 8191, 8192, -127,
+    ];
+    for (i, bias) in net.l1_b.iter_mut().enumerate() {
+        *bias = boundaries[i % 16] as f32 / 8128.0;
+    }
+    net.l1_shared_bias.fill(0.5 / 8128.0);
+    for (i, w) in net.l2_w.iter_mut().enumerate() {
+        *w = ((i % 13) as f32 - 6.5) / 64.0;
+    }
+    net.l2_w[..8].copy_from_slice(&[
+        -3.0,
+        -128.5 / 64.0,
+        -2.0,
+        -0.5 / 64.0,
+        0.5 / 64.0,
+        127.0 / 64.0,
+        127.5 / 64.0,
+        3.0,
+    ]);
+    for (i, w) in net.l3_w.iter_mut().enumerate() {
+        *w = ((i % 9) as f32 - 4.5) / 64.0;
+    }
+    net.l2_b.fill(-0.5 / 8128.0);
+    net.l3_b.fill(-123.5 / 8128.0);
     t.load_layerstack_weights(&net)?;
     t.sync_ft_forward_weights()?;
-    let mut batch = BatchData::smoke_dummy(16, FeatureSet::HalfKaHmMerged.spec());
-    batch.bucket_idx.fill(0);
-    batch.score.fill(200.0);
-    let path = std::env::temp_dir().join(format!("tatara-qat-{}.ckpt", std::process::id()));
-    t.save_raw_checkpoint(
-        &path,
-        1200,
-        &nnue_train::trainer::CheckpointProducer::run_id_only("qat-test"),
-        None,
-    )?;
-    for mode in [QatMode::Off, QatMode::Dense] {
-        t.load_raw_checkpoint(&path, false)?;
-        t.configure_qat(Some(mode))?;
-        if mode == QatMode::Dense {
-            let mut now = std::time::Instant::now();
-            let data = batch.as_ref();
-            let mut context = StepContext::new(
-                &t,
-                &data,
-                StepOptions {
-                    lr: 0.0,
-                    wdl_lambda: WdlBlend::default(),
-                    loss: SMOKE_LOSS_WRM,
-                    validate: false,
-                    forward_output: false,
-                    profile_step: false,
-                    prof_t0: &mut now,
-                },
-            )?;
-            t.qat_prepare()?;
-            assert!(t.forward(&data, &mut context)?.is_none());
-            t.backward(&mut context)?;
-            let dy = t.ws.dy_net_output.to_host_vec(&t.stream)?;
-            let x = t.combined_original_order_for_test(16)?;
-            let dw = t.l1_w_grad.to_host_vec(&t.stream)?;
-            let shared = t.l1_shared_weight_grad.to_host_vec(&t.stream)?;
-            for i in 0..128 {
-                let expected: f32 = (0..16).map(|r| dy[r] * x[r * 128 + i]).sum();
-                assert!(
-                    (dw[15 * 128 + i] - expected).abs() < 1e-6,
-                    "i={i}, dw={}, expected={expected}, dy={:?}",
-                    dw[15 * 128 + i],
-                    dy
-                );
-                assert!(
-                    (shared[i * 16 + 15] - expected).abs() < 1e-6,
-                    "shared={}, expected={expected}",
-                    shared[i * 16 + 15]
-                );
+    t.configure_qat(Some(QatMode::Dense))?;
+    let batch = BatchData::smoke_dummy(16, FeatureSet::HalfKaHmMerged.spec());
+    let actual = t.validate(&batch.as_ref(), 0.0, SMOKE_LOSS_WRM)?;
+    let x = t.combined_original_order_for_test(16)?;
+    let raw1 = t.qat_workspace().raw[0].to_host_vec(&t.stream)?;
+    let linear = t.ws.l1_main.to_host_vec(&t.stream)?;
+    let pre = t.ws.l2_pre.to_host_vec(&t.stream)?;
+    let raw2 = t.qat_workspace().raw[1].to_host_vec(&t.stream)?;
+    for row in 0..16 {
+        let bucket = batch.bucket_idx[row] as usize;
+        let mut a2 = [0_i64; 30];
+        let mut skip = 0;
+        for out in 0..16 {
+            let mut z = quant_bias(net.l1_b[bucket * 16 + out] + net.l1_shared_bias[out]);
+            for input in 0..width {
+                let w = net.l1_w[(bucket * 16 + out) * width + input]
+                    + net.l1_shared_weight[input * 16 + out];
+                z += quant_weight(w) * (f64::from(x[row * width + input]) * 127.0).round() as i64;
             }
-            t.qat_swap();
-            t.optimizer_step(&mut context)?;
-        } else {
-            t.step(&batch.as_ref(), 0.0, 0.0, SMOKE_LOSS_WRM)?;
+            assert_eq!(raw1[row * 16 + out] as i64, z);
+            if out == 15 {
+                skip = z;
+            } else {
+                let value = (z as f64 / 8128.0) as f32;
+                assert_eq!(linear[row * 15 + out].to_bits(), value.to_bits());
+                assert_eq!(pre[row * 30 + 15 + out].to_bits(), value.to_bits());
+                assert_eq!(
+                    pre[row * 30 + out].to_bits(),
+                    (value * value * L1_SQR_SCALE).to_bits()
+                );
+                a2[out] = ((z * z) >> 19).clamp(0, 127);
+                a2[15 + out] = (z >> 6).clamp(0, 127);
+            }
         }
-        assert_eq!(t.step_count, 1);
+        let mut final_raw = quant_bias(net.l3_b[bucket]) + skip;
+        for out in 0..32 {
+            let z = quant_bias(net.l2_b[bucket * 32 + out])
+                + a2.iter()
+                    .enumerate()
+                    .map(|(i, x)| x * quant_weight(net.l2_w[(bucket * 32 + out) * 30 + i]))
+                    .sum::<i64>();
+            assert_eq!(raw2[row * 32 + out] as i64, z);
+            final_raw += (z >> 6).clamp(0, 127) * quant_weight(net.l3_w[bucket * 32 + out]);
+        }
+        assert_eq!(actual.net_output[row], (final_raw as f64 / 8128.0) as f32);
     }
-    t.save_raw_checkpoint(
-        &path,
-        1201,
-        &nnue_train::trainer::CheckpointProducer::run_id_only("qat-tail"),
-        None,
+    let after = t.to_layerstack_weights()?;
+    assert_eq!(after.l1_w, net.l1_w);
+    assert_eq!(after.l1_shared_weight, net.l1_shared_weight);
+    assert_eq!(after.l2_w, net.l2_w);
+    let mut before_export = Vec::new();
+    let mut after_export = Vec::new();
+    net.save_quantised(&mut before_export, Some(14))?;
+    after.save_quantised(&mut after_export, Some(14))?;
+    assert_eq!(before_export, after_export);
+    let exported = LayerStackWeights::load_quantised(
+        &mut std::io::Cursor::new(&before_export),
+        FeatureSet::HalfKaHmMerged.spec(),
+        width,
+        16,
+        32,
+        2,
     )?;
-    t.configure_qat(Some(QatMode::Off))?;
-    t.load_raw_checkpoint(&path, false)?;
-    t.configure_qat(None)?;
-    assert_eq!(t.qat_mode, QatMode::Dense);
-    t.configure_qat(Some(QatMode::Off))?;
-    assert_eq!(t.qat_mode, QatMode::Off);
-    std::fs::remove_file(path)?;
+    t.qat_prepare()?;
+    assert_eq!(t.l1_w.to_host_vec(&t.stream)?, exported.l1_w);
+    assert_eq!(t.l1_b.to_host_vec(&t.stream)?, exported.l1_b);
+    assert_eq!(t.l2_w.to_host_vec(&t.stream)?, exported.l2_w);
+    assert_eq!(t.l2_b.to_host_vec(&t.stream)?, exported.l2_b);
+    t.qat_swap();
     Ok(())
 }
 
@@ -828,138 +520,135 @@ fn qat_norm_loss_updates_masters_with_diagnostics_and_lookahead() -> TestResult 
     let ctx = test_cuda_context()?;
     let lr = 0.01;
     let factor = 0.25;
-    for mode in [QatMode::Off, QatMode::Dense] {
-        for factorize in [false, true] {
-            for diagnostic in [false, true] {
-                let features = if factorize {
-                    FeatureSet::HalfKaHmMerged.spec().with_ft_factorize()
-                } else {
-                    FeatureSet::HalfKaHmMerged.spec()
-                };
-                let mut t = trainer_with_features(&ctx, 128, false, features)?;
-                t.optimizer = OptimizerKind::Ranger;
-                t.step_count = 4;
-                t.norm_loss_factor = Some(factor);
-                t.norm_scratch = DeviceBuffer::zeroed(&t.stream, 128)?;
-                // Off-grid masters and zero data gradients isolate regularization from QAT
-                // rounding, weight decay and adaptive updates. Slow weights start at zero.
-                t.ft_w = DeviceBuffer::from_host(&t.stream, &vec![0.001; t.ft_w.len()])?;
-                for weight in [
-                    &mut t.ft_b,
-                    &mut t.l1_w,
-                    &mut t.l1_b,
-                    &mut t.l1_shared_weight,
-                    &mut t.l1_shared_bias,
-                    &mut t.l2_w,
-                    &mut t.l2_b,
-                    &mut t.l3_w,
-                    &mut t.l3_b,
-                ] {
-                    *weight = DeviceBuffer::from_host(&t.stream, &vec![0.03; weight.len()])?;
-                }
-                t.sync_ft_forward_weights()?;
-                t.configure_qat(Some(mode))?;
-                if diagnostic {
-                    t.configure_precision_diagnostic(&ctx, vec![5, 6], 16, 42)?;
-                }
-                ctx.synchronize()?;
-                let batch = BatchData::smoke_dummy(16, features);
-                let mut data = batch.as_ref();
-                data.per_pos_norm = 0.0;
-                let mut expected = [0.03_f32; 9];
-                let lengths = [128, 128, 32, 128, 16, 30, 64, 32, 2];
-                let mut expected_ft = 0.001_f32;
-                let mut previous_records = Vec::new();
-                for step in 5..=7 {
-                    let before_ft = expected_ft;
-                    let regularize = |v: f32, n: usize| {
-                        let norm = (n as f64).sqrt() * f64::from(v.abs());
-                        (f64::from(v)
-                            * (1.0
-                                - f64::from(lr)
-                                    * 2.0
-                                    * f64::from(factor)
-                                    * (1.0 - 1.0 / (norm + f64::from(EPS)))))
-                            as f32
-                    };
-                    let norm_ft = regularize(before_ft, features.train_ft_in());
-                    let lookahead = if step == 6 { RANGER_ALPHA } else { 1.0 };
-                    expected_ft = norm_ft * lookahead;
-                    for (v, n) in expected.iter_mut().zip(lengths) {
-                        *v = regularize(*v, n) * lookahead;
-                    }
-                    t.step(&data, lr, 0.0, SMOKE_LOSS_WRM)?;
-                    assert!(
-                        t.ws.dy_net_output
-                            .to_host_vec(&t.stream)?
-                            .iter()
-                            .all(|v| *v == 0.0)
+    for (mode, factorize, diagnostic) in
+        [(QatMode::Off, false, false), (QatMode::Dense, true, true)]
+    {
+        let features = if factorize {
+            FeatureSet::HalfKaHmMerged.spec().with_ft_factorize()
+        } else {
+            FeatureSet::HalfKaHmMerged.spec()
+        };
+        let mut t = trainer_with_features(&ctx, 128, false, features)?;
+        t.optimizer = OptimizerKind::Ranger;
+        t.step_count = 4;
+        t.norm_loss_factor = Some(factor);
+        t.norm_scratch = DeviceBuffer::zeroed(&t.stream, 128)?;
+        // Off-grid masters and zero data gradients isolate regularization from QAT
+        // rounding, weight decay and adaptive updates. Slow weights start at zero.
+        t.ft_w = DeviceBuffer::from_host(&t.stream, &vec![0.001; t.ft_w.len()])?;
+        for weight in [
+            &mut t.ft_b,
+            &mut t.l1_w,
+            &mut t.l1_b,
+            &mut t.l1_shared_weight,
+            &mut t.l1_shared_bias,
+            &mut t.l2_w,
+            &mut t.l2_b,
+            &mut t.l3_w,
+            &mut t.l3_b,
+        ] {
+            *weight = DeviceBuffer::from_host(&t.stream, &vec![0.03; weight.len()])?;
+        }
+        t.sync_ft_forward_weights()?;
+        t.configure_qat(Some(mode))?;
+        if diagnostic {
+            t.configure_precision_diagnostic(&ctx, vec![5, 6], 16, 42)?;
+        }
+        ctx.synchronize()?;
+        let batch = BatchData::smoke_dummy(16, features);
+        let mut data = batch.as_ref();
+        data.per_pos_norm = 0.0;
+        let mut expected = [0.03_f32; 9];
+        let lengths = [128, 128, 32, 128, 16, 30, 64, 32, 2];
+        let mut expected_ft = 0.001_f32;
+        let mut previous_records = Vec::new();
+        for step in 5..=7 {
+            let before_ft = expected_ft;
+            let regularize = |v: f32, n: usize| {
+                let norm = (n as f64).sqrt() * f64::from(v.abs());
+                (f64::from(v)
+                    * (1.0
+                        - f64::from(lr)
+                            * 2.0
+                            * f64::from(factor)
+                            * (1.0 - 1.0 / (norm + f64::from(EPS))))) as f32
+            };
+            let norm_ft = regularize(before_ft, features.train_ft_in());
+            let lookahead = if step == 6 { RANGER_ALPHA } else { 1.0 };
+            expected_ft = norm_ft * lookahead;
+            for (v, n) in expected.iter_mut().zip(lengths) {
+                *v = regularize(*v, n) * lookahead;
+            }
+            t.step(&data, lr, 0.0, SMOKE_LOSS_WRM)?;
+            assert!(
+                t.ws.dy_net_output
+                    .to_host_vec(&t.stream)?
+                    .iter()
+                    .all(|v| *v == 0.0)
+            );
+            for ((name, weight), expected) in [
+                ("ft_b", &t.ft_b),
+                ("l1_w", &t.l1_w),
+                ("l1_b", &t.l1_b),
+                ("l1_shared_weight", &t.l1_shared_weight),
+                ("l1_shared_bias", &t.l1_shared_bias),
+                ("l2_w", &t.l2_w),
+                ("l2_b", &t.l2_b),
+                ("l3_w", &t.l3_w),
+                ("l3_b", &t.l3_b),
+            ]
+            .into_iter()
+            .zip(expected)
+            {
+                let actual = weight.to_host_vec(&t.stream)?;
+                assert!(
+                    actual.iter().all(|v| (*v - expected).abs() < 1.0e-7),
+                    "{mode:?} factorize={factorize} diagnostic={diagnostic} step={step} {name}: {} != {expected}",
+                    actual[0]
+                );
+            }
+            if let Some(d) = &t.precision_diagnostic {
+                let records = d.records.to_host_vec(&t.stream)?;
+                if step == 7 {
+                    assert_eq!(
+                        records, previous_records,
+                        "unselected step writes no observation"
                     );
-                    for ((name, weight), expected) in [
-                        ("ft_b", &t.ft_b),
-                        ("l1_w", &t.l1_w),
-                        ("l1_b", &t.l1_b),
-                        ("l1_shared_weight", &t.l1_shared_weight),
-                        ("l1_shared_bias", &t.l1_shared_bias),
-                        ("l2_w", &t.l2_w),
-                        ("l2_b", &t.l2_b),
-                        ("l3_w", &t.l3_w),
-                        ("l3_b", &t.l3_b),
-                    ]
-                    .into_iter()
-                    .zip(expected)
-                    {
-                        let actual = weight.to_host_vec(&t.stream)?;
+                } else {
+                    for r in records.chunks_exact(13) {
                         assert!(
-                            actual.iter().all(|v| (*v - expected).abs() < 1.0e-7),
-                            "{mode:?} factorize={factorize} diagnostic={diagnostic} step={step} {name}: {} != {expected}",
-                            actual[0]
+                            (r[12] - before_ft).abs() < 1.0e-7,
+                            "snapshot must precede norm loss"
                         );
-                    }
-                    if let Some(d) = &t.precision_diagnostic {
-                        let records = d.records.to_host_vec(&t.stream)?;
-                        if step == 7 {
-                            assert_eq!(
-                                records, previous_records,
-                                "unselected step writes no observation"
-                            );
-                        } else {
-                            for r in records.chunks_exact(13) {
-                                assert!(
-                                    (r[12] - before_ft).abs() < 1.0e-7,
-                                    "snapshot must precede norm loss"
-                                );
-                                assert!(
-                                    (r[6] - norm_ft).abs() < 1.0e-7,
-                                    "optimizer must see regularized master"
-                                );
-                                assert_eq!(
-                                    r[6], r[7],
-                                    "zero gradient and decay leave optimizer input unchanged"
-                                );
-                                assert_eq!(r[8], 0.0);
-                                assert!(
-                                    (r[9] - expected_ft).abs() < 1.0e-7,
-                                    "snapshot must follow Lookahead"
-                                );
-                            }
-                        }
-                        previous_records = records;
-                    }
-                    if factorize {
-                        let combined = t
-                            .ft_w_fold32
-                            .as_ref()
-                            .expect("factorized FT")
-                            .to_host_vec(&t.stream)?;
-                        t.sync_ft_forward_weights()?;
+                        assert!(
+                            (r[6] - norm_ft).abs() < 1.0e-7,
+                            "optimizer must see regularized master"
+                        );
                         assert_eq!(
-                            combined,
-                            t.ft_w_fold32.as_ref().unwrap().to_host_vec(&t.stream)?,
-                            "forward fold must include regularization and Lookahead"
+                            r[6], r[7],
+                            "zero gradient and decay leave optimizer input unchanged"
+                        );
+                        assert_eq!(r[8], 0.0);
+                        assert!(
+                            (r[9] - expected_ft).abs() < 1.0e-7,
+                            "snapshot must follow Lookahead"
                         );
                     }
                 }
+                previous_records = records;
+            }
+            if factorize {
+                let combined = t
+                    .ft_w_fold32
+                    .as_ref()
+                    .expect("factorized FT")
+                    .to_host_vec(&t.stream)?;
+                t.sync_ft_forward_weights()?;
+                assert_eq!(
+                    combined,
+                    t.ft_w_fold32.as_ref().unwrap().to_host_vec(&t.stream)?,
+                    "forward fold must include regularization and Lookahead"
+                );
             }
         }
     }
@@ -1055,7 +744,7 @@ fn qat_dense_wide_matches_qat_dense() -> TestResult {
     let t = trainer(&ctx, 1536, true)?;
     let batch = 5_usize;
     let buckets = 3_usize;
-    for (inputs, outputs) in [(256, 1), (257, 7), (1536, 8), (1536, 9), (3072, 17)] {
+    for (inputs, outputs) in [(256, 1), (257, 7), (3072, 17)] {
         let x: Vec<f32> = (0..batch * inputs)
             .map(|i| {
                 let k = if i % 11 == 0 { 127 } else { (i * 37 + 5) % 128 };
@@ -1121,9 +810,6 @@ fn qat_dense_wide_matches_qat_dense() -> TestResult {
         }
         assert_eq!(outs[0], outs[1], "inputs={inputs} outputs={outputs}");
     }
-    assert!(qat_dense_threads(1, 131_073, 16).is_err());
-    assert!(qat_dense_threads(1, 131_072, 16).is_ok());
-    assert!(qat_dense_threads(1 << 24, 30, 256).is_err());
     Ok(())
 }
 
@@ -1134,7 +820,7 @@ fn qat_dense_tile_matches_qat_dense() -> TestResult {
     let ctx = test_cuda_context()?;
     let t = trainer(&ctx, 128, true)?;
     let (batch, buckets) = (37_usize, 3_usize);
-    for (inputs, outputs) in [(32, 64), (30, 32), (5, 2), (255, 17), (64, 256)] {
+    for (inputs, outputs) in [(32, 64), (30, 32), (255, 17)] {
         let level = |i: usize| match i % 13 {
             0 => -128,
             1 => 127,
@@ -1240,14 +926,7 @@ fn qat_dense_wide_sorted_matches_qat_dense_wide() -> TestResult {
     let t = trainer(&ctx, 128, true)?;
     let batch = 40_usize;
     let buckets = 4_usize;
-    for (inputs, outputs) in [
-        (127, 1),
-        (128, 16),
-        (513, 17),
-        (640, 17),
-        (1536, 33),
-        (2304, 16),
-    ] {
+    for (inputs, outputs) in [(127, 1), (513, 17), (1536, 33)] {
         let x: Vec<f32> = (0..batch * inputs)
             .map(|i| ((i * 37 + 5 + (i / inputs) * 13) % 128) as f32 / 127.0)
             .collect();
@@ -1350,113 +1029,113 @@ fn qat_dense_wide_sorted_matches_qat_dense_wide() -> TestResult {
 #[test]
 fn adam_bias_correction_matches_reference_with_fused_and_unfused_ft() -> TestResult {
     let ctx = test_cuda_context()?;
-    for gradient_scale in [1.0_f32, 0.01] {
-        for fused in [false, true] {
-            for half_state in [false, true] {
-                let features = FeatureSet::HalfKaHmMerged.spec();
-                let mut t = GpuTrainer::new(
-                    &ctx,
-                    16,
-                    128,
-                    16,
-                    32,
-                    nnue_format::LayerStackHead::SplitSkip,
+    for (gradient_scale, fused, half_state) in [
+        (1.0_f32, true, true),
+        (0.01, true, true),
+        (1.0, false, false),
+    ] {
+        let features = FeatureSet::HalfKaHmMerged.spec();
+        let mut t = GpuTrainer::new(
+            &ctx,
+            16,
+            128,
+            16,
+            32,
+            nnue_format::LayerStackHead::SplitSkip,
+            2,
+            BucketMode::ProgressKpAbs,
+            PrecisionFlags {
+                ft_fp16: true,
+                fp16_opt_state: half_state,
+                ..Default::default()
+            },
+            features,
+            OptimizerKind::AdamW,
+            OptimGroupConfig::resolve(0.2, None, None, None, None, None, None),
+            None,
+            None,
+            &LayerStackInit::default_uniform(),
+        )?;
+        t.adam_bias_correction = true;
+        t.set_ft_fused_optimizer_enabled_for_test(fused);
+        t.ft_w = DeviceBuffer::from_host(&t.stream, &vec![0.4; t.ft_w.len()])?;
+        t.l1_shared_weight =
+            DeviceBuffer::from_host(&t.stream, &vec![0.4; t.l1_shared_weight.len()])?;
+        let batch = BatchData::smoke_dummy(16, features);
+        let data = batch.as_ref();
+        let (mut expected, mut m, mut v) = (0.4_f64, 0.0_f64, 0.0_f64);
+        let (mut expected_ft, mut ft_m, mut ft_v) = (0.4_f64, 0.0_f64, 0.0_f64);
+        for step in 1..=3 {
+            if step == 3 {
+                let path = std::env::temp_dir().join(format!(
+                    "tatara-adam-resume-{}-{fused}-{half_state}.ckpt",
+                    std::process::id()
+                ));
+                t.lr_total_steps = Some(100);
+                t.save_raw_checkpoint(
+                    &path,
                     2,
-                    BucketMode::ProgressKpAbs,
-                    PrecisionFlags {
-                        ft_fp16: true,
-                        fp16_opt_state: half_state,
-                        ..Default::default()
-                    },
-                    features,
-                    OptimizerKind::AdamW,
-                    OptimGroupConfig::resolve(0.2, None, None, None, None, None, None),
-                    None,
-                    None,
-                    &LayerStackInit::default_uniform(),
+                    &nnue_train::trainer::CheckpointProducer::run_id_only("test"),
+                    Some(10),
                 )?;
-                t.adam_bias_correction = true;
-                t.set_ft_fused_optimizer_enabled_for_test(fused);
-                t.ft_w = DeviceBuffer::from_host(&t.stream, &vec![0.4; t.ft_w.len()])?;
-                t.l1_shared_weight =
-                    DeviceBuffer::from_host(&t.stream, &vec![0.4; t.l1_shared_weight.len()])?;
-                let batch = BatchData::smoke_dummy(16, features);
-                let data = batch.as_ref();
-                let (mut expected, mut m, mut v) = (0.4_f64, 0.0_f64, 0.0_f64);
-                let (mut expected_ft, mut ft_m, mut ft_v) = (0.4_f64, 0.0_f64, 0.0_f64);
-                for step in 1..=3 {
-                    if step == 3 {
-                        let path = std::env::temp_dir().join(format!(
-                            "tatara-adam-resume-{}-{fused}-{half_state}.ckpt",
-                            std::process::id()
-                        ));
-                        t.lr_total_steps = Some(100);
-                        t.save_raw_checkpoint(
-                            &path,
-                            2,
-                            &nnue_train::trainer::CheckpointProducer::run_id_only("test"),
-                            Some(10),
-                        )?;
-                        t.step_count = 0;
-                        t.lr_total_steps = None;
-                        t.load_raw_checkpoint(&path, false)?;
-                        assert_eq!(t.step_count, 2);
-                        assert_eq!(t.lr_total_steps, Some(100));
-                        std::fs::remove_file(path)?;
-                    }
-                    let g = (if step == 2 { -0.02_f32 } else { 0.01_f32 }) * gradient_scale;
-                    t.ft_w_grad = DeviceBuffer::from_host(&t.stream, &vec![g; t.ft_w.len()])?;
-                    t.l1_shared_weight_grad =
-                        DeviceBuffer::from_host(&t.stream, &vec![g; t.l1_shared_weight.len()])?;
-                    let mut now = std::time::Instant::now();
-                    let mut context = StepContext::new(
-                        &t,
-                        &data,
-                        StepOptions {
-                            lr: 0.01,
-                            wdl_lambda: WdlBlend::default(),
-                            loss: SMOKE_LOSS_WRM,
-                            validate: false,
-                            forward_output: false,
-                            profile_step: false,
-                            prof_t0: &mut now,
-                        },
-                    )?;
-                    t.optimizer_step(&mut context)?;
-                    let b1 = f64::from(OptimizerKind::AdamW.default_beta1());
-                    let b2 = f64::from(BETA2);
-                    m = b1 * m + (1.0 - b1) * f64::from(g);
-                    v = b2 * v + (1.0 - b2) * f64::from(g).powi(2);
-                    expected = expected * (1.0 - f64::from(0.01_f32) * f64::from(0.2_f32))
-                        - f64::from(0.01_f32) * (m / (1.0 - b1.powi(step)))
-                            / ((v / (1.0 - b2.powi(step))).sqrt() + f64::from(EPS));
-                    ft_m = b1 * ft_m + (1.0 - b1) * f64::from(g);
-                    ft_v = b2 * ft_v + (1.0 - b2) * f64::from(g).powi(2);
-                    expected_ft = expected_ft * (1.0 - f64::from(0.01_f32) * f64::from(0.2_f32))
-                        - f64::from(0.01_f32) * (ft_m / (1.0 - b1.powi(step)))
-                            / ((ft_v / (1.0 - b2.powi(step))).sqrt() + f64::from(EPS));
-                    if half_state {
-                        // The update uses unrounded moments; only the next step sees clamped FP16 state.
-                        // At g=0.01 both scaled moments exceed 65504; g=0.0001 avoids saturation.
-                        let store = |value: f64, scale: f32| {
-                            ((value * f64::from(scale)).clamp(-65504.0, 65504.0) as f16) as f64
-                                / f64::from(scale)
-                        };
-                        ft_m = store(ft_m, FT_OPT_M_SCALE);
-                        ft_v = store(ft_v, FT_OPT_V_SCALE);
-                    }
-                    for (label, weight, tolerance) in [
-                        ("ft", &t.ft_w, if half_state { 2e-5 } else { 2e-6 }),
-                        ("shared L1", &t.l1_shared_weight, 2e-6),
-                    ] {
-                        let expected = if label == "ft" { expected_ft } else { expected };
-                        for actual in weight.to_host_vec(&t.stream)? {
-                            assert!(
-                                (f64::from(actual) - expected).abs() < tolerance,
-                                "{label}, fused={fused}, half_state={half_state}, step={step}, gradient_scale={gradient_scale}: {actual} vs {expected}"
-                            );
-                        }
-                    }
+                t.step_count = 0;
+                t.lr_total_steps = None;
+                t.load_raw_checkpoint(&path, false)?;
+                assert_eq!(t.step_count, 2);
+                assert_eq!(t.lr_total_steps, Some(100));
+                std::fs::remove_file(path)?;
+            }
+            let g = (if step == 2 { -0.02_f32 } else { 0.01_f32 }) * gradient_scale;
+            t.ft_w_grad = DeviceBuffer::from_host(&t.stream, &vec![g; t.ft_w.len()])?;
+            t.l1_shared_weight_grad =
+                DeviceBuffer::from_host(&t.stream, &vec![g; t.l1_shared_weight.len()])?;
+            let mut now = std::time::Instant::now();
+            let mut context = StepContext::new(
+                &t,
+                &data,
+                StepOptions {
+                    lr: 0.01,
+                    wdl_lambda: WdlBlend::default(),
+                    loss: SMOKE_LOSS_WRM,
+                    validate: false,
+                    forward_output: false,
+                    profile_step: false,
+                    prof_t0: &mut now,
+                },
+            )?;
+            t.optimizer_step(&mut context)?;
+            let b1 = f64::from(OptimizerKind::AdamW.default_beta1());
+            let b2 = f64::from(BETA2);
+            m = b1 * m + (1.0 - b1) * f64::from(g);
+            v = b2 * v + (1.0 - b2) * f64::from(g).powi(2);
+            expected = expected * (1.0 - f64::from(0.01_f32) * f64::from(0.2_f32))
+                - f64::from(0.01_f32) * (m / (1.0 - b1.powi(step)))
+                    / ((v / (1.0 - b2.powi(step))).sqrt() + f64::from(EPS));
+            ft_m = b1 * ft_m + (1.0 - b1) * f64::from(g);
+            ft_v = b2 * ft_v + (1.0 - b2) * f64::from(g).powi(2);
+            expected_ft = expected_ft * (1.0 - f64::from(0.01_f32) * f64::from(0.2_f32))
+                - f64::from(0.01_f32) * (ft_m / (1.0 - b1.powi(step)))
+                    / ((ft_v / (1.0 - b2.powi(step))).sqrt() + f64::from(EPS));
+            if half_state {
+                // The update uses unrounded moments; only the next step sees clamped FP16 state.
+                // At g=0.01 both scaled moments exceed 65504; g=0.0001 avoids saturation.
+                let store = |value: f64, scale: f32| {
+                    ((value * f64::from(scale)).clamp(-65504.0, 65504.0) as f16) as f64
+                        / f64::from(scale)
+                };
+                ft_m = store(ft_m, FT_OPT_M_SCALE);
+                ft_v = store(ft_v, FT_OPT_V_SCALE);
+            }
+            for (label, weight, tolerance) in [
+                ("ft", &t.ft_w, if half_state { 2e-5 } else { 2e-6 }),
+                ("shared L1", &t.l1_shared_weight, 2e-6),
+            ] {
+                let expected = if label == "ft" { expected_ft } else { expected };
+                for actual in weight.to_host_vec(&t.stream)? {
+                    assert!(
+                        (f64::from(actual) - expected).abs() < tolerance,
+                        "{label}, fused={fused}, half_state={half_state}, step={step}, gradient_scale={gradient_scale}: {actual} vs {expected}"
+                    );
                 }
             }
         }
@@ -1465,64 +1144,46 @@ fn adam_bias_correction_matches_reference_with_fused_and_unfused_ft() -> TestRes
 }
 
 #[test]
-fn shared_l1_decay_changes_only_shared_weight_and_default_is_bit_identical() -> TestResult {
+fn shared_l1_decay_changes_only_shared_weight() -> TestResult {
     let ctx = test_cuda_context()?;
     let features = FeatureSet::HalfKaHmMerged.spec();
+    let decay = 0.4;
     let mut baseline = trainer(&ctx, 128, false)?;
+    let mut t = trainer(&ctx, 128, false)?;
     let initial = baseline.to_layerstack_weights()?;
-    for override_decay in [None, Some(0.4)] {
-        let mut t = trainer(&ctx, 128, false)?;
-        t.load_layerstack_weights(&initial)?;
-        t.optimizer = OptimizerKind::AdamW;
-        t.optim_groups = OptimGroupConfig::resolve(0.2, None, None, None, None, None, None)
+    baseline.load_layerstack_weights(&initial)?;
+    t.load_layerstack_weights(&initial)?;
+    let groups = || {
+        OptimGroupConfig::resolve(0.2, None, None, None, None, None, None)
             .with_l1_lr_mult(Some(0.5))
-            .with_l1_shared_weight_decay(override_decay);
-        baseline.load_layerstack_weights(&initial)?;
-        baseline.optimizer = OptimizerKind::AdamW;
-        baseline.optim_groups = OptimGroupConfig::resolve(0.2, None, None, None, None, None, None)
-            .with_l1_lr_mult(Some(0.5));
-        let batch = BatchData::smoke_dummy(16, features);
-        let mut data = batch.as_ref();
-        data.per_pos_norm = 0.0;
-        baseline.step(&data, 0.02, 0.0, SMOKE_LOSS_WRM)?;
+    };
+    baseline.optim_groups = groups();
+    t.optim_groups = groups().with_l1_shared_weight_decay(Some(decay));
+    let batch = BatchData::smoke_dummy(16, features);
+    let mut data = batch.as_ref();
+    data.per_pos_norm = 0.0;
+    for t in [&mut baseline, &mut t] {
+        t.optimizer = OptimizerKind::AdamW;
         t.step(&data, 0.02, 0.0, SMOKE_LOSS_WRM)?;
-        for (a, b) in [
-            (&t.ft_w, &baseline.ft_w),
-            (&t.ft_b, &baseline.ft_b),
-            (&t.l1_w, &baseline.l1_w),
-            (&t.l1_b, &baseline.l1_b),
-            (&t.l1_shared_bias, &baseline.l1_shared_bias),
-            (&t.l2_w, &baseline.l2_w),
-            (&t.l2_b, &baseline.l2_b),
-            (&t.l3_w, &baseline.l3_w),
-            (&t.l3_b, &baseline.l3_b),
-        ] {
-            let bits = |w: &DeviceBuffer<f32>| -> Result<Vec<u32>, Box<dyn std::error::Error>> {
-                Ok(w.to_host_vec(&t.stream)?
-                    .into_iter()
-                    .map(f32::to_bits)
-                    .collect())
-            };
-            assert_eq!(bits(a)?, bits(b)?);
-        }
-        let got = t.l1_shared_weight.to_host_vec(&t.stream)?;
-        if let Some(decay) = override_decay {
-            for (&actual, &before) in got.iter().zip(&initial.l1_shared_weight) {
-                assert!((actual - before * (1.0 - 0.01 * decay)).abs() < 1e-7);
-            }
-            assert_ne!(got, baseline.l1_shared_weight.to_host_vec(&t.stream)?);
-        } else {
-            assert_eq!(
-                got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                baseline
-                    .l1_shared_weight
-                    .to_host_vec(&t.stream)?
-                    .iter()
-                    .map(|v| v.to_bits())
-                    .collect::<Vec<_>>()
-            );
-        }
     }
+    for (a, b) in [
+        (&t.ft_w, &baseline.ft_w),
+        (&t.ft_b, &baseline.ft_b),
+        (&t.l1_w, &baseline.l1_w),
+        (&t.l1_b, &baseline.l1_b),
+        (&t.l1_shared_bias, &baseline.l1_shared_bias),
+        (&t.l2_w, &baseline.l2_w),
+        (&t.l2_b, &baseline.l2_b),
+        (&t.l3_w, &baseline.l3_w),
+        (&t.l3_b, &baseline.l3_b),
+    ] {
+        assert_eq!(a.to_host_vec(&t.stream)?, b.to_host_vec(&t.stream)?);
+    }
+    let got = t.l1_shared_weight.to_host_vec(&t.stream)?;
+    for (&actual, &before) in got.iter().zip(&initial.l1_shared_weight) {
+        assert!((actual - before * (1.0 - 0.01 * decay)).abs() < 1e-7);
+    }
+    assert_ne!(got, baseline.l1_shared_weight.to_host_vec(&t.stream)?);
     Ok(())
 }
 

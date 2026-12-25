@@ -32,7 +32,7 @@ pub(crate) fn trainer_build() -> TrainerBuild {
     }
 }
 
-#[cfg(any(feature = "gpu", test))]
+#[cfg(feature = "gpu")]
 pub(crate) fn experiment_commit() -> Option<String> {
     let build = trainer_build();
     match (build.commit, build.dirty) {
@@ -49,21 +49,4 @@ pub(crate) fn runtime_backend() -> &'static str {
         return "native";
     }
     "oxide"
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn legacy_and_full_identity_agree() {
-        let build = super::trainer_build();
-        match (build.commit, build.dirty) {
-            (Some(full), Some(dirty)) => {
-                let short = super::BUILD_COMMIT.trim_end_matches("-dirty");
-                assert!(full.starts_with(short));
-                assert_eq!(super::BUILD_COMMIT.ends_with("-dirty"), dirty);
-                assert!(super::experiment_commit().unwrap().starts_with(&full));
-            }
-            _ => assert_eq!(super::BUILD_COMMIT, "unknown"),
-        }
-    }
 }

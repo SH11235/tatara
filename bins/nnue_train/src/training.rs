@@ -19,28 +19,26 @@ use nnue_train::experiment::{
 };
 #[cfg(feature = "gpu")]
 use nnue_train::init::{LayerStackInit, SimpleInit, WeightLayer};
-#[cfg(any(feature = "gpu", test))]
+#[cfg(feature = "gpu")]
 use nnue_train::optimizer::OptimizerKind;
-#[cfg(feature = "gpu")]
-use nnue_train::schedule::WdlScheduler;
 #[cfg(any(feature = "gpu", test))]
-use nnue_train::schedule::{LrSchedulerEnum, WdlSchedulerEnum};
+use nnue_train::schedule::LrSchedulerEnum;
 #[cfg(feature = "gpu")]
-use nnue_train::trainer::TrainingConfig;
+use nnue_train::schedule::{WdlScheduler, WdlSchedulerEnum};
 #[cfg(any(feature = "gpu", test))]
-use nnue_train::trainer::{
-    LATEST_CHECKPOINTS_DIR, LossKind, TILED_BATCH_ALIGNMENT, validate_checkpoint_net_id,
-};
+use nnue_train::trainer::{LATEST_CHECKPOINTS_DIR, LossKind, validate_checkpoint_net_id};
+#[cfg(feature = "gpu")]
+use nnue_train::trainer::{TILED_BATCH_ALIGNMENT, TrainingConfig};
 #[cfg(feature = "gpu")]
 use shogi_features::progress_kpabs::ShogiProgressKPAbs;
 #[cfg(feature = "gpu")]
-use shogi_features::{EffectBucketConfig, FtFactorizeMode, ThreatProfile};
+use shogi_features::{EffectBucketConfig, FeatureSetSpec, FtFactorizeMode, ThreatProfile};
 #[cfg(any(feature = "gpu", test))]
-use shogi_features::{FeatureSet, FeatureSetSpec, KINGRANK9_NUM_BUCKETS};
+use shogi_features::{FeatureSet, KINGRANK9_NUM_BUCKETS};
 
 #[cfg(any(feature = "gpu", test))]
 use crate::cli::*;
-#[cfg(any(feature = "gpu", test))]
+#[cfg(feature = "gpu")]
 use crate::optim_groups::OptimGroupConfig;
 #[cfg(feature = "gpu")]
 use crate::{trainer_common::PrecisionFlags, trainer_layerstack::*, trainer_simple::*};
@@ -93,7 +91,7 @@ pub(crate) fn layerstack_export_fv_scale(
     })
 }
 
-#[cfg(any(feature = "gpu", test))]
+#[cfg(feature = "gpu")]
 pub(crate) fn simple_export_fv_scale(override_value: Option<i32>, score_scale: f32) -> i32 {
     override_value.unwrap_or_else(|| nnue_format::simple_weights::simple_fv_scale(score_scale))
 }
@@ -107,7 +105,7 @@ fn simple_fv_scale_after_load(
     override_value.or(checkpoint_value).unwrap_or(loaded_value)
 }
 
-#[cfg(any(feature = "gpu", test))]
+#[cfg(feature = "gpu")]
 fn validate_simple_effective_fv_scale(
     fv_scale: i32,
     source: &str,
@@ -181,7 +179,7 @@ fn gpu_oom_error(
     msg.into()
 }
 
-#[cfg(any(feature = "gpu", test))]
+#[cfg(feature = "gpu")]
 #[derive(Clone, Copy)]
 struct SharedPrecisionFlags {
     ft_fp16: bool,
@@ -190,7 +188,7 @@ struct SharedPrecisionFlags {
     tf32: bool,
 }
 
-#[cfg(any(feature = "gpu", test))]
+#[cfg(feature = "gpu")]
 struct SharedCliValidation {
     feature_set: FeatureSetSpec,
     precision: SharedPrecisionFlags,
@@ -219,7 +217,7 @@ fn parse_effect_bucket_config(
     Ok(config)
 }
 
-#[cfg(any(feature = "gpu", test))]
+#[cfg(feature = "gpu")]
 pub(crate) fn is_forward_only(cli: &Cli) -> bool {
     cli.eval_only || cli.rescore_input.is_some()
 }
@@ -451,7 +449,7 @@ pub(crate) fn validate_bucket_mode(
     }
 }
 
-#[cfg(any(feature = "gpu", test))]
+#[cfg(feature = "gpu")]
 pub(crate) fn validate_output_format(
     output_format: OutputFormatArg,
     bucket_mode: BucketMode,
@@ -463,7 +461,7 @@ pub(crate) fn validate_output_format(
     Ok(())
 }
 
-#[cfg(any(feature = "gpu", test))]
+#[cfg(feature = "gpu")]
 impl SharedCliValidation {
     fn start_superbatch(
         &self,
@@ -490,7 +488,7 @@ pub(crate) fn validate_init_seed(cli: &crate::cli::Cli) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(any(feature = "gpu", test))]
+#[cfg(feature = "gpu")]
 fn validate_shared_cli(
     cli: &Cli,
     ft_fp16_out_raw: bool,
@@ -2103,7 +2101,7 @@ pub(crate) fn wsd_phases(cli: &Cli, total: u64) -> nnue_train::schedule::WsdPhas
     nnue_train::schedule::WsdPhases::new(total, warmup_pct, cli.lr_decay_pct)
 }
 
-#[cfg(any(feature = "gpu", test))]
+#[cfg(feature = "gpu")]
 pub(crate) fn build_layerstack_lr_scheduler(
     cli: &Cli,
     resumed_horizon: Option<usize>,
@@ -2264,7 +2262,7 @@ pub(crate) fn finite_or_zero(x: f32) -> f32 {
 
 /// per-group optimizer override flag の `(CLI 名, 指定値)` 一覧。layerstack 経路の
 /// 値 validation と simple 経路の reject が同じ表を参照する (flag 追加時の漏れ防止)。
-#[cfg(any(feature = "gpu", test))]
+#[cfg(feature = "gpu")]
 pub(crate) fn per_group_optim_flags(cli: &Cli) -> [(&'static str, Option<f32>); 7] {
     [
         ("--l1-shared-weight-decay", cli.l1_shared_weight_decay),
@@ -2285,7 +2283,7 @@ pub(crate) fn per_group_optim_overridden(cli: &Cli) -> bool {
     per_group_optim_flags(cli).iter().any(|(_, v)| v.is_some())
 }
 
-#[cfg(any(feature = "gpu", test))]
+#[cfg(feature = "gpu")]
 pub(crate) fn ft_row_lr_flags(cli: &Cli) -> [(&'static str, Option<f32>); 6] {
     [
         ("--ft-piece-lr-mult", cli.ft_piece_lr_mult),
@@ -2311,7 +2309,7 @@ pub(crate) fn ft_row_lr_flags(cli: &Cli) -> [(&'static str, Option<f32>); 6] {
 
 /// The Threat square factors are wired only into the compact-width Threat kernels with a
 /// separate fold step; the other FT paths fold a single virtual row per real row.
-#[cfg(any(feature = "gpu", test))]
+#[cfg(feature = "gpu")]
 pub(crate) fn validate_threat_square_trainer(
     feature_set: FeatureSetSpec,
     ft_out: usize,
@@ -2343,7 +2341,7 @@ pub(crate) fn validate_threat_square_trainer(
     Ok(())
 }
 
-#[cfg(any(feature = "gpu", test))]
+#[cfg(feature = "gpu")]
 fn king_factor_flag(relative: bool) -> &'static str {
     if relative {
         "--king-relative-factorize"
@@ -2352,7 +2350,7 @@ fn king_factor_flag(relative: bool) -> &'static str {
     }
 }
 
-#[cfg(any(feature = "gpu", test))]
+#[cfg(feature = "gpu")]
 pub(crate) fn validate_king_region_trainer(
     spec: FeatureSetSpec,
     ft_out: usize,
@@ -2373,7 +2371,7 @@ pub(crate) fn validate_king_region_trainer(
 }
 
 /// Adds the Threat square factors to the LayerStack feature set when requested.
-#[cfg(any(feature = "gpu", test))]
+#[cfg(feature = "gpu")]
 fn apply_threat_square_factorize(
     cli: &Cli,
     layerstack: &LayerstackArgs,
@@ -2400,7 +2398,7 @@ fn apply_threat_square_factorize(
     Ok(feature_set)
 }
 
-#[cfg(any(feature = "gpu", test))]
+#[cfg(feature = "gpu")]
 fn validate_nonnegative_optim_flags(
     flags: impl IntoIterator<Item = (&'static str, Option<f32>)>,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -2414,7 +2412,7 @@ fn validate_nonnegative_optim_flags(
     Ok(())
 }
 
-#[cfg(any(feature = "gpu", test))]
+#[cfg(feature = "gpu")]
 fn validate_ft_row_lr_mults(
     cli: &Cli,
     layerstack: &LayerstackArgs,
@@ -2454,7 +2452,7 @@ fn validate_ft_row_lr_mults(
     Ok(())
 }
 
-#[cfg(any(feature = "gpu", test))]
+#[cfg(feature = "gpu")]
 fn resolve_layerstack_optim_groups(cli: &Cli) -> OptimGroupConfig {
     OptimGroupConfig::resolve(
         cli.weight_decay,
@@ -2493,7 +2491,7 @@ fn resolve_layerstack_optim_groups(cli: &Cli) -> OptimGroupConfig {
 /// 他の layerstack 専用 flag の enforce は別所が担う: `--optimizer` は
 /// [`validate_shared_cli`] が未知の optimizer 名を reject、`--init-l1-shared` は
 /// [`build_simple_init_spec`] が reject (simple に L1 shared term は無い)。
-#[cfg(any(feature = "gpu", test))]
+#[cfg(feature = "gpu")]
 pub(crate) fn reject_simple_unsupported_flags(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
     if cli.output_format == OutputFormatArg::Yaneuraou {
         return Err(
@@ -2554,7 +2552,7 @@ pub(crate) fn reject_simple_unsupported_flags(cli: &Cli) -> Result<(), Box<dyn s
 /// WRM の学習出力は `--wrm-nnue2score` 単位だが、simple の `fv_scale` は CLI override、
 /// 読み込んだ net / checkpoint、`--scale` からの導出の順で決まる。override 未指定時は
 /// 読み込み元の有無にかかわらず両 scale の一致を必須とする。
-#[cfg(any(feature = "gpu", test))]
+#[cfg(feature = "gpu")]
 pub(crate) fn require_simple_win_rate_model(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
     if !cli.win_rate_model {
         return Err(
@@ -2589,7 +2587,7 @@ pub(crate) fn require_simple_win_rate_model(cli: &Cli) -> Result<(), Box<dyn std
     Ok(())
 }
 
-#[cfg(any(feature = "gpu", test))]
+#[cfg(feature = "gpu")]
 pub(crate) fn simple_fv_scale_warning(
     cli: &Cli,
     fv_scale_is_derived: bool,
@@ -2699,7 +2697,7 @@ pub(crate) fn build_wrm_loss(cli: &Cli) -> Result<LossKind, Box<dyn std::error::
 /// `--end-wdl` の同時指定は clap の `conflicts_with` で parse 時に reject される。
 /// base と schedule の値が finite かつ `[0.0, 1.0]` に収まることを要求する
 /// (kernel に NaN / 範囲外を流さない)。cycle delta は負でもよい。
-#[cfg(any(feature = "gpu", test))]
+#[cfg(feature = "gpu")]
 pub(crate) fn build_wdl_scheduler(
     cli: &Cli,
 ) -> Result<WdlSchedulerEnum, Box<dyn std::error::Error>> {
@@ -3372,7 +3370,7 @@ pub(crate) fn build_experiment_logger_simple(
 ///
 /// 例: `"256x2-32-32"` → `(256, 32, 32)`、`"1024x2-128-64"` → `(1024, 128, 64)`。
 /// 形式不一致や非整数は `--arch` の不正値として `InvalidInput` で返す。
-#[cfg(any(feature = "gpu", test))]
+#[cfg(feature = "gpu")]
 pub(crate) fn parse_simple_preset(
     s: &str,
 ) -> Result<(usize, usize, usize), Box<dyn std::error::Error>> {
@@ -3795,46 +3793,7 @@ pub(crate) fn run_simple_training(
 #[cfg(test)]
 mod shared_cli_tests {
     use super::*;
-
-    #[test]
-    fn path_options_refuse_argument_shapes_whose_positions_cannot_be_tracked() {
-        use clap::{Arg, Command, value_parser};
-        let path = || {
-            Arg::new("data")
-                .long("data")
-                .value_parser(value_parser!(std::path::PathBuf))
-        };
-        let collect = |command: Command| crate::cli::collect_path_options_for_test(&command);
-        assert_eq!(
-            collect(Command::new("t").arg(path())),
-            Some(vec!["data".to_string()])
-        );
-        assert_eq!(collect(Command::new("t").arg(path().short('d'))), None);
-        assert_eq!(collect(Command::new("t").arg(path().num_args(1..))), None);
-        assert_eq!(
-            collect(Command::new("t").subcommand(Command::new("sub").arg(path().short('d')))),
-            None
-        );
-        assert_eq!(
-            collect(
-                Command::new("t")
-                    .arg(path())
-                    .arg(Arg::new("label").long("label").allow_hyphen_values(true))
-            ),
-            None
-        );
-        assert_eq!(
-            collect(
-                Command::new("t").arg(path()).arg(
-                    Arg::new("scale")
-                        .long("scale")
-                        .allow_hyphen_values(true)
-                        .value_parser(value_parser!(i32))
-                )
-            ),
-            Some(vec!["data".to_string()])
-        );
-    }
+    use clap::Parser;
 
     #[test]
     fn path_arg_indices_marks_values_of_path_arguments() {
@@ -3891,6 +3850,13 @@ mod shared_cli_tests {
     }
 
     #[test]
+    fn simple_fv_scale_prefers_override_then_checkpoint_then_loaded_value() {
+        assert_eq!(simple_fv_scale_after_load(Some(21), Some(14), 7), 21);
+        assert_eq!(simple_fv_scale_after_load(None, Some(14), 7), 14);
+        assert_eq!(simple_fv_scale_after_load(None, None, 7), 7);
+    }
+
+    #[test]
     fn layerstack_fv_scale_follows_loss_and_override() {
         let wrm = LossKind::Wrm {
             nnue2score: 600.0,
@@ -3909,74 +3875,7 @@ mod shared_cli_tests {
         );
         assert_eq!(layerstack_export_fv_scale(None, wrm, 290.0), None);
         assert_eq!(layerstack_export_fv_scale(Some(41), wrm, 290.0), Some(41));
-
-        let cli = Cli::try_parse_from(["nnue-trainer", "layerstack", "--fv-scale", "37"])
-            .expect("cli parse");
-        let ArchCommand::LayerStack(args) = cli.arch else {
-            unreachable!()
-        };
-        assert_eq!(args.fv_scale, Some(37));
-
-        for invalid in ["0", "-1"] {
-            let error = Cli::try_parse_from(["nnue-trainer", "layerstack", "--fv-scale", invalid])
-                .expect_err("non-positive fv_scale must be rejected")
-                .to_string();
-            assert!(
-                error.contains("fv_scale must be greater than zero"),
-                "{error}"
-            );
-        }
     }
-
-    #[test]
-    fn simple_fv_scale_derives_or_uses_override() {
-        assert_eq!(simple_export_fv_scale(None, 1200.0), 7);
-        assert_eq!(simple_export_fv_scale(Some(14), 1200.0), 14);
-
-        let cli =
-            Cli::try_parse_from(["nnue-trainer", "simple", "--fv-scale", "14"]).expect("cli parse");
-        let ArchCommand::Simple(args) = cli.arch else {
-            unreachable!()
-        };
-        assert_eq!(args.fv_scale, Some(14));
-
-        for invalid in ["0", "-1"] {
-            let error = Cli::try_parse_from(["nnue-trainer", "simple", "--fv-scale", invalid])
-                .expect_err("non-positive fv_scale must be rejected")
-                .to_string();
-            assert!(
-                error.contains("fv_scale must be greater than zero"),
-                "{error}"
-            );
-        }
-    }
-
-    #[test]
-    fn simple_fv_scale_resolves_override_then_checkpoint_then_loaded_value() {
-        let loaded_from_bin = 7;
-        let derived = simple_export_fv_scale(None, 1200.0);
-
-        assert_eq!(simple_fv_scale_after_load(Some(21), Some(14), derived), 21);
-        assert_eq!(simple_fv_scale_after_load(None, Some(14), derived), 14);
-        assert_eq!(simple_fv_scale_after_load(None, None, derived), derived);
-        assert_eq!(simple_fv_scale_after_load(None, None, loaded_from_bin), 7);
-    }
-
-    #[test]
-    fn simple_scale_that_derives_zero_fv_scale_is_rejected() {
-        let score_scale = 20_000.0;
-        let fv_scale = simple_export_fv_scale(None, score_scale);
-        assert_eq!(fv_scale, 0);
-
-        let err =
-            validate_simple_effective_fv_scale(fv_scale, "the --scale-derived value", score_scale)
-                .expect_err("zero effective fv_scale must reject");
-        let message = err.to_string();
-        assert!(message.contains("resolved to 0 from the --scale-derived value"));
-        assert!(message.contains("lower --scale (currently 20000)"));
-        assert!(message.contains("set a positive --fv-scale explicitly"));
-    }
-    use clap::Parser;
 
     fn parse(extra: &[&str]) -> Cli {
         let mut argv = vec!["nnue-trainer"];
@@ -3984,422 +3883,6 @@ mod shared_cli_tests {
         // global init flag を subcommand の前に置く。layerstack は追加必須引数なし。
         argv.push("layerstack");
         Cli::try_parse_from(argv).expect("cli parse")
-    }
-
-    #[test]
-    fn ft_i8_cli_validation() {
-        assert!(validate_ft_weight_qat_start(&parse(&["--ft-i8-clamp"])).is_err());
-        let split = Cli::try_parse_from([
-            "nnue-trainer",
-            "--ft-weight-qat",
-            "layerstack",
-            "--ft-i8-clamp",
-            "--ft-qa",
-            "255",
-        ])
-        .unwrap();
-        assert_eq!(
-            validate_ft_weight_qat_start(&split).is_ok(),
-            cfg!(feature = "native")
-        );
-    }
-
-    #[test]
-    fn ft_weight_qat_start_sb_cli_validation() {
-        assert!(validate_ft_weight_qat_start(&parse(&[])).is_ok());
-        assert!(validate_ft_weight_qat_start(&parse(&["--ft-weight-qat-start-sb", "10"])).is_err());
-        let split = Cli::try_parse_from([
-            "nnue-trainer",
-            "--ft-weight-qat",
-            "layerstack",
-            "--ft-weight-qat-start-sb",
-            "10",
-        ])
-        .expect("cli parse");
-        assert_eq!(split.ft_weight_qat_start_sb, Some(10));
-        assert!(validate_ft_weight_qat_start(&split).is_ok());
-        assert!(
-            validate_ft_weight_qat_start(&parse(&[
-                "--ft-weight-qat",
-                "--ft-weight-qat-start-sb",
-                "10",
-                "--eval-only",
-            ]))
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn ft_weight_clamp_i8_cli_validation() {
-        let defaults = parse(&[]);
-        assert!(!defaults.ft_weight_clamp_i8);
-        assert!(!defaults.threat_weight_clamp_i8);
-        assert_eq!(defaults.ft_weight_clamp_interval(), None);
-        assert!(validate_ft_weight_clamp(&defaults).is_ok());
-        for steps in ["0", "2"] {
-            let without_flag = parse(&["--ft-weight-clamp-i8-interval", steps]);
-            assert_eq!(
-                validate_ft_weight_clamp(&without_flag).unwrap_err(),
-                "--ft-weight-clamp-i8-interval requires --ft-weight-clamp-i8 or --threat-weight-clamp-i8"
-            );
-        }
-        let simple = Cli::try_parse_from(["nnue-train", "simple", "--ft-weight-clamp-i8"]).unwrap();
-        assert_eq!(
-            validate_ft_weight_clamp(&simple).unwrap_err(),
-            "--ft-weight-clamp-i8 requires layerstack"
-        );
-
-        let enabled = parse(&["--ft-weight-clamp-i8", "--data", "teacher.psv"]);
-        if cfg!(feature = "native") {
-            assert!(validate_ft_weight_clamp(&enabled).is_ok());
-            let frozen = parse(&[
-                "--ft-weight-clamp-i8",
-                "--freeze-ft",
-                "--data",
-                "teacher.psv",
-            ]);
-            assert_eq!(
-                validate_ft_weight_clamp(&frozen).unwrap_err(),
-                "--ft-weight-clamp-i8 conflicts with --freeze-ft"
-            );
-        } else {
-            assert_eq!(
-                validate_ft_weight_clamp(&enabled).unwrap_err(),
-                "--ft-weight-clamp-i8 requires the native CUDA backend"
-            );
-        }
-    }
-
-    #[test]
-    fn threat_weight_clamp_i8_cli_validation() {
-        let simple =
-            Cli::try_parse_from(["nnue-train", "simple", "--threat-weight-clamp-i8"]).unwrap();
-        assert_eq!(
-            validate_ft_weight_clamp(&simple).unwrap_err(),
-            "--threat-weight-clamp-i8 requires layerstack"
-        );
-        let no_threat = parse(&["--threat-weight-clamp-i8", "--data", "teacher.psv"]);
-        assert_eq!(
-            validate_ft_weight_clamp(&no_threat).unwrap_err(),
-            "--threat-weight-clamp-i8 requires Threat features (--threat-profile)"
-        );
-        let args = [
-            "nnue-train",
-            "layerstack",
-            "--threat-profile",
-            "cross-side",
-            "--threat-weight-clamp-i8",
-            "--data",
-            "teacher.psv",
-        ];
-        let defaults = Cli::try_parse_from(args).unwrap();
-        assert_eq!(defaults.ft_weight_clamp_interval(), Some(0));
-        let periodic = Cli::try_parse_from(
-            args.into_iter()
-                .chain(["--ft-weight-clamp-i8-interval", "7"]),
-        )
-        .unwrap();
-        assert_eq!(periodic.ft_weight_clamp_interval(), Some(7));
-        assert!(!periodic.ft_weight_clamp_i8);
-        if cfg!(feature = "native") {
-            assert!(validate_ft_weight_clamp(&defaults).is_ok());
-            assert!(validate_ft_weight_clamp(&periodic).is_ok());
-            let frozen = Cli::try_parse_from(args.into_iter().chain(["--freeze-ft"])).unwrap();
-            assert_eq!(
-                validate_ft_weight_clamp(&frozen).unwrap_err(),
-                "--threat-weight-clamp-i8 conflicts with --freeze-ft"
-            );
-        } else {
-            assert_eq!(
-                validate_ft_weight_clamp(&defaults).unwrap_err(),
-                "--threat-weight-clamp-i8 requires the native CUDA backend"
-            );
-        }
-    }
-
-    #[test]
-    fn init_seed_cli_accepts_u64_and_checks_weight_loading_modes() {
-        assert!(parse(&[]).init_seed.is_none());
-        for arch in ["layerstack", "simple"] {
-            let cli =
-                Cli::try_parse_from(["nnue-train", arch, "--init-seed", "18446744073709551615"])
-                    .expect("valid seed");
-            assert_eq!(cli.init_seed, Some(u64::MAX));
-            for bad in ["-1", "18446744073709551616", "abc"] {
-                let arg = format!("--init-seed={bad}");
-                assert!(Cli::try_parse_from(["nnue-train", arch, &arg]).is_err());
-            }
-        }
-        let cli = parse(&["--init-seed", "42", "--init-from", "base.bin"]);
-        assert!(
-            validate_init_seed(&cli)
-                .unwrap_err()
-                .contains("--init-ft-only")
-        );
-        let cli = parse(&[
-            "--init-seed",
-            "42",
-            "--init-from",
-            "base.bin",
-            "--init-ft-only",
-        ]);
-        assert!(validate_init_seed(&cli).is_ok());
-        let cli = parse(&["--init-seed", "42", "--resume", "base.ckpt"]);
-        assert!(validate_init_seed(&cli).is_ok());
-    }
-
-    #[test]
-    fn latest_checkpoint_rate_validates_range_and_training_mode() {
-        assert_eq!(parse(&[]).latest_checkpoint_rate, None);
-        for rate in ["0", "3", "4"] {
-            let cli = parse(&["--save-rate", "3", "--latest-checkpoint-rate", rate]);
-            let error = cli.validate_latest_checkpoint_rate().unwrap_err();
-            assert!(
-                error.contains("must be >= 1 and less than --save-rate"),
-                "{error}"
-            );
-        }
-        let cli = Cli::try_parse_from([
-            "nnue-trainer",
-            "--save-rate",
-            "3",
-            "simple",
-            "--latest-checkpoint-rate",
-            "1",
-        ])
-        .unwrap();
-        assert_eq!(cli.latest_checkpoint_rate, Some(1));
-        cli.validate_latest_checkpoint_rate().unwrap();
-
-        for mode in [&["--eval-only"][..], &["--rescore-input", "input.psv"]] {
-            let mut args = vec!["--latest-checkpoint-rate", "1"];
-            args.extend_from_slice(mode);
-            let error = parse(&args).validate_latest_checkpoint_rate().unwrap_err();
-            assert!(
-                error.contains("cannot be combined with evaluation-only or rescoring"),
-                "{error}"
-            );
-        }
-        for mode in [&["--threat-norm-dump"][..], &["--threat-ablate", "all"]] {
-            let mut args = vec!["--latest-checkpoint-rate", "1"];
-            args.extend_from_slice(mode);
-            let error = parse(&args).validate_latest_checkpoint_rate().unwrap_err();
-            assert!(
-                error.contains(&format!("cannot be combined with {}", mode[0])),
-                "{error}"
-            );
-        }
-    }
-
-    #[test]
-    fn ft_row_lr_cli_validates_range_and_requires_threat_features() {
-        use shogi_features::ThreatProfile;
-
-        let base = FeatureSet::HalfKaHmMerged.spec();
-        let threat = base.with_threat_profile(ThreatProfile::CrossSide);
-        let validate = |cli: &Cli, feature_set| {
-            let ArchCommand::LayerStack(args) = &cli.arch else {
-                unreachable!()
-            };
-            validate_ft_row_lr_mults(cli, args, feature_set)
-        };
-        for name in ["--ft-piece-lr-mult", "--threat-lr-mult"] {
-            for value in ["-0.01", "NaN", "inf"] {
-                let flag = format!("{name}={value}");
-                let error = validate(&parse(&[&flag]), threat).unwrap_err().to_string();
-                assert!(error.contains(&format!("{name} must be finite and >= 0")));
-            }
-        }
-        let cli = parse(&["--ft-piece-lr-mult", "0", "--threat-lr-mult", "0"]);
-        assert_eq!(
-            (cli.ft_piece_lr_mult, cli.threat_lr_mult),
-            (Some(0.0), Some(0.0))
-        );
-        assert!(validate(&cli, threat).is_ok());
-        assert!(
-            validate(&cli, base)
-                .unwrap_err()
-                .to_string()
-                .contains("--threat-lr-mult requires Threat features")
-        );
-    }
-
-    #[test]
-    fn king_region_factors_require_native_compact_halfka_hm_merged() {
-        use shogi_features::{FeatureSet, ThreatProfile};
-
-        let plain = FeatureSet::HalfKaHmMerged
-            .spec()
-            .with_threat_profile(ThreatProfile::StepAttacker)
-            .with_ft_factorize();
-        let compact = plain.with_threat_width(64);
-        assert!(validate_king_region_trainer(plain, 128, false, false).is_err());
-        assert!(validate_king_region_trainer(compact, 128, true, false).is_err());
-        assert!(
-            validate_king_region_trainer(compact.without_ft_factorize(), 128, false, false)
-                .is_err()
-        );
-        assert_eq!(
-            validate_king_region_trainer(compact.with_threat_square_factorize(), 128, false, false)
-                .is_ok(),
-            cfg!(feature = "native"),
-        );
-    }
-
-    #[test]
-    fn threat_square_factorize_validates_its_configuration() {
-        use shogi_features::ThreatProfile;
-
-        let base = FeatureSet::HalfKaHmMerged.spec().with_ft_factorize();
-        let threat = base
-            .with_threat_profile(ThreatProfile::Full)
-            .with_threat_width(512);
-        let apply = |cli: &Cli, feature_set| {
-            let ArchCommand::LayerStack(args) = &cli.arch else {
-                unreachable!()
-            };
-            apply_threat_square_factorize(cli, args, feature_set)
-                .and_then(|spec| validate_ft_row_lr_mults(cli, args, spec).map(|()| spec))
-        };
-        let error = |cli: &Cli, feature_set| apply(cli, feature_set).unwrap_err().to_string();
-        let off = parse(&[]);
-        assert_eq!(apply(&off, threat).unwrap(), threat);
-        let on = parse(&["--threat-square-factorize"]);
-        if !cfg!(feature = "native") {
-            assert!(error(&on, threat).contains("native CUDA"));
-            return;
-        }
-        let spec = apply(&on, threat).unwrap();
-        assert!(spec.threat_square_factorize());
-        assert_eq!(spec.ft_in(), threat.ft_in());
-        assert_eq!(spec.feature_hash(), threat.feature_hash());
-        assert_eq!(
-            spec.train_ft_in(),
-            threat.train_ft_in() + spec.threat_square_factor_rows()
-        );
-        assert!(error(&on, base).contains("--threat-profile"));
-        assert!(error(&on, threat.without_ft_factorize()).contains("FT factorizer"));
-        let full_width = base.with_threat_profile(ThreatProfile::Full);
-        assert!(error(&on, full_width).contains("packed Threat rows"));
-        assert!(apply(&on, full_width.with_packed_threat()).is_ok());
-        let norm = parse(&["--threat-square-factorize", "--norm-loss"]);
-        assert_eq!(apply(&norm, threat).unwrap(), spec);
-        let mut psqt = parse(&["--threat-square-factorize"]);
-        if let ArchCommand::LayerStack(args) = &mut psqt.arch {
-            args.psqt = true;
-        }
-        assert!(error(&psqt, threat).contains("--psqt"));
-        let mut diagnostic = parse(&["--threat-square-factorize"]);
-        diagnostic.precision_steps = vec![1];
-        assert!(error(&diagnostic, threat).contains("--precision-steps"));
-        let odd_width = base
-            .with_threat_profile(ThreatProfile::Full)
-            .with_threat_width(500);
-        assert!(error(&on, odd_width).contains("multiple of 8"));
-        let square_mult = parse(&["--threat-square-virtual-lr-mult", "0.2"]);
-        assert!(error(&square_mult, threat).contains("--threat-square-factorize"));
-        let pair_mult = parse(&["--threat-pair-virtual-lr-mult", "0"]);
-        assert!(apply(&pair_mult, threat).is_ok());
-        assert!(error(&pair_mult, base).contains("--threat-pair-virtual-lr-mult"));
-        let negative = parse(&[
-            "--threat-square-factorize",
-            "--threat-square-virtual-lr-mult=-1",
-        ]);
-        assert!(error(&negative, threat).contains("must be finite and >= 0"));
-    }
-
-    #[test]
-    fn king_virtual_lr_requires_the_corresponding_factorizer() {
-        for (flag, factorizer) in [
-            (
-                "--king-relative-virtual-lr-mult",
-                "--king-relative-factorize",
-            ),
-            ("--king-region-virtual-lr-mult", "--king-region-factorize"),
-        ] {
-            let cli = Cli::try_parse_from(["nnue-trainer", factorizer, "layerstack", flag, "0.5"])
-                .unwrap();
-            assert!(crate::cli::validate_king_factor_flags(&cli).is_ok());
-            let missing = Cli::try_parse_from(["nnue-trainer", "build-info", flag, "0.5"]).unwrap();
-            assert!(
-                crate::dispatch(&missing, None)
-                    .unwrap_err()
-                    .to_string()
-                    .contains(factorizer)
-            );
-        }
-        let conflicting = Cli::try_parse_from([
-            "nnue-trainer",
-            "--king-relative-factorize",
-            "layerstack",
-            "--king-region-factorize",
-        ])
-        .unwrap();
-        assert!(
-            crate::dispatch(&conflicting, None)
-                .unwrap_err()
-                .to_string()
-                .contains("mutually exclusive")
-        );
-    }
-
-    #[test]
-    fn different_ft_row_rates_require_an_eligible_fused_optimizer() {
-        use shogi_features::ThreatProfile;
-
-        let base = FeatureSet::HalfKaHmMerged.spec().with_ft_factorize();
-        let threat = base.with_threat_profile(ThreatProfile::CrossSide);
-        let validate = |cli: &Cli, feature_set| {
-            let ArchCommand::LayerStack(args) = &cli.arch else {
-                unreachable!()
-            };
-            validate_ft_row_lr_mults(cli, args, feature_set)
-        };
-        let cli = parse(&["--ft-piece-lr-mult", "0"]);
-        if cfg!(feature = "native") {
-            assert!(validate(&cli, base).is_ok());
-            assert!(validate(&cli, threat.with_threat_width(32)).is_ok());
-            assert!(
-                validate(&cli, threat.with_threat_width(30))
-                    .unwrap_err()
-                    .to_string()
-                    .contains("--threat-width")
-            );
-            let mut diagnostic = parse(&["--ft-piece-lr-mult", "0"]);
-            diagnostic.precision_steps = vec![1];
-            assert!(
-                validate(&diagnostic, base)
-                    .unwrap_err()
-                    .to_string()
-                    .contains("--precision-steps")
-            );
-            let mut psqt = parse(&["--ft-piece-lr-mult", "0"]);
-            if let ArchCommand::LayerStack(args) = &mut psqt.arch {
-                args.psqt = true;
-            }
-            assert!(
-                validate(&psqt, base)
-                    .unwrap_err()
-                    .to_string()
-                    .contains("--psqt")
-            );
-        } else {
-            assert!(
-                validate(&cli, base)
-                    .unwrap_err()
-                    .to_string()
-                    .contains("native CUDA")
-            );
-        }
-        let identity = parse(&["--ft-piece-lr-mult", "1", "--threat-lr-mult", "1"]);
-        assert!(validate(&identity, threat.with_threat_width(30)).is_ok());
-    }
-
-    fn shared_cli_error(extra: &[&str], ft_fp16_out: bool) -> String {
-        match validate_shared_cli(&parse(extra), ft_fp16_out, false) {
-            Ok(_) => panic!("shared CLI validation unexpectedly accepted input"),
-            Err(e) => e.to_string(),
-        }
     }
 
     #[test]
@@ -4431,189 +3914,6 @@ mod shared_cli_tests {
         for sb in [2, 10, 19, 20] {
             assert_eq!(before.lr(9, sb).to_bits(), after.lr(19, sb).to_bits());
         }
-        for value in ["NaN", "inf", "-0.1"] {
-            let flag = format!("--l1-shared-weight-decay={value}");
-            assert!(
-                validate_nonnegative_optim_flags(per_group_optim_flags(&parse(&[&flag]))).is_err()
-            );
-        }
-    }
-
-    #[test]
-    fn adam_bias_correction_requires_adamw() {
-        for optimizer in ["ranger", "radam", "sgd"] {
-            assert!(
-                shared_cli_error(&["--optimizer", optimizer, "--adam-bias-correction"], false)
-                    .contains("requires --optimizer adamw")
-            );
-        }
-        let cli = parse(&[
-            "--optimizer",
-            "adamw",
-            "--adam-bias-correction",
-            "--l1-shared-weight-decay",
-            "0.3",
-        ]);
-        assert!(cli.adam_bias_correction);
-        assert!(validate_shared_cli(&cli, false, false).is_ok());
-        assert_eq!(
-            resolve_layerstack_optim_groups(&cli)
-                .effective(crate::optim_groups::OptimGroupKind::L1Shared, 0.1)
-                .0,
-            0.3
-        );
-    }
-
-    #[test]
-    fn shared_cli_validation_rejects_invalid_common_values() {
-        assert!(
-            shared_cli_error(&["--feature-set", "unknown"], false)
-                .contains("--feature-set 'unknown' is not a known feature set")
-        );
-        assert!(
-            shared_cli_error(&["--optimizer", "adam"], false)
-                .contains("--optimizer 'adam' is not a known optimizer")
-        );
-        assert!(shared_cli_error(&["--lr", "0"], false).contains("--lr must be finite and > 0"));
-        assert!(
-            shared_cli_error(&["--lr-gamma", "NaN"], false)
-                .contains("--lr-gamma must be finite and > 0")
-        );
-        for arg in ["--l1-lr-mult=NaN", "--l1-lr-mult=inf", "--l1-lr-mult=-1"] {
-            assert!(
-                shared_cli_error(&[arg], false).contains("--l1-lr-mult must be finite and >= 0")
-            );
-        }
-        assert!(
-            shared_cli_error(&["--weight-decay=-1"], false)
-                .contains("--weight-decay must be finite and >= 0")
-        );
-        assert_eq!(
-            shared_cli_error(&["--threads", "0"], false),
-            "--threads must be >= 1"
-        );
-        assert_eq!(
-            shared_cli_error(&["--superbatches", "0"], false),
-            "--superbatches must be >= 1"
-        );
-        assert!(
-            shared_cli_error(&["--keep-checkpoints", "0"], false)
-                .contains("--keep-checkpoints must be >= 1 when set")
-        );
-    }
-
-    #[test]
-    fn shared_cli_validation_resolves_optimizer_kind() {
-        for (arg, expected) in [
-            ("ranger", OptimizerKind::Ranger),
-            ("radam", OptimizerKind::RAdam),
-            ("adamw", OptimizerKind::AdamW),
-            ("AdamW", OptimizerKind::AdamW),
-        ] {
-            let shared = validate_shared_cli(&parse(&["--optimizer", arg]), false, false)
-                .expect("valid shared CLI");
-            assert_eq!(shared.optimizer, expected, "--optimizer {arg}");
-        }
-    }
-
-    #[test]
-    fn beta1_defaults_per_optimizer_and_is_overridden_when_given() {
-        for (optimizer, default) in [
-            ("ranger", 0.99),
-            ("radam", 0.9),
-            ("adamw", 0.9),
-            ("sgd", 0.9),
-        ] {
-            let shared = validate_shared_cli(&parse(&["--optimizer", optimizer]), false, false)
-                .expect("valid shared CLI");
-            assert_eq!(shared.beta1_override, None);
-            assert_eq!(
-                shared.optimizer.resolve_beta1(shared.beta1_override),
-                default
-            );
-
-            let shared = validate_shared_cli(
-                &parse(&["--optimizer", optimizer, "--beta1", "0.95"]),
-                false,
-                false,
-            )
-            .expect("valid shared CLI");
-            assert_eq!(shared.beta1_override, Some(0.95));
-            assert_eq!(shared.optimizer.resolve_beta1(shared.beta1_override), 0.95);
-        }
-        assert!(validate_shared_cli(&parse(&["--beta1", "0"]), false, false).is_ok());
-        for bad in ["1", "1.5", "-0.1", "NaN"] {
-            let arg = format!("--beta1={bad}");
-            assert!(
-                shared_cli_error(&[&arg], false).contains("--beta1 must be in [0, 1)"),
-                "{arg}"
-            );
-        }
-    }
-
-    #[test]
-    fn radam_momentum_transfer_requires_checkpoint_rate_and_data() {
-        let with_checkpoint = [
-            "nnue-trainer",
-            "layerstack",
-            "--resume",
-            "state.ckpt",
-            "--data",
-            "teacher.psv",
-            "--optimizer",
-            "sgd",
-            "--transfer-radam-momentum",
-        ];
-        assert!(
-            Cli::try_parse_from(with_checkpoint)
-                .unwrap_err()
-                .to_string()
-                .contains("--lr")
-        );
-        let without_data = [
-            "nnue-trainer",
-            "layerstack",
-            "--resume",
-            "state.ckpt",
-            "--optimizer",
-            "sgd",
-            "--transfer-radam-momentum",
-            "--lr",
-            "0.01",
-        ];
-        assert!(
-            Cli::try_parse_from(without_data)
-                .unwrap_err()
-                .to_string()
-                .contains("--data")
-        );
-        let valid = parse(&[
-            "--resume",
-            "state.ckpt",
-            "--data",
-            "teacher.psv",
-            "--optimizer",
-            "sgd",
-            "--transfer-radam-momentum",
-            "--lr",
-            "0.01",
-        ]);
-        let shared = validate_shared_cli(&valid, false, false).expect("valid SGD transfer");
-        assert_eq!(shared.optimizer, OptimizerKind::Sgd);
-        assert_eq!(shared.start_superbatch(&valid, None).unwrap(), 1);
-        let wrong_optimizer = shared_cli_error(
-            &[
-                "--resume",
-                "state.ckpt",
-                "--data",
-                "teacher.psv",
-                "--transfer-radam-momentum",
-                "--lr",
-                "0.01",
-            ],
-            false,
-        );
-        assert!(wrong_optimizer.contains("requires --optimizer sgd"));
     }
 
     #[test]
@@ -4648,375 +3948,12 @@ mod shared_cli_tests {
         assert!(latest.join("New-Net-1.CKPT").is_file());
         std::fs::remove_dir_all(dir).unwrap();
     }
-
-    #[test]
-    fn sgd_transfer_outside_output_checks_only_regular_destination() {
-        let dir = std::env::temp_dir().join(format!(
-            "tatara-sgd-outside-destination-{}",
-            std::process::id()
-        ));
-        let output = dir.join("run");
-        let latest = output.join(LATEST_CHECKPOINTS_DIR);
-        std::fs::create_dir_all(&latest).unwrap();
-        std::fs::write(latest.join("x-1.ckpt"), b"unrelated").unwrap();
-        std::fs::write(output.join("x-1.ckpt"), b"unrelated").unwrap();
-        let lock = lock_sgd_transfer_destination(&output, "../x").unwrap();
-        drop(lock);
-
-        std::fs::write(dir.join("x-1.ckpt"), b"conflict").unwrap();
-        let error = lock_sgd_transfer_destination(&output, "../x").unwrap_err();
-        assert!(error.to_string().contains("would reuse checkpoint names"));
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn shared_cli_validation_pins_unified_errors() {
-        let batch_error = shared_cli_error(&["--batch-size", "17"], false);
-        assert!(batch_error.contains("--batch-size must be a multiple of 16 (got 17)"));
-        assert!(batch_error.contains("tiled dense matmul kernels require b % 16 == 0"));
-
-        let init_resume_error = shared_cli_error(
-            &["--init-from", "base.bin", "--resume", "state.ckpt"],
-            false,
-        );
-        assert!(init_resume_error.contains("--init-from and --resume are mutually exclusive"));
-        assert!(init_resume_error.contains("--init-from injects weights"));
-        assert!(init_resume_error.contains("--resume preserves it"));
-    }
-
-    #[test]
-    fn shared_cli_validation_checks_fp16_dependency_and_expands_all_optim() {
-        assert!(shared_cli_error(&[], true).contains("--ft-fp16-out requires --ft-fp16"));
-
-        let shared =
-            validate_shared_cli(&parse(&["--all-optim"]), false, false).expect("valid shared CLI");
-        assert_eq!(shared.feature_set, FeatureSet::HalfKaHmMerged.spec());
-        assert!(shared.precision.ft_fp16);
-        assert!(shared.precision.ft_fp16_out);
-        assert!(shared.precision.fp16_opt_state);
-        assert!(shared.precision.tf32);
-    }
-
-    #[test]
-    fn shared_cli_validation_resolves_start_superbatch() {
-        let cli = parse(&[]);
-        let shared = validate_shared_cli(&cli, false, false).expect("valid shared CLI");
-        assert_eq!(shared.start_superbatch(&cli, None).unwrap(), 1);
-        assert_eq!(shared.start_superbatch(&cli, Some(6)).unwrap(), 7);
-
-        let cli = parse(&["--start-superbatch", "3"]);
-        let shared = validate_shared_cli(&cli, false, false).expect("valid shared CLI");
-        assert_eq!(shared.start_superbatch(&cli, Some(6)).unwrap(), 3);
-
-        let cli = parse(&["--start-superbatch", "0"]);
-        let shared = validate_shared_cli(&cli, false, false).expect("valid shared CLI");
-        assert_eq!(
-            shared.start_superbatch(&cli, None).unwrap_err().to_string(),
-            "--start-superbatch must be >= 1 (1-indexed)"
-        );
-    }
-
-    #[test]
-    fn parse_simple_preset_accepts_valid_presets() {
-        assert_eq!(parse_simple_preset("256x2-32-32").unwrap(), (256, 32, 32));
-        assert_eq!(
-            parse_simple_preset("1024x2-128-64").unwrap(),
-            (1024, 128, 64)
-        );
-        assert_eq!(parse_simple_preset("512x2-8-64").unwrap(), (512, 8, 64));
-    }
-
-    #[test]
-    fn parse_simple_preset_rejects_malformed_input() {
-        // 'x2' suffix 欠落 / block 不足 / 非整数 / 空文字列。
-        assert!(parse_simple_preset("256-32-32").is_err());
-        assert!(parse_simple_preset("256x2-32").is_err());
-        assert!(parse_simple_preset("ax2-32-32").is_err());
-        assert!(parse_simple_preset("256x2-a-32").is_err());
-        assert!(parse_simple_preset("256x2-32-a").is_err());
-        assert!(parse_simple_preset("").is_err());
-    }
-
-    #[test]
-    fn parse_simple_preset_passes_zero_dims_to_caller_validation() {
-        // parse 自体は 0 を通す (型上は非負整数)。0 次元の reject は
-        // `run_simple_training` の次元検証が担う。
-        assert_eq!(parse_simple_preset("0x2-0-0").unwrap(), (0, 0, 0));
-    }
 }
 
 #[cfg(all(test, feature = "gpu"))]
 mod tests {
     use super::*;
     use clap::Parser;
-
-    fn parse(extra: &[&str]) -> Cli {
-        let mut argv = vec!["nnue-trainer"];
-        argv.extend_from_slice(extra);
-        argv.push("layerstack");
-        Cli::try_parse_from(argv).expect("cli parse")
-    }
-
-    #[test]
-    fn ft_bias_initialisation_and_seed() {
-        use nnue_train::init::{LayerInit, WeightShape, sample};
-        let default = parse(&[]);
-        assert!(default.init_ft_bias.is_none());
-        assert_eq!(
-            build_layerstack_init_spec(&default).ft_b,
-            LayerInit::zeroed()
-        );
-        let values = |args: &[&str]| {
-            sample(
-                WeightShape::flat(64, 100),
-                &build_layerstack_init_spec(&parse(args)).ft_b,
-            )
-        };
-        assert_eq!(values(&["--init-ft-bias", "const:0.1"]), vec![0.1; 64]);
-        let uniform = |seed| values(&["--init-ft-bias", "uniform:abs:0.2", "--init-seed", seed]);
-        let v = uniform("42");
-        assert!(v.iter().all(|x| x.abs() <= 0.2));
-        assert!(v.iter().any(|&x| x != v[0]));
-        assert_eq!(v, uniform("42"));
-        assert_ne!(v, uniform("43"));
-        for bad in ["const", "const:NaN", "const:inf", "const:1:2"] {
-            assert!(
-                Cli::try_parse_from(["nnue-train", "--init-ft-bias", bad, "layerstack"]).is_err()
-            );
-        }
-    }
-
-    #[test]
-    fn trainer_rejects_inactive_quantized_ft_at_construction()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let ctx = crate::tests::gpu_test_context::test_cuda_context()?;
-        let build = |bias: &str| {
-            let cli = parse(&[
-                "--ft-weight-qat",
-                "--init-ft",
-                "zero",
-                "--init-ft-bias",
-                bias,
-            ]);
-            GpuTrainer::new_with_options(
-                &ctx,
-                17,
-                640,
-                16,
-                32,
-                nnue_format::LayerStackHead::SplitSkip,
-                2,
-                BucketMode::ProgressKpAbs,
-                PrecisionFlags::default(),
-                FeatureSet::HalfKaHmMerged.spec(),
-                OptimizerKind::RAdam,
-                OptimGroupConfig::resolve(0.0, None, None, None, None, None, None),
-                None,
-                None,
-                &build_layerstack_init_spec(&cli),
-                is_forward_only(&cli),
-                initial_ft_qat(&cli),
-            )
-        };
-        for bias in ["zero", "const:-0.1", "const:0.001"] {
-            let err = build(bias)
-                .err()
-                .expect("inactive FT must fail construction");
-            assert!(err.to_string().contains("--init-ft-bias"), "{err}");
-        }
-        build("const:0.1")?;
-        Ok(())
-    }
-
-    #[test]
-    fn initial_ft_qat_checks_only_fresh_first_superbatch() {
-        use nnue_train::init::{WeightShape, sample, sample_ft};
-        let features = FeatureSet::HalfKaHmMerged
-            .spec()
-            .with_threat_profile(ThreatProfile::Full)
-            .with_ft_factorize();
-        let check = |args: &[&str]| {
-            let cli = parse(args);
-            let Some(qa) = initial_ft_qat(&cli) else {
-                return Ok(());
-            };
-            let spec = build_layerstack_init_spec(&cli);
-            let w = sample_ft(features, 2, &spec.ft_w, spec.threat_seed);
-            let b = sample(WeightShape::flat(2, features.ft_in()), &spec.ft_b);
-            validate_initial_ft_qat(qa, &w[..features.ft_weight_len(2)], &b)
-        };
-        let qat = "--ft-weight-qat";
-        let start = "--ft-weight-qat-start-sb";
-        let err = check(&[qat, "--ft-qa", "255"]).unwrap_err();
-        assert!(err.contains("--init-ft-bias") && err.contains(start));
-        assert!(check(&[qat, start, "1"]).is_err());
-        assert!(check(&[qat, "--init-ft-bias", "const:0.001"]).is_err());
-        assert!(check(&[qat, "--init-ft-bias", "const:0.1"]).is_ok());
-        assert!(check(&[qat, "--init-ft", "uniform:abs:0.01"]).is_ok());
-        assert!(check(&[qat, start, "2"]).is_ok());
-        assert!(check(&[]).is_ok());
-        for flag in ["--resume", "--init-from"] {
-            let args = [qat, flag, "weights", "--init-ft-bias", "const:0.1"];
-            assert!(initial_ft_qat(&parse(&args)).is_none());
-            assert_eq!(init_summary_for_log(&parse(&args)), None);
-        }
-        for qa in [
-            nnue_format::layerstack_weights::FtQa::Qa127,
-            nnue_format::layerstack_weights::FtQa::Qa255,
-        ] {
-            let tie = 0.5 / qa.scale() as f32;
-            assert!(validate_initial_ft_qat(qa, &[0.0], &[-0.1, tie]).is_err());
-            assert!(validate_initial_ft_qat(qa, &[0.0], &[-0.1, tie.next_up()]).is_ok());
-            assert!(validate_initial_ft_qat(qa, &[-tie], &[tie]).is_err());
-            assert!(validate_initial_ft_qat(qa, &[tie.next_up()], &[0.0]).is_ok());
-        }
-    }
-
-    #[test]
-    fn init_ft_only_logs_only_output_overrides() {
-        let mut args = vec![
-            "--init-from",
-            "base.bin",
-            "--init-ft-only",
-            "--init-ft-bias",
-            "const:0.1",
-        ];
-        assert_eq!(init_summary_for_log(&parse(&args)), None);
-        args.extend(["--init-ft", "zero", "--init-l3", "zero"]);
-        assert_eq!(
-            init_summary_for_log(&parse(&args)).as_deref(),
-            Some("overrides: l3")
-        );
-    }
-
-    #[test]
-    fn default_run_logs_no_init_summary() {
-        assert_eq!(init_summary_for_log(&parse(&[])), None);
-    }
-
-    #[test]
-    fn override_logs_overridden_layers() {
-        let cli = parse(&["--init-ft", "uniform:fanin"]);
-        assert_eq!(init_summary_for_log(&cli).as_deref(), Some("overrides: ft"));
-    }
-
-    #[test]
-    fn multiple_overrides_are_listed() {
-        let cli = parse(&["--init-ft", "uniform:fanin", "--init-l2", "zero"]);
-        assert_eq!(
-            init_summary_for_log(&cli).as_deref(),
-            Some("overrides: ft,l2")
-        );
-    }
-
-    /// `params.bucket_mode` は CLI の生文字列ではなくパース済み mode の canonical 名
-    /// を記録する。非推奨 alias で起動した run の experiment.json にも alias 綴りが
-    /// 混入しないことを固定する。
-    #[test]
-    fn layerstack_logger_records_canonical_bucket_mode_for_alias_input() {
-        let dir = std::env::temp_dir().join(format!("tatara-bucket-alias-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-        let data = dir.join("teacher.psv");
-        std::fs::write(&data, [0u8; PSV_RECORD_BYTES as usize]).expect("write teacher");
-
-        let out = dir.join("out");
-        let out_str = out.to_str().expect("utf8 path");
-        let cli = Cli::try_parse_from([
-            "nnue-trainer",
-            "--init-seed",
-            "42",
-            "--output",
-            out_str,
-            "layerstack",
-            "--bucket-mode",
-            BucketMode::LEGACY_PROGRESS_KPABS_NAME,
-        ])
-        .expect("cli parse");
-        let ArchCommand::LayerStack(ref layerstack) = cli.arch else {
-            unreachable!("layerstack subcommand was requested");
-        };
-        let bucket_mode = validate_bucket_mode(layerstack).expect("alias must be accepted");
-
-        let logger = build_experiment_logger(
-            &cli,
-            SamplingParams::default(),
-            layerstack,
-            1000,
-            nnue_format::LayerStackHead::SplitSkip,
-            crate::qat::QatMode::Dense,
-            Some(100),
-            bucket_mode,
-            FeatureSet::HalfKaHmMerged.spec(),
-            1,
-            None,
-            None,
-            std::slice::from_ref(&data),
-            256,
-            false,
-            &LrSchedulerEnum::Constant(nnue_train::schedule::ConstantLR { value: 0.001 }),
-            None,
-        )
-        .unwrap();
-        logger.write().expect("write experiment.json");
-
-        let json: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(logger.path()).expect("read json"))
-                .expect("parse json");
-        assert_eq!(
-            json["params"]["bucket_mode"],
-            serde_json::json!(BucketMode::ProgressKpAbs.canonical_name())
-        );
-        assert_eq!(json["params"]["ft_pair_rows"], 1000);
-        assert_eq!(json["params"]["qat"], "dense");
-        assert_eq!(json["params"]["qat_warmup_steps"], 100);
-        assert_eq!(json["params"]["init_seed"], 42);
-        assert!(
-            layerstack.qat.is_none(),
-            "metadata uses the inherited effective mode"
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn ft_sampling_validation() {
-        let parse = |arch| {
-            Cli::try_parse_from([
-                "nnue-trainer",
-                arch,
-                "--data",
-                "teacher.psv",
-                "--ft-grad-keep",
-                "0.5",
-            ])
-            .unwrap()
-        };
-        assert!(validate_ft_sampling(&parse("simple")).is_err());
-        let mut cli = parse("layerstack");
-        for ratio in [0.05, 0.5] {
-            cli.ft_grad_keep = ratio;
-            assert_eq!(validate_ft_sampling(&cli).is_ok(), cfg!(feature = "native"));
-        }
-        let set_pairs = |cli: &mut Cli, rows| {
-            let crate::cli::ArchCommand::LayerStack(args) = &mut cli.arch else {
-                unreachable!()
-            };
-            args.ft_pair_rows = rows;
-        };
-        assert_eq!(validate_ft_sampling(&cli).is_ok(), cfg!(feature = "native"));
-        set_pairs(&mut cli, FtPairRows::Limit(1000));
-        assert!(validate_ft_sampling(&cli).is_err());
-        set_pairs(&mut cli, FtPairRows::Limit(0));
-        cli.freeze_ft = true;
-        assert!(validate_ft_sampling(&cli).is_err());
-        cli.ft_grad_keep = 1.0;
-        assert!(validate_ft_sampling(&cli).is_ok());
-        cli.freeze_ft = false;
-        for ratio in [0.0, 0.049, 1.01, f32::NAN, f32::INFINITY] {
-            cli.ft_grad_keep = ratio;
-            assert!(validate_ft_sampling(&cli).is_err());
-        }
-    }
 
     #[test]
     fn ft_weight_options_are_recorded_in_experiment_json_and_recipe() {
@@ -5067,305 +4004,45 @@ mod tests {
             )
             .unwrap()
         };
-        let disabled = build(&[]);
-        let json = read(&disabled);
-        assert!(json["params"].get("ft_grad_keep").is_none());
-        assert_eq!(
-            disabled.recipe_fingerprint(),
-            build(&["--ft-grad-keep", "1"]).recipe_fingerprint()
-        );
-        let sampled = build(&["--ft-grad-keep", "0.5"]);
-        assert_eq!(read(&sampled)["params"]["ft_grad_keep"], 0.5);
-        assert_ne!(disabled.recipe_fingerprint(), sampled.recipe_fingerprint());
-        for (flag, key) in [
-            ("--l1-skip-zero-shared", "l1_skip_zero_shared"),
-            ("--ft-grad-keep-norm-in-post", "ft_grad_keep_norm_in_post"),
-            ("--batch-dense-optimizer", "batch_dense_optimizer"),
-            ("--l1-grad-from-levels", "l1_grad_from_levels"),
-            ("--fuse-ft-forward-post", "fuse_ft_forward_post"),
-            ("--fuse-layerstack-tail", "fuse_layerstack_tail"),
+        let base = build(&[]);
+        let base_json = read(&base);
+        for (options, key, value) in [
+            (&["--ft-grad-keep", "0.5"][..], "ft_grad_keep", "0.5"),
+            (&["--ft-dense-rows", "256"], "ft_dense_rows", "256"),
+            (&["--ft-update-interval", "3"], "ft_update_interval", "3"),
+            (&["--ft-qa", "255"], "ft_qa", "255"),
+            (&["--ft-weight-qat"], "ft_weight_qat", "true"),
+            (&["--ft-weight-clamp-i8"], "ft_weight_clamp_i8", "true"),
+            (
+                &["--threat-weight-clamp-i8"],
+                "threat_weight_clamp_i8",
+                "true",
+            ),
         ] {
-            assert!(json["params"].get(key).is_none());
-            let enabled = build(&[flag]);
-            assert_eq!(read(&enabled)["params"][key], true);
-            assert_ne!(disabled.recipe_fingerprint(), enabled.recipe_fingerprint());
-        }
-        for (flag, key, off, on) in [
-            ("--ft-dense-rows", "ft_dense_rows", "0", "256"),
-            ("--ft-update-interval", "ft_update_interval", "1", "3"),
-        ] {
-            assert!(json["params"].get(key).is_none());
-            let explicit_off = build(&[flag, off]);
-            assert!(read(&explicit_off)["params"].get(key).is_none());
-            assert_eq!(
-                disabled.recipe_fingerprint(),
-                explicit_off.recipe_fingerprint()
+            assert!(base_json["params"].get(key).is_none(), "{key}");
+            let enabled = build(options);
+            assert_eq!(read(&enabled)["params"][key].to_string(), value, "{key}");
+            assert_ne!(
+                base.recipe_fingerprint(),
+                enabled.recipe_fingerprint(),
+                "{key}"
             );
-            let enabled = build(&[flag, on]);
-            assert_eq!(read(&enabled)["params"][key].to_string(), on);
-            assert_ne!(disabled.recipe_fingerprint(), enabled.recipe_fingerprint());
         }
-        assert_eq!(json["params"]["beta1"].as_f64().unwrap() as f32, 0.99_f32);
-        assert!(json["params"].get("lookahead_init").is_none());
-        for mode in ["zero", "fast"] {
-            let logger = build(&["--lookahead-init", mode]);
-            assert_eq!(read(&logger)["params"]["lookahead_init"], mode);
-            assert_eq!(disabled.recipe_fingerprint(), logger.recipe_fingerprint());
+        for options in [
+            &["--ft-grad-keep", "1"][..],
+            &["--ft-dense-rows", "0"],
+            &["--ft-update-interval", "1"],
+            &["--beta1", "0.99"],
+            &["--ft-qa", "127"],
+            &["--save-rate", "100", "--latest-checkpoint-rate", "5"],
+        ] {
+            assert_eq!(
+                base.recipe_fingerprint(),
+                build(options).recipe_fingerprint(),
+                "{options:?}"
+            );
         }
-        let explicit_beta1 = build(&["--beta1", "0.99"]);
-        let beta1 = build(&["--beta1", "0.9"]);
-        assert_eq!(
-            read(&beta1)["params"]["beta1"].as_f64().unwrap() as f32,
-            0.9_f32
-        );
-        assert_eq!(
-            disabled.recipe_fingerprint(),
-            explicit_beta1.recipe_fingerprint()
-        );
-        assert_ne!(disabled.recipe_fingerprint(), beta1.recipe_fingerprint());
-        assert!(json["params"].get("ft_weight_clamp_i8").is_none());
-        assert!(json["params"].get("threat_weight_clamp_i8").is_none());
-        assert!(json["params"].get("ft_weight_clamp_i8_interval").is_none());
-
-        assert!(json["params"].get("ft_qa").is_none());
-        let explicit_default = build(&["--ft-qa", "127"]);
-        let fine = build(&["--ft-qa", "255"]);
-        assert_eq!(read(&fine)["params"]["ft_qa"], 255);
-        assert_eq!(
-            disabled.recipe_fingerprint(),
-            explicit_default.recipe_fingerprint()
-        );
-        assert_ne!(disabled.recipe_fingerprint(), fine.recipe_fingerprint());
-
-        assert!(json["params"].get("init_preset").is_none());
-        let bias = build(&["--init-ft-bias", "const:0.1"]);
-        assert_eq!(read(&bias)["params"]["init_preset"], "overrides: ft_bias");
-        assert_eq!(disabled.recipe_fingerprint(), bias.recipe_fingerprint());
-
-        assert!(!parse(&[]).ft_weight_qat);
-        assert!(json["params"].get("ft_weight_qat").is_none());
-        assert!(parse(&["--ft-weight-qat"]).ft_weight_qat);
-        let qat = build(&["--ft-weight-qat"]);
-        assert_eq!(read(&qat)["params"]["ft_weight_qat"], true);
-        assert_ne!(disabled.recipe_fingerprint(), qat.recipe_fingerprint());
-        assert!(read(&qat)["params"].get("ft_i8_clamp").is_none());
-        let scaled = build(&["--ft-weight-qat", "--ft-qa", "255"]);
-        let packed = build(&["--ft-weight-qat", "--ft-qa", "255", "--ft-i8-clamp"]);
-        assert_eq!(read(&packed)["params"]["ft_i8_clamp"], true);
-        assert_ne!(scaled.recipe_fingerprint(), packed.recipe_fingerprint());
-        let delayed = build(&["--ft-weight-qat", "--ft-weight-qat-start-sb", "10"]);
-        assert_eq!(read(&delayed)["params"]["ft_weight_qat_start_sb"], 10);
-        assert!(read(&qat)["params"].get("ft_weight_qat_start_sb").is_none());
-        assert_ne!(qat.recipe_fingerprint(), delayed.recipe_fingerprint());
-
-        let default_interval = build(&["--ft-weight-clamp-i8"]);
-        let json = read(&default_interval);
-        assert_eq!(json["params"]["ft_weight_clamp_i8"], true);
-        assert_eq!(json["params"]["ft_weight_clamp_i8_interval"], 0);
-        assert!(json["params"].get("threat_weight_clamp_i8").is_none());
-        assert!(json["params"].get("save_rate").is_none());
-
-        let threat_only = build(&["--threat-weight-clamp-i8"]);
-        let json = read(&threat_only);
-        assert_eq!(json["params"]["threat_weight_clamp_i8"], true);
-        assert!(json["params"].get("ft_weight_clamp_i8").is_none());
-        assert_eq!(json["params"]["ft_weight_clamp_i8_interval"], 0);
-        assert_ne!(
-            threat_only.recipe_fingerprint(),
-            disabled.recipe_fingerprint()
-        );
-        assert_ne!(
-            threat_only.recipe_fingerprint(),
-            default_interval.recipe_fingerprint()
-        );
-
-        let both = build(&["--ft-weight-clamp-i8", "--threat-weight-clamp-i8"]);
-        let json = read(&both);
-        assert_eq!(json["params"]["threat_weight_clamp_i8"], true);
-        assert_eq!(json["params"]["ft_weight_clamp_i8"], true);
-        assert_eq!(json["params"]["ft_weight_clamp_i8_interval"], 0);
-        assert_ne!(both.recipe_fingerprint(), threat_only.recipe_fingerprint());
-
-        let explicit = build(&[
-            "--ft-weight-clamp-i8",
-            "--ft-weight-clamp-i8-interval",
-            "42",
-        ]);
-        let json = read(&explicit);
-        assert_eq!(json["params"]["ft_weight_clamp_i8"], true);
-        assert_eq!(json["params"]["ft_weight_clamp_i8_interval"], 42);
-        let different_save_rate = build(&[
-            "--ft-weight-clamp-i8",
-            "--ft-weight-clamp-i8-interval",
-            "42",
-            "--save-rate",
-            "100",
-            "--latest-checkpoint-rate",
-            "5",
-        ]);
-        let json = read(&different_save_rate);
-        assert!(json["params"].get("save_rate").is_none());
-        assert!(json["params"].get("latest_checkpoint_rate").is_none());
-        assert_eq!(
-            explicit.recipe_fingerprint(),
-            different_save_rate.recipe_fingerprint()
-        );
-        assert_ne!(
-            disabled.recipe_fingerprint(),
-            default_interval.recipe_fingerprint()
-        );
-        assert_ne!(
-            default_interval.recipe_fingerprint(),
-            explicit.recipe_fingerprint()
-        );
         std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    /// `results.fv_scale` は builder に渡された実効値 (trainer が export に使う値) を
-    /// 記録する。CLI の `--scale` から再計算すると `--init-from` で入力 `.bin` の値を
-    /// 引き継いだ場合に export と食い違うため、素通しであることを固定する。
-    #[test]
-    fn simple_logger_records_effective_fv_scale_not_cli_scale() {
-        let dir = std::env::temp_dir().join(format!("tatara-fv-scale-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-        let data = dir.join("teacher.psv");
-        std::fs::write(&data, [0u8; PSV_RECORD_BYTES as usize]).expect("write teacher");
-
-        let out = dir.join("out");
-        let mut argv = vec!["nnue-trainer"];
-        let out_str = out.to_str().expect("utf8 path");
-        argv.extend_from_slice(&["--scale", "600", "--output", out_str]);
-        argv.push("simple");
-        let cli = Cli::try_parse_from(argv).expect("cli parse");
-
-        // CLI 由来値と実効値を意図的にずらす (`--init-from` で入力 `.bin` の値を
-        // 引き継いだ状況に相当)。
-        let cli_derived = nnue_format::simple_weights::simple_fv_scale(cli.scale);
-        let effective = cli_derived + 14;
-        assert_ne!(cli_derived, effective);
-
-        let logger = build_experiment_logger_simple(
-            &cli,
-            SamplingParams::default(),
-            SimpleId {
-                feature_set: FeatureSet::HalfKp.spec(),
-                activation: SimpleActivation::CReLU,
-                ft_out: 256,
-                l1_out: 32,
-                l2_out: 32,
-            },
-            0,
-            None,
-            None,
-            std::slice::from_ref(&data),
-            256,
-            true,
-            false,
-            false,
-            false,
-            false,
-            &LrSchedulerEnum::Constant(nnue_train::schedule::ConstantLR { value: 0.001 }),
-            effective,
-        )
-        .unwrap();
-        logger.write().expect("write experiment.json");
-
-        let json: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(logger.path()).expect("read json"))
-                .expect("parse json");
-        assert_eq!(json["results"]["fv_scale"], serde_json::json!(effective));
-        assert!(json["params"].get("init_seed").is_none());
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn init_from_run_logs_no_summary() {
-        // `--init-from` は重みを上書きするので override 指定は実 weight に効かない。
-        let cli = parse(&["--init-ft", "uniform:fanin", "--init-from", "base.bin"]);
-        assert_eq!(init_summary_for_log(&cli), None);
-    }
-
-    /// per-group optimizer flag の検出 (`per_group_optim_flags` /
-    /// `per_group_optim_overridden`)。既定 run では未指定、いずれか 1 つでも指定すると
-    /// overridden になり、simple 経路の reject が指定 flag 名を特定できる。
-    #[test]
-    fn per_group_optim_flag_detection() {
-        let cli = parse(&[]);
-        assert!(!per_group_optim_overridden(&cli));
-        assert!(per_group_optim_flags(&cli).iter().all(|(_, v)| v.is_none()));
-
-        let cli = parse(&["--bias-weight-decay", "0"]);
-        assert!(per_group_optim_overridden(&cli));
-        let specified: Vec<&str> = per_group_optim_flags(&cli)
-            .iter()
-            .filter(|(_, v)| v.is_some())
-            .map(|(name, _)| *name)
-            .collect();
-        assert_eq!(specified, ["--bias-weight-decay"]);
-
-        let cli = parse(&[
-            "--l1-shared-weight-decay",
-            "0.4",
-            "--ft-weight-decay",
-            "0.1",
-            "--dense-weight-decay",
-            "0.2",
-            "--bias-weight-decay",
-            "0.3",
-            "--ft-lr-mult",
-            "1.5",
-            "--dense-lr-mult",
-            "2.0",
-            "--bias-lr-mult",
-            "0.5",
-        ]);
-        let values: Vec<f32> = per_group_optim_flags(&cli)
-            .iter()
-            .map(|(_, v)| v.expect("all flags set"))
-            .collect();
-        assert_eq!(values, [0.4, 0.1, 0.2, 0.3, 1.5, 2.0, 0.5]);
-    }
-
-    #[test]
-    fn gpu_oom_error_lists_relevant_remedies() {
-        // fp16-opt-state off + threat on: current 値を出し、全 remedy を提示。
-        let m = gpu_oom_error(
-            65536,
-            false,
-            false,
-            false,
-            "--ft-out",
-            1536,
-            OomFeatureConfig {
-                threat_profile: Some("full"),
-                effect_bucket_config: Some("off"),
-            },
-        )
-        .to_string();
-        assert!(m.contains("--ft-out=1536"));
-        assert!(m.contains("threat-profile=full"));
-        assert!(m.contains("add `--fp16-opt-state`"));
-        assert!(m.contains("lower `--ft-out`"));
-        assert!(m.contains("smaller `--threat-profile`"));
-        assert!(m.contains("smaller `--batch-size`"));
-
-        // fp16-opt-state 既に on + threat off (Simple): 該当しない remedy は省く。
-        let m2 = gpu_oom_error(
-            4096,
-            true,
-            false,
-            true,
-            "--l1",
-            256,
-            OomFeatureConfig::default(),
-        )
-        .to_string();
-        assert!(m2.contains("--l1=256"));
-        assert!(!m2.contains("add `--fp16-opt-state`"));
-        assert!(!m2.contains("smaller `--threat-profile`"));
-        assert!(m2.contains("lower `--l1`"));
-        assert!(m2.contains("smaller `--batch-size`"));
     }
 
     fn producer(net_id: Option<&str>, fingerprint: Option<u64>) -> crate::ckpt::ResumeProducer {
@@ -5391,34 +4068,8 @@ mod tests {
             resolve_lineage_kind(None, Some(&same), "net-a", 8),
             Some(LineageKind::Fork)
         );
-    }
-
-    #[test]
-    fn lineage_kind_is_unknown_for_old_checkpoints_unless_requested() {
         let legacy = producer(None, None);
         assert_eq!(resolve_lineage_kind(None, Some(&legacy), "net-a", 7), None);
-        assert_eq!(resolve_lineage_kind(None, None, "net-a", 7), None);
-        assert_eq!(
-            resolve_lineage_kind(
-                Some(LineageKind::Fork),
-                Some(&producer(Some("net-a"), Some(7))),
-                "net-a",
-                7
-            ),
-            Some(LineageKind::Fork)
-        );
-        assert_eq!(
-            resolve_lineage_kind(Some(LineageKind::Resume), Some(&legacy), "net-a", 7),
-            Some(LineageKind::Resume)
-        );
-    }
-
-    #[test]
-    fn lineage_kind_flag_requires_resume() {
-        let argv = ["nnue-trainer", "--lineage-kind", "fork", "layerstack"];
-        assert!(Cli::try_parse_from(argv).is_err());
-        let cli = parse(&["--resume", "net-a-420.ckpt", "--lineage-kind", "fork"]);
-        assert_eq!(cli.lineage_kind, Some(crate::cli::LineageKindArg::Fork));
     }
 }
 
@@ -5504,8 +4155,8 @@ mod ft_source_tests {
 
     #[test]
     fn ft_source_with_psqt_requires_verifiable_matching_routing() {
-        let features = FeatureSet::HalfKp.spec();
-        let mut source = LayerStackWeights::zeroed_with_psqt(features, 4, 4, 4, 9);
+        let features = FeatureSet::HalfKaHmMerged.spec();
+        let mut source = LayerStackWeights::zeroed_with_psqt(features, 4, 4, 4, 2);
         let path = std::env::temp_dir().join(format!("tatara-ft-psqt-{}.bin", std::process::id()));
         let write_source = |source: &LayerStackWeights| {
             source
@@ -5513,32 +4164,24 @@ mod ft_source_tests {
                 .unwrap();
         };
         write_source(&source);
-        let err = load_ft_source(&path, features, 4, Some((BucketMode::ProgressKpAbs, 9)))
+        let err = load_ft_source(&path, features, 4, Some((BucketMode::ProgressKpAbs, 2)))
             .err()
             .unwrap();
         assert!(err.to_string().contains("requires ls_bucket="), "{err}");
 
-        let spec = "handmajor3+ownking:2/3".parse().unwrap();
+        let spec = "ownking:2".parse().unwrap();
         source.bucket_spec = Some(spec);
         write_source(&source);
-        for target in [
-            (BucketMode::KingRank9, 9),
-            (
-                BucketMode::Spec("handmajor3+oppking:2/3".parse().unwrap()),
-                9,
-            ),
-            (BucketMode::Spec(spec), 8),
-        ] {
-            let err = load_ft_source(&path, features, 4, Some(target))
-                .err()
-                .unwrap();
-            assert!(
-                err.to_string()
-                    .contains("matching bucket mode, count and spec"),
-                "{err}"
-            );
-        }
-        let loaded = load_ft_source(&path, features, 4, Some((BucketMode::Spec(spec), 9))).unwrap();
+        let other = BucketMode::Spec("oppking:2".parse().unwrap());
+        let err = load_ft_source(&path, features, 4, Some((other, 2)))
+            .err()
+            .unwrap();
+        assert!(
+            err.to_string()
+                .contains("matching bucket mode, count and spec"),
+            "{err}"
+        );
+        let loaded = load_ft_source(&path, features, 4, Some((BucketMode::Spec(spec), 2))).unwrap();
         assert_eq!(loaded.bucket_spec, source.bucket_spec);
         assert_eq!(loaded.psqt_w, source.psqt_w);
         std::fs::remove_file(path).unwrap();

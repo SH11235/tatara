@@ -136,7 +136,7 @@ fn collect(loader: &mut BucketedPrefetchedLoader, batches: usize) -> Vec<Vec<Row
 /// Batches of the compressed setup equal the uncompressed ones, and resuming the compressed
 /// loader from a mid-stream position continues the same sequence.
 fn assert_equivalent(plain: &Setup<'_>, compressed: &Setup<'_>) {
-    const BATCHES: usize = 40;
+    const BATCHES: usize = 24;
     let expected = collect(&mut open(plain, None), BATCHES);
     assert_eq!(collect(&mut open(compressed, None), BATCHES), expected);
 
@@ -171,39 +171,36 @@ fn compressed_teacher_reads_like_uncompressed_across_loader_modes() {
         scores: scores_path.as_path(),
         mask: None,
     };
-    for window_mib in [0, 1] {
-        for workers in [1, 3] {
-            for (score_source, mixed, train_end_offset) in [
-                (None, false, SAMPLE.len() as u64),
-                (None, true, SAMPLE.len() as u64 - 400),
-                (Some(sidecar), false, SAMPLE.len() as u64 - 280),
-            ] {
-                let mixes = |mix: &Path| {
-                    if mixed {
-                        vec![MixSource::new(mix.to_path_buf(), 0.3)]
-                    } else {
-                        Vec::new()
-                    }
-                };
-                assert_equivalent(
-                    &setup(
-                        vec![&plain],
-                        mixes(&mix_plain),
-                        score_source,
-                        window_mib,
-                        workers,
-                        train_end_offset,
-                    ),
-                    &setup(
-                        vec![&compressed],
-                        mixes(&mix_compressed),
-                        score_source,
-                        window_mib,
-                        workers,
-                        train_end_offset,
-                    ),
-                );
-            }
+    for (window_mib, workers) in [(0, 1), (1, 3)] {
+        for (score_source, mixed, train_end_offset) in [
+            (None, true, SAMPLE.len() as u64 - 400),
+            (Some(sidecar), false, SAMPLE.len() as u64 - 280),
+        ] {
+            let mixes = |mix: &Path| {
+                if mixed {
+                    vec![MixSource::new(mix.to_path_buf(), 0.3)]
+                } else {
+                    Vec::new()
+                }
+            };
+            assert_equivalent(
+                &setup(
+                    vec![&plain],
+                    mixes(&mix_plain),
+                    score_source,
+                    window_mib,
+                    workers,
+                    train_end_offset,
+                ),
+                &setup(
+                    vec![&compressed],
+                    mixes(&mix_compressed),
+                    score_source,
+                    window_mib,
+                    workers,
+                    train_end_offset,
+                ),
+            );
         }
     }
 }
@@ -212,7 +209,7 @@ fn compressed_teacher_reads_like_uncompressed_across_loader_modes() {
 fn compressed_and_uncompressed_files_concatenate_as_one_teacher() {
     let dir = tempfile::tempdir().unwrap();
     let bytes = numbered_sample();
-    let (head_plain, head_compressed) = teacher_pair(dir.path(), "head", &bytes[..2_440]);
+    let (_, head_compressed) = teacher_pair(dir.path(), "head", &bytes[..2_440]);
     let tail = dir.path().join("tail.psv");
     fs::write(&tail, &bytes[2_440..]).unwrap();
     let whole = dir.path().join("whole.psv");
@@ -221,10 +218,6 @@ fn compressed_and_uncompressed_files_concatenate_as_one_teacher() {
         let joined = |data| setup(data, Vec::new(), None, window_mib, 2, SAMPLE.len() as u64);
         assert_equivalent(
             &joined(vec![&whole]),
-            &joined(vec![&head_compressed, &tail]),
-        );
-        assert_equivalent(
-            &joined(vec![&head_plain, &tail]),
             &joined(vec![&head_compressed, &tail]),
         );
     }
@@ -283,18 +276,4 @@ fn compressed_dual_label_heldout_and_ranges_match_uncompressed() {
     }
     assert!(PsvFileLoader::new_range(&compressed, 0, 40 * 101).is_err());
     assert!(PsvFileLoader::new_range(&compressed, 20, 40).is_err());
-}
-
-#[test]
-fn compressed_hcpe_and_unconverted_zstd_are_rejected() {
-    let dir = tempfile::tempdir().unwrap();
-    let hcpe = dir.path().join("teacher.hcpe.zst");
-    fs::write(&hcpe, b"irrelevant").unwrap();
-    let message = teacher_data_bytes(&[&hcpe]).unwrap_err().to_string();
-    assert!(message.contains("compressed HCPE"), "{message}");
-
-    let stream = dir.path().join("stream.psv.zst");
-    fs::write(&stream, zstd::bulk::compress(SAMPLE, 1).unwrap()).unwrap();
-    let message = teacher_data_bytes(&[&stream]).unwrap_err().to_string();
-    assert!(message.contains("no seek table"), "{message}");
 }

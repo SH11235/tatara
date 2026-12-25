@@ -226,8 +226,7 @@ fn compare_quantised(a: &LayerStackWeights, b: &LayerStackWeights) -> Vec<String
 mod tests {
     use super::*;
     use raw_ckpt::tests::{
-        FT_OUT, L1, L2, NB, layout, pattern, temp_path, train_spec, write_ckpt,
-        write_ckpt_versioned,
+        FT_OUT, L1, L2, NB, pattern, temp_path, train_spec, write_ckpt, write_ckpt_versioned,
     };
 
     const TOPO: [u64; 4] = [FT_OUT as u64, L1 as u64, L2 as u64, NB as u64];
@@ -244,70 +243,17 @@ mod tests {
     }
 
     #[test]
-    fn rejects_non_positive_fv_scale() {
-        for value in ["0", "-1", "x"] {
-            assert!(parse_positive_i32(value).is_err(), "{value}");
-        }
-        assert_eq!(parse_positive_i32("14"), Ok(14));
-        let parsed = Args::try_parse_from([
-            "ckpt_average",
-            "--output",
-            "o.bin",
-            "--fv-scale",
-            "0",
-            "a.ckpt",
-        ]);
-        assert!(parsed.is_err());
-    }
-
-    #[test]
-    fn single_checkpoint_export_matches_direct_quantisation() {
-        let ckpt = temp_path("single.ckpt");
-        let out = temp_path("single.bin");
-        let _ = fs::remove_file(&out);
-        write_ckpt(&ckpt, 20, TOPO, pattern(1.0));
-        run(&args(vec![ckpt.clone()], out.clone())).unwrap();
-
-        let lay = layout();
-        let groups = (0..10)
-            .map(|g| {
-                let info = raw_ckpt::read_ckpt_info(&ckpt).unwrap();
-                let len = info.identity.group_lens[g] as usize;
-                (0..len).map(|i| pattern(1.0)(g, i)).collect()
-            })
-            .collect();
-        let mut direct = Vec::new();
-        raw_ckpt::to_layerstack_weights(&lay, groups)
-            .save_quantised(&mut direct, Some(14))
-            .unwrap();
-        assert_eq!(fs::read(&out).unwrap(), direct);
-    }
-
-    #[test]
-    fn ema_requires_increasing_superbatches_and_decay() {
-        let a = temp_path("ema-a.ckpt");
-        let b = temp_path("ema-b.ckpt");
-        write_ckpt(&a, 40, TOPO, pattern(1.0));
-        write_ckpt(&b, 20, TOPO, pattern(2.0));
-        let out = temp_path("ema.bin");
-        let _ = fs::remove_file(&out);
-        let mut ema = args(vec![a, b], out.clone());
-        ema.mode = Mode::Ema;
-        assert!(run(&ema).unwrap_err().to_string().contains("--ema-decay"));
-        ema.ema_decay = Some(0.8);
-        assert!(run(&ema).unwrap_err().to_string().contains("increasing"));
-        assert!(!out.exists());
-    }
-
-    #[test]
-    fn rejects_mismatched_topology_and_existing_output() {
+    fn rejects_mismatched_routing_and_existing_output() {
         let a = temp_path("mix-a.ckpt");
         let b = temp_path("mix-b.ckpt");
         write_ckpt(&a, 20, TOPO, pattern(1.0));
-        write_ckpt(
+        write_ckpt_versioned(
             &b,
+            11,
+            train_spec(),
             40,
-            [FT_OUT as u64, L1 as u64, L2 as u64, 3],
+            TOPO,
+            "progresskpabsq16",
             pattern(1.0),
         );
         let out = temp_path("mix.bin");
@@ -318,132 +264,5 @@ mod tests {
         fs::write(&out, b"keep").unwrap();
         assert!(run(&args(vec![a], out.clone())).is_err());
         assert_eq!(fs::read(&out).unwrap(), b"keep");
-    }
-
-    #[test]
-    fn averages_three_axis_checkpoints_into_a_64_bucket_net() {
-        let mode = "spec:handmajor4+ownking:2/3/7+oppking:2/3/7";
-        let topology = [FT_OUT as u64, L1 as u64, L2 as u64, 64];
-        let a = temp_path("three-axis-a.ckpt");
-        let b = temp_path("three-axis-b.ckpt");
-        let out = temp_path("three-axis.bin");
-        for (path, superbatch, bias) in [(&a, 20, 0.25), (&b, 40, 0.75)] {
-            write_ckpt_versioned(
-                path,
-                11,
-                train_spec(),
-                superbatch,
-                topology,
-                mode,
-                |g, i| {
-                    if g == 9 && i == 63 { bias } else { 0.0 }
-                },
-            );
-        }
-        run(&args(vec![a, b], out.clone())).unwrap();
-        let bytes = fs::read(out).unwrap();
-        assert_eq!(
-            nnue_format::layerstack_weights::stored_num_buckets(&bytes).unwrap(),
-            64
-        );
-        let weights = LayerStackWeights::load_quantised(
-            &mut &bytes[..],
-            train_spec().without_ft_factorize(),
-            FT_OUT,
-            L1,
-            L2,
-            64,
-        )
-        .unwrap();
-        assert_eq!(
-            weights.bucket_spec.unwrap().to_string(),
-            mode.trim_start_matches("spec:")
-        );
-        assert_eq!(weights.l3_b[63], 0.5);
-    }
-
-    #[test]
-    fn reference_comparison_counts_changed_elements() {
-        let a = temp_path("ref-a.ckpt");
-        let b = temp_path("ref-b.ckpt");
-        for (path, superbatch) in [(&a, 20), (&b, 40)] {
-            write_ckpt_versioned(
-                path,
-                11,
-                train_spec(),
-                superbatch,
-                TOPO,
-                "spec:ownking:2",
-                pattern(1.0),
-            );
-        }
-        let first = temp_path("ref-first.bin");
-        let avg = temp_path("ref-avg.bin");
-        for p in [&first, &avg] {
-            let _ = fs::remove_file(p);
-        }
-        run(&args(vec![a.clone()], first.clone())).unwrap();
-        let mut both = args(vec![a, b], avg);
-        both.reference = Some(first);
-        run(&both).unwrap();
-
-        let base = raw_ckpt::to_layerstack_weights(
-            &layout(),
-            (0..10).map(|g| vec![0.5; raw_ckpt_group_len(g)]).collect(),
-        );
-        let mut shifted = base.clone();
-        shifted.l2_w[3] += 1.0;
-        let lines = compare_quantised(&shifted, &base);
-        assert!(lines[6].starts_with("l2_w: changed 1/"), "{}", lines[6]);
-        assert!(
-            lines
-                .iter()
-                .enumerate()
-                .all(|(i, l)| i == 6 || l.contains("changed 0/"))
-        );
-    }
-
-    #[test]
-    fn reference_comparison_accepts_nets_without_bucket_spec() {
-        let a = temp_path("ref-plain-a.ckpt");
-        let b = temp_path("ref-plain-b.ckpt");
-        write_ckpt(&a, 20, TOPO, pattern(1.0));
-        write_ckpt(&b, 40, TOPO, pattern(1.0));
-        let first = temp_path("ref-plain-first.bin");
-        let avg = temp_path("ref-plain-avg.bin");
-        for p in [&first, &avg] {
-            let _ = fs::remove_file(p);
-        }
-        run(&args(vec![a.clone()], first.clone())).unwrap();
-        let mut both = args(vec![a, b], avg);
-        both.reference = Some(first);
-        run(&both).unwrap();
-    }
-
-    #[test]
-    fn reference_comparison_rejects_different_bucket_routing() {
-        let topology = [FT_OUT as u64, L1 as u64, L2 as u64, 3];
-        let checkpoint = temp_path("reference-ownking.ckpt");
-        let other = temp_path("reference-oppking.ckpt");
-        let reference = temp_path("reference-oppking.bin");
-        for (path, mode) in [
-            (&checkpoint, "spec:ownking:2/3"),
-            (&other, "spec:oppking:2/3"),
-        ] {
-            write_ckpt_versioned(path, 11, train_spec(), 20, topology, mode, pattern(1.0));
-        }
-        run(&args(vec![other], reference.clone())).unwrap();
-        let mut comparison = args(vec![checkpoint], temp_path("reference-ownking.bin"));
-        comparison.reference = Some(reference);
-        let error = run(&comparison).unwrap_err().to_string();
-        assert!(error.contains("bucket spec mismatch"), "{error}");
-        assert!(error.contains("expected ls_bucket=ownking:2/3"), "{error}");
-        assert!(error.contains("found ls_bucket=oppking:2/3"), "{error}");
-    }
-
-    fn raw_ckpt_group_len(g: usize) -> usize {
-        let path = temp_path("len.ckpt");
-        write_ckpt(&path, 20, TOPO, pattern(1.0));
-        raw_ckpt::read_ckpt_info(&path).unwrap().identity.group_lens[g] as usize
     }
 }

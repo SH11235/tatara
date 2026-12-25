@@ -73,7 +73,7 @@ cargo test -p nnue-train --release
 cargo clippy -p nnue-trainer --all-targets --no-default-features -- -D warnings
 ```
 
-The integration tests run the executable from the trainer tree, an unrelated
-repository and a directory outside Git. A dependency-free Cargo fixture exercises
-the actual build script through linked worktree commits, ref packing, detached HEAD,
-staged dirty changes, clean commits and source archives inside/outside Git.
+The integration tests build a dependency-free Cargo fixture with the actual build
+script. They check that a linked worktree reports its own commit, that new commits
+and staged changes refresh the embedded identity, and that a source archive unpacked
+inside another Git repository is reported as unknown.

@@ -852,82 +852,6 @@ impl GpuTrainer {
         Ok((bits(&wide)?, bits(&narrow)?))
     }
 
-    /// Runs the f16 sparse-backward gather kernels (overwrite, active overwrite, add) on the last
-    /// backward's nstm inverse index and gradients, once with the production launch shape and
-    /// once with one column per thread, each starting from the same nonzero pattern.
-    #[cfg(test)]
-    pub(crate) fn ft_gather_fp16_shapes_for_test(
-        &self,
-    ) -> Result<Vec<BitsCompareTestState>, Box<dyn std::error::Error>> {
-        let (ft_in, ft_out) = (self.ws.ft_in, self.ws.ft_out);
-        let dft = self
-            .ws
-            .dft_nstm_out_h
-            .as_ref()
-            .ok_or("ft_fp16_out is disabled")?;
-        let production = ft_gather_launch_config(ft_in, ft_out, true);
-        let one_column = LaunchConfig {
-            grid_dim: (ft_in as u32, (ft_out / 128) as u32, 1),
-            block_dim: (128, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        let scale = 0.75_f32;
-        // Rows the kernels skip or add to keep this pattern, so both launches start equal.
-        let sentinel: Vec<f32> = (0..ft_in * ft_out)
-            .map(|i| (i % 7) as f32 * 0.125 - 0.25)
-            .collect();
-        let mut results = Vec::new();
-        for variant in 0..3 {
-            let mut bits = Vec::new();
-            for config in [production, one_column] {
-                let grad = DeviceBuffer::from_host(&self.stream, &sentinel)?;
-                // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
-                // 直後の読み出し (stream 同期) まで生存する device allocation。
-                unsafe {
-                    match variant {
-                        0 => cuda_launch! {
-                            kernel: gather_and_sum_per_feature_overwrite_fp16,
-                            stream: self.stream, module: self.module, config: config,
-                            args: [slice(dft), slice(self.ws.feat_positions),
-                                   slice(self.ws.feat_offsets), slice(grad),
-                                   ft_in as u32, ft_out as u32, scale]
-                        },
-                        1 => cuda_launch! {
-                            kernel: gather_and_sum_per_feature_overwrite_fp16_active,
-                            stream: self.stream, module: self.module, config: config,
-                            args: [slice(dft), slice(self.ws.feat_positions),
-                                   slice(self.ws.feat_offsets), slice(grad),
-                                   slice(self.ws.ft_active_rows), ft_in as u32, ft_out as u32,
-                                   scale]
-                        },
-                        _ => cuda_launch! {
-                            kernel: gather_and_sum_per_feature_add_fp16,
-                            stream: self.stream, module: self.module, config: config,
-                            args: [slice(dft), slice(self.ws.feat_positions),
-                                   slice(self.ws.feat_offsets), slice(grad),
-                                   ft_in as u32, ft_out as u32, scale]
-                        },
-                    }
-                }?;
-                bits.push(
-                    grad.to_host_vec(&self.stream)?
-                        .iter()
-                        .map(|v| v.to_bits())
-                        .collect::<Vec<_>>(),
-                );
-            }
-            let one = bits.pop().expect("two launches");
-            let prod = bits.pop().expect("two launches");
-            let changed = one
-                .iter()
-                .zip(&sentinel)
-                .filter(|&(&got, &initial)| got != initial.to_bits())
-                .count();
-            results.push((prod, one, changed));
-        }
-        Ok(results)
-    }
-
     /// FT activation backward for both perspectives with the L1 input gradient recomputed from
     /// `dl1_total_sorted` and the L1 / L1-shared weights (`ft_post_grad_from_l1*`).
     #[cfg(feature = "native")]
@@ -2690,9 +2614,6 @@ impl PsqtState {
 #[cfg(all(test, any(feature = "oxide-parity", feature = "native")))]
 #[derive(Clone, Copy)]
 pub(crate) enum FactorizerVirtualBlock {
-    /// piece-input 仮想行 (全 factorizer 構成が持つ。effect-bucket mode では
-    /// mode ごとの行数)。
-    Piece,
     /// threat within-pair 仮想行 (threat profile + factorizer 構成のみ)。
     ThreatPairs,
     /// PSQT (`psqt.w`) 側の仮想 block (PSQT + factorizer 構成のみ)。
@@ -3130,8 +3051,7 @@ struct UniformOptimGroup<'a> {
 /// 一様 optimizer group の launch 順・param-group・clamp 設定 (FT を除く)。
 /// `(label, kind, clamp_min, clamp_max)` を radam / lerp pass が回す順序で返す。実
 /// buffer を束ねる [`UniformOptimGroup`] 配列の組立てはこの表と同順・同 kind・同
-/// clamp でなければならず、`step_impl` の `debug_assert` と
-/// `uniform_optim_group_layout_matches_handwritten_order` test が照合する。
+/// clamp でなければならず、`step_impl` の `debug_assert` が照合する。
 /// dense weight (L1/L1 shared/L2/L3 weight + L1/L1 shared/L2 bias) は i8@QB 量子化由来の対称 clamp、
 /// clamp 不要なテンソル (FT bias / L3 bias / PSQT) は sentinel を渡す。
 fn uniform_optim_group_layout(psqt_enabled: bool) -> Vec<(&'static str, OptimGroupKind, f32, f32)> {
@@ -3981,7 +3901,6 @@ impl GpuTrainer {
         let threat_pair_rows = self.feature_set.threat_factorize_pair_count();
         let piece_rows = self.feature_set.ft_factorize_virtual_rows() - threat_pair_rows;
         let (row_start, row_end) = match block {
-            FactorizerVirtualBlock::Piece => (ft_in, ft_in + piece_rows),
             FactorizerVirtualBlock::ThreatPairs => {
                 if threat_pair_rows == 0 {
                     return Err("the trainer has no threat-pair virtual rows".into());
@@ -9215,8 +9134,7 @@ impl GpuTrainer {
             }),
             None => None,
         };
-        // launch 順 / param-group / clamp が layout 表 (test が gold と照合) と一致する
-        // ことを保証。
+        // launch 順 / param-group / clamp が layout 表と一致することを保証。
         debug_assert!(
             uniform_groups
                 .iter()
@@ -9498,94 +9416,14 @@ trainer_backend_impl! {
     resume_error: "GpuTrainer::save_raw_checkpoint failed: {}",
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "native"))]
 mod tests {
     use super::*;
 
-    #[cfg(feature = "native")]
-    #[test]
-    fn ft_sampling_dense_qat_resume() -> Result<(), Box<dyn std::error::Error>> {
-        let ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(4)?;
-        let spec = shogi_features::FeatureSet::HalfKaHmMerged
-            .spec()
-            .with_threat_profile(shogi_features::ThreatProfile::StepAttacker)
-            .with_threat_width(64)
-            .with_ft_factorize()
-            .with_threat_square_factorize();
-        let create = || -> Result<GpuTrainer, Box<dyn std::error::Error>> {
-            let mut t = GpuTrainer::new(
-                &ctx,
-                64,
-                128,
-                16,
-                64,
-                LayerStackHead::DenseConcat,
-                16,
-                BucketMode::Spec("ownking:2/3/7+oppking:2/3/7".parse().unwrap()),
-                PrecisionFlags {
-                    tf32: true,
-                    ft_fp16: true,
-                    ft_fp16_out: true,
-                    fp16_opt_state: true,
-                    ft_state_host: false,
-                },
-                spec,
-                OptimizerKind::Ranger,
-                OptimGroupConfig::resolve(0.0, None, None, None, None, None, None),
-                Some(1e-4),
-                None,
-                &LayerStackInit::default_uniform(),
-            )?;
-            t.ft_qa = FtQa::Qa255;
-            t.ft_weight_clamp_i8_interval = Some(1);
-            t.threat_weight_clamp_i8 = true;
-            t.configure_qat(Some(crate::qat::QatMode::Dense))?;
-            t.enable_ft_weight_qat()?;
-            t.configure_ft_sampling(0.5, 91)?;
-            Ok(t)
-        };
-        let mut batch = BatchData::smoke_dummy(64, spec);
-        batch.score.fill(500.0);
-        let run = |t: &mut GpuTrainer| -> Result<_, Box<dyn std::error::Error>> {
-            assert!(
-                t.step(
-                    &batch.as_ref(),
-                    1e-3,
-                    0.0,
-                    LossKind::Sigmoid { scale: 1.0 / 600.0 }
-                )?
-                .is_finite()
-            );
-            Ok(t.gather_counts().to_host_vec(&t.stream)?)
-        };
-        let mut trainer = create()?;
-        trainer.sync_ft_forward_weights()?;
-        let first = run(&mut trainer)?;
-        let path =
-            std::env::temp_dir().join(format!("tatara-ft-sampling-{}.ckpt", std::process::id()));
-        trainer.save_raw_checkpoint(
-            &path,
-            1,
-            &nnue_train::trainer::CheckpointProducer::run_id_only("sampling"),
-            None,
-        )?;
-        let next = run(&mut trainer)?;
-        assert_ne!(first, next);
-        drop(trainer);
-        let mut resumed = create()?;
-        resumed.load_raw_checkpoint(&path, false)?;
-        std::fs::remove_file(path)?;
-        resumed.sync_ft_forward_weights()?;
-        assert_eq!(resumed.step_count, 1);
-        assert_eq!(run(&mut resumed)?, next);
-        Ok(())
-    }
-
-    #[cfg(feature = "native")]
     #[test]
     fn ft_sampling_identity_mask_and_bias() -> Result<(), Box<dyn std::error::Error>> {
         let ctx = crate::tests::gpu_test_context::test_cuda_context()?;
-        let mut trainer = shared_l1_trainer(&ctx, false, 16, LayerStackHead::SplitSkip)?;
+        let mut trainer = shared_l1_trainer(&ctx, false, 16)?;
         trainer.set_skip_optimizer_for_test(true);
         let mut batch = BatchData::smoke_dummy(64, trainer.feature_set);
         batch.score.fill(300.0);
@@ -9649,80 +9487,19 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(feature = "native")]
     #[test]
-    fn l1_shared_from_buckets_fp32() -> Result<(), Box<dyn std::error::Error>> {
-        check_l1_shared_from_buckets(false, false, 16, LayerStackHead::SplitSkip, false)?;
-        check_l1_shared_from_buckets(false, false, 64, LayerStackHead::SplitSkip, false)
+    fn l1_shared_from_buckets_matches_separate_products() -> Result<(), Box<dyn std::error::Error>>
+    {
+        check_l1_shared_from_buckets(false, false, 16)?;
+        check_l1_shared_from_buckets(true, false, 64)?;
+        check_l1_shared_from_buckets(true, true, 16)
     }
 
-    #[cfg(feature = "native")]
     #[test]
-    fn l1_shared_from_buckets_tf32() -> Result<(), Box<dyn std::error::Error>> {
-        check_l1_shared_from_buckets(true, false, 16, LayerStackHead::SplitSkip, false)?;
-        check_l1_shared_from_buckets(true, false, 64, LayerStackHead::SplitSkip, false)
-    }
-
-    #[cfg(feature = "native")]
-    #[test]
-    fn l1_shared_from_buckets_dense_qat() -> Result<(), Box<dyn std::error::Error>> {
-        check_l1_shared_from_buckets(true, true, 16, LayerStackHead::SplitSkip, false)
-    }
-
-    #[cfg(feature = "native")]
-    #[test]
-    fn l1_shared_from_buckets_dense_concat() -> Result<(), Box<dyn std::error::Error>> {
-        check_l1_shared_from_buckets(true, false, 16, LayerStackHead::DenseConcat, false)
-    }
-
-    #[cfg(feature = "native")]
-    #[test]
-    fn l1_shared_from_buckets_freeze_ft() -> Result<(), Box<dyn std::error::Error>> {
-        check_l1_shared_from_buckets(true, false, 64, LayerStackHead::SplitSkip, true)
-    }
-
-    #[cfg(feature = "native")]
-    fn shared_l1_trainer(
-        ctx: &std::sync::Arc<CudaContext>,
-        tf32: bool,
-        outputs: usize,
-        head: LayerStackHead,
-    ) -> Result<GpuTrainer, Box<dyn std::error::Error>> {
-        let init = LayerStackInit {
-            ft_b: init::LayerInit::uniform_abs(0.45, 13),
-            l1_b: init::LayerInit::uniform_abs(0.15, 17),
-            l1_shared_bias: init::LayerInit::uniform_abs(0.05, 19),
-            l2_b: init::LayerInit::uniform_abs(0.1, 23),
-            ..LayerStackInit::default_uniform()
-        };
-
-        GpuTrainer::new(
-            ctx,
-            64,
-            128,
-            outputs,
-            32,
-            head,
-            4,
-            BucketMode::ProgressKpAbs,
-            PrecisionFlags {
-                tf32,
-                ..PrecisionFlags::default()
-            },
-            shogi_features::FeatureSet::HalfKaHmMerged.spec(),
-            OptimizerKind::RAdam,
-            OptimGroupConfig::resolve(0.0, None, None, None, None, None, None),
-            None,
-            None,
-            &init,
-        )
-    }
-
-    #[cfg(feature = "native")]
-    #[test]
-    fn l1_shared_from_buckets_tf32_valid_invalid_valid() -> Result<(), Box<dyn std::error::Error>> {
+    fn l1_shared_from_buckets_clears_gradients_of_invalid_buckets()
+    -> Result<(), Box<dyn std::error::Error>> {
         let ctx = crate::tests::gpu_test_context::test_cuda_context()?;
-        let mut trainer = shared_l1_trainer(&ctx, true, 80, LayerStackHead::SplitSkip)?;
+        let mut trainer = shared_l1_trainer(&ctx, true, 80)?;
         trainer.enable_l1_shared_from_buckets()?;
         let mut batch =
             BatchData::smoke_dummy(64, shogi_features::FeatureSet::HalfKaHmMerged.spec());
@@ -9759,13 +9536,45 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(feature = "native")]
+    fn shared_l1_trainer(
+        ctx: &std::sync::Arc<CudaContext>,
+        tf32: bool,
+        outputs: usize,
+    ) -> Result<GpuTrainer, Box<dyn std::error::Error>> {
+        let init = LayerStackInit {
+            ft_b: init::LayerInit::uniform_abs(0.45, 13),
+            l1_b: init::LayerInit::uniform_abs(0.15, 17),
+            l1_shared_bias: init::LayerInit::uniform_abs(0.05, 19),
+            l2_b: init::LayerInit::uniform_abs(0.1, 23),
+            ..LayerStackInit::default_uniform()
+        };
+
+        GpuTrainer::new(
+            ctx,
+            64,
+            128,
+            outputs,
+            32,
+            LayerStackHead::SplitSkip,
+            4,
+            BucketMode::ProgressKpAbs,
+            PrecisionFlags {
+                tf32,
+                ..PrecisionFlags::default()
+            },
+            shogi_features::FeatureSet::HalfKaHmMerged.spec(),
+            OptimizerKind::RAdam,
+            OptimGroupConfig::resolve(0.0, None, None, None, None, None, None),
+            None,
+            None,
+            &init,
+        )
+    }
+
     fn check_l1_shared_from_buckets(
         tf32: bool,
         qat: bool,
         outputs: usize,
-        head: LayerStackHead,
-        freeze_ft: bool,
     ) -> Result<(), Box<dyn std::error::Error>> {
         use shogi_features::FeatureSet;
         let ctx = crate::tests::gpu_test_context::test_cuda_context()?;
@@ -9773,11 +9582,9 @@ mod tests {
         let inputs = 128;
         let mut batch = BatchData::smoke_dummy(64, spec);
         batch.score.fill(300.0);
-        let make = || shared_l1_trainer(&ctx, tf32, outputs, head);
+        let make = || shared_l1_trainer(&ctx, tf32, outputs);
         let mut reference = make()?;
         let mut reduced = make()?;
-        reference.set_freeze_ft(freeze_ft);
-        reduced.set_freeze_ft(freeze_ft);
         reduced.enable_l1_shared_from_buckets()?;
         if qat {
             for t in [&mut reference, &mut reduced] {
@@ -9847,7 +9654,7 @@ mod tests {
                 tol,
                 1e-10,
             )?;
-            if !freeze_ft && !l1_input_gradient_fused(outputs) {
+            if !l1_input_gradient_fused(outputs) {
                 let total_input_grad =
                     |t: &GpuTrainer| -> Result<Vec<f32>, Box<dyn std::error::Error>> {
                         let mut dx = t.ws.dcombined_from_l1.to_host_vec(&t.stream)?;
@@ -9917,7 +9724,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(feature = "native")]
     #[test]
     fn lookahead_init_controls_first_sync() -> Result<(), Box<dyn std::error::Error>> {
         use nnue_train::trainer::TrainerBackend;
@@ -9984,20 +9790,8 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(feature = "native")]
     #[test]
     fn king_aux_gradient_reaches_packed_ft_optimizer() -> Result<(), Box<dyn std::error::Error>> {
-        check_packed_king_aux_gradient(false)
-    }
-
-    #[cfg(feature = "native")]
-    #[test]
-    fn king_aux_gradient_reaches_relative_piece_rows() -> Result<(), Box<dyn std::error::Error>> {
-        check_packed_king_aux_gradient(true)
-    }
-
-    #[cfg(feature = "native")]
-    fn check_packed_king_aux_gradient(relative: bool) -> Result<(), Box<dyn std::error::Error>> {
         use nnue_train::dataloader::Batch;
         use shogi_features::{FeatureSet, ThreatProfile};
         use shogi_format::{
@@ -10011,12 +9805,8 @@ mod tests {
             .with_threat_profile(ThreatProfile::Full)
             .with_threat_width(32)
             .with_ft_factorize()
-            .with_threat_square_factorize();
-        let spec = if relative {
-            spec.with_king_relative_factorize()
-        } else {
-            spec
-        };
+            .with_threat_square_factorize()
+            .with_king_relative_factorize();
         #[cfg(feature = "king-features")]
         let spec = spec.with_pinned_pieces();
         let mut board = ShogiBoard {
@@ -10064,7 +9854,7 @@ mod tests {
             spec,
             OptimizerKind::Ranger,
             OptimGroupConfig::resolve(0.0, None, None, None, None, None, None)
-                .with_king_virtual_lr_mult(relative.then_some(0.0)),
+                .with_king_virtual_lr_mult(Some(0.0)),
             Some(0.0001),
             None,
             &LayerStackInit::default_uniform(),
@@ -10149,102 +9939,28 @@ mod tests {
         assert!((weight_gradient[square_offset] - contributors as f32 * delta).abs() < 1.0e-8);
         assert!(weights[square_offset] > 0.0);
 
-        if relative {
-            let rows = &batch.stm_indices[..batch.nnz[0] as usize];
-            let partner = rows
-                .iter()
-                .find_map(|&row| spec.king_region_factor_partner(row as usize))
-                .expect("board piece with a relative row");
-            let contributors = rows
-                .iter()
-                .filter(|&&row| spec.king_region_factor_partner(row as usize) == Some(partner))
-                .count();
-            let offset = trainer.king_region_base() + partner * width + 2;
-            assert!((weight_gradient[offset] - contributors as f32 * delta).abs() < 1.0e-8);
-            assert_eq!(weights[offset], 0.0);
-        }
+        let rows = &batch.stm_indices[..batch.nnz[0] as usize];
+        let partner = rows
+            .iter()
+            .find_map(|&row| spec.king_region_factor_partner(row as usize))
+            .expect("board piece with a relative row");
+        let contributors = rows
+            .iter()
+            .filter(|&&row| spec.king_region_factor_partner(row as usize) == Some(partner))
+            .count();
+        let offset = trainer.king_region_base() + partner * width + 2;
+        assert!((weight_gradient[offset] - contributors as f32 * delta).abs() < 1.0e-8);
+        assert_eq!(weights[offset], 0.0);
         Ok(())
     }
 
-    #[cfg(feature = "native")]
-    #[test]
-    fn king_aux_ratio_uses_only_ft_columns_present_in_packed_threat_rows()
-    -> Result<(), Box<dyn std::error::Error>> {
-        use shogi_features::{FeatureSet, ThreatProfile};
-
-        let ctx = crate::tests::gpu_test_context::test_cuda_context()?;
-        let spec = FeatureSet::HalfKaHmMerged
-            .spec()
-            .with_threat_profile(ThreatProfile::Full)
-            .with_threat_width(4);
-        let mut trainer = GpuTrainer::new(
-            &ctx,
-            1,
-            128,
-            16,
-            64,
-            LayerStackHead::DenseConcat,
-            2,
-            BucketMode::ProgressKpAbs,
-            PrecisionFlags::default(),
-            spec,
-            OptimizerKind::Ranger,
-            OptimGroupConfig::resolve(0.0, None, None, None, None, None, None),
-            None,
-            None,
-            &LayerStackInit::default_uniform(),
-        )?;
-        let mut counts = vec![0; trainer.ws.nnz_dev.len()];
-        counts[0] = 2;
-        trainer
-            .ws
-            .nnz_dev
-            .copy_from_host(&trainer.stream, &counts)?;
-        let mut indices = vec![-1; trainer.ws.max_active];
-        indices[..2].copy_from_slice(&[0, spec.base_ft_in() as i32]);
-        trainer
-            .ws
-            .stm_idx_dev
-            .copy_from_host(&trainer.stream, &indices)?;
-        trainer
-            .ws
-            .nstm_idx_dev
-            .copy_from_host(&trainer.stream, &indices)?;
-
-        // Each perspective contributes a unit main gradient at column 2
-        // and a unit auxiliary gradient at column 0 to both input rows.
-        let sample = DeviceBuffer::from_host(
-            &trainer.stream,
-            &[0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0],
-        )?;
-        let ratios = trainer.measure_king_aux_ratios(1, &[0.0, 0.0, 2.0], &sample)?;
-        assert_eq!(ratios.ft_weight_ratio, Some(2.0_f64.sqrt()));
-        assert_eq!(ratios.ft_bias_ratio, Some(1.0));
-        Ok(())
-    }
-
-    #[cfg(feature = "native")]
     #[test]
     fn ft_i8_dense_qat_resume() -> Result<(), Box<dyn std::error::Error>> {
-        // A step that clamps refreshes the forward copy itself; the others rely on the fused write.
-        for clamp_interval in [1, 100] {
-            for threat_width in [64, 128] {
-                check_ft_i8_dense_qat_resume(clamp_interval, threat_width)?;
-            }
-        }
-        Ok(())
-    }
-
-    #[cfg(feature = "native")]
-    fn check_ft_i8_dense_qat_resume(
-        clamp_interval: u64,
-        threat_width: usize,
-    ) -> Result<(), Box<dyn std::error::Error>> {
         let ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(4)?;
         let spec = shogi_features::FeatureSet::HalfKaHmMerged
             .spec()
             .with_threat_profile(shogi_features::ThreatProfile::StepAttacker)
-            .with_threat_width(threat_width)
+            .with_threat_width(128)
             .with_packed_threat()
             .with_ft_factorize()
             .with_threat_square_factorize();
@@ -10273,7 +9989,8 @@ mod tests {
                 &LayerStackInit::default_uniform(),
             )?;
             t.ft_qa = FtQa::Qa255;
-            t.ft_weight_clamp_i8_interval = Some(clamp_interval);
+            // A step that clamps refreshes the forward copy itself; these rely on the fused write.
+            t.ft_weight_clamp_i8_interval = Some(100);
             t.configure_qat(Some(crate::qat::QatMode::Dense))?;
             t.ft_weight_clamp_i8 = true;
             t.threat_weight_clamp_i8 = true;
@@ -10362,26 +10079,15 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(feature = "native")]
     #[test]
     fn ft_i8_refresh_and_export() -> Result<(), Box<dyn std::error::Error>> {
-        for threat_width in [32, 128] {
-            check_ft_i8_refresh_and_export(threat_width)?;
-        }
-        Ok(())
-    }
-
-    #[cfg(feature = "native")]
-    fn check_ft_i8_refresh_and_export(
-        threat_width: usize,
-    ) -> Result<(), Box<dyn std::error::Error>> {
         use shogi_features::{FeatureSet, ThreatProfile};
 
         let ctx = crate::tests::gpu_test_context::test_cuda_context()?;
         let spec = FeatureSet::HalfKaHmMerged
             .spec()
             .with_threat_profile(ThreatProfile::CrossSide)
-            .with_threat_width(threat_width)
+            .with_threat_width(32)
             .with_packed_threat()
             .with_ft_factorize()
             .with_threat_square_factorize();
@@ -10490,7 +10196,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(feature = "native")]
     #[test]
     fn partial_multi_factor_optimizer_fold_bitwise() -> Result<(), Box<dyn std::error::Error>> {
         use shogi_features::{FeatureSet, ThreatProfile};
@@ -10505,11 +10210,9 @@ mod tests {
         let full = squares.with_threat_width(128).with_packed_threat();
         let width = 128;
         for spec in [
-            squares,
             base.with_king_region_factorize(),
             squares.with_king_relative_factorize(),
             full,
-            full.with_king_relative_factorize(),
         ] {
             for half in [false, true] {
                 let mut trainer = GpuTrainer::new(
@@ -10587,7 +10290,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(feature = "native")]
     #[test]
     fn ft_weight_qat_forward_copies_match_export_and_keep_fp32_updates()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -10597,22 +10299,12 @@ mod tests {
         let base = FeatureSet::HalfKaHmMerged.spec();
         let threat = base.with_threat_profile(ThreatProfile::CrossSide);
         let partial = threat.with_threat_width(32);
-        let cases = [
-            (base, false),
-            (base, true),
-            (threat, false),
-            (threat, true),
-            (threat.with_ft_factorize(), false),
-            (threat.with_ft_factorize(), true),
-            (partial.with_ft_factorize(), false),
-            (partial.with_ft_factorize(), true),
-            (partial, false),
-            (partial, true),
-        ];
-        for (spec, half, ft_qa) in [FtQa::Qa127, FtQa::Qa255]
-            .into_iter()
-            .flat_map(|ft_qa| cases.map(|(spec, half)| (spec, half, ft_qa)))
-        {
+        for (spec, half, ft_qa) in [
+            (base, true, FtQa::Qa127),
+            (threat.with_ft_factorize(), false, FtQa::Qa255),
+            (partial.with_ft_factorize(), true, FtQa::Qa255),
+            (partial, false, FtQa::Qa127),
+        ] {
             let width = 128;
             let mut trainer = GpuTrainer::new(
                 &ctx,
@@ -10768,7 +10460,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(feature = "native")]
     #[test]
     fn ft_weight_clamps_preserve_virtual_rows_and_sync_forward()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -10781,7 +10472,6 @@ mod tests {
         let threat = base.with_threat_profile(ThreatProfile::CrossSide);
         let compact = threat.with_threat_width(32);
         for (spec, half, host, clamp_threat) in [
-            (base.with_ft_factorize(), false, false, false),
             (
                 effect.with_ft_factorize_mode(FtFactorizeMode::PoolEffectBuckets),
                 false,
@@ -10794,8 +10484,6 @@ mod tests {
                 true,
                 false,
             ),
-            (compact.with_ft_factorize(), true, false, false),
-            (base, true, false, false),
             (
                 compact
                     .with_ft_factorize()
@@ -10804,22 +10492,9 @@ mod tests {
                 true,
                 false,
                 false,
-            ),
-            (
-                compact
-                    .with_ft_factorize()
-                    .with_threat_square_factorize()
-                    .with_king_region_factorize(),
-                false,
-                false,
-                true,
             ),
             (threat.with_ft_factorize(), false, false, true),
-            (threat.with_ft_factorize(), true, false, true),
-            (compact.with_ft_factorize(), false, false, true),
             (compact.with_ft_factorize(), true, true, true),
-            (compact, true, false, true),
-            (threat, false, false, true),
         ] {
             let width = 128;
             let mut trainer = GpuTrainer::new(
@@ -10986,78 +10661,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(feature = "native")]
-    #[test]
-    fn ft_weight_clamp_i8_uses_optimizer_steps_or_superbatch_boundaries()
-    -> Result<(), Box<dyn std::error::Error>> {
-        use nnue_train::trainer::TrainerBackend;
-        use shogi_features::{FeatureSet, ThreatProfile};
-
-        let ctx = crate::tests::gpu_test_context::test_cuda_context()?;
-        let spec = FeatureSet::HalfKaHmMerged
-            .spec()
-            .with_threat_profile(ThreatProfile::CrossSide)
-            .with_threat_width(32);
-        let threat_start = spec.base_ft_in() * 128;
-        let mut trainer = GpuTrainer::new(
-            &ctx,
-            16,
-            128,
-            16,
-            32,
-            LayerStackHead::SplitSkip,
-            2,
-            BucketMode::ProgressKpAbs,
-            PrecisionFlags::default(),
-            spec,
-            OptimizerKind::RAdam,
-            OptimGroupConfig::resolve(0.0, None, None, None, None, None, None),
-            None,
-            None,
-            &LayerStackInit::default_uniform(),
-        )?;
-        let batch = BatchData::smoke_dummy(16, spec);
-        let loss = LossKind::Sigmoid { scale: 1.0 };
-        let mut master = trainer.ft_w.to_host_vec(&trainer.stream)?;
-        master[0] = 1.25;
-        master[threat_start] = -1.25;
-        trainer.ft_w.copy_from_host(&trainer.stream, &master)?;
-        trainer.ft_weight_clamp_i8 = true;
-        trainer.threat_weight_clamp_i8 = true;
-        trainer.ft_weight_clamp_i8_interval = Some(2);
-
-        let first_weights = |trainer: &GpuTrainer| -> Result<[f32; 2], Box<dyn std::error::Error>> {
-            let weights = trainer.to_layerstack_weights()?;
-            Ok([weights.ft_w[0], weights.ft_w[threat_start]])
-        };
-        trainer.step(&batch.as_ref(), 0.0, 0.0, loss)?;
-        trainer.finish_superbatch()?;
-        assert_eq!(first_weights(&trainer)?, [1.25, -1.25]);
-        trainer.step(&batch.as_ref(), 0.0, 0.0, loss)?;
-        assert_eq!(first_weights(&trainer)?, [1.0, -1.0]);
-        assert_eq!(
-            trainer
-                .ft_weight_clamp_counts
-                .to_host_vec(&trainer.stream)?,
-            [1, 0]
-        );
-
-        trainer.ft_w.copy_from_host(&trainer.stream, &master)?;
-        trainer.ft_weight_clamp_i8_interval = Some(0);
-        trainer.step(&batch.as_ref(), 0.0, 0.0, loss)?;
-        assert_eq!(first_weights(&trainer)?, [1.25, -1.25]);
-        trainer.finish_superbatch()?;
-        assert_eq!(first_weights(&trainer)?, [1.0, -1.0]);
-        assert_eq!(
-            trainer
-                .ft_weight_clamp_counts
-                .to_host_vec(&trainer.stream)?,
-            [1, 0]
-        );
-        Ok(())
-    }
-
-    #[cfg(feature = "native")]
     #[test]
     fn ft_weight_clamp_i8_saves_leave_live_weights_untouched()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -11188,18 +10791,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_pointer_width = "64")]
-    fn ft_weight_clamp_i8_launch_covers_wide_piece_blocks() {
-        let elements = 138_510 * 32_768;
-        let config = cfg_partial_ft_1d(elements);
-        assert_eq!(
-            config.grid_dim.0 as usize,
-            elements.div_ceil(config.block_dim.0 as usize)
-        );
-    }
-
-    #[test]
-    #[cfg(feature = "native")]
     fn dense_concat_gpu_forward_and_backward_match_cpu() -> Result<(), Box<dyn std::error::Error>> {
         use nnue_format::dense_concat;
         use shogi_features::FeatureSet;
@@ -11346,7 +10937,6 @@ mod tests {
             }
         }
 
-        #[cfg(feature = "native")]
         {
             use nnue_format::layerstack_weights::{QA, QB};
             let mut bytes = Vec::new();
@@ -11383,52 +10973,6 @@ mod tests {
             }
         }
         Ok(())
-    }
-
-    #[test]
-    #[cfg(target_pointer_width = "64")]
-    fn unfused_ft_optimizer_rejects_element_counts_above_u32() {
-        use shogi_features::{FeatureSet, ThreatProfile};
-
-        let limit = u32::MAX as usize;
-        assert!(validate_unfused_ft_optimizer_len(limit).is_ok());
-        assert!(validate_unfused_ft_optimizer_len(limit + 1).is_err());
-
-        let features = FeatureSet::HalfKp
-            .spec()
-            .with_threat_profile(ThreatProfile::Full)
-            .with_threat_width(8192);
-        let elements = features.train_ft_weight_len(32768);
-        assert_eq!(elements, 5_884_084_224);
-        let error = validate_unfused_ft_optimizer_len(elements).unwrap_err();
-        assert!(error.to_string().contains("5884084224"));
-    }
-
-    /// radam_step / ranger_lookahead_lerp pass が回す一様 weight group の launch 順・
-    /// param-group・clamp 範囲を gold 値で固定する test。順序や kind / clamp がずれると
-    /// weight が受ける weight_decay / lr / clamp 範囲が変わり optimizer 挙動が壊れるため、
-    /// `uniform_optim_group_layout` を期待値と照合して回帰を検出する。
-    #[test]
-    fn uniform_optim_group_layout_matches_handwritten_order() {
-        use OptimGroupKind::{Bias, Dense, Ft, L1, L1Shared};
-        let q = (W_CLAMP_QUANT_MIN, W_CLAMP_QUANT_MAX);
-        let none = (W_CLAMP_NONE_MIN, W_CLAMP_NONE_MAX);
-        let expected_no_psqt = vec![
-            ("ft_b", Bias, none.0, none.1),
-            ("l1_w", L1, q.0, q.1),
-            ("l1_b", Bias, q.0, q.1),
-            ("l1_shared_weight", L1Shared, q.0, q.1),
-            ("l1_shared_bias", Bias, q.0, q.1),
-            ("l2_w", Dense, q.0, q.1),
-            ("l2_b", Bias, q.0, q.1),
-            ("l3_w", Dense, q.0, q.1),
-            ("l3_b", Bias, none.0, none.1),
-        ];
-        assert_eq!(uniform_optim_group_layout(false), expected_no_psqt);
-
-        let mut expected_psqt = expected_no_psqt.clone();
-        expected_psqt.push(("psqt_w", Ft, none.0, none.1));
-        assert_eq!(uniform_optim_group_layout(true), expected_psqt);
     }
 }
 

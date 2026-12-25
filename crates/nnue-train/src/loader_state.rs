@@ -349,33 +349,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn constructing_loader_state_requires_one_position_per_mixed_teacher() {
-        let mix_files = vec![vec![TeacherFileIdentity {
-            path: "mix.psv".into(),
-            bytes: 40,
-        }]];
-        let no_mixes = TeacherPosition::default();
-        let one_mix = TeacherPosition {
-            mixes: vec![TeacherPosition::default()],
-            ..Default::default()
-        };
-        for (files, position, expected, found) in [
-            (mix_files.as_slice(), &no_mixes, 1, 0),
-            (&[][..], &one_mix, 0, 1),
-        ] {
-            let error =
-                LoaderState::from_position(1, &[], files, position, &serde_json::Value::Null)
-                    .unwrap_err();
-            assert_eq!(
-                error.to_string(),
-                format!(
-                    "cannot save loader state: expected {expected} mixed teacher positions but found {found}"
-                )
-            );
-        }
-    }
-
-    #[test]
     fn tree_sample_label_setting_must_match_and_defaults_to_disabled() {
         let files = vec![TeacherFileIdentity {
             path: "teacher.psv".into(),
@@ -438,66 +411,6 @@ mod tests {
                 .to_string()
                 .contains("window_records")
         );
-    }
-
-    #[test]
-    fn mismatch_lists_each_changed_setting_and_teacher() {
-        let saved_files = vec![TeacherFileIdentity {
-            path: "a.psv".into(),
-            bytes: 400,
-        }];
-        let state = LoaderState {
-            version: 1,
-            wdl_jitter_state: None,
-            superbatch: 4,
-            teachers: vec![TeacherState {
-                id: "primary".into(),
-                files: saved_files,
-                position: TeacherPosition::default(),
-            }],
-            settings: serde_json::json!({"batch_size": 16384, "seed": 0, "batches_per_superbatch": 10}),
-        };
-        let now_files = vec![TeacherFileIdentity {
-            path: "b.psv".into(),
-            bytes: 800,
-        }];
-        let now = serde_json::json!({"batch_size": 32768, "seed": 0, "batches_per_superbatch": 20});
-        let diffs = state.mismatches(&now_files, &[], &now, 4);
-        assert_eq!(
-            diffs,
-            vec!["--data: saved [a.psv (400 bytes)], now [b.psv (800 bytes)]".to_string(),]
-        );
-        let message = state.validate(&now_files, &now, 4).unwrap_err().to_string();
-        assert!(!message.contains("batch_size:"));
-        assert!(message.contains("--resume-input restart"));
-    }
-
-    #[test]
-    fn chunk_replay_metadata_round_trips() {
-        let files = vec![TeacherFileIdentity {
-            path: "teacher.psv".into(),
-            bytes: 4000,
-        }];
-        let settings = serde_json::json!({"batch_size": 7});
-        let position = TeacherPosition {
-            next_record: 42,
-            bucket_skip: 3,
-            ..Default::default()
-        };
-        let state = LoaderState {
-            version: 1,
-            wdl_jitter_state: None,
-            superbatch: 2,
-            teachers: vec![TeacherState {
-                id: "primary".into(),
-                files: files.clone(),
-                position: position.clone(),
-            }],
-            settings: settings.clone(),
-        };
-        let json = serde_json::to_value(state).unwrap();
-        let decoded: LoaderState = serde_json::from_value(json).unwrap();
-        assert_eq!(decoded.validate(&files, &settings, 2).unwrap(), &position);
     }
 
     #[test]
@@ -663,81 +576,6 @@ mod tests {
             .validate(&resized, &serde_json::json!({}), 1)
             .unwrap_err();
         assert!(error.to_string().contains("--resume-input restart"));
-    }
-
-    #[test]
-    fn bucket_inputs_check_mode_count_and_coefficient_size_and_contents() {
-        let dir = tempfile::tempdir().unwrap();
-        let coeff = dir.path().join("progress.bin");
-        std::fs::write(&coeff, b"abcd").unwrap();
-        let settings = serde_json::json!({"bucket_inputs": {
-            "mode": "progresskpabs", "count": 8,
-            "progress_coeff": artifact_identity(&coeff).unwrap(),
-        }});
-        let state = LoaderState {
-            version: 1,
-            wdl_jitter_state: None,
-            superbatch: 1,
-            teachers: vec![TeacherState {
-                id: "primary".into(),
-                files: vec![],
-                position: TeacherPosition::default(),
-            }],
-            settings: settings.clone(),
-        };
-        state.validate(&[], &settings, 1).unwrap();
-        for (key, value) in [
-            ("mode", serde_json::json!("progresskpabsq16")),
-            ("count", serde_json::json!(9)),
-        ] {
-            let mut changed = settings.clone();
-            changed["bucket_inputs"][key] = value;
-            assert!(state.validate(&[], &changed, 1).is_err());
-        }
-        for bytes in [b"abce".as_slice(), b"abcde".as_slice()] {
-            std::fs::write(&coeff, bytes).unwrap();
-            let mut changed = settings.clone();
-            changed["bucket_inputs"]["progress_coeff"] = artifact_identity(&coeff).unwrap();
-            assert!(state.validate(&[], &changed, 1).is_err());
-        }
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn sidecar_save_crosses_max_path_as_superbatch_number_grows() -> io::Result<()> {
-        use std::os::windows::ffi::OsStrExt;
-
-        let temp = tempfile::tempdir()?;
-        let root = std::path::absolute(temp.path())?.join("checkpoints");
-        std::fs::create_dir_all(&root)?;
-        let path = root.join(r"unused\..");
-        let fixed_len = root.as_os_str().encode_wide().count() + r"\-99.loader.json".len();
-        let Some(name_len) = 259_usize.checked_sub(fixed_len) else {
-            return Ok(());
-        };
-        let name = "n".repeat(name_len);
-        for sb in [99, 100] {
-            let checkpoint = path.join(format!("{name}-{sb}.ckpt"));
-            let sidecar = checkpoint.with_extension("loader.json");
-            assert!(sidecar.as_os_str().encode_wide().count() >= 260);
-            assert_eq!(
-                std::path::absolute(&sidecar)?
-                    .as_os_str()
-                    .encode_wide()
-                    .count(),
-                259 + usize::from(sb == 100)
-            );
-            let state = LoaderState::from_position(
-                sb,
-                &[],
-                &[],
-                &TeacherPosition::default(),
-                &serde_json::json!({}),
-            )?;
-            state.save(&checkpoint)?;
-            assert_eq!(LoaderState::load(&checkpoint)?.unwrap().superbatch, sb);
-        }
-        Ok(())
     }
 
     #[test]

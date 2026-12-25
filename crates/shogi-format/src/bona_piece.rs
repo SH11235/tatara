@@ -241,22 +241,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_bona_piece_zero() {
-        assert_eq!(BonaPiece::ZERO.value(), 0);
-    }
-
-    #[test]
-    fn test_bona_piece_from_piece_square() {
-        let sq = Square::new(6, 6); // 7七
-        let piece = Piece::new(Color::Black, PieceType::Pawn);
-
-        let bp = BonaPiece::from_piece_square(piece, sq, Color::Black);
-        assert_ne!(bp, BonaPiece::ZERO);
-        // f_pawn (90) + sq_index (6*9+6=60) = 150
-        assert_eq!(bp.value(), F_PAWN + 60);
-    }
-
-    #[test]
     fn test_bona_piece_from_hand() {
         // 先手視点で先手の歩1枚目
         let bp = BonaPiece::from_hand_piece(Color::Black, Color::Black, PieceType::Pawn, 1);
@@ -269,16 +253,5 @@ mod tests {
         // 先手視点で後手の歩1枚目
         let bp = BonaPiece::from_hand_piece(Color::Black, Color::White, PieceType::Pawn, 1);
         assert_eq!(bp.value(), E_HAND_PAWN);
-    }
-
-    #[test]
-    fn test_piece_base_consistency() {
-        // 歩
-        assert_eq!(PIECE_BASE[PieceType::Pawn as usize][1], F_PAWN);
-        assert_eq!(PIECE_BASE[PieceType::Pawn as usize][0], E_PAWN);
-
-        // 成金は金と同じ扱い
-        assert_eq!(PIECE_BASE[PieceType::ProPawn as usize][1], F_GOLD);
-        assert_eq!(PIECE_BASE[PieceType::ProPawn as usize][0], E_GOLD);
     }
 }

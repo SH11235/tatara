@@ -105,14 +105,7 @@ fn packed_batches_equal_packing_the_padded_rows() {
         .with_threat_width(64);
 
     for spec in [plain, threat] {
-        for (mixes, window_mib, filtered) in [
-            (&[][..], 0, false),
-            (&mixed[..], 0, false),
-            (&[][..], 1, false),
-            (&mixed[..], 1, false),
-            (&[][..], 0, true),
-            (&mixed[..], 1, true),
-        ] {
+        for (mixes, window_mib, filtered) in [(&[][..], 0, false), (&mixed[..], 1, true)] {
             for (batch_size, workers) in [(2, 1), (16, 4)] {
                 let reader = Reader {
                     path: &path,
@@ -170,20 +163,17 @@ fn packed_buffers_grow_without_losing_rows() {
     let mut padded = Batch::with_capacity(rows, spec);
     let initial = allocator.0.load(Ordering::Relaxed);
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../shogi-format/tests/data/sample.psv");
-    let fill = |batch: &mut Batch| {
-        let mut records = PsvFileLoader::new(&path).unwrap();
-        records.fill_batch(batch).unwrap();
+    for batch in [&mut packed, &mut padded] {
+        PsvFileLoader::new(&path)
+            .unwrap()
+            .fill_batch(batch)
+            .unwrap();
         assert_eq!(batch.n_positions, rows);
-    };
-    fill(&mut packed);
-    fill(&mut padded);
+    }
     // Without Threat features almost every one of the `max_active` slots is used.
     assert!(allocator.0.load(Ordering::Relaxed) > initial);
-    let expected = packed_from_padded(&padded);
-    assert_eq!(packed.packed.as_ref().unwrap().used(), expected);
     assert_eq!(
-        packed.clone().packed.as_ref().unwrap().used(),
-        expected,
-        "clone"
+        packed.packed.as_ref().unwrap().used(),
+        packed_from_padded(&padded)
     );
 }

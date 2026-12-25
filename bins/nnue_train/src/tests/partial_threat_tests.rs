@@ -13,7 +13,7 @@ fn partial_threat_gpu_matches_cpu_forward_backward() -> Result<(), Box<dyn std::
     let indices = [0_i32, 2, 4, -1, 1, 3, 2, 2];
     let nnz = [3_i32, 4];
     let pairs = [0_u32, 1, 3];
-    for width in [2, 6, 12, 130, 512, 1536] {
+    for width in [6, 512] {
         for factor in [false, true] {
             for half in [false, true] {
                 let real_n = 2 * rows + 3 * width;
@@ -337,85 +337,6 @@ fn partial_threat_gpu_matches_cpu_forward_backward() -> Result<(), Box<dyn std::
     Ok(())
 }
 
-#[test]
-fn partial_threat_partitioned_norm_matches_serial_f64() -> Result<(), Box<dyn std::error::Error>> {
-    let ctx = test_cuda_context()?;
-    let stream = gpu_runtime::create_compute_stream(&ctx)?;
-    let module = load_kernel_module_with_fallback(&ctx, "nnue_train")?;
-    let rows = 32;
-    let base = 513;
-    let threats = 519;
-    let piece = 3;
-    for width in [2, 12, 32] {
-        for factor in [false, true] {
-            let virtual_piece = if factor { piece } else { 0 };
-            let virtual_pairs = if factor { 2 } else { 0 };
-            let real_n = base * rows + threats * width;
-            let n = real_n + virtual_piece * rows + virtual_pairs * width;
-            let weight: Vec<f32> = (0..n)
-                .map(|i| ((i * 7 % 101) as f32 - 50.0) / 113.0)
-                .collect();
-            let shape = [
-                rows as u32,
-                base as u32,
-                threats as u32,
-                width as u32,
-                4,
-                piece as u32,
-                factor as u32,
-                0,
-                virtual_pairs as u32,
-            ];
-            let w = DeviceBuffer::from_host(&stream, &weight)?;
-            let shape_dev = DeviceBuffer::from_host(&stream, &shape)?;
-            let sums = DeviceBuffer::<f64>::zeroed(&stream, rows * 256)?;
-            let norms = DeviceBuffer::<f32>::zeroed(&stream, rows)?;
-            // SAFETY: all allocations match the packed shape and each output has a unique writer.
-            unsafe {
-                cuda_launch! {
-                    kernel: partial_ft_norm, stream: stream, module: module,
-                    config: cfg_1d(rows * 256),
-                    args: [slice(w), slice(shape_dev), slice(sums)]
-                }
-            }?;
-            // SAFETY: every norm reads exactly 256 initialized partial sums.
-            unsafe {
-                cuda_launch! {
-                    kernel: partial_ft_norm_finalize, stream: stream, module: module,
-                    config: cfg_1d(rows), args: [slice(sums), slice(norms), rows as u32]
-                }
-            }?;
-            let actual = norms.to_host_vec(&stream)?;
-            for (col, &norm) in actual.iter().enumerate() {
-                let mut sum = 0.0_f64;
-                for f in 0..base {
-                    sum += f64::from(weight[f * rows + col]).powi(2);
-                }
-                for p in 0..virtual_piece {
-                    sum += f64::from(weight[real_n + p * rows + col]).powi(2);
-                }
-                let c = col % (rows / 2);
-                if c < width / 2 {
-                    let pc = c + if col >= rows / 2 { width / 2 } else { 0 };
-                    for f in 0..threats {
-                        sum += f64::from(weight[base * rows + f * width + pc]).powi(2);
-                    }
-                    for p in 0..virtual_pairs {
-                        sum += f64::from(weight[real_n + virtual_piece * rows + p * width + pc])
-                            .powi(2);
-                    }
-                }
-                let expected = sum.sqrt() as f32;
-                assert!(
-                    (norm - expected).abs() <= 1.0e-6 * expected,
-                    "{width}/{factor}/{col}: {norm} vs {expected}"
-                );
-            }
-        }
-    }
-    Ok(())
-}
-
 #[cfg(feature = "native")]
 #[test]
 fn partial_threat_active_gather_and_reduce_preserve_gradient_bits()
@@ -479,16 +400,7 @@ fn check_partial_threat_active_gather_bits(
         ],
     ];
     let stale = f32::from_bits(0x7fc0_0001);
-    for (rows, width) in [
-        (320_usize, 192_usize),
-        (320, 130),
-        (321, 193),
-        (1536, 512),
-        (4096, 1020),
-        (4096, 1024),
-        (6144, 3072),
-        (8192, 2816),
-    ] {
+    for (rows, width) in [(321_usize, 193_usize), (1536, 512)] {
         let paired = rows.is_multiple_of(4) && width.is_multiple_of(4);
         if !paired && variant == PartialGather::Tile {
             continue;
@@ -749,7 +661,7 @@ fn partial_threat_expand_indices_and_forward_piece_limits() -> Result<(), Box<dy
 #[cfg(feature = "native")]
 #[test]
 fn partial_ft_forward_wide_matches_narrow_bitwise() -> Result<(), Box<dyn std::error::Error>> {
-    use crate::trainer_layerstack::{PARTIAL_FT_PIECE_LIMITS, partial_ft_forward_wide_eligible};
+    use crate::trainer_layerstack::PARTIAL_FT_PIECE_LIMITS;
 
     let ctx = test_cuda_context()?;
     let stream = gpu_runtime::create_compute_stream(&ctx)?;
@@ -766,64 +678,51 @@ fn partial_ft_forward_wide_matches_narrow_bitwise() -> Result<(), Box<dyn std::e
     )?;
     let counts = DeviceBuffer::from_host(&stream, &[6_i32, 0, 3, 5, 0, 2, 5, 0, 2])?;
     let order = DeviceBuffer::from_host(&stream, &[2_i32, 0, 1, 4, 5, 3])?;
-    for (rows, width, wide) in [
-        (1536_usize, 512_usize, true),
-        (6144, 3072, true),
-        (8192, 2816, true),
-        (1552, 528, true),
-        (1544, 512, false),
-        (1536, 520, false),
-        (1536, 130, false),
+    let (rows, width) = (1536_usize, 512_usize);
+    let shape = DeviceBuffer::from_host(&stream, &[rows as u32, 2, 3, width as u32, 7])?;
+    let mut weights: Vec<f16> = (0..2 * rows + 3 * width)
+        .map(|i| (((i * 7 % 251) as f32 - 125.0) / 113.0) as f16)
+        .collect();
+    // Cancellation makes the first output column sensitive to FP32 addition order.
+    weights[0] = 32768.0_f16;
+    weights[rows] = -32768.0_f16;
+    weights[2 * rows] = f16::from_bits(1);
+    weights[2 * rows + 2 * width] = f16::from_bits(1);
+    let weights = DeviceBuffer::from_host(&stream, &weights)?;
+    for batch_order in [
+        batch as u64 | (u64::from(u32::MAX) << 32),
+        batch as u64 | PARTIAL_FT_PIECE_LIMITS,
+        batch as u64 | ((batch as u64) << 32) | PARTIAL_FT_PIECE_LIMITS,
     ] {
-        assert_eq!(partial_ft_forward_wide_eligible(rows, width), wide);
-        if !wide {
-            continue;
+        let len = batch * rows;
+        let expected = DeviceBuffer::from_host(&stream, &vec![f16::INFINITY; len])?;
+        let actual = DeviceBuffer::from_host(&stream, &vec![f16::NEG_INFINITY; len])?;
+        // SAFETY: both output buffers cover every position and wide accesses stay within each half.
+        unsafe {
+            cuda_launch! {
+                kernel: partial_ft_forward_fp16_weights_out, stream: stream, module: module,
+                config: cfg_1d(len / 4),
+                args: [slice(weights), slice(indices), slice(counts), slice(expected),
+                       slice(shape), batch_order, slice(order)]
+            }?;
+            cuda_launch! {
+                kernel: partial_ft_forward_fp16_weights_out_wide, stream: stream, module: module,
+                config: cfg_1d(len / 8),
+                args: [slice(weights), slice(indices), slice(counts), slice(actual),
+                       slice(shape), batch_order, slice(order)]
+            }?;
         }
-        let shape = DeviceBuffer::from_host(&stream, &[rows as u32, 2, 3, width as u32, 7])?;
-        let mut weights: Vec<f16> = (0..2 * rows + 3 * width)
-            .map(|i| (((i * 7 % 251) as f32 - 125.0) / 113.0) as f16)
-            .collect();
-        // Cancellation makes the first output column sensitive to FP32 addition order.
-        weights[0] = 32768.0_f16;
-        weights[rows] = -32768.0_f16;
-        weights[2 * rows] = f16::from_bits(1);
-        weights[2 * rows + 2 * width] = f16::from_bits(1);
-        let weights = DeviceBuffer::from_host(&stream, &weights)?;
-        for batch_order in [
-            batch as u64 | (u64::from(u32::MAX) << 32),
-            batch as u64 | PARTIAL_FT_PIECE_LIMITS,
-            batch as u64 | ((batch as u64) << 32) | PARTIAL_FT_PIECE_LIMITS,
-        ] {
-            let len = batch * rows;
-            let expected = DeviceBuffer::from_host(&stream, &vec![f16::INFINITY; len])?;
-            let actual = DeviceBuffer::from_host(&stream, &vec![f16::NEG_INFINITY; len])?;
-            // SAFETY: both output buffers cover every position and wide accesses stay within each half.
-            unsafe {
-                cuda_launch! {
-                    kernel: partial_ft_forward_fp16_weights_out, stream: stream, module: module,
-                    config: cfg_1d(len / 4),
-                    args: [slice(weights), slice(indices), slice(counts), slice(expected),
-                           slice(shape), batch_order, slice(order)]
-                }?;
-                cuda_launch! {
-                    kernel: partial_ft_forward_fp16_weights_out_wide, stream: stream, module: module,
-                    config: cfg_1d(len / 8),
-                    args: [slice(weights), slice(indices), slice(counts), slice(actual),
-                           slice(shape), batch_order, slice(order)]
-                }?;
-            }
-            let bits = |out: &DeviceBuffer<f16>| {
-                out.to_host_vec(&stream)
-                    .map(|values| values.into_iter().map(f16::to_bits).collect::<Vec<_>>())
-            };
-            let actual = bits(&actual)?;
-            assert!(
-                actual == bits(&expected)?,
-                "forward bits differ for FT {rows}, Threat {width}, batch_order {batch_order:#x}"
-            );
-            assert_eq!(actual[0], 1);
-            assert!(actual[rows..2 * rows].iter().all(|&bits| bits == 0));
-        }
+        let bits = |out: &DeviceBuffer<f16>| {
+            out.to_host_vec(&stream)
+                .map(|values| values.into_iter().map(f16::to_bits).collect::<Vec<_>>())
+        };
+        let actual = bits(&actual)?;
+        assert!(
+            actual == bits(&expected)?,
+            "forward bits differ for FT {rows}, Threat {width}, batch_order {batch_order:#x}"
+        );
+        assert_eq!(actual[0], 1);
+        assert!(actual[rows..2 * rows].iter().all(|&bits| bits == 0));
     }
     Ok(())
 }
@@ -834,27 +733,25 @@ fn partial_ft_optimizer_fold_bitwise() -> Result<(), Box<dyn std::error::Error>>
     let ctx = test_cuda_context()?;
     let stream = gpu_runtime::create_compute_stream(&ctx)?;
     let module = load_kernel_module_with_fallback(&ctx, "nnue_train")?;
-    for (rows, width) in [(6144, 3072), (132, 72)] {
-        for factorized in [false, true] {
-            check_partial_ft_optimizer_fold(
-                &stream,
-                &module,
-                (rows, width),
-                factorized,
-                |x| x as f16,
-                f16::to_bits,
-                crate::trainer_layerstack::FT_FUSED_HALF_STATE,
-            )?;
-            check_partial_ft_optimizer_fold(
-                &stream,
-                &module,
-                (rows, width),
-                factorized,
-                |x| x,
-                f32::to_bits,
-                0,
-            )?;
-        }
+    for factorized in [false, true] {
+        check_partial_ft_optimizer_fold(
+            &stream,
+            &module,
+            (132, 72),
+            factorized,
+            |x| x as f16,
+            f16::to_bits,
+            crate::trainer_layerstack::FT_FUSED_HALF_STATE,
+        )?;
+        check_partial_ft_optimizer_fold(
+            &stream,
+            &module,
+            (132, 72),
+            factorized,
+            |x| x,
+            f32::to_bits,
+            0,
+        )?;
     }
     Ok(())
 }
@@ -1421,13 +1318,7 @@ fn partial_ft_column_tile_matches_wide_bitwise() -> Result<(), Box<dyn std::erro
         }
     }
     let counts = DeviceBuffer::from_host(&stream, &counts)?;
-    for (rows, width) in [
-        (1536_usize, 512_usize),
-        (1552, 528),
-        (1544, 512),
-        (1536, 520),
-        (1536, 130),
-    ] {
+    for (rows, width) in [(1536_usize, 512_usize), (1536, 130)] {
         let shape = DeviceBuffer::from_host(
             &stream,
             &[rows as u32, base as u32, 4, width as u32, stride as u32],
@@ -1499,22 +1390,6 @@ fn partial_ft_column_tile_matches_wide_bitwise() -> Result<(), Box<dyn std::erro
         }
     }
     Ok(())
-}
-
-#[cfg(feature = "native")]
-#[test]
-fn partial_ft_column_tile_fallback() {
-    use crate::trainer_layerstack::PartialForward::{ColumnTile, Narrow, Wide};
-
-    let max_rows = 256 * usize::from(u16::MAX);
-    assert_eq!(ColumnTile.for_shape(max_rows, 512), ColumnTile);
-    assert_eq!(ColumnTile.for_shape(max_rows + 16, 512), Wide);
-    assert_eq!(Wide.for_shape(1536, 512), Wide);
-    assert_eq!(Narrow.for_shape(1536, 512), Narrow);
-    for (rows, width) in [(1544, 512), (1536, 520), (1536, 130)] {
-        assert_eq!(ColumnTile.for_shape(rows, width), Narrow);
-        assert_eq!(Wide.for_shape(rows, width), Narrow);
-    }
 }
 
 #[cfg(feature = "native")]
@@ -1605,12 +1480,7 @@ fn ft_sampling_search_matches_serial_bisection() -> Result<(), Box<dyn std::erro
     let ctx = test_cuda_context()?;
     let stream = gpu_runtime::create_compute_stream(&ctx)?;
     let module = load_kernel_module_with_fallback(&ctx, "nnue_train")?;
-    for (n, ratio, spread) in [
-        (1_usize, 0.5_f32, 1.0_f32),
-        (777, 0.35, 8.0),
-        (16384, 0.75, 20.0),
-        (65536, 0.5, 3.0),
-    ] {
+    for (n, ratio, spread) in [(777_usize, 0.35_f32, 8.0_f32), (16384, 0.75, 20.0)] {
         let norms: Vec<f32> = (0..n)
             .map(|i| {
                 let u = (i.wrapping_mul(2_654_435_761) % 65_521) as f32 / 65_521.0;

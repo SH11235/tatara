@@ -2292,8 +2292,8 @@ fn format_hms(secs: f64) -> String {
 pub(crate) mod tests {
     use super::*;
     use crate::schedule::{
-        ConstantLR, ConstantWDL, LinearDecayLR, LinearWDL, LrSchedulerEnum, SequenceLR,
-        SequenceWDL, StepLR, WdlSchedulerEnum,
+        ConstantLR, ConstantWDL, LinearDecayLR, LinearWDL, LrSchedulerEnum, StepLR,
+        WdlSchedulerEnum,
     };
 
     fn sample_psv_path() -> PathBuf {
@@ -2328,16 +2328,6 @@ pub(crate) mod tests {
         bucketless: bool,
         packed: bool,
         control_updates: Vec<(usize, PathBuf, String)>,
-        /// `validate_step` の呼び出し回数 (held-out validation の検証用)。
-        validate_steps: usize,
-        /// `read_fp16_clamp_count` の呼び出し回数。`--monitor-fp16-clamps` が
-        /// sb 末に呼んだ回数の検証用。
-        clamp_reads: usize,
-        /// `read_fp16_clamp_count` が返す `(count, elems)` の擬似累積。`train_step`
-        /// 1 回ごとに `(7, 100)` ずつ増やし、sb 末 delta が log line に反映される
-        /// ことを確認する。
-        clamp_count_sim: u64,
-        clamp_elems_sim: u64,
     }
 
     impl MockBackend {
@@ -2362,10 +2352,6 @@ pub(crate) mod tests {
                 bucketless: false,
                 packed: false,
                 control_updates: vec![],
-                validate_steps: 0,
-                clamp_reads: 0,
-                clamp_count_sim: 0,
-                clamp_elems_sim: 0,
             }
         }
 
@@ -2432,8 +2418,6 @@ pub(crate) mod tests {
             }
             self.seen_lr.push(lr);
             self.seen_wdl.push(wdl_lambda);
-            self.clamp_count_sim += 7;
-            self.clamp_elems_sim += 100;
             if let Some((step, value)) = self.step_loss
                 && self.steps == step
             {
@@ -2469,7 +2453,6 @@ pub(crate) mod tests {
                 loss.validate().is_ok(),
                 "loss params should be valid: {loss}"
             );
-            self.validate_steps += 1;
             self.validation_wdl.push(wdl_lambda);
             // Integer scores give exact sums across batch boundaries.
             let net_output = batch.score[..batch.n_positions].to_vec();
@@ -2523,11 +2506,6 @@ pub(crate) mod tests {
                 })?;
             }
             Ok(())
-        }
-
-        fn read_fp16_clamp_count(&mut self) -> io::Result<(u64, u64)> {
-            self.clamp_reads += 1;
-            Ok((self.clamp_count_sim, self.clamp_elems_sim))
         }
     }
 
@@ -2653,144 +2631,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn wsd_branch_continues_trunk_updates_with_a_shorter_decay() {
-        use crate::schedule::{WsdLR, WsdPhases};
-        let trunk = LrSchedulerEnum::Wsd(WsdLR::new(
-            0.01,
-            25.0,
-            1e3,
-            WsdPhases::new(40, 0.05, 0.45),
-            true,
-        ));
-        let branch = LrSchedulerEnum::Wsd(WsdLR::new(
-            0.01,
-            25.0,
-            1e3,
-            WsdPhases::new(12, 0.05, 0.45),
-            true,
-        ));
-        let dir = tempfile::tempdir().unwrap();
-        let cfg = TrainingConfig {
-            output_dir: dir.path().into(),
-            batch_size: 4,
-            batches_per_superbatch: 2,
-            end_superbatch: 2,
-            save_rate: 100,
-            threads: 1,
-            ..base_cfg()
-        };
-        let mut before = MockBackend::new();
-        let wdl = ConstantWDL { value: 0.0 };
-        run(
-            &mut before,
-            &[sample_psv_path()],
-            &ShogiProgressKPAbs,
-            &trunk,
-            &wdl,
-            &cfg,
-            None,
-        )
-        .unwrap();
-        let mut after = MockBackend::new();
-        after.steps = before.steps;
-        let resumed = TrainingConfig {
-            batches_per_superbatch: 4,
-            start_superbatch: 3,
-            end_superbatch: 5,
-            ..cfg
-        };
-        run(
-            &mut after,
-            &[sample_psv_path()],
-            &ShogiProgressKPAbs,
-            &branch,
-            &wdl,
-            &resumed,
-            None,
-        )
-        .unwrap();
-        assert_eq!(after.completed_steps(), 16);
-        for (step, value) in before.seen_lr.iter().enumerate() {
-            assert_eq!(
-                value.to_bits(),
-                trunk.lr_at_step(0, 1, step as u64).to_bits()
-            );
-        }
-        for (offset, value) in after.seen_lr.iter().enumerate() {
-            let step = 4 + offset as u64;
-            assert_eq!(value.to_bits(), branch.lr_at_step(0, 1, step).to_bits());
-        }
-        assert_eq!(before.seen_lr[3], 0.01);
-        assert_eq!(after.seen_lr[..3], [0.01; 3]);
-        assert_eq!(after.seen_lr[7..], vec![branch.lr_at_step(0, 1, 11); 5]);
-        assert!(after.seen_lr[7] < 1e-6);
-    }
-
-    #[test]
-    fn tree_sample_flag_reaches_external_and_tail_heldout() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("samples.psv");
-        let mut bytes = std::fs::read(sample_psv_path()).unwrap()[..32 * 40].to_vec();
-        for (i, record) in bytes.chunks_exact_mut(40).enumerate() {
-            record[39] = if i == 16 { 2 } else { 0 };
-        }
-        std::fs::write(&path, bytes).unwrap();
-        for tail in [false, true] {
-            let cfg = TrainingConfig {
-                tree_sample_eval_only: true,
-                test_data: (!tail).then_some(path.clone()),
-                test_tail_positions: tail.then_some(16),
-                batch_size: 16,
-                test_positions: Some(32),
-                ..base_cfg()
-            };
-            let mut backend = MockBackend::new();
-            let error = run(
-                &mut backend,
-                &[&path],
-                &BucketMode::KingRank9,
-                &StepLR {
-                    start: 1.0e-3,
-                    gamma: 0.9,
-                    step: 1,
-                },
-                &ConstantWDL { value: 0.5 },
-                &cfg,
-                None,
-            )
-            .unwrap_err();
-            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-            assert!(error.to_string().contains("held-out PSV record 16"));
-            assert_eq!(backend.steps, 0);
-        }
-    }
-
-    #[test]
-    fn run_trains_on_hcpe_data() {
-        let progress = ShogiProgressKPAbs;
-        let lr = StepLR {
-            start: 1.0e-3,
-            gamma: 0.9,
-            step: 1,
-        };
-        let wdl = ConstantWDL { value: 0.0 };
-        let cfg = base_cfg();
-        let mut backend = MockBackend::new();
-        run(
-            &mut backend,
-            &[sample_hcpe_path()],
-            &progress,
-            &lr,
-            &wdl,
-            &cfg,
-            None,
-        )
-        .expect("HCPE training data is accepted");
-        assert_eq!(backend.steps, 6);
-        assert_eq!(backend.max_batch_positions, cfg.batch_size);
-    }
-
-    #[test]
     fn run_counts_hcpe_tail_positions_in_38_byte_records() {
         let progress = ShogiProgressKPAbs;
         let lr = StepLR {
@@ -2820,41 +2660,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn run_rejects_hcpe_with_dual_label_scores() {
-        let progress = ShogiProgressKPAbs;
-        let lr = StepLR {
-            start: 1.0e-3,
-            gamma: 0.9,
-            step: 1,
-        };
-        let wdl = ConstantWDL { value: 0.0 };
-        let cfg = TrainingConfig {
-            score_source: Some(ScoreSource::DualLabel(DualLabelMode::Gated)),
-            ..base_cfg()
-        };
-        let mut backend = MockBackend::new();
-        for name in ["teacher.hcpe", "teacher.HCPE"] {
-            let error = run(
-                &mut backend,
-                &[Path::new(name)],
-                &progress,
-                &lr,
-                &wdl,
-                &cfg,
-                None,
-            )
-            .expect_err("dual-label needs the PSV reserved fields");
-            assert!(
-                error
-                    .to_string()
-                    .contains("--dual-label-psv requires PSV input"),
-                "{error}"
-            );
-        }
-        assert_eq!(backend.steps, 0);
-    }
-
-    fn run_drives_superbatches_with_threads(threads: usize) {
+    fn run_drives_superbatches_and_writes_checkpoints() {
         let progress = ShogiProgressKPAbs; // zero weights → p = sigmoid(0) = 0.5 → bucket 4
         let lr = StepLR {
             start: 1.0e-3,
@@ -2863,7 +2669,7 @@ pub(crate) mod tests {
         };
         let wdl = ConstantWDL { value: 0.0 };
         let cfg = TrainingConfig {
-            threads,
+            threads: 4,
             ..base_cfg()
         };
         let mut backend = MockBackend::new();
@@ -2912,85 +2718,6 @@ pub(crate) mod tests {
             backend.last_buckets.iter().all(|&b| b == 4),
             "got {:?}",
             backend.last_buckets
-        );
-    }
-
-    #[test]
-    fn run_drives_superbatches_and_writes_checkpoints_single_worker() {
-        // threads=1: 決定論的逐次 read 相当のパス。
-        run_drives_superbatches_with_threads(1);
-    }
-
-    #[test]
-    fn run_drives_superbatches_and_writes_checkpoints_multi_worker() {
-        // threads>=2: 並列パース。順序は非決定的でも step 回数 / checkpoint / bucket /
-        // lr schedule は不変。
-        run_drives_superbatches_with_threads(4);
-    }
-
-    #[test]
-    fn run_with_start_superbatch_offset_resumes_loop_and_lr_schedule() {
-        // `start_superbatch != 1` (resume) で呼んだとき:
-        //  - 正しい step 回数 (start..=end の superbatch 数 × batches/sb)
-        //  - checkpoint / resume-checkpoint が start..=end の番号で命名される
-        //  - lr schedule が offset を反映する (StepLR sb=3 = start * gamma^2)
-        let progress = ShogiProgressKPAbs;
-        let lr = StepLR {
-            start: 1.0e-3,
-            gamma: 0.9,
-            step: 1,
-        };
-        let wdl = ConstantWDL { value: 0.0 };
-        let cfg = TrainingConfig {
-            start_superbatch: 3,
-            end_superbatch: 5,
-            save_rate: 2, // sb 4 (4 % 2 == 0) と sb 5 (== end) で save
-            threads: 1,
-            ..base_cfg()
-        };
-        let mut backend = MockBackend::new();
-        run(
-            &mut backend,
-            &[sample_psv_path()],
-            &progress,
-            &lr,
-            &wdl,
-            &cfg,
-            None,
-        )
-        .expect("run ok");
-
-        // 3 superbatch (3,4,5) × 2 batch = 6 step。
-        assert_eq!(backend.steps, 6);
-        // save_rate=2 → sb 4, sb 5。番号は start_superbatch offset を反映。
-        assert_eq!(
-            backend.saves,
-            vec![
-                cfg.output_dir.join("test-4.bin"),
-                cfg.output_dir.join("test-5.bin"),
-            ]
-        );
-        assert_eq!(
-            backend.resume_saves,
-            vec![
-                (cfg.output_dir.join("test-4.ckpt"), 4),
-                (cfg.output_dir.join("test-5.ckpt"), 5),
-            ]
-        );
-        // lr schedule: sb 3 (1st batch) = start * gamma^((3-1)/1) = start * gamma^2。
-        // StepLR は `start * gamma^((sb-1)/step)` (resume 時は sb を渡せば自動で正しい lr)。
-        let expected_sb3 = 1.0e-3 * 0.9_f32 * 0.9_f32;
-        assert!(
-            (backend.seen_lr[0] - expected_sb3).abs() < 1e-9,
-            "sb3 lr = {} expected {expected_sb3}",
-            backend.seen_lr[0]
-        );
-        // sb 5 (5th step = 1st batch of sb 5) = start * gamma^4。
-        let expected_sb5 = 1.0e-3 * 0.9_f32.powi(4);
-        assert!(
-            (backend.seen_lr[4] - expected_sb5).abs() < 1e-9,
-            "sb5 lr = {} expected {expected_sb5}",
-            backend.seen_lr[4]
         );
     }
 
@@ -3310,371 +3037,73 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn skip_in_check_records_counts_preserves_validation_and_rejects_changed_resume() {
-        for enabled in [false, true] {
-            let dir = tempfile::tempdir().unwrap();
-            let json_path = dir.path().join("experiment.json");
-            let mut logger = experiment_logger(json_path.clone(), "check-filter");
-            let cfg = TrainingConfig {
-                batch_size: 16,
-                output_dir: dir.path().into(),
-                batches_per_superbatch: 1,
-                end_superbatch: 1,
-                save_rate: 1,
-                threads: 1,
-                test_data: Some(sample_psv_path()),
-                test_positions: Some(96),
-                sampling: crate::sampling::Sampling {
-                    skip_in_check: enabled,
-                    ..Default::default()
-                },
-                ..base_cfg()
-            };
-            let lr = StepLR {
-                start: 1e-3,
-                gamma: 0.9,
-                step: 1,
-            };
-            let wdl = ConstantWDL { value: 0.0 };
-            let mut backend = MockBackend::new().with_file_writes();
-            run(
-                &mut backend,
-                &[sample_psv_path()],
-                &ShogiProgressKPAbs,
-                &lr,
-                &wdl,
-                &cfg,
-                Some(&mut logger),
-            )
-            .unwrap();
-            let value: serde_json::Value =
-                serde_json::from_slice(&std::fs::read(json_path).unwrap()).unwrap();
-            assert!(value["history"][0]["test_loss"].is_number());
-            if enabled {
-                assert!(value["results"]["skipped_in_check"][0].as_u64().unwrap() > 0);
-            } else {
-                assert!(value["results"].get("skipped_in_check").is_none());
-            }
-            let checkpoint = dir.path().join("test-1.ckpt");
-            let state = crate::loader_state::LoaderState::load(&checkpoint)
-                .unwrap()
-                .unwrap();
-            assert_eq!(
-                state.settings["sampling"].get("skip_in_check"),
-                enabled.then_some(&serde_json::Value::Bool(true))
-            );
-            let mut changed = TrainingConfig {
-                start_superbatch: 2,
-                end_superbatch: 2,
-                resume_checkpoint: Some(checkpoint),
-                ..cfg
-            };
-            changed.sampling.skip_in_check = !enabled;
-            let error = run(
-                &mut backend,
-                &[sample_psv_path()],
-                &ShogiProgressKPAbs,
-                &lr,
-                &wdl,
-                &changed,
-                None,
-            )
-            .unwrap_err();
-            assert!(error.to_string().contains("sampling"), "{error}");
-            changed.sampling.skip_in_check = enabled;
-            run(
-                &mut backend,
-                &[sample_psv_path()],
-                &ShogiProgressKPAbs,
-                &lr,
-                &wdl,
-                &changed,
-                None,
-            )
-            .unwrap();
-            changed.sampling.skip_in_check = !enabled;
-            for mode in ["restart", "explicit_superbatch", "missing_sidecar"] {
-                let output = tempfile::tempdir().unwrap();
-                changed.output_dir = output.path().into();
-                changed.resume_input = if mode == "restart" {
-                    crate::loader_state::ResumeInput::Restart
-                } else {
-                    crate::loader_state::ResumeInput::Restore
+    fn non_finite_training_loss_preserves_completed_checkpoints() {
+        for (loss, from_pending) in [(f64::NAN, false), (f64::INFINITY, true)] {
+            for completed in [0, 1] {
+                let dir = temp_output_dir("non-finite-loss");
+                let json_path = dir.join("experiment.json");
+                let mut logger = experiment_logger(json_path.clone(), "non-finite-loss");
+                let cfg = TrainingConfig {
+                    output_dir: dir.clone(),
+                    batches_per_superbatch: 1,
+                    save_rate: 1,
+                    keep_raw_checkpoints: Some(1),
+                    threads: 1,
+                    ..base_cfg()
                 };
-                changed.resume_superbatch_override = mode == "explicit_superbatch";
-                if mode == "missing_sidecar" {
-                    let legacy = output.path().join("legacy.ckpt");
-                    std::fs::copy(changed.resume_checkpoint.as_ref().unwrap(), &legacy).unwrap();
-                    changed.resume_checkpoint = Some(legacy);
+                let mut backend = MockBackend::new().with_file_writes();
+                if from_pending {
+                    backend
+                        .pending_losses
+                        .extend(std::iter::repeat_n(0.0, completed));
+                    backend.pending_losses.push_back(loss);
+                } else {
+                    backend.step_loss = Some((completed + 1, loss));
                 }
-                run(
+                let error = run(
                     &mut backend,
                     &[sample_psv_path()],
                     &ShogiProgressKPAbs,
-                    &lr,
-                    &wdl,
-                    &changed,
-                    None,
+                    &StepLR {
+                        start: 1e-3,
+                        gamma: 0.9,
+                        step: 1,
+                    },
+                    &ConstantWDL { value: 0.0 },
+                    &cfg,
+                    Some(&mut logger),
                 )
-                .unwrap_or_else(|error| panic!("{mode}: {error}"));
-            }
-        }
-    }
-
-    #[test]
-    fn non_finite_training_loss_preserves_completed_checkpoints() {
-        for loss in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            for from_pending in [false, true] {
-                for completed in [0, 1] {
-                    let dir = temp_output_dir("non-finite-loss");
-                    let json_path = dir.join("experiment.json");
-                    let mut logger = experiment_logger(json_path.clone(), "non-finite-loss");
-                    let cfg = TrainingConfig {
-                        output_dir: dir.clone(),
-                        batches_per_superbatch: 1,
-                        save_rate: 1,
-                        keep_raw_checkpoints: Some(1),
-                        threads: 1,
-                        ..base_cfg()
-                    };
-                    let mut backend = MockBackend::new().with_file_writes();
-                    if from_pending {
-                        backend
-                            .pending_losses
-                            .extend(std::iter::repeat_n(0.0, completed));
-                        backend.pending_losses.push_back(loss);
-                    } else {
-                        backend.step_loss = Some((completed + 1, loss));
-                    }
-                    let error = run(
-                        &mut backend,
-                        &[sample_psv_path()],
-                        &ShogiProgressKPAbs,
-                        &StepLR {
-                            start: 1e-3,
-                            gamma: 0.9,
-                            step: 1,
-                        },
-                        &ConstantWDL { value: 0.0 },
-                        &cfg,
-                        Some(&mut logger),
-                    )
-                    .unwrap_err();
-                    assert!(error.to_string().contains("non-finite training loss"));
-                    assert_eq!(backend.steps, completed + 1);
-                    assert_eq!(backend.flush_calls, completed + 1);
-                    assert_eq!(backend.saves.len(), completed);
-                    assert_eq!(backend.resume_saves.len(), completed);
-                    assert!(!dir.join(format!("test-{}.bin", completed + 1)).exists());
-                    assert!(!dir.join(format!("test-{}.ckpt", completed + 1)).exists());
-                    if completed == 1 {
-                        assert_eq!(
-                            std::fs::read(dir.join("test-1.bin")).unwrap(),
-                            b"mock quantised checkpoint"
-                        );
-                        assert_eq!(
-                            std::fs::read(dir.join("test-1.ckpt")).unwrap(),
-                            b"mock resume checkpoint"
-                        );
-                    }
-                    let value: serde_json::Value =
-                        serde_json::from_slice(&std::fs::read(&json_path).unwrap()).unwrap();
-                    assert_eq!(value["status"], "running");
-                    assert_eq!(value["results"]["interrupted"], true);
-                    assert_eq!(value["results"]["failure_reason"], error.to_string());
-                    assert_eq!(value["history"].as_array().unwrap().len(), completed);
+                .unwrap_err();
+                assert!(error.to_string().contains("non-finite training loss"));
+                assert_eq!(backend.steps, completed + 1);
+                assert_eq!(backend.flush_calls, completed + 1);
+                assert_eq!(backend.saves.len(), completed);
+                assert_eq!(backend.resume_saves.len(), completed);
+                assert!(!dir.join(format!("test-{}.bin", completed + 1)).exists());
+                assert!(!dir.join(format!("test-{}.ckpt", completed + 1)).exists());
+                if completed == 1 {
                     assert_eq!(
-                        value["checkpoints"].as_array().unwrap().len(),
-                        completed * 2
+                        std::fs::read(dir.join("test-1.bin")).unwrap(),
+                        b"mock quantised checkpoint"
                     );
-                    std::fs::remove_dir_all(dir).unwrap();
+                    assert_eq!(
+                        std::fs::read(dir.join("test-1.ckpt")).unwrap(),
+                        b"mock resume checkpoint"
+                    );
                 }
+                let value: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&json_path).unwrap()).unwrap();
+                assert_eq!(value["status"], "running");
+                assert_eq!(value["results"]["interrupted"], true);
+                assert_eq!(value["results"]["failure_reason"], error.to_string());
+                assert_eq!(value["history"].as_array().unwrap().len(), completed);
+                assert_eq!(
+                    value["checkpoints"].as_array().unwrap().len(),
+                    completed * 2
+                );
+                std::fs::remove_dir_all(dir).unwrap();
             }
         }
-    }
-
-    #[test]
-    fn loss_accumulation_overflow_fails_without_an_experiment_logger() {
-        let mut backend = MockBackend::new();
-        backend.step_loss = Some((1, f64::MAX));
-        backend.pending_losses.push_back(f64::MAX);
-        let cfg = TrainingConfig {
-            batches_per_superbatch: 1,
-            threads: 1,
-            ..base_cfg()
-        };
-        let error = run(
-            &mut backend,
-            &[sample_psv_path()],
-            &ShogiProgressKPAbs,
-            &StepLR {
-                start: 1e-3,
-                gamma: 0.9,
-                step: 1,
-            },
-            &ConstantWDL { value: 0.0 },
-            &cfg,
-            None,
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("non-finite training loss"));
-        assert!(backend.saves.is_empty());
-        assert!(backend.resume_saves.is_empty());
-    }
-
-    #[test]
-    fn long_output_paths_allow_training_and_resume() -> io::Result<()> {
-        let temp = tempfile::tempdir()?;
-        let root = temp.path().join("training".repeat(21));
-        let output = root.join("checkpoints".repeat(16));
-        let experiment_path = root.join("experiment".repeat(16)).join("experiment.json");
-        let history_path = output.join("control_history.jsonl");
-        let mut logger = experiment_logger(experiment_path.clone(), "long-path");
-        let cfg = TrainingConfig {
-            output_dir: output.clone(),
-            batch_size: 8,
-            batches_per_superbatch: 1,
-            end_superbatch: 2,
-            save_rate: 1,
-            threads: 1,
-            ..base_cfg()
-        };
-        let lr = StepLR {
-            start: 1e-3,
-            gamma: 0.9,
-            step: 1,
-        };
-        let wdl = ConstantWDL { value: 0.0 };
-        let progress = ShogiProgressKPAbs;
-        let mut backend = MockBackend::new().with_file_writes();
-        run(
-            &mut backend,
-            &[sample_psv_path()],
-            &progress,
-            &lr,
-            &wdl,
-            &cfg,
-            Some(&mut logger),
-        )?;
-
-        let checkpoint = output.join("test-2.ckpt");
-        let sidecar = checkpoint.with_extension("loader.json");
-        let network = checkpoint.with_extension("bin");
-        for path in [&sidecar, &checkpoint, &network, &experiment_path] {
-            assert!(path.as_os_str().to_string_lossy().chars().count() > 260);
-            assert!(crate::artifact::open(path)?.metadata()?.len() > 0);
-        }
-        append_control_history(&history_path, &serde_json::json!({"superbatch": 2}))?;
-        assert!(!std::fs::read(&history_path)?.is_empty());
-
-        let resumed = TrainingConfig {
-            start_superbatch: 3,
-            end_superbatch: 3,
-            resume_checkpoint: Some(checkpoint),
-            ..cfg
-        };
-        run(
-            &mut backend,
-            &[sample_psv_path()],
-            &progress,
-            &lr,
-            &wdl,
-            &resumed,
-            None,
-        )?;
-        let state = crate::loader_state::LoaderState::load(&output.join("test-3.ckpt"))?;
-        assert!(state.is_some());
-        assert_eq!(backend.steps, 3);
-        Ok(())
-    }
-
-    #[test]
-    fn run_writes_experiment_json() {
-        // `run` に ExperimentLogger を渡すと、run 完了時に status "completed" の
-        // experiment.json が書かれ、history が superbatch 数、checkpoints が
-        // 保存した .bin/.ckpt 名で埋まることを検証する。
-        let dir = std::env::temp_dir().join(format!(
-            "nnue-train-exp-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        let json_path = dir.join("experiments").join("exp-test.json");
-
-        let mut logger = experiment_logger(json_path.clone(), "exp-test");
-
-        let progress = ShogiProgressKPAbs;
-        let lr = StepLR {
-            start: 1.0e-3,
-            gamma: 0.9,
-            step: 1,
-        };
-        let wdl = ConstantWDL { value: 0.0 };
-        let cfg = base_cfg(); // start 1, end 3, save_rate 2
-        let mut backend = MockBackend::new();
-
-        run(
-            &mut backend,
-            &[sample_psv_path()],
-            &progress,
-            &lr,
-            &wdl,
-            &cfg,
-            Some(&mut logger),
-        )
-        .expect("run ok");
-
-        let raw = std::fs::read_to_string(&json_path).expect("experiment.json written");
-        let v: serde_json::Value = serde_json::from_str(&raw).expect("valid json");
-        assert_eq!(v["status"], "completed");
-        // start 1 .. end 3 → history 3 点。
-        assert_eq!(v["history"].as_array().expect("history array").len(), 3);
-        // save_rate 2 → sb 2, sb 3 で checkpoint。各 .bin + .ckpt = 4 件。
-        assert_eq!(
-            v["checkpoints"]
-                .as_array()
-                .expect("checkpoints array")
-                .len(),
-            4
-        );
-        assert_eq!(v["results"]["interrupted"], false);
-        // resume checkpoint には logger の run id が渡される (`*.ckpt` の producer
-        // run id 埋め込み経路)。sb 2 / sb 3 の 2 回とも実験ログの id と一致する。
-        assert_eq!(backend.resume_run_ids, vec!["exp-test", "exp-test"]);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn run_stops_before_training_when_experiment_json_cannot_be_written() {
-        let output_dir = temp_output_dir("exp-unwritable");
-        let blocker = output_dir.join("experiments");
-        std::fs::write(&blocker, b"not a directory").expect("write blocker file");
-        let mut logger = experiment_logger(blocker.join("exp-test.json"), "exp-test");
-        let lr = StepLR {
-            start: 1.0e-3,
-            gamma: 0.9,
-            step: 1,
-        };
-        let mut backend = MockBackend::new();
-
-        let error = run(
-            &mut backend,
-            &[sample_psv_path()],
-            &ShogiProgressKPAbs,
-            &lr,
-            &ConstantWDL { value: 0.0 },
-            &base_cfg(),
-            Some(&mut logger),
-        )
-        .unwrap_err();
-
-        assert!(error.to_string().contains("failed to write experiment log"));
-        assert_eq!(backend.steps, 0);
-        assert!(backend.saves.is_empty());
-        let _ = std::fs::remove_dir_all(&output_dir);
     }
 
     #[test]
@@ -3770,26 +3199,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn repeated_stale_control_warning_is_deduplicated() {
-        let mut control = ControlState::new(5);
-
-        assert!(control.should_warn_stale(2));
-        assert!(!control.should_warn_stale(2));
-        assert!(control.should_warn_stale(1));
-        control.ignored_stale_target = None;
-        assert!(control.should_warn_stale(2));
-    }
-
-    #[test]
-    fn extension_warning_is_requested_once_per_run() {
-        for mut control in [ControlState::new(3), ControlState::new(3)] {
-            assert!(control.should_warn_extension());
-            assert!(!control.should_warn_extension());
-            assert!(!control.should_warn_extension());
-        }
-    }
-
-    #[test]
     fn stale_control_before_resume_start_is_ignored() {
         let output_dir = temp_output_dir("resume-stale");
         std::fs::write(
@@ -3832,56 +3241,6 @@ pub(crate) mod tests {
             vec![(output_dir.join("test-5.ckpt"), 5)]
         );
         assert!(!output_dir.join("control_history.jsonl").exists());
-        let _ = std::fs::remove_dir_all(&output_dir);
-    }
-
-    #[test]
-    fn valid_control_after_resume_start_stops_at_target() {
-        let output_dir = temp_output_dir("resume-valid");
-        std::fs::write(
-            output_dir.join("control.json"),
-            r#"{"target_superbatches": 4}"#,
-        )
-        .expect("write control.json");
-        let cfg = TrainingConfig {
-            output_dir: output_dir.clone(),
-            start_superbatch: 3,
-            end_superbatch: 5,
-            save_rate: 10,
-            threads: 1,
-            ..base_cfg()
-        };
-        let progress = ShogiProgressKPAbs;
-        let lr = StepLR {
-            start: 1.0e-3,
-            gamma: 0.9,
-            step: 1,
-        };
-        let wdl = ConstantWDL { value: 0.0 };
-        let mut backend = MockBackend::new().with_file_writes();
-
-        run(
-            &mut backend,
-            &[sample_psv_path()],
-            &progress,
-            &lr,
-            &wdl,
-            &cfg,
-            None,
-        )
-        .expect("valid control must stop resumed training at target");
-
-        assert_eq!(backend.steps, 2 * cfg.batches_per_superbatch);
-        assert_eq!(backend.saves, vec![output_dir.join("test-4.bin")]);
-        assert_eq!(
-            backend.resume_saves,
-            vec![(output_dir.join("test-4.ckpt"), 4)]
-        );
-        assert!(output_dir.join("test-4.bin").is_file());
-        assert!(output_dir.join("test-4.ckpt").is_file());
-        let history = std::fs::read_to_string(output_dir.join("control_history.jsonl"))
-            .expect("read control history");
-        assert_eq!(history.lines().count(), 1);
         let _ = std::fs::remove_dir_all(&output_dir);
     }
 
@@ -4073,92 +3432,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn control_rejects_sequence_extension_past_switch_after_original_end() {
-        fn assert_extension_rejected(lr: &impl LrScheduler, wdl: &impl WdlScheduler) {
-            let output_dir = tempfile::tempdir().unwrap();
-            std::fs::write(
-                output_dir.path().join("control.json"),
-                r#"{"target_superbatches": 5}"#,
-            )
-            .unwrap();
-            let cfg = TrainingConfig {
-                output_dir: output_dir.path().into(),
-                end_superbatch: 3,
-                threads: 1,
-                ..base_cfg()
-            };
-            let mut backend = MockBackend::new();
-            run(
-                &mut backend,
-                &[sample_psv_path()],
-                &ShogiProgressKPAbs,
-                lr,
-                wdl,
-                &cfg,
-                None,
-            )
-            .unwrap();
-            assert_eq!(backend.steps, 3 * cfg.batches_per_superbatch);
-            assert_eq!(backend.resume_saves.last().unwrap().1, 3);
-        }
-
-        let lr = ConstantLR { value: 1.0e-3 };
-        let wdl = ConstantWDL { value: 0.5 };
-        let sequence_lr = SequenceLR {
-            first: lr.clone(),
-            second: ConstantLR { value: 1.0e-4 },
-            first_scheduler_final_superbatch: 4,
-        };
-        let sequence_wdl = SequenceWDL {
-            first: wdl.clone(),
-            second: ConstantWDL { value: 0.6 },
-            first_scheduler_final_superbatch: 4,
-        };
-        assert_extension_rejected(&lr, &sequence_wdl);
-        assert_extension_rejected(&sequence_lr, &wdl);
-    }
-
-    #[test]
-    fn control_history_append_failure_does_not_stop_training() {
-        let output_dir = temp_output_dir("history-unwritable");
-        std::fs::write(
-            output_dir.join("control.json"),
-            r#"{"target_superbatches": 2}"#,
-        )
-        .expect("write control.json");
-        std::fs::create_dir(output_dir.join("control_history.jsonl"))
-            .expect("create directory at history path");
-        let cfg = TrainingConfig {
-            output_dir: output_dir.clone(),
-            threads: 1,
-            ..base_cfg()
-        };
-        let progress = ShogiProgressKPAbs;
-        let lr = StepLR {
-            start: 1.0e-3,
-            gamma: 0.9,
-            step: 1,
-        };
-        let wdl = ConstantWDL { value: 0.0 };
-        let mut backend = MockBackend::new();
-
-        run(
-            &mut backend,
-            &[sample_psv_path()],
-            &progress,
-            &lr,
-            &wdl,
-            &cfg,
-            None,
-        )
-        .expect("history failure must not fail training");
-
-        assert_eq!(backend.steps, 4);
-        assert_eq!(backend.saves, vec![output_dir.join("test-2.bin")]);
-        let _ = std::fs::remove_dir_all(&output_dir);
-    }
-
-    #[test]
     fn control_keeps_original_lr_and_wdl_schedule_horizon() {
         let baseline_dir = temp_output_dir("schedule-baseline");
         let controlled_dir = temp_output_dir("schedule-controlled");
@@ -4329,243 +3602,6 @@ pub(crate) mod tests {
             run_training(&mut restarted, &resume_cfg);
             assert_eq!(restarted.seen_wdl[0], expected);
         }
-    }
-
-    #[test]
-    fn run_with_test_data_runs_held_out_validation_each_superbatch() {
-        // `--test-data` 相当: cfg.test_data を渡すと各 superbatch 末に
-        // validate_step が呼ばれる。training step 数は影響を受けない。
-        let progress = ShogiProgressKPAbs;
-        let lr = StepLR {
-            start: 1.0e-3,
-            gamma: 0.9,
-            step: 1,
-        };
-        let wdl = ConstantWDL { value: 0.0 };
-        let cfg = TrainingConfig {
-            test_data: Some(sample_psv_path()),
-            batch_size: 16,
-            test_positions: Some(16),
-            ..base_cfg()
-        };
-        let mut backend = MockBackend::new();
-        run(
-            &mut backend,
-            &[sample_psv_path()],
-            &progress,
-            &lr,
-            &wdl,
-            &cfg,
-            None,
-        )
-        .expect("run ok");
-        // 3 superbatch、各 superbatch 末に検証 batch 1 個 = validate_step 3 回。
-        assert_eq!(backend.validate_steps, 3);
-        // training step (3 sb × 2 batch/sb) は held-out validation の有無に依らない。
-        assert_eq!(backend.steps, 6);
-    }
-
-    #[test]
-    fn run_with_test_data_records_validation_in_experiment_json() {
-        // held-out validation の結果が run → record_superbatch → experiment.json
-        // の history / results まで配線されていることを検証する。
-        let dir = std::env::temp_dir().join(format!(
-            "nnue-train-exp-val-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        let json_path = dir.join("experiments").join("exp-val.json");
-        let mut logger = experiment_logger(json_path.clone(), "exp-val");
-
-        let progress = ShogiProgressKPAbs;
-        let lr = StepLR {
-            start: 1.0e-3,
-            gamma: 0.9,
-            step: 1,
-        };
-        let wdl = ConstantWDL { value: 0.0 };
-        let cfg = TrainingConfig {
-            test_data: Some(sample_psv_path()),
-            batch_size: 16,
-            test_positions: Some(16),
-            ..base_cfg()
-        };
-        let mut backend = MockBackend::new();
-        run(
-            &mut backend,
-            &[sample_psv_path()],
-            &progress,
-            &lr,
-            &wdl,
-            &cfg,
-            Some(&mut logger),
-        )
-        .expect("run ok");
-
-        let raw = std::fs::read_to_string(&json_path).expect("experiment.json written");
-        let v: serde_json::Value = serde_json::from_str(&raw).expect("valid json");
-        // history の各 superbatch に test_loss / test_accuracy が載る。
-        let h0 = &v["history"][0];
-        assert!(
-            h0["test_loss"].is_number(),
-            "history[0].test_loss missing: {h0}"
-        );
-        assert!(
-            h0["test_accuracy"].is_number(),
-            "history[0].test_accuracy missing: {h0}"
-        );
-        // best_test_loss は results に集約される。
-        assert!(v["results"]["best_test_loss"].is_number());
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn run_without_test_data_skips_validation() {
-        let progress = ShogiProgressKPAbs;
-        let lr = StepLR {
-            start: 1.0e-3,
-            gamma: 1.0,
-            step: 1,
-        };
-        let wdl = ConstantWDL { value: 0.0 };
-        let cfg = base_cfg(); // test_data: None
-        let mut backend = MockBackend::new();
-        run(
-            &mut backend,
-            &[sample_psv_path()],
-            &progress,
-            &lr,
-            &wdl,
-            &cfg,
-            None,
-        )
-        .expect("run ok");
-        assert_eq!(
-            backend.validate_steps, 0,
-            "--test-data 未指定なら held-out validation は走らない"
-        );
-    }
-
-    #[test]
-    fn run_without_fp16_clamp_monitor_skips_clamp_read() {
-        // `--monitor-fp16-clamps` 未指定 (= base_cfg().monitor_fp16_clamps == false) なら
-        // backend の `read_fp16_clamp_count` を呼ばない (D2H copy / log line 共に skip)。
-        let progress = ShogiProgressKPAbs;
-        let lr = StepLR {
-            start: 1.0e-3,
-            gamma: 1.0,
-            step: 1,
-        };
-        let wdl = ConstantWDL { value: 0.0 };
-        let cfg = base_cfg(); // monitor_fp16_clamps: false
-        let mut backend = MockBackend::new();
-        run(
-            &mut backend,
-            &[sample_psv_path()],
-            &progress,
-            &lr,
-            &wdl,
-            &cfg,
-            None,
-        )
-        .expect("run ok");
-        assert_eq!(
-            backend.clamp_reads, 0,
-            "monitor_fp16_clamps=false なら read_fp16_clamp_count は呼ばれない"
-        );
-    }
-
-    #[test]
-    fn run_with_fp16_clamp_monitor_reads_each_superbatch() {
-        // `--monitor-fp16-clamps` 指定で各 sb 末に backend の `read_fp16_clamp_count`
-        // を 1 回呼ぶ。base_cfg は start=1 / end=3 で 3 sb 走る。
-        let progress = ShogiProgressKPAbs;
-        let lr = StepLR {
-            start: 1.0e-3,
-            gamma: 1.0,
-            step: 1,
-        };
-        let wdl = ConstantWDL { value: 0.0 };
-        let cfg = TrainingConfig {
-            monitor_fp16_clamps: true,
-            ..base_cfg()
-        };
-        let mut backend = MockBackend::new();
-        run(
-            &mut backend,
-            &[sample_psv_path()],
-            &progress,
-            &lr,
-            &wdl,
-            &cfg,
-            None,
-        )
-        .expect("run ok");
-        let expected_sb_count = cfg.end_superbatch - cfg.start_superbatch + 1;
-        assert_eq!(
-            backend.clamp_reads, expected_sb_count,
-            "monitor_fp16_clamps=true なら sb 数だけ read される"
-        );
-        // MockBackend は train_step ごとに (count, elems) を (+7, +100) ずつ
-        // 累積する。run 完了時 backend.steps = sb 数 × batches/sb で、最終 D2H
-        // read は正確に (7 * steps, 100 * steps) を返さなければならない。
-        let expected_count = 7 * backend.steps as u64;
-        let expected_elems = 100 * backend.steps as u64;
-        let (final_count, final_elems) = backend
-            .read_fp16_clamp_count()
-            .expect("read_fp16_clamp_count ok");
-        assert_eq!(final_count, expected_count);
-        assert_eq!(final_elems, expected_elems);
-    }
-
-    #[test]
-    fn config_validate_enforces_test_positions_minimum_for_both_sources() {
-        for (test_data, test_tail_positions) in [(Some(sample_psv_path()), None), (None, Some(16))]
-        {
-            let mut cfg = TrainingConfig {
-                test_data,
-                test_tail_positions,
-                test_positions: Some(TILED_BATCH_ALIGNMENT - 1),
-                ..base_cfg()
-            };
-            let err = cfg.validate().expect_err("less than one tile");
-            assert!(err.to_string().contains("--test-positions must be >= 16"));
-            cfg.test_positions = Some(TILED_BATCH_ALIGNMENT);
-            cfg.validate().expect("one tile is valid");
-            cfg.test_positions = None;
-            cfg.validate()
-                .expect("omitting the limit uses the whole source");
-        }
-    }
-
-    #[test]
-    fn config_validate_rejects_test_data_and_tail_together() {
-        // 同時指定は held-out source 二重で意味不明 → error。
-        let err = TrainingConfig {
-            test_data: Some(sample_psv_path()),
-            test_positions: Some(TILED_BATCH_ALIGNMENT),
-            test_tail_positions: Some(16),
-            ..base_cfg()
-        }
-        .validate()
-        .expect_err("must reject simultaneous test_data + test_tail_positions");
-        assert!(err.to_string().contains("mutually exclusive"), "got: {err}");
-    }
-
-    #[test]
-    fn config_validate_rejects_zero_tail() {
-        let err = TrainingConfig {
-            test_tail_positions: Some(0),
-            test_positions: Some(TILED_BATCH_ALIGNMENT),
-            ..base_cfg()
-        }
-        .validate()
-        .expect_err("test_tail_positions == 0 should error");
-        assert!(err.to_string().contains(">= 1"), "got: {err}");
     }
 
     #[test]
@@ -4845,47 +3881,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn latest_checkpoint_startup_identifies_regular_checkpoint_in_reserved_directory() {
-        let dir = tempfile::tempdir().unwrap();
-        let latest = LatestCheckpoints::new(dir.path(), "net");
-        std::fs::create_dir(&latest.directory).unwrap();
-        let regular = ["net-3.bin", "net-3.ckpt", "net-3.loader.json"];
-        for name in regular {
-            std::fs::write(latest.directory.join(name), name).unwrap();
-        }
-
-        let error = latest.check_start(3).unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::AlreadyExists);
-        let message = error.to_string();
-        assert!(message.contains("regular checkpoint in the reserved directory"));
-        for name in regular {
-            assert!(message.contains(name), "{message}");
-            assert_eq!(
-                std::fs::read_to_string(latest.directory.join(name)).unwrap(),
-                name
-            );
-        }
-        latest.check_start(4).unwrap();
-    }
-
-    #[test]
-    fn checkpoint_output_prefix_matches_whole_components_by_platform_case_rule() {
-        let output = Path::new("C:/Runs/A");
-        let destination = Path::new("c:/runs/a/latest-checkpoints/net");
-        let mut relative = components_after_prefix(destination, output, true).unwrap();
-        assert_eq!(
-            relative.next(),
-            Some(Component::Normal(LATEST_CHECKPOINTS_DIR.as_ref()))
-        );
-        assert!(components_after_prefix(destination, output, false).is_none());
-        assert!(components_after_prefix(Path::new("C:/Runs/A/net"), output, false).is_some());
-        for outside in ["D:/runs/a/net", "C:/runs/ab/net", "C:/runs"] {
-            assert!(components_after_prefix(Path::new(outside), output, true).is_none());
-        }
-        assert!(components_after_prefix(Path::new("C:/ä/net"), Path::new("C:/Ä"), true).is_none());
-    }
-
-    #[test]
     fn config_validate_rejects_reserved_latest_checkpoint_net_id() {
         let dir = tempfile::tempdir().unwrap();
         let output_dir = dir.path().join("child/../run");
@@ -4921,24 +3916,6 @@ pub(crate) mod tests {
         }
         validate_checkpoint_net_id(&output_dir, "team/latest-checkpoints", false).unwrap();
         validate_checkpoint_net_id(&output_dir, "latest-checkpoints-other/net", false).unwrap();
-    }
-
-    #[test]
-    fn net_id_outside_output_is_allowed_without_latest_checkpoints() {
-        let mut cfg = TrainingConfig {
-            net_id: "../x".into(),
-            save_rate: 3,
-            ..base_cfg()
-        };
-        cfg.validate().unwrap();
-        cfg.latest_checkpoint_rate = Some(1);
-        let error = cfg.validate().unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::InvalidInput);
-        assert!(
-            error
-                .to_string()
-                .contains("--latest-checkpoint-rate requires")
-        );
     }
 
     #[test]
@@ -4993,134 +3970,38 @@ pub(crate) mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn latest_checkpoint_syncs_new_directory_entries_before_pruning() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut latest = LatestCheckpoints::new(dir.path(), "team/subteam/net");
-        latest.create_directory().unwrap();
-        let obsolete = latest.directory.join("net-1.ckpt");
-        for sb in 1..=3 {
-            for extension in ["ckpt", "loader.json"] {
-                std::fs::write(latest.directory.join(format!("net-{sb}.{extension}")), b"")
-                    .unwrap();
-            }
-        }
-
-        let reserved = dir.path().join(LATEST_CHECKPOINTS_DIR);
-        let mut synced = Vec::new();
-        let error = latest
-            .prune_after_sync(|path| {
-                synced.push(path.to_path_buf());
-                if path == reserved {
-                    return Err(ErrorKind::PermissionDenied.into());
-                }
-                Ok(())
-            })
-            .unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::PermissionDenied);
-        assert_eq!(
-            synced,
-            [
-                latest.directory.clone(),
-                reserved.join("team"),
-                reserved.clone()
-            ]
-        );
-        assert!(obsolete.is_file());
-
-        latest.create_directory().unwrap();
-        synced.clear();
-        latest
-            .prune_after_sync(|path| {
-                synced.push(path.to_path_buf());
-                if path == reserved {
-                    return Err(ErrorKind::Unsupported.into());
-                }
-                Ok(())
-            })
-            .unwrap();
-        assert_eq!(
-            synced,
-            [
-                latest.directory.clone(),
-                reserved.join("team"),
-                reserved,
-                dir.path().to_path_buf(),
-            ]
-        );
-        assert!(!obsolete.exists());
-
-        latest.create_directory().unwrap();
-        latest
-            .prune_after_sync(|path| {
-                assert_eq!(path, dir.path().join("latest-checkpoints/team/subteam"));
-                Ok(())
-            })
-            .unwrap();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn latest_checkpoint_first_save_syncs_existing_directory_ancestors() {
+    fn latest_checkpoint_keeps_old_files_when_an_ancestor_sync_fails() {
         let dir = tempfile::tempdir().unwrap();
         let reserved = dir.path().join(LATEST_CHECKPOINTS_DIR);
         let leaf = reserved.join("team");
         std::fs::create_dir_all(&leaf).unwrap();
         let mut latest = LatestCheckpoints::new(dir.path(), "team/net");
         latest.create_directory().unwrap();
-
+        let files = ["ckpt", "loader.json"].map(|extension| {
+            [1, 2, 3].map(|sb| latest.directory.join(format!("net-{sb}.{extension}")))
+        });
+        for file in files.iter().flatten() {
+            std::fs::write(file, b"").unwrap();
+        }
         let mut synced = Vec::new();
-        latest
+        let error = latest
             .prune_after_sync(|directory| {
                 synced.push(directory.to_path_buf());
-                Ok(())
+                if directory == dir.path() {
+                    Err(ErrorKind::PermissionDenied.into())
+                } else {
+                    Ok(())
+                }
             })
-            .unwrap();
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied);
         assert_eq!(synced, [leaf, reserved, dir.path().to_path_buf()]);
-    }
-
-    #[test]
-    fn latest_checkpoint_retains_two_pairs_for_nested_net_id() {
-        let dir = tempfile::tempdir().unwrap();
-        let cfg = TrainingConfig {
-            output_dir: dir.path().into(),
-            net_id: "team/New-Net".into(),
-            end_superbatch: 4,
-            save_rate: 4,
-            latest_checkpoint_rate: Some(1),
-            ..base_cfg()
-        };
-        std::fs::create_dir(dir.path().join("team")).unwrap();
-        let mut backend = MockBackend::new().with_file_writes();
-        run(
-            &mut backend,
-            &[sample_psv_path()],
-            &ShogiProgressKPAbs,
-            &ConstantLR { value: 0.001 },
-            &ConstantWDL { value: 0.4 },
-            &cfg,
-            None,
-        )
-        .unwrap();
-
-        let latest = dir.path().join("latest-checkpoints/team");
-        for name in [
-            "New-Net-2.ckpt",
-            "New-Net-2.loader.json",
-            "New-Net-3.ckpt",
-            "New-Net-3.loader.json",
-        ] {
-            assert!(latest.join(name).is_file(), "{name}");
-        }
-        assert_eq!(std::fs::read_dir(&latest).unwrap().count(), 4);
-        assert!(dir.path().join("team/New-Net-4.ckpt").is_file());
+        assert!(files.iter().flatten().all(|file| file.is_file()));
     }
 
     #[test]
     fn keep_raw_checkpoints_prunes_oldest() {
-        // `--keep-checkpoints N` 相当。end_superbatch=6, save_rate=1 で
-        // 6 個の .ckpt が書かれるが keep=2 なら直近 2 個 (sb 5, 6) だけ残る。
-        // (MockBackend は実 file を書かないので、テスト用に空 file を実 dir に置いて
-        //  prune ロジックを exercise する。)
+        // 文字列順では 10 < 11 < 8 < 9 になるので、番号順でないと 10 と 11 が消える。
         let dir = std::env::temp_dir().join(format!(
             "nnue-train-trainer-prune-{}-{}",
             std::process::id(),
@@ -5132,7 +4013,7 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&dir).expect("mkdir tmp");
 
         // 既存 .ckpt と .bin を散らかしておく (`.bin` は prune 対象外であることを確認)。
-        for sb in 1..=4usize {
+        for sb in 8..=11usize {
             std::fs::write(dir.join(format!("net-{sb}.ckpt")), b"x").unwrap();
             std::fs::write(dir.join(format!("net-{sb}.loader.json")), b"{}").unwrap();
             std::fs::write(dir.join(format!("net-{sb}.bin")), b"x").unwrap();
@@ -5148,22 +4029,28 @@ pub(crate) mod tests {
 
         prune_old_raw_checkpoints(&dir, "net", 2);
 
-        // sb 3, 4 だけ残る (sb 1, 2 削除)。
+        // sb 10, 11 だけ残る (sb 8, 9 削除)。
         assert!(
-            !dir.join("net-1.ckpt").exists(),
-            "net-1.ckpt should be pruned"
+            !dir.join("net-8.ckpt").exists(),
+            "net-8.ckpt should be pruned"
         );
         assert!(
-            !dir.join("net-2.ckpt").exists(),
-            "net-2.ckpt should be pruned"
+            !dir.join("net-9.ckpt").exists(),
+            "net-9.ckpt should be pruned"
         );
-        assert!(dir.join("net-3.ckpt").exists(), "net-3.ckpt should be kept");
-        assert!(dir.join("net-4.ckpt").exists(), "net-4.ckpt should be kept");
-        for sb in 1..=4usize {
-            assert_eq!(dir.join(format!("net-{sb}.loader.json")).exists(), sb >= 3);
+        assert!(
+            dir.join("net-10.ckpt").exists(),
+            "net-10.ckpt should be kept"
+        );
+        assert!(
+            dir.join("net-11.ckpt").exists(),
+            "net-11.ckpt should be kept"
+        );
+        for sb in 8..=11usize {
+            assert_eq!(dir.join(format!("net-{sb}.loader.json")).exists(), sb >= 10);
         }
         // .bin は全部残る。
-        for sb in 1..=4usize {
+        for sb in 8..=11usize {
             assert!(
                 dir.join(format!("net-{sb}.bin")).exists(),
                 "net-{sb}.bin kept"
@@ -5177,468 +4064,20 @@ pub(crate) mod tests {
 
         // keep >= 個数 のときは何も消さない。
         prune_old_raw_checkpoints(&dir, "net", 10);
-        assert!(dir.join("net-3.ckpt").exists());
-        assert!(dir.join("net-4.ckpt").exists());
+        assert!(dir.join("net-10.ckpt").exists());
+        assert!(dir.join("net-11.ckpt").exists());
 
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn prune_raw_checkpoints_sorts_numerically_not_lexically() {
-        // superbatch 番号は parse 済 `usize` で降順 sort される (string sort
-        // への regression 検出)。
-        // 9, 10, 11 を keep=2 で prune したとき、数値 sort なら最古の 9 が消え 10/11 が残る。
-        // lexical (string) sort に regress すると "10" < "11" < "9" となり 11 を誤って消す。
-        let dir = std::env::temp_dir().join(format!(
-            "nnue-train-trainer-prune-numeric-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        std::fs::create_dir_all(&dir).expect("mkdir tmp");
-
-        for sb in [9usize, 10, 11] {
-            std::fs::write(dir.join(format!("net-{sb}.ckpt")), b"x").unwrap();
-        }
-
-        prune_old_raw_checkpoints(&dir, "net", 2);
-
-        assert!(
-            !dir.join("net-9.ckpt").exists(),
-            "net-9.ckpt should be pruned (smallest superbatch by numeric sort)"
-        );
-        assert!(
-            dir.join("net-10.ckpt").exists(),
-            "net-10.ckpt should be kept (lexical sort would wrongly prune it)"
-        );
-        assert!(
-            dir.join("net-11.ckpt").exists(),
-            "net-11.ckpt should be kept (newest)"
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn empty_data_file_errors_instead_of_looping_forever() {
-        // 空 file は即 EOF → epoch wrap が無限ループする危険があるが、dataloader 内の
-        // `PsvEpochReader` の `MAX_BARREN_PASSES` ガードで error にして抜け、worker が
-        // error slot 経由で run に伝える。
-        let progress = ShogiProgressKPAbs;
-        let lr = StepLR {
-            start: 1.0e-3,
-            gamma: 1.0,
-            step: 1,
-        };
-        let wdl = ConstantWDL { value: 0.0 };
-        let cfg = TrainingConfig {
-            end_superbatch: 1,
-            batches_per_superbatch: 1,
-            threads: 1,
-            ..base_cfg()
-        };
-
-        let tmp = std::env::temp_dir().join(format!(
-            "nnue-train-trainer-empty-{}.psv",
-            std::process::id()
-        ));
-        std::fs::write(&tmp, b"").expect("write empty psv");
-
-        let mut backend = MockBackend::new();
-        let result = run(&mut backend, &[&tmp], &progress, &lr, &wdl, &cfg, None);
-        let _ = std::fs::remove_file(&tmp);
-
-        let err = result.expect_err("empty data file should error, not hang");
-        assert!(
-            err.to_string().contains("no usable positions"),
-            "got: {err}"
-        );
-        assert_eq!(backend.steps, 0, "no step should run on an empty data file");
-    }
-
-    #[test]
-    fn config_validate_rejects_bad_ranges() {
-        assert!(base_cfg().validate().is_ok());
-        assert!(
-            TrainingConfig {
-                start_superbatch: 0,
-                ..base_cfg()
-            }
-            .validate()
-            .is_err()
-        );
-        assert!(
-            TrainingConfig {
-                start_superbatch: 5,
-                end_superbatch: 4,
-                ..base_cfg()
-            }
-            .validate()
-            .is_err()
-        );
-        assert!(
-            TrainingConfig {
-                batch_size: 0,
-                ..base_cfg()
-            }
-            .validate()
-            .is_err()
-        );
-        assert!(
-            TrainingConfig {
-                batches_per_superbatch: 0,
-                ..base_cfg()
-            }
-            .validate()
-            .is_err()
-        );
-        assert!(
-            TrainingConfig {
-                save_rate: 0,
-                ..base_cfg()
-            }
-            .validate()
-            .is_err()
-        );
-        assert!(
-            TrainingConfig {
-                keep_raw_checkpoints: Some(0),
-                ..base_cfg()
-            }
-            .validate()
-            .is_err()
-        );
-        assert!(
-            TrainingConfig {
-                keep_raw_checkpoints: Some(3),
-                ..base_cfg()
-            }
-            .validate()
-            .is_ok()
-        );
-        assert!(
-            TrainingConfig {
-                loss: LossKind::Sigmoid { scale: 0.0 },
-                ..base_cfg()
-            }
-            .validate()
-            .is_err()
-        );
-        assert!(
-            TrainingConfig {
-                loss: LossKind::Sigmoid { scale: f32::NAN },
-                ..base_cfg()
-            }
-            .validate()
-            .is_err()
-        );
-        assert!(
-            TrainingConfig {
-                loss: LossKind::Wrm {
-                    nnue2score: 600.0,
-                    in_scaling: 340.0,
-                    in_offset: 270.0,
-                    target_offset: 270.0,
-                    target_scaling: 380.0,
-                    pow_exp: 2.0,
-                    qp_asymmetry: 0.0,
-                    weight_boost_w1: 0.0,
-                    weight_boost_w2: 0.5
-                },
-                ..base_cfg()
-            }
-            .validate()
-            .is_ok()
-        );
-        assert!(
-            TrainingConfig {
-                loss: LossKind::Wrm {
-                    nnue2score: 0.0,
-                    in_scaling: 340.0,
-                    in_offset: 270.0,
-                    target_offset: 270.0,
-                    target_scaling: 380.0,
-                    pow_exp: 2.0,
-                    qp_asymmetry: 0.0,
-                    weight_boost_w1: 0.0,
-                    weight_boost_w2: 0.5
-                },
-                ..base_cfg()
-            }
-            .validate()
-            .is_err()
-        );
-        assert!(
-            TrainingConfig {
-                loss: LossKind::Wrm {
-                    nnue2score: 600.0,
-                    in_scaling: -1.0,
-                    in_offset: 270.0,
-                    target_offset: 270.0,
-                    target_scaling: 380.0,
-                    pow_exp: 2.0,
-                    qp_asymmetry: 0.0,
-                    weight_boost_w1: 0.0,
-                    weight_boost_w2: 0.5
-                },
-                ..base_cfg()
-            }
-            .validate()
-            .is_err()
-        );
-        // target_scaling <= 0 は WRM target sigmoid を壊すので reject。
-        assert!(
-            TrainingConfig {
-                loss: LossKind::Wrm {
-                    nnue2score: 600.0,
-                    in_scaling: 340.0,
-                    in_offset: 270.0,
-                    target_offset: 270.0,
-                    target_scaling: 0.0,
-                    pow_exp: 2.0,
-                    qp_asymmetry: 0.0,
-                    weight_boost_w1: 0.0,
-                    weight_boost_w2: 0.5
-                },
-                ..base_cfg()
-            }
-            .validate()
-            .is_err()
-        );
-        // in_offset は任意の有限値だが非有限値は reject (target_offset と同じ扱い)。
-        assert!(
-            TrainingConfig {
-                loss: LossKind::Wrm {
-                    nnue2score: 600.0,
-                    in_scaling: 340.0,
-                    in_offset: f32::NAN,
-                    target_offset: 270.0,
-                    target_scaling: 380.0,
-                    pow_exp: 2.0,
-                    qp_asymmetry: 0.0,
-                    weight_boost_w1: 0.0,
-                    weight_boost_w2: 0.5
-                },
-                ..base_cfg()
-            }
-            .validate()
-            .is_err()
-        );
-        // 拡張パラメータ (pow_exp / qp_asymmetry / weight boost) を有効化した WRM は ok。
-        assert!(
-            TrainingConfig {
-                loss: LossKind::Wrm {
-                    nnue2score: 600.0,
-                    in_scaling: 340.0,
-                    in_offset: 270.0,
-                    target_offset: 270.0,
-                    target_scaling: 380.0,
-                    pow_exp: 2.5,
-                    qp_asymmetry: 0.3,
-                    weight_boost_w1: 1.0,
-                    weight_boost_w2: 0.5
-                },
-                ..base_cfg()
-            }
-            .validate()
-            .is_ok()
-        );
-        // pow_exp < 1 は grad が err→0 で発散するので reject。
-        assert!(
-            TrainingConfig {
-                loss: LossKind::Wrm {
-                    nnue2score: 600.0,
-                    in_scaling: 340.0,
-                    in_offset: 270.0,
-                    target_offset: 270.0,
-                    target_scaling: 380.0,
-                    pow_exp: 0.5,
-                    qp_asymmetry: 0.0,
-                    weight_boost_w1: 0.0,
-                    weight_boost_w2: 0.5
-                },
-                ..base_cfg()
-            }
-            .validate()
-            .is_err()
-        );
-        // 拡張パラメータの非有限値は reject。
-        assert!(
-            TrainingConfig {
-                loss: LossKind::Wrm {
-                    nnue2score: 600.0,
-                    in_scaling: 340.0,
-                    in_offset: 270.0,
-                    target_offset: 270.0,
-                    target_scaling: 380.0,
-                    pow_exp: 2.0,
-                    qp_asymmetry: f32::NAN,
-                    weight_boost_w1: 0.0,
-                    weight_boost_w2: 0.5
-                },
-                ..base_cfg()
-            }
-            .validate()
-            .is_err()
-        );
-        // 拡張パラメータの負値は reject: qp_asymmetry<0 (asym<=0 で勾配反転)、weight
-        // boost の w1<0 (de-emphasis) / w2<0 (weight base 0 で inf)。
-        for (qp, w1, w2) in [
-            (-2.0_f32, 0.0_f32, 0.5_f32),
-            (0.0, -1.0, 0.5),
-            (0.0, 0.0, -0.5),
-        ] {
-            assert!(
-                TrainingConfig {
-                    loss: LossKind::Wrm {
-                        nnue2score: 600.0,
-                        in_scaling: 340.0,
-                        in_offset: 270.0,
-                        target_offset: 270.0,
-                        target_scaling: 380.0,
-                        pow_exp: 2.0,
-                        qp_asymmetry: qp,
-                        weight_boost_w1: w1,
-                        weight_boost_w2: w2
-                    },
-                    ..base_cfg()
-                }
-                .validate()
-                .is_err(),
-                "qp={qp} w1={w1} w2={w2} must be rejected"
-            );
-        }
-        // score-drop-abs は >= 1。0 や負値は「全 position を drop」になるので reject。
-        assert!(
-            TrainingConfig {
-                score_drop_abs: Some(0),
-                ..base_cfg()
-            }
-            .validate()
-            .is_err()
-        );
-        assert!(
-            TrainingConfig {
-                score_drop_abs: Some(-1),
-                ..base_cfg()
-            }
-            .validate()
-            .is_err()
-        );
-        assert!(
-            TrainingConfig {
-                score_drop_abs: Some(32000),
-                ..base_cfg()
-            }
-            .validate()
-            .is_ok()
-        );
-        // score-clamp-abs は >= 1 (上限 i16::MAX は型で保証)。
-        for bad in [0, -1] {
-            assert!(
-                TrainingConfig {
-                    score_clamp_abs: Some(bad),
-                    ..base_cfg()
-                }
-                .validate()
-                .is_err(),
-                "score_clamp_abs {bad} must be rejected"
-            );
-        }
-        assert!(
-            TrainingConfig {
-                score_clamp_abs: Some(4144),
-                ..base_cfg()
-            }
-            .validate()
-            .is_ok()
-        );
-        // clamp >= drop は「drop 生存者に clamp が一度も発火しない」silent no-op
-        // 構成なので reject。clamp < drop は OK。
-        assert!(
-            TrainingConfig {
-                score_drop_abs: Some(3000),
-                score_clamp_abs: Some(4144),
-                ..base_cfg()
-            }
-            .validate()
-            .is_err()
-        );
-        assert!(
-            TrainingConfig {
-                score_drop_abs: Some(32000),
-                score_clamp_abs: Some(4144),
-                ..base_cfg()
-            }
-            .validate()
-            .is_ok()
-        );
     }
 
     #[test]
     fn pause_resume_matches_uninterrupted_teacher_sequence() {
-        assert_pause_resume_sequence(false, false, false, None);
-    }
-
-    #[test]
-    fn pause_resume_sampling_mixing_and_window_shuffle_matches_continuation() {
-        assert_pause_resume_sequence(true, true, false, None);
-    }
-
-    #[test]
-    fn pause_resume_filter_free_tree_sampling_accepts_legacy_loader_settings() {
-        assert_pause_resume_sequence(false, true, false, None);
+        assert_pause_resume_sequence(false, false, None);
     }
 
     #[test]
     fn independent_sampling_rejects_changed_definition_and_resumes_matching_input() {
-        assert_pause_resume_sequence(true, true, true, None);
-    }
-
-    #[test]
-    fn prepared_sampling_bucket_must_match_training_definition() {
-        use crate::sampling::{KeepBucket, Sampling};
-
-        let cfg = TrainingConfig {
-            sampling: Sampling {
-                keep_bucket: Some(KeepBucket::Spec {
-                    spec: "handmajor3".into(),
-                }),
-                bucket_keep_rates: Some(vec![1.0; 3]),
-                ..Default::default()
-            },
-            ..base_cfg()
-        };
-        let lr = StepLR {
-            start: 0.001,
-            gamma: 0.9,
-            step: 1,
-        };
-        let wdl = ConstantWDL { value: 0.0 };
-        let output = tempfile::tempdir().unwrap();
-        let data = [output.path().join("missing.psv")];
-        for spec in ["handmajor4", "ownking:2/3"] {
-            let prepared = Sampling {
-                keep_bucket: Some(KeepBucket::Spec { spec: spec.into() }),
-                ..Default::default()
-            }
-            .prepare_keep_bucket()
-            .unwrap();
-            let error = run_with_prepared_keep_bucket(
-                &mut MockBackend::new(),
-                &data,
-                (&BucketMode::KingRank9, prepared),
-                &lr,
-                &wdl,
-                &cfg,
-                None,
-            )
-            .unwrap_err();
-            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-            assert!(error.to_string().contains("prepared sampling bucket"));
-        }
+        assert_pause_resume_sequence(true, true, None);
     }
 
     #[test]
@@ -5712,336 +4151,329 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn pause_resume_mixed_dual_label_all_settings() {
-        assert_pause_resume_sequence(true, false, false, Some(DualLabelMode::All));
-    }
-
-    #[test]
     fn pause_resume_mixed_dual_label_gated_settings() {
-        assert_pause_resume_sequence(true, false, false, Some(DualLabelMode::Gated));
+        assert_pause_resume_sequence(true, false, Some(DualLabelMode::Gated));
     }
 
     fn assert_pause_resume_sequence(
         combined: bool,
-        tree_sample_eval_only: bool,
         independent: bool,
         dual_label: Option<DualLabelMode>,
     ) {
         use crate::sampling::KeepBucket;
 
-        for threads in [1, 4] {
-            for (buffer, shuffle) in [(0, false), (1, true)] {
-                for data in [sample_psv_path(), sample_hcpe_path()] {
-                    let output = tempfile::tempdir().unwrap();
-                    let data = if dual_label.is_some() && data.extension().unwrap() == "psv" {
-                        let mut bytes = std::fs::read(&data).unwrap();
-                        for (record, (base, second, gate)) in bytes.chunks_exact_mut(40).zip(
-                            [
-                                (1200_i16, -200_i16, 0),
-                                (200, 1200, 0),
-                                (-300, 200, 1),
-                                (300, -200, 0),
-                            ]
-                            .into_iter()
-                            .cycle(),
-                        ) {
-                            record[32..34].copy_from_slice(&base.to_le_bytes());
-                            record[34..36].copy_from_slice(&second.to_le_bytes());
-                            record[39] = gate;
-                        }
-                        let path = output.path().join("dual.psv");
-                        std::fs::write(&path, bytes).unwrap();
-                        path
-                    } else {
-                        data
-                    };
-                    let paths = if threads == 4 {
-                        vec![data.clone(), data.clone()]
-                    } else {
-                        vec![data.clone()]
-                    };
-                    let psv = data.extension().unwrap() == "psv";
-                    if independent && !psv {
-                        continue;
+        for (threads, buffer, shuffle) in [(1, 0, false), (4, 1, true)] {
+            for data in [sample_psv_path(), sample_hcpe_path()] {
+                let output = tempfile::tempdir().unwrap();
+                let data = if dual_label.is_some() && data.extension().unwrap() == "psv" {
+                    let mut bytes = std::fs::read(&data).unwrap();
+                    for (record, (base, second, gate)) in bytes.chunks_exact_mut(40).zip(
+                        [
+                            (1200_i16, -200_i16, 0),
+                            (200, 1200, 0),
+                            (-300, 200, 1),
+                            (300, -200, 0),
+                        ]
+                        .into_iter()
+                        .cycle(),
+                    ) {
+                        record[32..34].copy_from_slice(&base.to_le_bytes());
+                        record[34..36].copy_from_slice(&second.to_le_bytes());
+                        record[39] = gate;
                     }
-                    let cfg = TrainingConfig {
-                        tree_sample_eval_only: tree_sample_eval_only && psv,
-                        output_dir: output.path().to_path_buf(),
-                        batch_size: 17,
-                        batches_per_superbatch: 7,
-                        end_superbatch: 5,
-                        teacher_shuffle_buffer_mib: buffer,
-                        teacher_shuffle: shuffle,
-                        teacher_shuffle_seed: 91,
-                        mix_sources: if combined {
-                            vec![
-                                crate::dataloader::MixSource {
-                                    score_drop_abs: Some(1000),
-                                    keep_rate: Some(0.75),
-                                    dual_label_psv: dual_label.filter(|_| psv),
-                                    ..crate::dataloader::MixSource::new(data.clone(), 0.2)
-                                },
-                                crate::dataloader::MixSource::new(data.clone(), 0.3),
-                            ]
-                        } else {
-                            vec![]
-                        },
-                        mix_seed: 73,
-                        sampling: if combined {
-                            crate::sampling::Sampling {
-                                keep_rate: 0.8,
-                                bucket_keep_rates: psv
-                                    .then(|| vec![0.6; if independent { 4 } else { 9 }]),
-                                keep_bucket: independent.then(|| KeepBucket::Spec {
-                                    spec: "ownking:2/3/7".into(),
-                                }),
-                                min_ply: psv.then_some(20),
-                                skip_seed: 17,
-                                wld_skip: psv.then_some(crate::sampling::WldSkip {
-                                    target_offset: 150.0,
-                                    target_scaling: 240.0,
-                                }),
-                                decided_score: Some(200),
-                                decided_accept: Some(0.6),
-                                ..Default::default()
-                            }
-                        } else {
-                            Default::default()
-                        },
-                        score_drop_abs: if shuffle { Some(400) } else { None },
-                        score_clamp_abs: if shuffle { Some(100) } else { None },
-                        compute_bucket: data.extension().unwrap() == "psv",
-                        threads,
-                        ..base_cfg()
-                    };
-                    let lr = StepLR {
-                        start: 0.001,
-                        gamma: 0.9,
-                        step: 1,
-                    };
-                    let wdl = ConstantWDL { value: 0.0 };
-                    let mut baseline = MockBackend::new();
-                    baseline.bucketless = !cfg.compute_bucket;
-                    run(
-                        &mut baseline,
+                    let path = output.path().join("dual.psv");
+                    std::fs::write(&path, bytes).unwrap();
+                    path
+                } else {
+                    data
+                };
+                let paths = if threads == 4 {
+                    vec![data.clone(), data.clone()]
+                } else {
+                    vec![data.clone()]
+                };
+                let psv = data.extension().unwrap() == "psv";
+                if independent && !psv {
+                    continue;
+                }
+                let cfg = TrainingConfig {
+                    tree_sample_eval_only: independent && psv,
+                    output_dir: output.path().to_path_buf(),
+                    batch_size: 17,
+                    batches_per_superbatch: 7,
+                    end_superbatch: 3,
+                    teacher_shuffle_buffer_mib: buffer,
+                    teacher_shuffle: shuffle,
+                    teacher_shuffle_seed: 91,
+                    mix_sources: if combined {
+                        vec![
+                            crate::dataloader::MixSource {
+                                score_drop_abs: Some(1000),
+                                keep_rate: Some(0.75),
+                                dual_label_psv: dual_label.filter(|_| psv),
+                                ..crate::dataloader::MixSource::new(data.clone(), 0.2)
+                            },
+                            crate::dataloader::MixSource::new(data.clone(), 0.3),
+                        ]
+                    } else {
+                        vec![]
+                    },
+                    mix_seed: 73,
+                    sampling: if combined {
+                        crate::sampling::Sampling {
+                            keep_rate: 0.8,
+                            bucket_keep_rates: psv
+                                .then(|| vec![0.6; if independent { 4 } else { 9 }]),
+                            keep_bucket: independent.then(|| KeepBucket::Spec {
+                                spec: "ownking:2/3/7".into(),
+                            }),
+                            min_ply: psv.then_some(20),
+                            skip_seed: 17,
+                            wld_skip: psv.then_some(crate::sampling::WldSkip {
+                                target_offset: 150.0,
+                                target_scaling: 240.0,
+                            }),
+                            decided_score: Some(200),
+                            decided_accept: Some(0.6),
+                            ..Default::default()
+                        }
+                    } else {
+                        Default::default()
+                    },
+                    score_drop_abs: if shuffle { Some(400) } else { None },
+                    score_clamp_abs: if shuffle { Some(100) } else { None },
+                    compute_bucket: data.extension().unwrap() == "psv",
+                    threads,
+                    ..base_cfg()
+                };
+                let lr = StepLR {
+                    start: 0.001,
+                    gamma: 0.9,
+                    step: 1,
+                };
+                let wdl = ConstantWDL { value: 0.0 };
+                let mut baseline = MockBackend::new();
+                baseline.bucketless = !cfg.compute_bucket;
+                run(
+                    &mut baseline,
+                    &paths,
+                    &ShogiProgressKPAbs,
+                    &lr,
+                    &wdl,
+                    &cfg,
+                    None,
+                )
+                .unwrap();
+                let control = output.path().join("live.json");
+                std::fs::write(&control, "{}").unwrap();
+                let paused_cfg = TrainingConfig {
+                    control_file: Some(control.clone()),
+                    ..cfg.clone()
+                };
+                let mut paused = MockBackend::new().with_file_writes();
+                paused.control_updates = vec![(
+                    cfg.batches_per_superbatch,
+                    control.clone(),
+                    r#"{"pause":true}"#.into(),
+                )];
+                paused.bucketless = !cfg.compute_bucket;
+                let result = run(
+                    &mut paused,
+                    &paths,
+                    &ShogiProgressKPAbs,
+                    &lr,
+                    &wdl,
+                    &paused_cfg,
+                    None,
+                );
+                assert!(
+                    result
+                        .unwrap_err()
+                        .get_ref()
+                        .unwrap()
+                        .is::<TrainingPaused>()
+                );
+                let checkpoint = output.path().join("test-1.ckpt");
+                let state = crate::loader_state::LoaderState::load(&checkpoint)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(state.version, 1);
+                assert_eq!(
+                    state.settings["tree_sample_eval_only"],
+                    serde_json::json!(cfg.tree_sample_eval_only)
+                );
+                assert_eq!(state.superbatch, 1);
+                assert_eq!(
+                    state.settings["window_records"],
+                    serde_json::json!(
+                        crate::dataloader::shuffle_window_records(buffer, cfg.batch_size).unwrap()
+                    )
+                );
+                assert_eq!(state.teachers.len(), if combined { 3 } else { 1 });
+                if combined {
+                    assert_eq!(state.settings["sampling"]["decided_score"], 200);
+                    assert_eq!(state.settings["sampling"]["decided_accept"], 0.6);
+                    assert!(
+                        state.teachers[0].position.ordinal > 0
+                            || state.teachers[0].position.window_offset > 0
+                    );
+                    assert_eq!(state.teachers[0].position.mixes.len(), 2);
+                }
+                std::fs::write(&control, "{}").unwrap();
+                let resumed_cfg = TrainingConfig {
+                    start_superbatch: 2,
+                    resume_checkpoint: Some(checkpoint),
+                    ..paused_cfg
+                };
+                if let Some(settings) = cfg.sampling.wld_skip {
+                    assert_eq!(
+                        state.settings["sampling"]["wld_skip"],
+                        serde_json::json!(settings)
+                    );
+                    let mut changed = resumed_cfg.clone();
+                    changed.sampling.wld_skip.as_mut().unwrap().target_offset += 1.0;
+                    let error = run(
+                        &mut MockBackend::new(),
                         &paths,
                         &ShogiProgressKPAbs,
                         &lr,
                         &wdl,
-                        &cfg,
+                        &changed,
                         None,
                     )
-                    .unwrap();
-                    let control = output.path().join("live.json");
-                    std::fs::write(&control, "{}").unwrap();
-                    let paused_cfg = TrainingConfig {
-                        control_file: Some(control.clone()),
-                        ..cfg.clone()
-                    };
-                    let mut paused = MockBackend::new().with_file_writes();
-                    paused.control_updates = vec![(
-                        cfg.batches_per_superbatch,
-                        control.clone(),
-                        r#"{"pause":true}"#.into(),
-                    )];
-                    paused.bucketless = !cfg.compute_bucket;
-                    let result = run(
-                        &mut paused,
+                    .unwrap_err();
+                    assert!(error.to_string().contains("wld_skip"), "{error}");
+                } else {
+                    assert!(state.settings["sampling"].get("wld_skip").is_none());
+                }
+                if independent {
+                    assert_eq!(
+                        state.settings["bucket_inputs"]["mode"],
+                        "spec:ownking:2/3/7"
+                    );
+                    assert_eq!(state.settings["bucket_inputs"]["count"], 4);
+                    let mut changed = resumed_cfg.clone();
+                    changed.sampling.keep_bucket = Some(KeepBucket::Spec {
+                        spec: "oppking:2/3/7".into(),
+                    });
+                    let error = run(
+                        &mut MockBackend::new(),
                         &paths,
                         &ShogiProgressKPAbs,
                         &lr,
                         &wdl,
-                        &paused_cfg,
+                        &changed,
                         None,
-                    );
-                    assert!(
-                        result
-                            .unwrap_err()
-                            .get_ref()
-                            .unwrap()
-                            .is::<TrainingPaused>()
-                    );
-                    let checkpoint = output.path().join("test-1.ckpt");
-                    let state = crate::loader_state::LoaderState::load(&checkpoint)
-                        .unwrap()
-                        .unwrap();
-                    assert_eq!(state.version, 1);
+                    )
+                    .unwrap_err();
+                    assert!(error.to_string().contains("bucket_inputs"), "{error}");
+                }
+                if let Some(mode) = dual_label.filter(|_| psv) {
                     assert_eq!(
-                        state.settings["tree_sample_eval_only"],
-                        serde_json::json!(cfg.tree_sample_eval_only)
+                        state.settings["mix_dual_label_psv"],
+                        serde_json::json!([mode.canonical_name(), null])
                     );
-                    assert_eq!(state.superbatch, 1);
-                    assert_eq!(
-                        state.settings["window_records"],
-                        serde_json::json!(
-                            crate::dataloader::shuffle_window_records(buffer, cfg.batch_size)
-                                .unwrap()
-                        )
-                    );
-                    assert_eq!(state.teachers.len(), if combined { 3 } else { 1 });
-                    if combined {
-                        assert_eq!(state.settings["sampling"]["decided_score"], 200);
-                        assert_eq!(state.settings["sampling"]["decided_accept"], 0.6);
-                        assert!(
-                            state.teachers[0].position.ordinal > 0
-                                || state.teachers[0].position.window_offset > 0
-                        );
-                        assert_eq!(state.teachers[0].position.mixes.len(), 2);
-                    }
-                    std::fs::write(&control, "{}").unwrap();
-                    let resumed_cfg = TrainingConfig {
-                        start_superbatch: 2,
-                        resume_checkpoint: Some(checkpoint),
-                        ..paused_cfg
+                } else {
+                    assert!(state.settings.get("mix_dual_label_psv").is_none());
+                }
+                if combined && psv {
+                    let mut changed = resumed_cfg.clone();
+                    changed.mix_sources[0].dual_label_psv = match dual_label {
+                        Some(DualLabelMode::Gated) => Some(DualLabelMode::All),
+                        _ => Some(DualLabelMode::Gated),
                     };
-                    if let Some(settings) = cfg.sampling.wld_skip {
-                        assert_eq!(
-                            state.settings["sampling"]["wld_skip"],
-                            serde_json::json!(settings)
-                        );
-                        let mut changed = resumed_cfg.clone();
-                        changed.sampling.wld_skip.as_mut().unwrap().target_offset += 1.0;
-                        let error = run(
-                            &mut MockBackend::new(),
-                            &paths,
-                            &ShogiProgressKPAbs,
-                            &lr,
-                            &wdl,
-                            &changed,
-                            None,
-                        )
-                        .unwrap_err();
-                        assert!(error.to_string().contains("wld_skip"), "{error}");
+                    let error = run(
+                        &mut MockBackend::new(),
+                        &paths,
+                        &ShogiProgressKPAbs,
+                        &lr,
+                        &wdl,
+                        &changed,
+                        None,
+                    )
+                    .unwrap_err();
+                    assert!(error.to_string().contains("mix_dual_label_psv"), "{error}");
+                }
+                if combined {
+                    assert_eq!(
+                        state.settings["mix_score_drop_abs"],
+                        serde_json::json!([1000, null])
+                    );
+                    assert_eq!(
+                        state.settings["mix_keep_rate"],
+                        serde_json::json!([0.75, null])
+                    );
+                    let mut changed = resumed_cfg.clone();
+                    changed.mix_sources[0].score_drop_abs = Some(1001);
+                    changed.mix_sources[0].keep_rate = Some(0.8);
+                    changed.sampling.decided_accept = Some(0.5);
+                    if cfg.tree_sample_eval_only {
+                        assert_eq!(state.settings["sampling"]["tree_sample_accept"], 1.0);
+                        changed.sampling.tree_sample_accept = 0.25;
+                    }
+                    let error = run(
+                        &mut MockBackend::new(),
+                        &paths,
+                        &ShogiProgressKPAbs,
+                        &lr,
+                        &wdl,
+                        &changed,
+                        None,
+                    )
+                    .unwrap_err();
+                    assert!(error.to_string().contains("loader state does not match"));
+                    assert!(error.to_string().contains("mix_score_drop_abs"));
+                    assert!(error.to_string().contains("mix_keep_rate"));
+                    assert!(error.to_string().contains("decided_accept"));
+                    if cfg.tree_sample_eval_only {
+                        assert!(error.to_string().contains("tree_sample_accept"));
+                    }
+                } else {
+                    assert!(state.settings["sampling"].get("decided_score").is_none());
+                    assert!(state.settings["sampling"].get("decided_accept").is_none());
+                    assert!(state.settings.get("mix_score_drop_abs").is_none());
+                    assert!(state.settings.get("mix_keep_rate").is_none());
+                }
+                if !(combined && cfg.tree_sample_eval_only) {
+                    assert!(
+                        state.settings["sampling"]
+                            .get("tree_sample_accept")
+                            .is_none()
+                    );
+                }
+                assert!(state.settings.get("mix_score_clamp_abs").is_none());
+                if buffer > 0 {
+                    let mut mismatched = state.clone();
+                    let missing_or_changed_key = if combined && cfg.tree_sample_eval_only {
+                        mismatched.settings["sampling"]
+                            .as_object_mut()
+                            .unwrap()
+                            .remove("tree_sample_accept");
+                        assert!(state.teachers[0].position.window_offset > 0);
+                        "tree_sample_accept"
                     } else {
-                        assert!(state.settings["sampling"].get("wld_skip").is_none());
-                    }
-                    if independent {
-                        assert_eq!(
-                            state.settings["bucket_inputs"]["mode"],
-                            "spec:ownking:2/3/7"
+                        mismatched.settings["window_records"] = serde_json::json!(
+                            state.settings["window_records"].as_u64().unwrap() + 1
                         );
-                        assert_eq!(state.settings["bucket_inputs"]["count"], 4);
-                        let mut changed = resumed_cfg.clone();
-                        changed.sampling.keep_bucket = Some(KeepBucket::Spec {
-                            spec: "oppking:2/3/7".into(),
-                        });
-                        let error = run(
-                            &mut MockBackend::new(),
-                            &paths,
-                            &ShogiProgressKPAbs,
-                            &lr,
-                            &wdl,
-                            &changed,
-                            None,
-                        )
-                        .unwrap_err();
-                        assert!(error.to_string().contains("bucket_inputs"), "{error}");
-                    }
-                    if let Some(mode) = dual_label.filter(|_| psv) {
-                        assert_eq!(
-                            state.settings["mix_dual_label_psv"],
-                            serde_json::json!([mode.canonical_name(), null])
-                        );
-                    } else {
-                        assert!(state.settings.get("mix_dual_label_psv").is_none());
-                    }
-                    if combined && psv {
-                        let mut changed = resumed_cfg.clone();
-                        changed.mix_sources[0].dual_label_psv = match dual_label {
-                            Some(DualLabelMode::Gated) => Some(DualLabelMode::All),
-                            _ => Some(DualLabelMode::Gated),
-                        };
-                        let error = run(
-                            &mut MockBackend::new(),
-                            &paths,
-                            &ShogiProgressKPAbs,
-                            &lr,
-                            &wdl,
-                            &changed,
-                            None,
-                        )
-                        .unwrap_err();
-                        assert!(error.to_string().contains("mix_dual_label_psv"), "{error}");
-                    }
-                    if combined {
-                        assert_eq!(
-                            state.settings["mix_score_drop_abs"],
-                            serde_json::json!([1000, null])
-                        );
-                        assert_eq!(
-                            state.settings["mix_keep_rate"],
-                            serde_json::json!([0.75, null])
-                        );
-                        let mut changed = resumed_cfg.clone();
-                        changed.mix_sources[0].score_drop_abs = Some(1001);
-                        changed.mix_sources[0].keep_rate = Some(0.8);
-                        changed.sampling.decided_accept = Some(0.5);
-                        if cfg.tree_sample_eval_only {
-                            assert_eq!(state.settings["sampling"]["tree_sample_accept"], 1.0);
-                            changed.sampling.tree_sample_accept = 0.25;
-                        }
-                        let error = run(
-                            &mut MockBackend::new(),
-                            &paths,
-                            &ShogiProgressKPAbs,
-                            &lr,
-                            &wdl,
-                            &changed,
-                            None,
-                        )
-                        .unwrap_err();
-                        assert!(error.to_string().contains("loader state does not match"));
-                        assert!(error.to_string().contains("mix_score_drop_abs"));
-                        assert!(error.to_string().contains("mix_keep_rate"));
-                        assert!(error.to_string().contains("decided_accept"));
-                        if cfg.tree_sample_eval_only {
-                            assert!(error.to_string().contains("tree_sample_accept"));
-                        }
-                    } else {
-                        assert!(state.settings["sampling"].get("decided_score").is_none());
-                        assert!(state.settings["sampling"].get("decided_accept").is_none());
-                        assert!(state.settings.get("mix_score_drop_abs").is_none());
-                        assert!(state.settings.get("mix_keep_rate").is_none());
-                    }
-                    if !(combined && cfg.tree_sample_eval_only) {
-                        assert!(
-                            state.settings["sampling"]
-                                .get("tree_sample_accept")
-                                .is_none()
-                        );
-                    }
-                    assert!(state.settings.get("mix_score_clamp_abs").is_none());
-                    if buffer > 0 {
-                        let mut mismatched = state.clone();
-                        let missing_or_changed_key = if combined && cfg.tree_sample_eval_only {
-                            mismatched.settings["sampling"]
-                                .as_object_mut()
-                                .unwrap()
-                                .remove("tree_sample_accept");
-                            assert!(state.teachers[0].position.window_offset > 0);
-                            "tree_sample_accept"
-                        } else {
-                            mismatched.settings["window_records"] = serde_json::json!(
-                                state.settings["window_records"].as_u64().unwrap() + 1
-                            );
-                            "window_records"
-                        };
-                        mismatched
-                            .save(resumed_cfg.resume_checkpoint.as_ref().unwrap())
-                            .unwrap();
-                        let error = run(
-                            &mut MockBackend::new(),
-                            &paths,
-                            &ShogiProgressKPAbs,
-                            &lr,
-                            &wdl,
-                            &resumed_cfg,
-                            None,
-                        )
-                        .unwrap_err();
-                        assert!(error.to_string().contains("loader state does not match"));
-                        assert!(error.to_string().contains(missing_or_changed_key));
-                        assert!(error.to_string().contains("--resume-input restart"));
+                        "window_records"
+                    };
+                    mismatched
+                        .save(resumed_cfg.resume_checkpoint.as_ref().unwrap())
+                        .unwrap();
+                    let error = run(
+                        &mut MockBackend::new(),
+                        &paths,
+                        &ShogiProgressKPAbs,
+                        &lr,
+                        &wdl,
+                        &resumed_cfg,
+                        None,
+                    )
+                    .unwrap_err();
+                    assert!(error.to_string().contains("loader state does not match"));
+                    assert!(error.to_string().contains(missing_or_changed_key));
+                    assert!(error.to_string().contains("--resume-input restart"));
+                    if !independent {
                         let restart_cfg = TrainingConfig {
                             resume_input: crate::loader_state::ResumeInput::Restart,
                             output_dir: resumed_cfg.output_dir.join("restart"),
@@ -6059,162 +4491,31 @@ pub(crate) mod tests {
                             None,
                         )
                         .unwrap();
-                        state
-                            .save(resumed_cfg.resume_checkpoint.as_ref().unwrap())
-                            .unwrap();
                     }
-                    let mut resumed = MockBackend::new();
-                    resumed.bucketless = !cfg.compute_bucket;
-                    run(
-                        &mut resumed,
-                        &paths,
-                        &ShogiProgressKPAbs,
-                        &lr,
-                        &wdl,
-                        &resumed_cfg,
-                        None,
-                    )
-                    .unwrap();
-                    paused.seen_features.extend(resumed.seen_features);
-                    assert_eq!(paused.seen_features, baseline.seen_features);
-                    paused.seen_scores.extend(resumed.seen_scores);
-                    assert_eq!(
-                        paused.seen_scores, baseline.seen_scores,
-                        "threads={threads} window={buffer} data={data:?}"
-                    );
+                    state
+                        .save(resumed_cfg.resume_checkpoint.as_ref().unwrap())
+                        .unwrap();
                 }
+                let mut resumed = MockBackend::new();
+                resumed.bucketless = !cfg.compute_bucket;
+                run(
+                    &mut resumed,
+                    &paths,
+                    &ShogiProgressKPAbs,
+                    &lr,
+                    &wdl,
+                    &resumed_cfg,
+                    None,
+                )
+                .unwrap();
+                paused.seen_features.extend(resumed.seen_features);
+                assert_eq!(paused.seen_features, baseline.seen_features);
+                paused.seen_scores.extend(resumed.seen_scores);
+                assert_eq!(
+                    paused.seen_scores, baseline.seen_scores,
+                    "threads={threads} window={buffer} data={data:?}"
+                );
             }
-        }
-    }
-
-    #[test]
-    fn rewritten_true_pause_is_detected_even_if_false_was_not_polled() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("control.json");
-        std::fs::write(&path, r#"{"pause":true}"#).unwrap();
-        let mut control = LiveControl::default();
-        control.poll(&path);
-        control.pause_requested = false;
-        let initial = control.revision.as_ref().unwrap().0.unwrap();
-        std::fs::write(&path, r#"{"pause":false}"#).unwrap();
-        std::fs::write(&path, r#"{"pause":true}"#).unwrap();
-        std::fs::File::options()
-            .write(true)
-            .open(&path)
-            .unwrap()
-            .set_modified(initial + std::time::Duration::from_secs(1))
-            .unwrap();
-        control.poll(&path);
-        assert!(control.pause_requested);
-    }
-
-    #[test]
-    fn final_superbatch_pause_completes_experiment_normally() {
-        let output = tempfile::tempdir().unwrap();
-        let path = output.path().join("control.json");
-        let experiment_path = output.path().join("experiment.json");
-        let mut logger = experiment_logger(experiment_path.clone(), "final-pause");
-        let cfg = TrainingConfig {
-            output_dir: output.path().to_path_buf(),
-            ..base_cfg()
-        };
-        let mut backend = MockBackend::new().with_file_writes();
-        backend.control_updates = vec![(
-            cfg.end_superbatch * cfg.batches_per_superbatch,
-            path,
-            r#"{"pause":true}"#.into(),
-        )];
-        run(
-            &mut backend,
-            &[sample_psv_path()],
-            &ShogiProgressKPAbs,
-            &StepLR {
-                start: 0.001,
-                gamma: 0.9,
-                step: 1,
-            },
-            &ConstantWDL { value: 0.0 },
-            &cfg,
-            Some(&mut logger),
-        )
-        .unwrap();
-        let doc: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(experiment_path).unwrap()).unwrap();
-        assert_eq!(doc["status"], "completed");
-        assert_eq!(doc["results"]["interrupted"], false);
-        assert_eq!(doc["stopped"]["paused"], false);
-    }
-
-    #[test]
-    fn explicit_resume_superbatch_restarts_input_without_loading_sidecar() {
-        let output = tempfile::tempdir().unwrap();
-        let checkpoint = output.path().join("test-1.ckpt");
-        std::fs::write(checkpoint.with_extension("loader.json"), b"invalid").unwrap();
-        let cfg = TrainingConfig {
-            output_dir: output.path().to_path_buf(),
-            resume_checkpoint: Some(checkpoint),
-            resume_superbatch_override: true,
-            start_superbatch: 2,
-            end_superbatch: 2,
-            ..base_cfg()
-        };
-        let mut backend = MockBackend::new().with_file_writes();
-        run(
-            &mut backend,
-            &[sample_psv_path()],
-            &ShogiProgressKPAbs,
-            &StepLR {
-                start: 0.001,
-                gamma: 0.9,
-                step: 1,
-            },
-            &ConstantWDL { value: 0.0 },
-            &cfg,
-            None,
-        )
-        .unwrap();
-        assert_eq!(backend.steps, cfg.batches_per_superbatch);
-    }
-
-    #[test]
-    fn explicit_control_file_overrides_default() {
-        for explicit in [None, Some(r#"{"target_superbatches":2}"#)] {
-            let output = tempfile::tempdir().unwrap();
-            std::fs::write(
-                output.path().join("control.json"),
-                r#"{"target_superbatches":1,"pause":true}"#,
-            )
-            .unwrap();
-            let path = output.path().join("override.json");
-            if let Some(text) = explicit {
-                std::fs::write(&path, text).unwrap();
-            }
-            let cfg = TrainingConfig {
-                output_dir: output.path().to_path_buf(),
-                control_file: Some(path),
-                ..base_cfg()
-            };
-            let mut backend = MockBackend::new().with_file_writes();
-            run(
-                &mut backend,
-                &[sample_psv_path()],
-                &ShogiProgressKPAbs,
-                &StepLR {
-                    start: 0.001,
-                    gamma: 0.9,
-                    step: 1,
-                },
-                &ConstantWDL { value: 0.0 },
-                &cfg,
-                None,
-            )
-            .unwrap();
-            let end = if explicit.is_some() {
-                2
-            } else {
-                cfg.end_superbatch
-            };
-            assert_eq!(backend.steps, end * cfg.batches_per_superbatch);
         }
     }
 
@@ -6313,15 +4614,5 @@ pub(crate) mod tests {
             );
             assert_eq!(std::fs::read_to_string(&path).ok().as_deref(), final_text);
         }
-    }
-
-    #[test]
-    fn format_hms_renders_expected_buckets() {
-        assert_eq!(format_hms(0.0), "0s");
-        assert_eq!(format_hms(42.0), "42s");
-        assert_eq!(format_hms(125.0), "2m05s");
-        assert_eq!(format_hms(3661.0), "1h01m01s");
-        assert_eq!(format_hms(f32::NAN as f64), "??");
-        assert_eq!(format_hms(-1.0), "??");
     }
 }

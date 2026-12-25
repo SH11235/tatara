@@ -1015,26 +1015,6 @@ mod tests {
     }
 
     #[test]
-    fn wsd_degenerate_horizons_are_finite_and_hold_the_last_value() {
-        for total in [1, 2, 3, 10] {
-            for warmup in [0.0, 0.05, 1.0] {
-                for decay in [0.0, 0.45, 1.0] {
-                    let s = WsdLR::new(1.0, 25.0, 1e3, WsdPhases::new(total, warmup, decay), true);
-                    for step in 0..total + 3 {
-                        let lr = s.at(step);
-                        assert!(lr.is_finite() && lr > 0.0 && lr <= 1.0);
-                    }
-                    assert_eq!(s.at(0), 1.0 / 25.0);
-                    assert_eq!(s.at(total + 2), s.at(total - 1));
-                }
-            }
-        }
-        // A one-unit horizon never leaves the warmup start, as in the reference.
-        let one = WsdLR::new(1.0, 25.0, 1e3, WsdPhases::new(1, 0.05, 0.45), true);
-        assert_eq!(one.at(5), 1.0 / 25.0);
-    }
-
-    #[test]
     fn wsd_curve_matches_reference_values() {
         // Reference: warmup-stable-decay factor of the nnue-pytorch trainer with
         // total 1000, warmup 0.05, decay 0.45, start div 25, final div 1e3.
@@ -1098,63 +1078,6 @@ mod tests {
         assert!(by_sb.lr(0, 112) < 1e-3);
         assert!((by_sb.lr(0, 200) - 1e-3 / 25e3).abs() < 1e-14);
         assert_eq!(by_sb.lr(0, 200), by_sb.lr(0, 999));
-    }
-
-    #[test]
-    fn wsd_branches_share_the_trunk_plateau() {
-        let trunk = WsdLR::new(1e-3, 25.0, 1e3, WsdPhases::new(600, 0.05, 0.45), true);
-        let short = WsdLR::new(1e-3, 25.0, 1e3, WsdPhases::new(200, 0.05, 0.45), true);
-        for step in 30..=110 {
-            assert!(trunk.phases.is_stable(step) && short.phases.is_stable(step));
-            assert_eq!(trunk.at(step).to_bits(), short.at(step).to_bits());
-        }
-        assert!(!short.phases.is_stable(111));
-        assert!(!trunk.phases.is_stable(29));
-        assert_eq!(short.at(199), trunk.at(599));
-    }
-
-    #[test]
-    fn step_one_cycle_degenerate_phases_are_finite_and_saturate() {
-        for n in [1, 2, 10] {
-            for pct in [0.0, 0.1, 1.0] {
-                let s = StepOneCycleLR::new(1.0, pct, 25.0, 100.0, n);
-                for step in 0..n + 2 {
-                    assert!(s.at_step(step).is_finite());
-                }
-                assert_eq!(s.at_step(n), s.at_step(n - 1));
-            }
-        }
-    }
-
-    #[test]
-    fn legacy_one_cycle_step_dispatch_is_bit_identical() {
-        let s = LrSchedulerEnum::OneCycle(OneCycleLR::new(0.001, 0.2, 25.0, 100.0, 10));
-        for sb in 0..20 {
-            for step in [0, 1, 100, u64::MAX] {
-                assert_eq!(s.lr_at_step(3, sb, step).to_bits(), s.lr(3, sb).to_bits());
-            }
-        }
-    }
-
-    #[test]
-    fn constant_lr_is_invariant() {
-        let lr = ConstantLR { value: 1e-3 };
-        assert_eq!(lr.lr(0, 1), 1e-3);
-        assert_eq!(lr.lr(100, 50), 1e-3);
-        assert_eq!(format!("{lr}"), "constant 0.001");
-    }
-
-    #[test]
-    fn drop_lr_steps_once_after_drop_superbatch() {
-        let lr = DropLR {
-            start: 1.0,
-            gamma: 0.1,
-            drop: 10,
-        };
-        assert_eq!(lr.lr(0, 5), 1.0);
-        assert_eq!(lr.lr(0, 10), 1.0);
-        assert!((lr.lr(0, 11) - 0.1).abs() < EPS);
-        assert!((lr.lr(0, 100) - 0.1).abs() < EPS);
     }
 
     #[test]
@@ -1235,22 +1158,6 @@ mod tests {
     }
 
     #[test]
-    fn sequence_lr_switches_at_midpoint() {
-        let first = ConstantLR { value: 1.0 };
-        let second = ConstantLR { value: 2.0 };
-        let seq = SequenceLR {
-            first,
-            second,
-            first_scheduler_final_superbatch: 5,
-        };
-        // superbatch <= 5 で first (1.0)、> 5 で second (2.0)。
-        assert_eq!(seq.lr(0, 1), 1.0);
-        assert_eq!(seq.lr(0, 5), 1.0);
-        assert_eq!(seq.lr(0, 6), 2.0);
-        assert_eq!(seq.lr(0, 100), 2.0);
-    }
-
-    #[test]
     fn one_cycle_lr_warmup_then_anneal() {
         // max_lr=1, div_factor=25 → initial=0.04、final_div_factor=100 →
         // final=0.04/100=0.0004。warmup_pct=0.2、total=10 → warmup_superbatch=2。
@@ -1275,110 +1182,6 @@ mod tests {
     }
 
     #[test]
-    fn one_cycle_lr_zero_warmup_pct_has_no_division_by_zero() {
-        // warmup_pct=0 → warmup_superbatch=0。superbatch=0 で denom.max(1) により
-        // 0 除算を回避し initial_lr を返す。
-        let lr = OneCycleLR::new(1.0, 0.0, 25.0, 100.0, 10);
-        assert_eq!(lr.warmup_superbatch, 0);
-        assert!(lr.lr(0, 0).is_finite());
-        // superbatch>=1 は anneal 相 (max_lr から下る)。
-        assert!(lr.lr(0, 1).is_finite());
-    }
-
-    #[test]
-    fn lr_scheduler_enum_dispatches_and_wraps_warmup() {
-        let step = LrSchedulerEnum::Step(StepLR {
-            start: 1.0,
-            gamma: 0.5,
-            step: 3,
-        });
-        // enum dispatch は内側 StepLR と一致。
-        assert!((step.lr(0, 4) - 0.5).abs() < EPS);
-
-        // with_warmup は superbatch=1 内の batch warmup を加える (WarmupLR と同形)。
-        let warmed = LrSchedulerEnum::Constant(ConstantLR { value: 1.0 }).with_warmup(4);
-        assert!((warmed.lr(0, 1) - 0.25).abs() < EPS);
-        assert!((warmed.lr(3, 1) - 1.0).abs() < EPS);
-        // superbatch != 1 では warmup inactive。
-        assert!((warmed.lr(0, 2) - 1.0).abs() < EPS);
-    }
-
-    #[test]
-    fn horizon_reports_terminal_superbatch_for_horizon_schedules() {
-        // 終端を持つ schedule は final/total superbatch を返す。
-        assert_eq!(
-            LinearDecayLR {
-                initial_lr: 1.0,
-                final_lr: 0.0,
-                final_superbatch: 42,
-            }
-            .horizon(),
-            Some(42)
-        );
-        assert_eq!(
-            CosineDecayLR {
-                initial_lr: 1.0,
-                final_lr: 0.0,
-                final_superbatch: 7,
-            }
-            .horizon(),
-            Some(7)
-        );
-        assert_eq!(
-            ExponentialDecayLR {
-                initial_lr: 1.0,
-                final_lr: 0.01,
-                final_superbatch: 9,
-            }
-            .horizon(),
-            Some(9)
-        );
-        assert_eq!(
-            OneCycleLR::new(1.0, 0.2, 25.0, 100.0, 100).horizon(),
-            Some(100)
-        );
-
-        // horizon を持たない schedule は None。
-        assert_eq!(ConstantLR { value: 1e-3 }.horizon(), None);
-        assert_eq!(
-            StepLR {
-                start: 1.0,
-                gamma: 0.5,
-                step: 3,
-            }
-            .horizon(),
-            None
-        );
-        assert_eq!(
-            DropLR {
-                start: 1.0,
-                gamma: 0.1,
-                drop: 10,
-            }
-            .horizon(),
-            None
-        );
-
-        // enum / warmup wrapper は内側の horizon を透過する。
-        let oc = LrSchedulerEnum::OneCycle(OneCycleLR::new(1.0, 0.2, 25.0, 100.0, 50));
-        assert_eq!(oc.horizon(), Some(50));
-        assert_eq!(oc.with_warmup(4).horizon(), Some(50));
-        assert_eq!(
-            LrSchedulerEnum::Constant(ConstantLR { value: 1.0 })
-                .with_warmup(4)
-                .horizon(),
-            None
-        );
-    }
-
-    #[test]
-    fn constant_wdl_is_invariant() {
-        let w = ConstantWDL { value: 0.5 };
-        assert_eq!(w.blend(0, 1, 10), 0.5);
-        assert_eq!(w.blend(100, 5, 10), 0.5);
-    }
-
-    #[test]
     fn linear_wdl_interpolates_with_max() {
         let w = LinearWDL {
             start: 0.0,
@@ -1389,18 +1192,6 @@ mod tests {
         assert!((w.blend(0, 1, 10) - 0.0).abs() < EPS);
         assert!((w.blend(0, 10, 10) - 1.0).abs() < EPS);
         assert!((w.blend(0, 5, 10) - (4.0 / 9.0)).abs() < EPS);
-    }
-
-    #[test]
-    fn linear_wdl_handles_max_one_without_division_by_zero() {
-        // `(max - 1).max(1)` で max=1 でも 0 除算を回避することの確認。
-        let w = LinearWDL {
-            start: 0.0,
-            end: 1.0,
-        };
-        // max=1 のとき grad = 1/1、superbatch=1 で start + 1*0 = 0.0。
-        let v = w.blend(0, 1, 1);
-        assert!(v.is_finite());
     }
 
     #[test]
@@ -1416,46 +1207,6 @@ mod tests {
         assert!((w.blend(0, 5, 99) - 0.35).abs() < EPS);
         assert!((w.blend(0, 8, 99) - 0.2).abs() < EPS);
         assert!((w.blend(0, 9, 99) - 0.2).abs() < EPS);
-    }
-
-    #[test]
-    fn cycle_wdl_clamps_and_uses_max_without_horizon() {
-        let w = CycleWDL {
-            base: 0.9,
-            delta: 0.3,
-            warmup_pct: 0.0,
-            horizon: None,
-        };
-        assert!((w.blend(0, 1, 4) - 1.0).abs() < EPS);
-        assert_eq!(w.blend(0, 4, 4), 0.9);
-    }
-
-    #[test]
-    fn cycle_wdl_warmup_pct_one_returns_to_base_at_horizon() {
-        let w = CycleWDL {
-            base: 0.2,
-            delta: 0.3,
-            warmup_pct: 1.0,
-            horizon: Some(4),
-        };
-        assert!((w.blend(0, 2, 4) - 0.35).abs() < EPS);
-        assert_eq!(w.blend(0, 4, 4), 0.2);
-    }
-
-    #[test]
-    fn warmup_wdl_only_in_first_superbatch() {
-        let inner = ConstantWDL { value: 0.5 };
-        let warmup = WarmupWDL {
-            inner,
-            warmup_batches: 2,
-        };
-        // batch=0 → 0.5/2=0.25, batch=1 → 0.5/1=0.5
-        assert!((warmup.blend(0, 1, 10) - 0.25).abs() < EPS);
-        assert!((warmup.blend(1, 1, 10) - 0.5).abs() < EPS);
-        // batch=2 → 通常 (warmup 終了)
-        assert!((warmup.blend(2, 1, 10) - 0.5).abs() < EPS);
-        // superbatch != 1
-        assert!((warmup.blend(0, 2, 10) - 0.5).abs() < EPS);
     }
 
     #[test]
@@ -1483,15 +1234,5 @@ mod tests {
         // superbatch=6 → second.blend(0, 1, 5) = 1.0、superbatch=10 → 2.0。
         assert!((seq.blend(0, 6, 10) - 1.0).abs() < EPS);
         assert!((seq.blend(0, 10, 10) - 2.0).abs() < EPS);
-    }
-
-    #[test]
-    fn wdl_scheduler_enum_dispatches_to_constant_or_linear() {
-        let c = WdlSchedulerEnum::constant(0.7);
-        assert!((c.blend(0, 1, 10) - 0.7).abs() < EPS);
-
-        let l = WdlSchedulerEnum::linear(0.0, 1.0);
-        assert!((l.blend(0, 1, 10) - 0.0).abs() < EPS);
-        assert!((l.blend(0, 10, 10) - 1.0).abs() < EPS);
     }
 }

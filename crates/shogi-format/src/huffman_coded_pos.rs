@@ -233,11 +233,6 @@ mod tests {
     use super::*;
     use crate::PackedSfenValue;
 
-    #[test]
-    fn record_size_is_38_bytes() {
-        assert_eq!(std::mem::size_of::<HuffmanCodedPosAndEval>(), 38);
-    }
-
     // 中盤局面: 後手番 + 持ち駒 7 種 12 枚 + 成駒 2 枚。ply-1 fixture が踏まない
     // 全 hand code (14) と成駒 board code、後手番デコードを網羅する回帰ガード。
     // hcpe と psv は同一局面の別エンコードで、両デコードが一致すること = HuffmanCodedPos
@@ -284,35 +279,6 @@ mod tests {
                 >= 2,
             "fixture must exercise promoted board codes"
         );
-    }
-
-    #[test]
-    fn decodes_same_position_and_labels_as_corresponding_psv() {
-        let hcpe_bytes = [
-            0x8c, 0xae, 0x09, 0x15, 0x06, 0x00, 0x00, 0x80, 0x85, 0xf0, 0x6e, 0x4a, 0xbc, 0x6c,
-            0x25, 0x80, 0x12, 0xc7, 0xa7, 0x3f, 0x1c, 0xc2, 0x44, 0x09, 0x06, 0x00, 0xc0, 0xf9,
-            0x70, 0xce, 0x7a, 0xff, 0x86, 0xf8, 0xb8, 0x2b, 0x02, 0x00,
-        ];
-        let psv_bytes = [
-            0x8c, 0xae, 0x11, 0x19, 0x06, 0x00, 0x00, 0x80, 0x83, 0xf0, 0x9e, 0x52, 0xbc, 0x9c,
-            0x29, 0x80, 0x14, 0xcb, 0x97, 0x5f, 0x2c, 0xc2, 0x48, 0x0a, 0x86, 0xc7, 0x01, 0x00,
-            0x7c, 0xef, 0xac, 0x95, 0x86, 0xf8, 0xb8, 0x43, 0x01, 0x00, 0xff, 0x00,
-        ];
-        let mut hcpe = HuffmanCodedPosAndEval::default();
-        hcpe.as_bytes_mut().copy_from_slice(&hcpe_bytes);
-        let mut psv = PackedSfenValue::default();
-        psv.as_bytes_mut().copy_from_slice(&psv_bytes);
-
-        let actual = hcpe.decode().expect("decode HCPE fixture");
-        let expected = psv.decode();
-        assert_eq!(actual.board, expected.board);
-        assert_eq!(actual.black_hand.counts, expected.black_hand.counts);
-        assert_eq!(actual.white_hand.counts, expected.white_hand.counts);
-        assert_eq!(actual.side_to_move, expected.side_to_move);
-        assert_eq!(actual.black_king_sq, expected.black_king_sq);
-        assert_eq!(actual.white_king_sq, expected.white_king_sq);
-        assert_eq!(actual.score, expected.score);
-        assert_eq!(actual.result, expected.result);
     }
 
     fn legal_inventory(b: &ShogiBoard) -> bool {

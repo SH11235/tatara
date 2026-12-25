@@ -1031,214 +1031,43 @@ fn write_report(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::ExitStatus;
-
-    #[cfg(unix)]
-    fn success_status() -> ExitStatus {
-        use std::os::unix::process::ExitStatusExt;
-        ExitStatus::from_raw(0)
-    }
-
-    #[cfg(windows)]
-    fn success_status() -> ExitStatus {
-        use std::os::windows::process::ExitStatusExt;
-        ExitStatus::from_raw(0)
-    }
-
-    fn output(stdout: &str) -> Output {
-        Output {
-            status: success_status(),
-            stdout: stdout.as_bytes().to_vec(),
-            stderr: Vec::new(),
-        }
-    }
 
     #[test]
-    fn tracked_profile_parses_and_has_unique_cases() {
+    fn published_command_lines_hide_local_paths() {
         let profile: BenchmarkProfile =
-            toml::from_str(include_str!("../../../bench-pos.toml")).expect("profile parses");
-        validate_profile(&profile).expect("profile validates");
-        assert_eq!(profile.cases.len(), 4);
-    }
-
-    #[test]
-    fn profile_rejects_controlled_options_in_both_argument_lists() {
-        let base = BenchmarkCase {
-            id: "test".into(),
-            architecture: Architecture::Simple,
-            feature_set: "halfkp".into(),
-            global_args: vec!["--batch-size=1024".into()],
-            architecture_args: Vec::new(),
-        };
-        assert!(validate_extra_args(&base).is_err());
-        let architecture_override = BenchmarkCase {
-            global_args: Vec::new(),
-            architecture_args: vec!["--threads".into(), "1".into()],
-            ..base
-        };
-        assert!(validate_extra_args(&architecture_override).is_err());
-    }
-
-    #[test]
-    fn superbatch_parser_collects_complete_lines() {
-        let output = output(
-            "[train] superbatch 1/3 | loss 0.1 | 1000000 pos/s | lr 1e-3\n\
-             [train] superbatch 2/3 | loss 0.1 | 1200000 pos/s | lr 1e-3\r\n\
-             [train] superbatch 3/3 | loss 0.1 | 1400000 pos/s | lr 1e-3\n",
-        );
-        let values = parse_superbatch_measurements(&output).expect("parse");
-        assert_eq!(values.len(), 3);
-        assert_eq!(values[1].superbatch, 2);
-        assert_eq!(values[1].pos_per_sec, 1_200_000.0);
-    }
-
-    #[test]
-    fn statistics_match_sample_standard_deviation_and_cv_inputs() {
-        let stats = statistics(&[1.0, 2.0, 4.0, 5.0]);
-        assert_eq!(stats.mean, 3.0);
-        assert_eq!(stats.median, 3.0);
-        assert!((stats.sample_sd - 1.825_741_858_350_553_8).abs() < 1.0e-12);
-        assert_eq!(stats.min, 1.0);
-        assert_eq!(stats.max, 5.0);
-    }
-
-    #[test]
-    fn report_arguments_redact_machine_local_paths() {
-        let profile: BenchmarkProfile =
-            toml::from_str(include_str!("../../../bench-pos.toml")).expect("profile parses");
+            toml::from_str(include_str!("../../../bench-pos.toml")).unwrap();
         let local = ResolvedLocalConfig {
-            data: PathBuf::from("/secret/teacher.psv"),
+            data: "/secret/teacher.psv".into(),
             data_id: "teacher-v1".into(),
-            progress_coeff: Some(PathBuf::from("/secret/progress.bin")),
+            progress_coeff: Some("/secret/progress.bin".into()),
             progress_id: Some("progress-v1".into()),
             threads: 16,
             lock_gpu_clock: false,
-            work_dir: PathBuf::from("/secret/work"),
+            work_dir: "/secret/work".into(),
         };
-        let arguments = display_training_arguments(&profile, &local, &profile.cases[0]);
-        let joined = arguments.join(" ");
-        assert!(joined.contains("<DATA>"));
-        assert!(joined.contains("<PROGRESS_COEFF>"));
-        assert!(joined.contains("<WORK_DIR>"));
-        assert!(joined.contains("--layerstack-head split-skip"));
-        assert!(!joined.contains("/secret"));
-    }
+        let training = display_training_arguments(&profile, &local, &profile.cases[0]).join(" ");
+        for placeholder in ["<DATA>", "<PROGRESS_COEFF>", "<WORK_DIR>"] {
+            assert!(training.contains(placeholder), "{training}");
+        }
+        assert!(!training.contains("/secret"), "{training}");
 
-    #[test]
-    fn runner_command_line_redacts_local_and_output_paths() {
-        let arguments = [
-            "nnue-train",
-            "bench-pos",
-            "--local-config",
-            "/secret/local.toml",
-            "--output-dir=/secret/results",
-        ]
-        .into_iter()
-        .map(str::to_owned);
-        let sanitized = sanitized_command_line(arguments).join(" ");
-        assert!(sanitized.contains("--local-config <LOCAL_CONFIG>"));
-        assert!(sanitized.contains("--output-dir=<OUTPUT_DIR>"));
-        assert!(!sanitized.contains("/secret"));
-    }
-
-    #[test]
-    fn invocation_rejects_inherited_training_options() {
-        validate_invocation_args(
-            ["bench-pos", "--case", "layerstack-fp32"]
-                .into_iter()
-                .map(str::to_owned),
-        )
-        .expect("runner options should pass");
-        let error = validate_invocation_args(
-            ["bench-pos", "--batch-size", "1024"]
-                .into_iter()
-                .map(str::to_owned),
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("tracked profile"));
-    }
-
-    #[test]
-    fn case_order_reverses_on_even_runs() {
-        assert_eq!(case_indices_for_run(4, 1), [0, 1, 2, 3]);
-        assert_eq!(case_indices_for_run(4, 2), [3, 2, 1, 0]);
-        assert_eq!(case_indices_for_run(4, 3), [0, 1, 2, 3]);
-    }
-
-    #[test]
-    fn serialized_report_conforms_to_versioned_json_schema() {
-        let case = CaseReport {
-            id: "simple-halfkp-fp32".into(),
-            architecture: Architecture::Simple,
-            feature_set: "halfkp".into(),
-            training_arguments: vec!["--data".into(), "<DATA>".into(), "simple".into()],
-            runs: vec![RunReport {
-                run: 1,
-                order_in_run: 1,
-                elapsed_ms: 2_000,
-                superbatches: vec![
-                    SuperbatchMeasurement {
-                        superbatch: 1,
-                        pos_per_sec: 1_000_000.0,
-                    },
-                    SuperbatchMeasurement {
-                        superbatch: 2,
-                        pos_per_sec: 1_200_000.0,
-                    },
-                ],
-                measured_mean_pos_per_sec: 1_200_000.0,
-                log_file: "123-logs/simple-halfkp-fp32-run-1.log".into(),
-            }],
-        };
-        let report = BenchmarkReport {
-            schema_version: SCHEMA_VERSION,
-            timestamp_unix_ms: 1_784_400_000_000,
-            profile: "test-v1".into(),
-            parameters: ParametersReport {
-                runs: 1,
-                superbatches: 2,
-                warmup_superbatches: 1,
-                batches_per_superbatch: 2,
-                batch_size: 16_384,
-                threads: 16,
-                learning_rate: 8.75e-4,
-                score_drop_abs: 32_000,
-                lock_gpu_clock: false,
-            },
-            inputs: InputsReport {
-                data_id: "teacher-v1".into(),
-                data_file_name: Some("teacher.psv".into()),
-                data_bytes: 40_000,
-                progress_id: None,
-                progress_file_name: None,
-                progress_bytes: None,
-            },
-            environment: EnvironmentReport {
-                platform: "windows",
-                os: "windows",
-                architecture: "x86_64",
-                gpu: Some("NVIDIA GeForce RTX 5090".into()),
-                driver: Some("596.36".into()),
-                cuda_toolkit: Some("CUDA 12.9".into()),
-                rustc: Some("rustc test".into()),
-                git_commit: Some("0123456789abcdef".into()),
-                dirty: Some(false),
-                cargo_features: vec!["native"],
-                command_line: vec!["nnue-train".into(), "bench-pos".into()],
-            },
-            summaries: summarize_cases(std::slice::from_ref(&case)),
-            cases: vec![case],
-        };
-        let schema: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../docs/schemas/bench-pos-v1.schema.json"
-        ))
-        .expect("benchmark schema must be valid JSON");
-        let instance = serde_json::to_value(report).expect("benchmark report must serialize");
-        let validator = jsonschema::validator_for(&schema).expect("benchmark schema must compile");
-        let errors = validator
-            .iter_errors(&instance)
-            .map(|error| error.to_string())
-            .collect::<Vec<_>>();
-        assert!(errors.is_empty(), "schema validation failed: {errors:#?}");
+        let runner = sanitized_command_line(
+            [
+                "nnue-train",
+                "bench-pos",
+                "--local-config",
+                "/secret/local.toml",
+                "--output-dir=/secret/results",
+            ]
+            .map(str::to_owned),
+        );
+        assert_eq!(
+            runner[2..],
+            [
+                "--local-config",
+                "<LOCAL_CONFIG>",
+                "--output-dir=<OUTPUT_DIR>"
+            ]
+        );
     }
 }

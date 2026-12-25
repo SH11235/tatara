@@ -75,10 +75,6 @@ all-optim/FP32 speedups, expanded precision flags, commit and dirty state, platf
 WSL, or Linux), GPU, driver, CUDA
 toolkit, rustc, Cargo features, and the full command line.
 
-Normal CPU-only CI compiles the versioned schema and validates the checked-in representative
-fixture. Native-feature tests additionally serialize the real Rust report types and validate that
-document against the same schema.
-
 The runner rejects a dirty working tree by default. `--allow-dirty` is useful while developing,
 and the report still records `dirty: true`. Raw reports remain under the gitignored `target/`
 tree. When reporting a benchmark result, include the tatara commit and the exact command.

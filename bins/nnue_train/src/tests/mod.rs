@@ -11,8 +11,6 @@ mod ft_factorize_tests;
 mod gpu_cpu_equivalence_tests;
 #[cfg(feature = "gpu")]
 pub(crate) mod gpu_test_context;
-#[cfg(test)]
-mod native_bench_schema_tests;
 #[cfg(all(test, any(feature = "oxide-parity", feature = "native")))]
 mod native_cuda_tests;
 #[cfg(test)]

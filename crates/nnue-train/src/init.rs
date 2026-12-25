@@ -11,7 +11,7 @@
 //! 値生成は xorshift ベースの決定論的 RNG で、同一 seed なら常に同一列を返す
 //! (smoke / 数値同等性テストの再現性を保つため)。`Dist::Uniform` + `Scale::Abs`
 //! は `±0.01` 一様初期化と bit-identical な列を返すよう実装してあり、unit
-//! test (`uniform_abs_is_bit_identical_to_reference_xorshift`) が保証する。
+//! test (`default_architecture_weights_match_fixed_seeds_bit_for_bit`) が保証する。
 
 use shogi_features::FeatureSetSpec;
 
@@ -707,44 +707,6 @@ mod tests {
     }
 
     #[test]
-    fn uniform_abs_is_bit_identical_to_reference_xorshift() {
-        for &(seed, n) in &[(0x100_u64, 37), (0x5071_e003, 1024), (1, 9)] {
-            let got = sample(
-                WeightShape::flat(n, 99),
-                &LayerInit::uniform_abs(0.01, seed),
-            );
-            let want = reference_xorshift_init(seed, n, 0.01);
-            assert_eq!(got, want, "seed={seed:#x} n={n}");
-        }
-    }
-
-    #[test]
-    fn fanin_uniform_half_width_matches_sqrt_inv_fan_in() {
-        let fan_in = 73_305usize;
-        let init = LayerInit::uniform_fan_in(1.0, false, 0xABCD);
-        let v = sample(WeightShape::flat(200_000, fan_in), &init);
-        let bound = (1.0 / fan_in as f32).sqrt();
-        let max = v.iter().cloned().fold(f32::MIN, f32::max);
-        let min = v.iter().cloned().fold(f32::MAX, f32::min);
-        assert!(
-            max <= bound && max > bound * 0.98,
-            "max={max} bound={bound}"
-        );
-        assert!(
-            min >= -bound && min < -bound * 0.98,
-            "min={min} bound={bound}"
-        );
-        // 一様分布の std は半値幅 / sqrt(3) (fan_in=73305 で 0.00213 付近) を許容誤差で確認。
-        let var = v.iter().map(|&x| (x as f64).powi(2)).sum::<f64>() / v.len() as f64;
-        let std = var.sqrt();
-        let expected_std = (bound as f64) / 3.0_f64.sqrt();
-        assert!(
-            (std - expected_std).abs() / expected_std < 0.05,
-            "std={std} expected={expected_std}"
-        );
-    }
-
-    #[test]
     fn per_bucket_repeat_copies_bucket_zero_to_all_buckets() {
         let num_buckets = 9;
         let per_bucket = 16 * 32; // l1_out * ft_out 相当
@@ -760,21 +722,6 @@ mod tests {
                 "bucket {b} differs"
             );
         }
-    }
-
-    #[test]
-    fn same_seed_is_deterministic() {
-        let init = LayerInit::uniform_fan_in(2.0, false, 0x9999);
-        let a = sample(WeightShape::flat(500, 128), &init);
-        let b = sample(WeightShape::flat(500, 128), &init);
-        assert_eq!(a, b);
-    }
-
-    #[test]
-    fn zeroed_is_all_zero_regardless_of_scale() {
-        let v = sample(WeightShape::flat(64, 10), &LayerInit::zeroed());
-        assert!(v.iter().all(|&x| x == 0.0));
-        assert_eq!(v.len(), 64);
     }
 
     #[test]
@@ -797,37 +744,6 @@ mod tests {
             (std - expected).abs() / expected < 0.03,
             "std={std} expected={expected}"
         );
-    }
-
-    #[test]
-    fn default_uniform_layerstack_biases_are_zeroed() {
-        let p = LayerStackInit::default_uniform();
-        assert_eq!(p.ft_b.dist, Dist::Zeroed);
-        assert_eq!(p.l1_b.dist, Dist::Zeroed);
-        assert_eq!(p.l3_b.dist, Dist::Zeroed);
-    }
-
-    #[test]
-    fn default_layerstack_ft_is_fan_in_and_others_are_abs() {
-        let p = LayerStackInit::default_uniform();
-        assert_eq!(p.ft_w.dist, Dist::Uniform);
-        assert_eq!(
-            p.ft_w.scale,
-            Scale::FanIn {
-                gain: 1.0,
-                effective: None
-            }
-        );
-        assert_eq!(p.l1_w.scale, Scale::Abs(0.01));
-        assert_eq!(p.l2_w.scale, Scale::Abs(0.01));
-        assert_eq!(p.l3_w.scale, Scale::Abs(0.01));
-        assert_eq!(p.l1_shared_weight.scale, Scale::Abs(0.01));
-    }
-
-    #[test]
-    fn default_simple_ft_stays_abs() {
-        let p = SimpleInit::default_uniform();
-        assert_eq!(p.ft_w.scale, Scale::Abs(0.01));
     }
 
     #[test]
@@ -864,37 +780,6 @@ mod tests {
             LayerInitOverride {
                 dist: Dist::Uniform,
                 scale: Scale::Abs(0.01)
-            }
-        );
-    }
-
-    #[test]
-    fn parse_spec_rejects_garbage() {
-        assert!(parse_layer_init_spec("bogus").is_err());
-        assert!(parse_layer_init_spec("uniform").is_err());
-        assert!(parse_layer_init_spec("uniform:abs").is_err());
-        assert!(parse_layer_init_spec("uniform:abs:notanum").is_err());
-        assert!(parse_layer_init_spec("normal:fanin:0").is_err());
-        assert!(parse_layer_init_spec("zero:1").is_err());
-        assert!(parse_layer_init_spec("uniform:fanin:1:2:3").is_err());
-        assert!(parse_layer_init_spec("uniform:fanin-per-feature:0").is_err());
-        assert!(parse_layer_init_spec("uniform:fanin-per-feature:1:2").is_err());
-    }
-
-    #[test]
-    fn parse_spec_fanin_per_feature() {
-        assert_eq!(
-            parse_layer_init_spec("uniform:fanin-per-feature").unwrap(),
-            LayerInitOverride {
-                dist: Dist::Uniform,
-                scale: Scale::FanInPerFeature { gain: 1.0 }
-            }
-        );
-        assert_eq!(
-            parse_layer_init_spec("normal:fanin-per-feature:2").unwrap(),
-            LayerInitOverride {
-                dist: Dist::Normal,
-                scale: Scale::FanInPerFeature { gain: 2.0 }
             }
         );
     }

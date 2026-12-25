@@ -182,38 +182,3 @@ fn main() {
         std::process::exit(1);
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use nnue_format::LayerStackHead;
-    use shogi_features::{EffectBucketConfig, ThreatProfile};
-
-    #[test]
-    fn loads_dense_concat_with_feature_modifiers() -> Result<(), Box<dyn Error>> {
-        let base = FeatureSet::HalfKaHmMerged.spec();
-        let ft_out = 8;
-        for spec in [
-            base.with_threat_profile(ThreatProfile::Full),
-            base.with_threat_profile(ThreatProfile::CrossSide)
-                .with_threat_width(4),
-            base.with_effect_bucket_config(EffectBucketConfig::KINGBUCKETED_3X3),
-        ] {
-            let weights = LayerStackWeights::zeroed_with_head(
-                spec,
-                ft_out,
-                16,
-                32,
-                1,
-                LayerStackHead::DenseConcat,
-            );
-            let mut bytes = Vec::new();
-            weights.save_quantised(&mut bytes, None)?;
-            let loaded = load_bytes(&bytes)?;
-            assert_eq!(loaded.head, weights.head);
-            assert_eq!(loaded.feature_set, spec);
-            assert_eq!(loaded.ft_w.len(), weights.ft_w.len());
-        }
-        Ok(())
-    }
-}

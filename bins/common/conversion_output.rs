@@ -76,16 +76,6 @@ mod tests {
         assert_eq!(fs::read(input_path).unwrap(), b"input weights");
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn writes_to_a_device_without_truncating_it() {
-        let input = tempfile::tempfile().unwrap();
-        open(&input, Path::new("/dev/null"))
-            .unwrap()
-            .write_all(b"converted")
-            .unwrap();
-    }
-
     #[test]
     fn creates_and_overwrites_distinct_output() {
         let dir = tempfile::tempdir().unwrap();

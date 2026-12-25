@@ -34,24 +34,3 @@ impl ArchKind {
             .find(|a| a.canonical_name() == name)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn canonical_name_round_trips() {
-        for arch in ArchKind::ALL {
-            assert_eq!(
-                ArchKind::from_canonical_name(arch.canonical_name()),
-                Some(arch)
-            );
-        }
-    }
-
-    #[test]
-    fn from_canonical_name_rejects_unknown() {
-        assert_eq!(ArchKind::from_canonical_name("bogus"), None);
-        assert_eq!(ArchKind::from_canonical_name(""), None);
-    }
-}

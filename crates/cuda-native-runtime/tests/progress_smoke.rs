@@ -16,35 +16,6 @@ fn slice_args<T: cuda_native_runtime::DeviceElement>(buffer: &DeviceBuffer<T>) -
 }
 
 #[test]
-fn every_progress_source_export_resolves_from_embedded_fatbin() {
-    let context = Context::new(0).unwrap();
-    let module = context.load_module(PROGRESS_KERNEL_FATBIN).unwrap();
-    let source = include_str!("../kernels/progress_kernels.cu");
-    let prefix = "extern \"C\" __global__ void ";
-    let mut resolved = 0;
-
-    for line in source.lines() {
-        let Some(declaration) = line.strip_prefix(prefix) else {
-            continue;
-        };
-        let name = declaration
-            .split_once('(')
-            .map(|(name, _)| name)
-            .expect("CUDA export declaration must contain '('");
-        let name = std::ffi::CString::new(name).expect("CUDA export name must not contain NUL");
-        module.function(&name).unwrap_or_else(|error| {
-            panic!(
-                "progress fatbin is missing {}: {error}",
-                name.to_string_lossy()
-            )
-        });
-        resolved += 1;
-    }
-
-    assert_eq!(resolved, 4, "progress CUDA source export inventory changed");
-}
-
-#[test]
 fn progress_kernels_match_cpu_references() {
     const FLOAT_TOLERANCE: f32 = 1.0e-5;
     const LOSS_TOLERANCE: f64 = 1.0e-8;

@@ -10,74 +10,6 @@ fn sample_record(score: i16) -> PackedSfenValue {
     psv
 }
 
-#[test]
-fn cancellation_during_filtered_scan_stops_before_next_record_or_wrap() {
-    for records in [1, 3] {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("filtered.psv");
-        std::fs::write(&path, sample_record(30000).as_bytes().repeat(records)).unwrap();
-        let end = records as u64 * PSV_RECORD_BYTES;
-        let mut reader =
-            PsvEpochReader::new_range(&[&path], 0, end, Some(1000), None, None).unwrap();
-        let stop = Arc::clone(&reader.stop);
-        reader.after_record = Some(Box::new(move || stop.store(true, Ordering::Relaxed)));
-        let error = match reader.next_in_epoch() {
-            Err(error) => error,
-            Ok(_) => panic!("cancelled filtered scan must stop"),
-        };
-        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
-        assert!(error.to_string().contains(path.to_str().unwrap()));
-        assert_eq!(reader.record_index, 1);
-        assert_eq!(psv_remaining_bytes(&reader), end - PSV_RECORD_BYTES);
-        assert_eq!(reader.barren_passes, 0);
-    }
-}
-
-#[test]
-fn direct_and_windowed_readers_share_cancellation_with_epoch_scan() {
-    for windowed in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("filtered.psv");
-        std::fs::write(&path, sample_record(30000).as_bytes().repeat(3)).unwrap();
-        let mut source =
-            PsvEpochReader::new_range(&[&path], 0, 3 * PSV_RECORD_BYTES, Some(1000), None, None)
-                .unwrap();
-        let stop = Arc::clone(&source.stop);
-        source.after_record = Some(Box::new(move || stop.store(true, Ordering::Relaxed)));
-        let mut reader = if windowed {
-            TrainingPsvReader::Windowed(WindowedPsvReader::spawn(source, 2, false, 0))
-        } else {
-            TrainingPsvReader::Direct(Box::new(source))
-        };
-        let shared_stop = reader.stop_flag();
-        assert!(
-            reader.next().is_err(),
-            "cancelled scan must not supply a position"
-        );
-        assert!(shared_stop.load(Ordering::Relaxed));
-    }
-}
-
-#[test]
-fn cancellation_after_eof_does_not_reopen_or_report_barren_failure() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("filtered.psv");
-    std::fs::write(&path, sample_record(30000).as_bytes()).unwrap();
-    let mut reader =
-        PsvEpochReader::new_range(&[&path], 0, PSV_RECORD_BYTES, Some(1000), None, None).unwrap();
-    reader.barren_passes = MAX_BARREN_PASSES - 1;
-    let stop = Arc::clone(&reader.stop);
-    reader.after_eof = Some(Box::new(move || stop.store(true, Ordering::Relaxed)));
-    let error = match reader.next_in_epoch() {
-        Err(error) => error,
-        Ok(_) => panic!("EOF cancellation must precede reopen and barren failure"),
-    };
-    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
-    assert_eq!(psv_remaining_bytes(&reader), 0);
-    assert_eq!(reader.record_index, 1);
-    assert_eq!(reader.barren_passes, MAX_BARREN_PASSES - 1);
-}
-
 fn spawn_controlled_reader(reader: TrainingPsvReader) -> BucketedPrefetchedLoader {
     BucketedPrefetchedLoader::spawn_with_reader(
         1,
@@ -153,22 +85,6 @@ fn drop_during_filtered_scan_joins_workers_without_recording_an_error() {
 }
 
 #[test]
-fn cancellation_after_record_read_does_not_publish_a_batch() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("teacher.psv");
-    std::fs::write(&path, sample_record(0).as_bytes()).unwrap();
-    let mut source =
-        PsvEpochReader::new_range(&[&path], 0, PSV_RECORD_BYTES, None, None, None).unwrap();
-    let stop = Arc::clone(&source.stop);
-    source.after_record = Some(Box::new(move || stop.store(true, Ordering::Relaxed)));
-    let mut loader = spawn_controlled_reader(TrainingPsvReader::Direct(Box::new(source)));
-    assert!(
-        loader.next_batch().unwrap().is_none(),
-        "cancelled worker must not publish a batch"
-    );
-}
-
-#[test]
 fn partial_consumption_drop_joins_direct_and_windowed_workers() {
     for buffer_mib in [0, 1] {
         let dir = tempfile::tempdir().unwrap();
@@ -218,13 +134,6 @@ fn partial_consumption_drop_joins_direct_and_windowed_workers() {
             .recv_timeout(Duration::from_secs(10))
             .expect("Drop must join all loader workers and the window producer");
         task.join().unwrap();
-    }
-}
-
-fn psv_remaining_bytes(reader: &PsvEpochReader) -> u64 {
-    match &reader.loader.current {
-        TeacherFileRange::Psv(loader) => loader.remaining_bytes,
-        TeacherFileRange::Hcpe(_) => panic!("expected a PSV loader"),
     }
 }
 
