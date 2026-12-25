@@ -1336,10 +1336,11 @@ pub(crate) struct Cli {
     /// of the king position. Each virtual row accumulates the gradients of
     /// every real row sharing its piece-input ordinal, so rarely visited king-square
     /// cells inherit a sensible shared prior instead of staying near their
-    /// initial values. The virtual rows are folded into the real rows when the
-    /// quantised `.bin` is saved, so
-    /// the exported net is identical in shape to a non-factorized net and
-    /// inference engines need no changes.
+    /// initial values. With `--threat-profile`, each attacker/attacked piece
+    /// pair also gets a virtual row shared by its Threat rows. The virtual rows
+    /// are folded into the real rows when the quantized `.bin` is saved, so the
+    /// exported net is identical in shape to a non-factorized net, and inference
+    /// engines need no changes.
     ///
     /// The sparse input stream is unchanged (the active-feature count stays
     /// the base value); virtual rows are wired through two dense kernels per
@@ -2344,8 +2345,9 @@ pub(crate) struct LayerstackArgs {
     /// Threat squares by king position. The base feature set is unchanged.
     /// Weights cannot be moved between profiles, even at equal dimensions.
     ///
-    /// Threat coexists with the FT factorizer (the fold/reduce/coalesce paths
-    /// stay within the base rows and never touch the threat block); it is still
+    /// Threat works with the FT factorizer. In that case, the factorizer also
+    /// adds one training-only virtual row for each attacker/attacked piece pair
+    /// and folds it into the real Threat rows for that pair on export. Threat is
     /// mutually exclusive with `--psqt` (base-only PSQT is not yet validated).
     /// The dimension increase makes higher profiles (full / same-class)
     /// GPU-memory heavy, and the factorizer fold buffer adds roughly one extra
