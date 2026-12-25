@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gpu_runtime::{
     CudaContext, CudaEvent, CudaModule, CudaStream, DeviceBuffer, LaunchConfig, cuda_launch,
@@ -507,9 +508,11 @@ macro_rules! trainer_backend_impl {
                     batch,
                     bucket_idx
                 );
+                let timing = self.input_ring.timing();
                 let out = self
                     .validate(&data, wdl_lambda, loss)
                     .map_err(|e| std::io::Error::other(format!($validate_error, e)))?;
+                self.input_ring.resume_timing(timing);
                 let n = batch.n_positions as f64;
                 let (weighted_loss_sum, weight_sum) = if loss.wrm_extended() && n > 0.0 {
                     let weight_sum = self
@@ -529,9 +532,17 @@ macro_rules! trainer_backend_impl {
             }
 
             fn flush_pending_loss(&mut self) -> std::io::Result<f64> {
+                self.input_ring.drained = true;
                 self.loss_ring
                     .flush_pending_loss()
                     .map_err(|e| std::io::Error::other(format!($flush_error, e)))
+            }
+
+            fn take_step_timing(&mut self) -> Option<nnue_train::trainer::StepTiming> {
+                Some($crate::trainer_common::take_step_timing(
+                    &mut self.loss_ring,
+                    &mut self.input_ring,
+                ))
             }
 
             $(
@@ -1176,6 +1187,13 @@ impl Drop for CublasHandle {
     }
 }
 
+fn timed_wait(event: &CudaEvent, waited: &mut Duration) -> Result<(), Box<dyn std::error::Error>> {
+    let start = Instant::now();
+    event.synchronize()?;
+    *waited += start.elapsed();
+    Ok(())
+}
+
 /// `step()` 末尾の `loss_acc.to_host_vec` (内部で `stream.synchronize`) を排除し
 /// host が次 batch の launch を即発行できるようにする ring。
 ///
@@ -1196,6 +1214,8 @@ pub(crate) struct AsyncLossRing {
     events: [CudaEvent; 2],
     step: usize,
     primed: bool,
+    /// host が loss の event を待った時間の累計。
+    waited: Duration,
 }
 
 // SAFETY: `pinned` は `cuMemHostAlloc` で確保した page-locked memory、CUDA driver の
@@ -1222,6 +1242,7 @@ impl AsyncLossRing {
             events,
             step: 0,
             primed: false,
+            waited: Duration::ZERO,
         })
     }
 
@@ -1248,7 +1269,7 @@ impl AsyncLossRing {
 
         let returned = if self.primed {
             let prev = (self.step + 1) % 2; // = (step - 1) % 2
-            self.events[prev].synchronize()?;
+            timed_wait(&self.events[prev], &mut self.waited)?;
             // SAFETY: event sync 完了 = D2H 完了、pinned[prev] に書き込まれた f64 を読む。
             unsafe { *self.pinned[prev] }
         } else {
@@ -1270,7 +1291,7 @@ impl AsyncLossRing {
     pub(crate) fn flush_pending_loss(&mut self) -> Result<f64, Box<dyn std::error::Error>> {
         let returned = if self.primed {
             let last = (self.step + 1) % 2;
-            self.events[last].synchronize()?;
+            timed_wait(&self.events[last], &mut self.waited)?;
             // SAFETY: event sync 完了 = D2H 完了、pinned[last] に書き込まれた f64 を読む。
             unsafe { *self.pinned[last] }
         } else {
@@ -1366,6 +1387,12 @@ pub(crate) struct InputUploadRing {
     /// nnz/bucket/score/wdl pinned の要素容量 (`batch`)。
     cap_scalar: usize,
     step: usize,
+    /// host が前回の H2D の完了を待った時間の累計。
+    waited: Duration,
+    /// 前 step の compute が終わってから入力を発行した step の数。
+    late_steps: u64,
+    /// `true` なら次の step は GPU が空の状態から始まるので `late_steps` に数えない。
+    pub(crate) drained: bool,
 }
 
 // SAFETY: 非 `Send` な field は raw pointer `pinned_*` のみ。これは `cuMemHostAlloc` で
@@ -1427,6 +1454,9 @@ impl InputUploadRing {
             compact_stride: compact_indices.then_some(max_active),
             cap_scalar,
             step: 0,
+            waited: Duration::ZERO,
+            late_steps: 0,
+            drained: true,
         })
     }
 
@@ -1483,7 +1513,7 @@ impl InputUploadRing {
             // 同 slot の pinned を最後に read した H2D (= step-2) の完了を host が待ち、
             // in-flight な H2D の読み元 pinned を下の copy_nonoverlapping が壊さないよう
             // にする。
-            self.h2d_done[slot].synchronize()?;
+            timed_wait(&self.h2d_done[slot], &mut self.waited)?;
         }
         let pinned_bucket = self
             .pinned_bucket
@@ -1574,6 +1604,7 @@ impl InputUploadRing {
             )?;
         }
         self.h2d_done[slot].record(cs)?;
+        self.count_late_step()?;
         // compute stream は H2D 完了後に forward が input を読むよう待つ。
         compute_stream.wait(&self.h2d_done[slot])?;
         Ok(())
@@ -1652,7 +1683,7 @@ impl InputUploadRing {
         let slot = self.step % 2;
         if self.step >= 2 {
             self.copy_stream.wait(&self.step_done[slot])?;
-            self.h2d_done[slot].synchronize()?;
+            timed_wait(&self.h2d_done[slot], &mut self.waited)?;
         }
         // SAFETY: pinned[slot] は cap 要素確保済 host memory、上 assert で `src.len() <= cap` を
         // 保証。step >= 2 の slot は h2d_done sync で前回 H2D 完了済。
@@ -1694,7 +1725,28 @@ impl InputUploadRing {
             )?;
         }
         self.h2d_done[slot].record(cs)?;
+        self.count_late_step()?;
         compute_stream.wait(&self.h2d_done[slot])?;
+        Ok(())
+    }
+
+    pub(crate) fn timing(&self) -> (Duration, u64) {
+        (self.waited, self.late_steps)
+    }
+
+    /// 検証の batch の分を計時から除く。検証は GPU の完了まで待つので、次の step は GPU が
+    /// 空の状態から始まる。
+    pub(crate) fn resume_timing(&mut self, (waited, late_steps): (Duration, u64)) {
+        self.waited = waited;
+        self.late_steps = late_steps;
+        self.drained = true;
+    }
+
+    /// 本 step の最初の compute を発行する直前に呼ぶ。
+    fn count_late_step(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        if !std::mem::take(&mut self.drained) && self.step_done[(self.step + 1) % 2].query()? {
+            self.late_steps += 1;
+        }
         Ok(())
     }
 
@@ -1710,6 +1762,17 @@ impl InputUploadRing {
         self.step_done[slot].record(compute_stream)?;
         self.step += 1;
         Ok(())
+    }
+}
+
+/// 前回の呼び出し以降の計時を取り出す。
+pub(crate) fn take_step_timing(
+    loss: &mut AsyncLossRing,
+    input: &mut InputUploadRing,
+) -> nnue_train::trainer::StepTiming {
+    nnue_train::trainer::StepTiming {
+        gpu_wait: std::mem::take(&mut loss.waited) + std::mem::take(&mut input.waited),
+        late_steps: std::mem::take(&mut input.late_steps),
     }
 }
 

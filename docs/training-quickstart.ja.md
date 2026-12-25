@@ -833,7 +833,7 @@ target/release/nnue-train --data <PSV> \
 | `kernel artifact nnue_train.{cubin,ptx,ll} not found` | opt-in の `oxide` ビルドのみ: 初回ビルド時 `cd bins/nnue_train && cargo-oxide build` で `.ll` を生成する必要がある。詳細は [docs/setup.ja.md](setup.ja.md) |
 | `libcublas.so` 系の link / load エラー | CUDA Toolkit が `/usr/local/cuda` / `CUDA_HOME` / `CUDA_PATH` のいずれにも無い。`CUDA_TOOLKIT_PATH=/path/to/cuda-12.x` で明示する (build.rs / runtime 両方が同じ chain で解決) |
 | `CUDA_ERROR_INVALID_PTX` (driver error 218) | 埋め込み PTX が GPU と不一致。既定ビルドは `nvidia-smi` でターゲットを自動検出するが、検出値は Cargo が追跡しないため GPU 交換後は `cargo clean -p cuda-native-runtime` してから再ビルドする。opt-in の `oxide` ビルドで sub-Ampere GPU (sm_75) の場合は `CUDA_OXIDE_TARGET=sm_75` を export してから再ビルド + 実行 |
-| pos/s が極端に低い (< 500K on RTX 3080 Ti) | `--threads` を増やし (CPU 物理コア数を目安に、上記「主な option」参照)、dataloader の prefetch が間に合っているか確認。`NNUE_TRAIN_STEP_PROFILE=1` で各 phase (h2d / fwd / bwd / optimizer) の所要 ms を stderr に出して内訳を確認できる |
+| pos/s が極端に低い (< 500K on RTX 3080 Ti) | `[train] superbatch` 行の末尾で学習スレッドの待ちが分かる。`loader_wait` が大きければ dataloader が間に合っておらず、`gpu_wait` が大きければ GPU が律速、`late_steps` は GPU が先に空いてから発行した step の数。`--threads` を増やし (CPU 物理コア数を目安に、上記「主な option」参照)、dataloader の prefetch が間に合っているか確認。`NNUE_TRAIN_STEP_PROFILE=1` で各 phase (h2d / fwd / bwd / optimizer) の所要 ms を stderr に出して内訳を確認できる |
 | `--batch-size must be a multiple of 16` で reject | tiled dense matmul kernel が `b % 16 == 0` を要求するため、CLI が起動時に明示エラーで reject する。16 の倍数を渡す (既定の 16384 は条件を満たす) |
 
 ## 関連

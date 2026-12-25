@@ -9,7 +9,7 @@ use shogi_features::{FeatureSet, FeatureSetSpec, ThreatProfile};
 
 use super::*;
 use crate::pinned_indices::{PinnedIndexAllocator, PinnedIndexBuffer};
-use crate::trainer_common::pack_sparse_index_rows;
+use crate::trainer_common::{copy_ft_qat, pack_sparse_index_rows};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -246,6 +246,59 @@ fn packed_loader_batches_reproduce_padded_training() -> Result<()> {
         resumed_loader.recycle(slot);
     }
     assert_same_weights("resumed", &reference, &resumed)?;
+    Ok(())
+}
+
+#[test]
+fn step_timing_counts_steps_queued_after_the_device_ran_dry() -> Result<()> {
+    let ctx = crate::tests::gpu_test_context::test_cuda_context()?;
+    let mut t = trainer(&ctx)?;
+    let mut validation = loader(None, t.packed_index_allocator())?;
+    let mut loader = loader(None, t.packed_index_allocator())?;
+    let mut step = |t: &mut GpuTrainer| -> Result<()> {
+        let slot = loader.next_batch()?.ok_or("batch")?;
+        TrainerBackend::train_step(t, &slot.0, &slot.1, 1e-3, 0.0.into(), LOSS)?;
+        loader.recycle(slot);
+        Ok(())
+    };
+    for _ in 0..2 {
+        // The first step of a superbatch has no earlier step to follow.
+        step(&mut t)?;
+        assert_eq!(t.take_step_timing().ok_or("timing")?.late_steps, 0);
+        for _ in 0..3 {
+            t.stream.synchronize()?;
+            step(&mut t)?;
+        }
+        let timing = t.take_step_timing().ok_or("timing")?;
+        assert_eq!(timing.late_steps, 3);
+        assert!(timing.gpu_wait > std::time::Duration::ZERO);
+        t.flush_pending_loss()?;
+        t.take_step_timing();
+        assert_eq!(t.take_step_timing(), Some(Default::default()));
+
+        // Held-out batches run between two superbatches and belong to neither.
+        for _ in 0..3 {
+            let slot = validation.next_batch()?.ok_or("batch")?;
+            TrainerBackend::validate_step(&mut t, &slot.0, &slot.1, 0.0, LOSS)?;
+            validation.recycle(slot);
+        }
+        assert_eq!(t.take_step_timing(), Some(Default::default()));
+    }
+
+    // Work queued before a step keeps it unfinished while the next one is queued.
+    let len = 64 << 20;
+    let (from, to) = (
+        DeviceBuffer::<f32>::zeroed(&t.stream, len)?,
+        DeviceBuffer::<f32>::zeroed(&t.stream, len)?,
+    );
+    step(&mut t)?;
+    for _ in 0..200 {
+        copy_ft_qat(&t.stream, &t.module, &from, &to, 0, FtQa::Qa127)?;
+    }
+    step(&mut t)?;
+    t.take_step_timing();
+    step(&mut t)?;
+    assert_eq!(t.take_step_timing().ok_or("timing")?.late_steps, 0);
     Ok(())
 }
 
