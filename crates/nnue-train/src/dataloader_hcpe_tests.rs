@@ -155,6 +155,12 @@ fn corrupt_middle_hcpe_record_wakes_ordered_multi_worker_delivery() {
             .expect("missing sequence must not leave ordered delivery blocked");
         task.join().unwrap();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-        assert!(error.to_string().contains("decode chunk 3:"), "{error}");
+        // The file repeats every 10 chunks, and a later pass can report its failure first.
+        let message = error.to_string();
+        let chunk = message
+            .strip_prefix("decode chunk ")
+            .and_then(|rest| rest.split_once(':'))
+            .and_then(|(chunk, _)| chunk.parse::<u64>().ok());
+        assert!(chunk.is_some_and(|chunk| chunk % 10 == 3), "{message}");
     }
 }
