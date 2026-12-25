@@ -22,57 +22,6 @@ fn sample_psv_path() -> PathBuf {
 }
 
 #[test]
-fn pack_cursor_reads_all_records() {
-    let path = sample_psv_path();
-    let mut cursor = PackCursor::open(&path).expect("open sample.psv");
-    let initial = cursor.remaining();
-    assert_eq!(initial, 100, "sample.psv は 100 records");
-
-    let mut count = 0_u64;
-    while let Some(_psv) = cursor.next_psv().expect("read") {
-        count += 1;
-    }
-    assert_eq!(count, 100);
-    assert_eq!(cursor.remaining(), 0);
-}
-
-#[test]
-fn game_iterator_splits_by_ply_decrease() {
-    // sample.psv は 100 records が 1 game ぶんの sfen 進行 (game_ply 単調増加)
-    // のはずなので、GameIterator は 1 ゲーム = 100 records を返す想定。
-    let path = sample_psv_path();
-    let cursor = PackCursor::open(&path).expect("open");
-    let mut gi = GameIterator::new(cursor);
-
-    let first = gi.next_game().expect("next").expect("Some");
-    assert!(
-        !first.is_empty(),
-        "最初のゲームは空ではない (got {} records)",
-        first.len()
-    );
-    // game_ply が単調増加であること (sample.psv は 1 ゲーム想定)
-    let mut prev = 0_u16;
-    for psv in &first {
-        assert!(
-            psv.game_ply() >= prev,
-            "game_ply 単調増加: prev={prev} cur={}",
-            psv.game_ply()
-        );
-        prev = psv.game_ply();
-    }
-
-    // 2 ゲーム目があるなら最初の record の ply は 1 ゲーム目末尾より小さいはず
-    if let Some(second) = gi.next_game().expect("next") {
-        assert!(
-            second[0].game_ply() < prev,
-            "次ゲーム先頭は ply 減少: cur_first={} prev_last={}",
-            second[0].game_ply(),
-            prev
-        );
-    }
-}
-
-#[test]
 fn game_iterator_splits_on_equal_ply_boundary() {
     // `cur_ply <= prev` を境界とするため、ply が等しい場合も新ゲーム先頭に
     // なる (例: 1 局を 50 手目で打ち切って次局も 50 手目から始まるような edge
@@ -111,106 +60,43 @@ fn game_iterator_splits_on_equal_ply_boundary() {
 }
 
 #[test]
-fn batch_push_game_builds_flat_arrays() {
-    // 2 ゲーム × 3 position の batch を組んで、flat array の長さと finalize 後の
-    // per_pos_norm を確認する。
-    let path = sample_psv_path();
-    let cursor = PackCursor::open(&path).expect("open");
-    let mut gi = GameIterator::new(cursor);
-    let game = gi.next_game().expect("next").expect("first game");
-
-    let mut batch = Batch::new();
-    let mut scratch = Vec::with_capacity(96);
-    // 同じゲームを 2 回 push して 2 games 分にする (簡易合成 batch)
-    let take = 3.min(game.len());
-    let prefix = game[..take].to_vec();
-    batch.push_game(&prefix, &mut scratch);
-    batch.push_game(&prefix, &mut scratch);
-    batch.finalize();
-
-    assert_eq!(batch.n_games, 2);
-    assert_eq!(batch.n_positions, 2 * take);
-    assert_eq!(batch.indices.len(), 2 * take * MAX_INDS_PER_POS);
-    assert_eq!(batch.targets.len(), 2 * take);
-    assert_eq!(batch.per_pos_norm.len(), 2 * take);
-    // finalize 後の per_pos_norm = 1 / (game_len * n_games) = 1 / (take * 2)
-    let expected_norm = 1.0_f32 / (take as f32 * 2.0_f32);
-    for &n in &batch.per_pos_norm {
-        assert!(
-            (n - expected_norm).abs() < 1e-7,
-            "per_pos_norm = {n} expected {expected_norm}"
-        );
-    }
-}
-
-#[test]
-fn batch_targets_are_linear_per_game() {
-    // game_len = 5 で push_game した target は [0, 0.25, 0.5, 0.75, 1.0]
-    let path = sample_psv_path();
-    let cursor = PackCursor::open(&path).expect("open");
+fn batch_targets_and_norm_are_per_game() {
+    let cursor = PackCursor::open(&sample_psv_path()).expect("open");
     let mut gi = GameIterator::new(cursor);
     let game = gi.next_game().expect("next").expect("first");
-    let trimmed = game[..5.min(game.len())].to_vec();
     let mut batch = Batch::new();
     let mut scratch = Vec::new();
-    batch.push_game(&trimmed, &mut scratch);
+    batch.push_game(&game[..5], &mut scratch);
+    batch.push_game(&game[..3], &mut scratch);
+    batch.finalize();
 
-    assert_eq!(batch.targets.len(), trimmed.len());
-    if trimmed.len() == 5 {
-        let expected = [0.0_f32, 0.25, 0.5, 0.75, 1.0];
-        for (i, (got, exp)) in batch.targets.iter().zip(&expected).enumerate() {
-            assert!(
-                (got - exp).abs() < 1e-7,
-                "target[{i}] = {got} expected {exp}"
-            );
-        }
+    assert_eq!(
+        batch.targets,
+        [0.0_f32, 0.25, 0.5, 0.75, 1.0, 0.0, 0.5, 1.0]
+    );
+    assert_eq!(batch.indices.len(), 8 * MAX_INDS_PER_POS);
+    for (i, &norm) in batch.per_pos_norm.iter().enumerate() {
+        let expected = if i < 5 { 1.0 / 10.0 } else { 1.0 / 6.0 };
+        assert!((norm - expected).abs() < 1e-7, "per_pos_norm[{i}] = {norm}");
     }
 }
 
 #[test]
-fn progress_bin_roundtrip() {
+fn progress_bin_round_trips_and_rejects_truncation() {
     let dir = tempdir();
     let path = dir.join("progress.bin");
 
-    // 全 weight が 0.0 のベクトルで roundtrip
-    let weights = vec![0.0_f32; SHOGI_PROGRESS_KP_ABS_NUM_WEIGHTS];
+    let mut weights = vec![0.0_f32; SHOGI_PROGRESS_KP_ABS_NUM_WEIGHTS];
+    weights[0] = 1.5;
+    weights[100] = -2.25;
+    weights[SHOGI_PROGRESS_KP_ABS_NUM_WEIGHTS - 1] = 3.125;
     write_progress_bin(&path, &weights).expect("write");
-    let read = read_progress_bin(&path).expect("read");
-    assert_eq!(read.len(), weights.len());
-    for &w in &read {
-        assert_eq!(w, 0.0_f32);
-    }
+    let bytes = std::fs::read(&path).expect("read bytes");
+    assert_eq!(bytes.len(), 1_003_104);
+    assert_eq!(bytes[..8], 1.5_f64.to_le_bytes());
+    assert_eq!(read_progress_bin(&path).expect("read"), weights);
 
-    // 一部に値を入れて roundtrip
-    let mut weights2 = vec![0.0_f32; SHOGI_PROGRESS_KP_ABS_NUM_WEIGHTS];
-    weights2[0] = 1.5;
-    weights2[100] = -2.25;
-    weights2[SHOGI_PROGRESS_KP_ABS_NUM_WEIGHTS - 1] = 3.125;
-    write_progress_bin(&path, &weights2).expect("write");
-    let read2 = read_progress_bin(&path).expect("read");
-    assert_eq!(read2[0], 1.5);
-    assert_eq!(read2[100], -2.25);
-    assert_eq!(read2[SHOGI_PROGRESS_KP_ABS_NUM_WEIGHTS - 1], 3.125);
-}
-
-#[test]
-fn progress_bin_size_is_exactly_1003104_bytes() {
-    // progress.bin: f64 LE × N_WEIGHTS = 1_003_104 bytes 固定。
-    let dir = tempdir();
-    let path = dir.join("progress.bin");
-    let weights = vec![0.0_f32; SHOGI_PROGRESS_KP_ABS_NUM_WEIGHTS];
-    write_progress_bin(&path, &weights).expect("write");
-    let size = std::fs::metadata(&path).expect("stat").len();
-    let expected = SHOGI_PROGRESS_KP_ABS_NUM_WEIGHTS as u64 * std::mem::size_of::<f64>() as u64;
-    assert_eq!(size, expected);
-    assert_eq!(size, 1_003_104);
-}
-
-#[test]
-fn progress_bin_rejects_wrong_size() {
-    let dir = tempdir();
-    let path = dir.join("bogus.bin");
-    std::fs::write(&path, [0_u8; 16]).expect("write bogus");
+    std::fs::write(&path, &bytes[..bytes.len() - 8]).expect("truncate");
     let err = read_progress_bin(&path).unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
 }

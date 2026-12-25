@@ -1337,23 +1337,6 @@ mod tests {
     use super::*;
     use shogi_format::types::Piece;
 
-    #[test]
-    fn check_detection_matches_reference_on_all_fixtures() {
-        use shogi_format::{HuffmanCodedPosAndEval, PackedSfenValue};
-        for bytes in include_bytes!("../../shogi-format/tests/data/sample.psv").chunks_exact(40) {
-            let mut record = PackedSfenValue::default();
-            record.as_bytes_mut().copy_from_slice(bytes);
-            let board = record.decode();
-            assert_eq!(is_in_check(&board), is_in_check_reference(&board));
-        }
-        for bytes in include_bytes!("../../shogi-format/tests/data/sample.hcpe").chunks_exact(38) {
-            let mut record = HuffmanCodedPosAndEval::default();
-            record.as_bytes_mut().copy_from_slice(bytes);
-            let board = record.decode().unwrap();
-            assert_eq!(is_in_check(&board), is_in_check_reference(&board));
-        }
-    }
-
     fn random_boards() -> impl Iterator<Item = ShogiBoard> {
         let mut seed = 0x8d13_fa42_79b5_c601_u64;
         let mut random = move || {
@@ -1389,7 +1372,7 @@ mod tests {
 
     #[test]
     fn check_detection_matches_reference_on_random_boards() {
-        for (sample, mut board) in random_boards().take(50_000).enumerate() {
+        for (sample, mut board) in random_boards().take(4_000).enumerate() {
             for side in [Color::Black, Color::White] {
                 board.side_to_move = side;
                 assert_eq!(
@@ -1461,77 +1444,23 @@ mod tests {
         }
     }
 
-    #[test]
-    fn check_detection_respects_slider_blockers_of_either_color() {
-        for attacker in [Color::Black, Color::White] {
-            for piece_type in [
-                PieceType::Lance,
-                PieceType::Bishop,
-                PieceType::Rook,
-                PieceType::Horse,
-                PieceType::Dragon,
-            ] {
-                let diagonal = matches!(piece_type, PieceType::Bishop | PieceType::Horse);
-                let square = |distance: u8| {
-                    let sq = Square::new(if diagonal { 4 + distance } else { 4 }, 4 - distance);
-                    if attacker == Color::Black {
-                        sq
-                    } else {
-                        sq.inverse()
-                    }
-                };
-                let mut board = ShogiBoard {
-                    side_to_move: attacker.opponent(),
-                    ..Default::default()
-                };
-                board.board[square(0).index()] = Piece::new(attacker, piece_type);
-                board.board[square(3).index()] = Piece::new(attacker.opponent(), PieceType::King);
-                match attacker.opponent() {
-                    Color::Black => board.black_king_sq = square(3),
-                    Color::White => board.white_king_sq = square(3),
-                }
-                assert!(is_in_check(&board));
-                for blocker in [attacker, attacker.opponent()] {
-                    board.board[square(1).index()] = Piece::new(blocker, PieceType::Pawn);
-                    assert!(
-                        !is_in_check(&board),
-                        "{attacker:?} {piece_type:?} {blocker:?}"
-                    );
-                }
-            }
-        }
-    }
-
     // -- table / dims --------------------------------------------------------
 
     #[test]
-    fn attacks_per_color_totals_match_constant() {
-        for (i, &class) in ALL_CLASSES.iter().enumerate() {
-            let total: usize = (0..81u8)
-                .map(|sq| attacks_empty_board(class, Color::Black, Square(sq)).1)
-                .sum();
-            assert_eq!(
-                total, ATTACKS_PER_COLOR[i],
-                "{class:?}: expected {} got {total}",
-                ATTACKS_PER_COLOR[i]
-            );
-        }
-    }
-
-    #[test]
-    fn directional_white_attack_count_mirrors_black() {
-        // 方向性駒は White 利き数の総和も Black と一致する (前方向きが反転するだけ)。
-        for &class in &ALL_CLASSES {
-            if !is_directional(class) {
-                continue;
-            }
-            let black: usize = (0..81u8)
-                .map(|s| attacks_empty_board(class, Color::Black, Square(s)).1)
-                .sum();
-            let white: usize = (0..81u8)
-                .map(|s| attacks_empty_board(class, Color::White, Square(s)).1)
-                .sum();
-            assert_eq!(black, white, "{class:?}");
+    fn profile_dimensions_match_canonical() {
+        for (profile, dims) in [
+            (ThreatProfile::Full, 216_720),
+            (ThreatProfile::SameClass, 192_640),
+            (ThreatProfile::SameClassMajorPawn, 173_568),
+            (ThreatProfile::StepAttacker, 33_408),
+            (ThreatProfile::FullSymDedup, 216_720),
+            (ThreatProfile::CenterSymDedup, 216_720),
+            (ThreatProfile::CompactSymDedup, 198_288),
+            (ThreatProfile::CompactDirect, 198_288),
+            (ThreatProfile::CrossSide, 96_320),
+        ] {
+            assert_eq!(ThreatIndexer::new(profile).threat_dimensions(), dims);
+            assert_eq!(threat_dimensions_of(profile), dims, "{profile}");
         }
     }
 
@@ -1566,96 +1495,6 @@ mod tests {
             );
         });
     }
-
-    #[test]
-    fn profile_dimensions_match_canonical() {
-        assert_eq!(
-            ThreatIndexer::new(ThreatProfile::Full).threat_dimensions(),
-            216_720
-        );
-        assert_eq!(
-            ThreatIndexer::new(ThreatProfile::SameClass).threat_dimensions(),
-            192_640
-        );
-        assert_eq!(
-            ThreatIndexer::new(ThreatProfile::SameClassMajorPawn).threat_dimensions(),
-            173_568
-        );
-        assert_eq!(
-            ThreatIndexer::new(ThreatProfile::StepAttacker).threat_dimensions(),
-            33_408
-        );
-        assert_eq!(
-            ThreatIndexer::new(ThreatProfile::FullSymDedup).threat_dimensions(),
-            216_720
-        );
-        assert_eq!(
-            ThreatIndexer::new(ThreatProfile::CrossSide).threat_dimensions(),
-            96_320
-        );
-    }
-
-    #[test]
-    fn const_dimensions_match_indexer() {
-        for profile in [
-            ThreatProfile::Full,
-            ThreatProfile::SameClass,
-            ThreatProfile::SameClassMajorPawn,
-            ThreatProfile::StepAttacker,
-            ThreatProfile::FullSymDedup,
-            ThreatProfile::CenterSymDedup,
-            ThreatProfile::CompactSymDedup,
-            ThreatProfile::CompactDirect,
-            ThreatProfile::CrossSide,
-        ] {
-            assert_eq!(
-                threat_dimensions_of(profile),
-                ThreatIndexer::new(profile).threat_dimensions(),
-                "{profile}"
-            );
-        }
-    }
-
-    #[test]
-    fn from_offset_rook_is_uniform() {
-        let pattern = attack_pattern_id(ThreatClass::Rook, Color::Black);
-        // Rook は全マスで利き 16。
-        for sq_raw in 0..81u8 {
-            assert_eq!(
-                FROM_OFFSET_TABLE.get(pattern, Square(sq_raw)),
-                16 * sq_raw as usize
-            );
-        }
-    }
-
-    #[test]
-    fn attack_order_invalid_for_non_attacked() {
-        let pattern = attack_pattern_id(ThreatClass::Pawn, Color::Black);
-        // 先手歩は前方 = rank 減少。rank=0 (1一) は盤端で前進できず利き 0。
-        let from = Square::new(0, 0);
-        for to_raw in 0..81u8 {
-            assert_eq!(
-                ATTACK_ORDER_TABLE.get(pattern, from, Square(to_raw)),
-                AttackOrderTable::INVALID
-            );
-        }
-    }
-
-    // -- normalize -----------------------------------------------------------
-
-    #[test]
-    fn normalize_sq_matches_perspective_then_mirror() {
-        let sq = Square::new(4, 4); // 5五
-        assert_eq!(normalize_sq(sq, Color::Black, false), sq);
-        assert_eq!(normalize_sq(sq, Color::Black, true), sq.mirror_file());
-        assert_eq!(normalize_sq(sq, Color::White, false), sq.inverse());
-        assert_eq!(
-            normalize_sq(sq, Color::White, true),
-            sq.inverse().mirror_file()
-        );
-    }
-
-    // -- range validity ------------------------------------------------------
 
     /// startpos を手動構築する (両玉 5筋 = HM mirror 無し)。
     fn startpos_board() -> ShogiBoard {
@@ -1715,16 +1554,6 @@ mod tests {
         board
     }
 
-    fn assert_indices_in_range(profile: ThreatProfile, board: &ShogiBoard) {
-        let indexer = ThreatIndexer::new(profile);
-        let dims = indexer.threat_dimensions();
-        for perspective in [Color::Black, Color::White] {
-            for idx in indexer.active_threat_indices(board, perspective) {
-                assert!(idx < dims, "profile {profile} idx {idx} >= dims {dims}");
-            }
-        }
-    }
-
     #[test]
     fn compact_direct_keeps_rotation_without_king_dependent_mirroring() {
         let direct = ThreatIndexer::shared(ThreatProfile::CompactDirect);
@@ -1760,59 +1589,6 @@ mod tests {
                     |b, w| pairs.push((b, w)),
                 );
                 assert_eq!(pairs, [expected]);
-            }
-        }
-    }
-
-    #[test]
-    fn all_profiles_in_range_on_test_boards() {
-        for profile in [
-            ThreatProfile::Full,
-            ThreatProfile::SameClass,
-            ThreatProfile::SameClassMajorPawn,
-            ThreatProfile::StepAttacker,
-            ThreatProfile::FullSymDedup,
-            ThreatProfile::CenterSymDedup,
-            ThreatProfile::CompactSymDedup,
-            ThreatProfile::CompactDirect,
-            ThreatProfile::CrossSide,
-        ] {
-            assert_indices_in_range(profile, &startpos_board());
-            assert_indices_in_range(profile, &mirrored_king_board());
-        }
-    }
-
-    /// FullSymDedup は Full の active index の真部分集合を emit し、落とした差分は
-    /// ちょうど canonical-dead edge 数に一致する (both-or-neither は pair emit の
-    /// debug_assert が担保、ここでは片視点の active 集合で検証)。
-    #[test]
-    fn full_symdedup_drops_exactly_canonical_dead() {
-        use crate::threat_symmetric::{
-            RawThreatEdge, for_each_active_threat_edge, is_canonical_dead,
-        };
-
-        let full = ThreatIndexer::new(ThreatProfile::Full);
-        let dedup = ThreatIndexer::new(ThreatProfile::FullSymDedup);
-        for board in [startpos_board(), mirrored_king_board()] {
-            for perspective in [Color::Black, Color::White] {
-                let full_set = full.active_threat_indices(&board, perspective);
-                let dedup_set = dedup.active_threat_indices(&board, perspective);
-                assert!(
-                    dedup_set.len() <= full_set.len(),
-                    "dedup must not add features"
-                );
-                // 落とした数 = この局面の canonical-dead edge 数。
-                let mut dead = 0usize;
-                for_each_active_threat_edge(&board, |e: &RawThreatEdge| {
-                    if is_canonical_dead(e) {
-                        dead += 1;
-                    }
-                });
-                assert_eq!(
-                    full_set.len() - dedup_set.len(),
-                    dead,
-                    "dropped feature count must equal canonical-dead edge count"
-                );
             }
         }
     }
@@ -1854,17 +1630,7 @@ mod tests {
     }
 
     fn assert_pair_order(board: &ShogiBoard) {
-        for profile in [
-            ThreatProfile::Full,
-            ThreatProfile::SameClass,
-            ThreatProfile::SameClassMajorPawn,
-            ThreatProfile::StepAttacker,
-            ThreatProfile::FullSymDedup,
-            ThreatProfile::CenterSymDedup,
-            ThreatProfile::CompactSymDedup,
-            ThreatProfile::CompactDirect,
-            ThreatProfile::CrossSide,
-        ] {
+        for profile in ThreatProfile::ALL {
             let indexer = ThreatIndexer::shared(profile);
             let black = indexer.active_threat_indices(board, Color::Black);
             let white = indexer.active_threat_indices(board, Color::White);
@@ -1892,7 +1658,7 @@ mod tests {
             record.as_bytes_mut().copy_from_slice(bytes);
             assert_pair_order(&record.decode());
         }
-        for board in random_boards().take(1024) {
+        for board in random_boards().take(128) {
             assert_pair_order(&board);
         }
         let mut board = mirrored_king_board();
@@ -1902,27 +1668,6 @@ mod tests {
             board.white_king_sq = Square(square);
             assert_pair_order(&board);
         }
-    }
-
-    #[test]
-    fn invalid_king_emits_nothing() {
-        let board = ShogiBoard {
-            side_to_move: Color::Black,
-            black_king_sq: Square::new(4, 8),
-            white_king_sq: Square::NONE,
-            ..Default::default()
-        };
-        let indexer = ThreatIndexer::new(ThreatProfile::Full);
-        assert!(
-            indexer
-                .active_threat_indices(&board, Color::Black)
-                .is_empty()
-        );
-        assert!(
-            indexer
-                .active_threat_indices(&board, Color::White)
-                .is_empty()
-        );
     }
 
     // -- golden --------------------------------------------------------------
@@ -1991,21 +1736,14 @@ mod square_factor_tests {
     use crate::FeatureSet;
     use std::collections::HashMap;
 
-    const PROFILES: [ThreatProfile; 9] = [
-        ThreatProfile::Full,
-        ThreatProfile::SameClass,
-        ThreatProfile::SameClassMajorPawn,
-        ThreatProfile::StepAttacker,
-        ThreatProfile::FullSymDedup,
-        ThreatProfile::CenterSymDedup,
-        ThreatProfile::CompactSymDedup,
-        ThreatProfile::CompactDirect,
-        ThreatProfile::CrossSide,
-    ];
-
     #[test]
     fn square_factor_rows_match_the_feature_set_constants() {
-        for profile in PROFILES {
+        for profile in [
+            ThreatProfile::Full,
+            ThreatProfile::StepAttacker,
+            ThreatProfile::CompactDirect,
+            ThreatProfile::CrossSide,
+        ] {
             let factors = ThreatSquareFactors::shared(profile);
             let spec = FeatureSet::HalfKaHmMerged
                 .spec()

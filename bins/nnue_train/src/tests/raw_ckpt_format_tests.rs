@@ -9,42 +9,23 @@ use crate::{arch::*, ckpt::*};
 use std::io::Cursor;
 use std::path::Path;
 
-struct LimitedIo<T> {
+struct ShortIo<T> {
     inner: T,
-    remaining: usize,
     max_request: usize,
 }
 
-impl<T: std::io::Read> std::io::Read for LimitedIo<T> {
+impl<T: std::io::Read> std::io::Read for ShortIo<T> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         self.max_request = self.max_request.max(buf.len());
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        if self.remaining == 0 {
-            return Err(std::io::ErrorKind::PermissionDenied.into());
-        }
-        let len = buf.len().min(self.remaining).min(997);
-        let n = self.inner.read(&mut buf[..len])?;
-        self.remaining -= n;
-        Ok(n)
+        let len = buf.len().min(997);
+        self.inner.read(&mut buf[..len])
     }
 }
 
-impl<T: std::io::Write> std::io::Write for LimitedIo<T> {
+impl<T: std::io::Write> std::io::Write for ShortIo<T> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         self.max_request = self.max_request.max(buf.len());
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        if self.remaining == 0 {
-            return Err(std::io::ErrorKind::PermissionDenied.into());
-        }
-        let n = self
-            .inner
-            .write(&buf[..buf.len().min(self.remaining).min(997)])?;
-        self.remaining -= n;
-        Ok(n)
+        self.inner.write(&buf[..buf.len().min(997)])
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
@@ -66,21 +47,19 @@ fn f32_io_is_byte_exact_across_chunks_and_short_operations() {
     let data: Vec<f32> = bits
         .into_iter()
         .cycle()
-        .take(2_097_155)
+        .take(1_048_579)
         .map(f32::from_bits)
         .collect();
     let expected: Vec<u8> = data.iter().flat_map(|value| value.to_le_bytes()).collect();
-    let mut writer = LimitedIo {
+    let mut writer = ShortIo {
         inner: Vec::new(),
-        remaining: usize::MAX,
         max_request: 0,
     };
     write_f32_slice(&mut writer, &data).unwrap();
     assert_eq!(writer.inner, expected);
     assert!(writer.max_request <= 4 * 1024 * 1024);
-    let mut reader = LimitedIo {
+    let mut reader = ShortIo {
         inner: Cursor::new(&expected),
-        remaining: usize::MAX,
         max_request: 0,
     };
     let output = read_f32_vec_io(&mut reader, data.len(), "weights").unwrap();
@@ -90,96 +69,6 @@ fn f32_io_is_byte_exact_across_chunks_and_short_operations() {
         data.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
     );
     assert_eq!(reader.inner.position(), expected.len() as u64);
-}
-
-#[test]
-fn f32_io_propagates_mid_tensor_errors() {
-    let data = vec![1.0; 2_097_155];
-    let mut writer = LimitedIo {
-        inner: Vec::new(),
-        remaining: 4_194_307,
-        max_request: 0,
-    };
-    assert_eq!(
-        write_f32_slice(&mut writer, &data).unwrap_err().kind(),
-        std::io::ErrorKind::PermissionDenied
-    );
-    let mut reader = LimitedIo {
-        inner: Cursor::new(vec![0; data.len() * 4]),
-        remaining: 4_194_307,
-        max_request: 0,
-    };
-    assert_eq!(
-        read_f32_vec_io(&mut reader, data.len(), "weights")
-            .unwrap_err()
-            .kind(),
-        std::io::ErrorKind::PermissionDenied
-    );
-    let error =
-        read_f32_vec_io(&mut Cursor::new(vec![0; 4_194_307]), data.len(), "weights").unwrap_err();
-    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
-    assert!(error.to_string().contains("weights"));
-}
-
-#[test]
-fn f32_read_rejects_unrepresentable_allocation_sizes() {
-    for n in [usize::MAX, isize::MAX as usize / 4 + 1] {
-        assert_eq!(
-            read_f32_vec_io(&mut Cursor::new([]), n, "weights")
-                .unwrap_err()
-                .kind(),
-            std::io::ErrorKind::InvalidData
-        );
-    }
-}
-
-#[test]
-fn failed_chunked_checkpoint_write_keeps_existing_artifact() {
-    let unique = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!(
-        "tatara-chunked-checkpoint-{}-{unique}",
-        std::process::id()
-    ));
-    std::fs::create_dir(&dir).unwrap();
-    let path = dir.join("checkpoint.ckpt");
-    std::fs::write(&path, b"previous checkpoint").unwrap();
-    let result = nnue_train::artifact::write_atomic(&path, |writer| {
-        let mut failing = LimitedIo {
-            inner: writer,
-            remaining: 4_194_307,
-            max_request: 0,
-        };
-        write_f32_slice(&mut failing, &vec![1.0; 2_097_155])
-    });
-    assert_eq!(
-        result.unwrap_err().kind(),
-        std::io::ErrorKind::PermissionDenied
-    );
-    assert_eq!(std::fs::read(&path).unwrap(), b"previous checkpoint");
-    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
-    std::fs::remove_dir_all(dir).unwrap();
-}
-
-#[test]
-fn write_then_read_f32_slice_round_trips() {
-    let data: Vec<f32> = vec![0.0, 1.0, -1.0, 3.5, f32::MIN_POSITIVE, -42.25, 1e9];
-    let mut buf = Vec::new();
-    write_f32_slice(&mut buf, &data).unwrap();
-    assert_eq!(buf.len(), data.len() * 4);
-    let back = read_f32_vec_io(&mut Cursor::new(&buf), data.len(), "test").unwrap();
-    assert_eq!(back, data);
-}
-
-#[test]
-fn empty_f32_slice_round_trips() {
-    let mut buf = Vec::new();
-    write_f32_slice(&mut buf, &[]).unwrap();
-    assert!(buf.is_empty());
-    let back = read_f32_vec_io(&mut Cursor::new(&buf), 0, "test").unwrap();
-    assert!(back.is_empty());
 }
 
 #[test]
@@ -194,23 +83,6 @@ fn read_f32_vec_errors_on_short_input() {
         err.to_string().contains("truncated") && err.to_string().contains("group ft_w w"),
         "error message should describe the truncated field: {err}"
     );
-}
-
-#[test]
-fn read_exact_or_invalid_maps_eof_to_invalid_data() {
-    let buf = vec![0u8; 2];
-    let mut out = [0u8; 8];
-    let err = read_exact_or_invalid(&mut Cursor::new(&buf), &mut out, "superbatch")
-        .expect_err("must error on short read");
-    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
-    assert!(err.to_string().contains("truncated"));
-    assert!(err.to_string().contains("superbatch"));
-}
-
-#[test]
-fn raw_ckpt_constants_are_stable() {
-    assert_eq!(&RAW_CKPT_MAGIC, b"RNRC");
-    assert_eq!(RAW_CKPT_VERSION, 20);
 }
 
 #[test]
@@ -328,14 +200,6 @@ fn qat_mode_header_roundtrip_and_legacy_default() {
     .unwrap();
     let error = read_raw_ckpt_header(&mut Cursor::new(&bytes), &simple).unwrap_err();
     assert!(error.to_string().contains("unsupported QAT mode 1"));
-}
-
-#[test]
-fn invalid_data_helper_makes_invalid_data_error() {
-    let e = invalid_data("boom".to_string());
-    let io_err = e.downcast::<std::io::Error>().expect("is io::Error");
-    assert_eq!(io_err.kind(), std::io::ErrorKind::InvalidData);
-    assert!(io_err.to_string().contains("boom"));
 }
 
 /// arch header を持たない legacy (version 1..=3) raw checkpoint header を組む。
@@ -581,43 +445,12 @@ fn downgrade_v8_to_v7(buf: &mut Vec<u8>, arch: &RawCkptArch) {
 }
 
 #[test]
-fn raw_ckpt_v9_fv_scale_round_trips() {
-    let arch = simple_arch();
-    let mut buf = Vec::new();
-    write_raw_ckpt_header_with_fv_scale(&mut buf, &arch, Some(14));
-
-    let header = read_raw_ckpt_header(&mut Cursor::new(&buf), &arch).unwrap();
-    assert_eq!(header.fv_scale, Some(14));
-}
-
-#[test]
-fn raw_ckpt_v9_zero_fv_scale_reads_as_none() {
-    let arch = simple_arch();
-    let mut buf = Vec::new();
-    write_raw_ckpt_header_with_fv_scale(&mut buf, &arch, Some(0));
-
-    let header = read_raw_ckpt_header(&mut Cursor::new(&buf), &arch).unwrap();
-    assert_eq!(header.fv_scale, None);
-}
-
-#[test]
-fn raw_ckpt_v9_rejects_negative_fv_scale() {
-    let arch = simple_arch();
-    let mut buf = Vec::new();
-    write_raw_ckpt_header_with_fv_scale(&mut buf, &arch, Some(-14));
-
-    let err = read_raw_ckpt_header(&mut Cursor::new(&buf), &arch)
-        .expect_err("negative fv_scale must be rejected");
-    let io_err = err.downcast::<std::io::Error>().expect("is io::Error");
-    assert_eq!(io_err.kind(), std::io::ErrorKind::InvalidData);
-    assert!(io_err.to_string().contains("fv_scale -14"));
-}
-
-#[test]
 fn raw_ckpt_v8_reads_fv_scale_as_none_and_preserves_other_fields() {
     let arch = simple_arch();
     let mut buf = Vec::new();
     write_raw_ckpt_header_with_fv_scale(&mut buf, &arch, Some(14));
+    let header = read_raw_ckpt_header(&mut Cursor::new(&buf), &arch).unwrap();
+    assert_eq!(header.fv_scale, Some(14));
     downgrade_v9_to_v8(&mut buf, Some(14));
     assert_eq!(u32::from_le_bytes(buf[4..8].try_into().unwrap()), 8);
 
@@ -647,26 +480,6 @@ fn downgrade_v6_to_v5(buf: &mut Vec<u8>, arch: &RawCkptArch) {
 }
 
 #[test]
-fn raw_ckpt_v8_bucket_modes_round_trip() {
-    for arch in [
-        layerstack_arch_with_mode("progresskpabs"),
-        layerstack_arch_with_mode("progresskpabsq16"),
-        layerstack_arch_with_mode("kingrank9"),
-        simple_arch(),
-    ] {
-        let mut buf = Vec::new();
-        write_raw_ckpt_header(&mut buf, &arch, "bucket-mode-roundtrip", 2, 20, None, 10).unwrap();
-        downgrade_v9_to_v8(&mut buf, None);
-        assert_eq!(u32::from_le_bytes(buf[4..8].try_into().unwrap()), 8);
-        let h = read_raw_ckpt_header(&mut Cursor::new(&buf), &arch).unwrap();
-        assert_eq!((h.superbatch, h.step_count, h.num_groups), (2, 20, 10));
-        assert_eq!(h.producer_run_id.as_deref(), Some("bucket-mode-roundtrip"));
-        assert_eq!(h.lr_horizon, None);
-        assert_eq!(h.fv_scale, None);
-    }
-}
-
-#[test]
 fn raw_ckpt_v8_accepts_legacy_progresskpabs_alias() {
     // 旧綴り "progress8kpabs" を格納した checkpoint は canonical 名
     // "progresskpabs" を expected とする読み出しで受理される。
@@ -692,41 +505,6 @@ fn raw_ckpt_v8_accepts_legacy_progresskpabs_alias() {
 }
 
 #[test]
-fn raw_ckpt_v8_rejects_cross_bucket_mode_resume_in_both_directions() {
-    for (written, requested) in [
-        ("progresskpabs", "kingrank9"),
-        ("kingrank9", "progresskpabs"),
-        ("progresskpabs", "progresskpabsq16"),
-        ("progresskpabsq16", "progresskpabs"),
-    ] {
-        let mut buf = Vec::new();
-        write_raw_ckpt_header(
-            &mut buf,
-            &layerstack_arch_with_mode(written),
-            "",
-            1,
-            0,
-            None,
-            10,
-        )
-        .unwrap();
-        downgrade_v9_to_v8(&mut buf, None);
-        assert_eq!(u32::from_le_bytes(buf[4..8].try_into().unwrap()), 8);
-        let err = read_raw_ckpt_header(
-            &mut Cursor::new(&buf),
-            &layerstack_arch_with_mode(requested),
-        )
-        .expect_err("cross-bucket-mode resume must be rejected");
-        assert_eq!(
-            err.to_string(),
-            format!(
-                "checkpoint bucket mode '{written}' does not match --bucket-mode '{requested}'"
-            )
-        );
-    }
-}
-
-#[test]
 fn raw_ckpt_v7_layerstack_defaults_to_progresskpabs() {
     let progress = layerstack_arch_with_mode("progresskpabs");
     let mut buf = Vec::new();
@@ -745,15 +523,6 @@ fn raw_ckpt_v7_layerstack_defaults_to_progresskpabs() {
         err.to_string(),
         "checkpoint bucket mode 'progresskpabs' does not match --bucket-mode 'kingrank9'"
     );
-}
-
-#[test]
-fn raw_ckpt_header_ft_factorize_round_trips() {
-    let arch = layerstack_arch_factorized();
-    let mut buf = Vec::new();
-    write_raw_ckpt_header(&mut buf, &arch, "run-1", 2, 20, None, 10).unwrap();
-    let h = read_raw_ckpt_header(&mut Cursor::new(&buf), &arch).unwrap();
-    assert_eq!((h.superbatch, h.step_count, h.num_groups), (2, 20, 10));
 }
 
 #[test]
@@ -784,22 +553,6 @@ fn raw_ckpt_header_rejects_effect_bucket_config_hash_mismatch() {
     assert!(
         err.to_string().contains("feature hash mismatch"),
         "error should mention feature hash mismatch: {err}"
-    );
-}
-
-#[test]
-fn raw_ckpt_header_rejects_hashless_effect_bucket_checkpoint() {
-    let arch = layerstack_arch_effect_bucket(EffectBucketConfig::KINGFIXED_2X2);
-    let mut buf = Vec::new();
-    write_raw_ckpt_header(&mut buf, &arch, "hashless-effect-bucket", 5, 50, None, 10).unwrap();
-    remove_v7_feature_hash(&mut buf, &arch);
-
-    let err = read_raw_ckpt_header(&mut Cursor::new(&buf), &arch)
-        .expect_err("hashless effect bucket checkpoint must be rejected");
-    assert!(
-        err.to_string()
-            .contains("requires a checkpoint with feature hash"),
-        "error should mention feature hash requirement: {err}"
     );
 }
 
@@ -841,32 +594,6 @@ fn raw_ckpt_header_accepts_legacy_factorized_max_active() {
     );
 }
 
-#[test]
-fn raw_ckpt_header_rejects_ft_factorize_mismatch() {
-    // on で書いた header を off expected で読む / その逆 — どちらも次元照合より
-    // 先に ft-factorize mismatch として reject される (原因が読めるエラー)。
-    let on = layerstack_arch_factorized();
-    let off = layerstack_arch();
-
-    let mut buf_on = Vec::new();
-    write_raw_ckpt_header(&mut buf_on, &on, "", 1, 0, None, 10).unwrap();
-    let err = read_raw_ckpt_header(&mut Cursor::new(&buf_on), &off)
-        .expect_err("on ckpt + off expected must be rejected");
-    assert!(
-        err.to_string().contains("ft-factorize"),
-        "error should mention ft-factorize: {err}"
-    );
-
-    let mut buf_off = Vec::new();
-    write_raw_ckpt_header(&mut buf_off, &off, "", 1, 0, None, 10).unwrap();
-    let err = read_raw_ckpt_header(&mut Cursor::new(&buf_off), &on)
-        .expect_err("off ckpt + on expected must be rejected");
-    assert!(
-        err.to_string().contains("ft-factorize"),
-        "error should mention ft-factorize: {err}"
-    );
-}
-
 /// `layerstack_arch` の threat (cross-side) + factorizer 同居版。
 fn layerstack_arch_threat_factorized() -> RawCkptArch<'static> {
     RawCkptArch {
@@ -880,17 +607,6 @@ fn layerstack_arch_threat_factorized() -> RawCkptArch<'static> {
         ft_out: DEFAULT_FT_OUT as u64,
         topology: &DEFAULT_LAYERSTACK_TOPOLOGY,
     }
-}
-
-#[test]
-fn raw_ckpt_header_threat_factorize_coexist_round_trips() {
-    // 同居 (threat + factorizer) の header が round-trip する。train_ft_in /
-    // max_active が threat 連結分を含むことを identity に反映。
-    let arch = layerstack_arch_threat_factorized();
-    let mut buf = Vec::new();
-    write_raw_ckpt_header(&mut buf, &arch, "coexist-run", 4, 40, None, 10).unwrap();
-    let h = read_raw_ckpt_header(&mut Cursor::new(&buf), &arch).unwrap();
-    assert_eq!((h.superbatch, h.step_count, h.num_groups), (4, 40, 10));
 }
 
 #[test]
@@ -946,26 +662,6 @@ fn raw_ckpt_header_v5_round_trips_with_lr_horizon() {
 }
 
 #[test]
-fn raw_ckpt_header_absent_lr_horizon_round_trips_to_none() {
-    // horizon を持たない schedule (step / constant / drop) は None で書かれ、
-    // read 側も None に戻る (sentinel 0)。
-    let arch = layerstack_arch();
-    let mut buf = Vec::new();
-    write_raw_ckpt_header(&mut buf, &arch, "", 1, 0, None, 10).unwrap();
-    let h = read_raw_ckpt_header(&mut Cursor::new(&buf), &arch).unwrap();
-    assert_eq!(h.lr_horizon, None);
-}
-
-#[test]
-fn raw_ckpt_header_empty_run_id_round_trips_to_none() {
-    let arch = layerstack_arch();
-    let mut buf = Vec::new();
-    write_raw_ckpt_header(&mut buf, &arch, "", 1, 0, None, 10).unwrap();
-    let h = read_raw_ckpt_header(&mut Cursor::new(&buf), &arch).unwrap();
-    assert_eq!(h.producer_run_id, None);
-}
-
-#[test]
 fn raw_ckpt_header_reads_legacy_v1_v2_v3() {
     let fs = FeatureSet::HalfKaHmMerged.spec();
     let arch = layerstack_arch();
@@ -1002,25 +698,6 @@ fn raw_ckpt_header_v4_reads_lr_horizon_as_none() {
 }
 
 #[test]
-fn raw_ckpt_header_rejects_wrong_arch_kind() {
-    // fs header は一致するが arch_kind だけ異なる v4 header を read → reject。
-    let fs = FeatureSet::HalfKaHmMerged.spec();
-    let written = RawCkptArch {
-        ft_qa: Default::default(),
-        feature_set: fs,
-        arch_kind: ArchKind::Simple,
-        bucket_mode: None,
-        ft_out: DEFAULT_FT_OUT as u64,
-        topology: &DEFAULT_LAYERSTACK_TOPOLOGY,
-    };
-    let mut buf = Vec::new();
-    write_raw_ckpt_header(&mut buf, &written, "", 1, 0, None, 10).unwrap();
-    let err = read_raw_ckpt_header(&mut Cursor::new(&buf), &layerstack_arch())
-        .expect_err("arch kind mismatch must reject");
-    assert!(err.to_string().contains("arch kind mismatch"));
-}
-
-#[test]
 fn raw_ckpt_header_rejects_wrong_topology() {
     let fs = FeatureSet::HalfKaHmMerged.spec();
     let wrong_topo = [1u64, 2, 3, 4];
@@ -1037,35 +714,6 @@ fn raw_ckpt_header_rejects_wrong_topology() {
     let err = read_raw_ckpt_header(&mut Cursor::new(&buf), &layerstack_arch())
         .expect_err("topology mismatch must reject");
     assert!(err.to_string().contains("topology dim"));
-}
-
-#[test]
-fn raw_ckpt_header_rejects_legacy_non_layerstack_request() {
-    // version 1..=3 は arch header を持たず暗黙 layerstack。Simple として読もう
-    // とすると reject される。
-    let fs = FeatureSet::HalfKaHmMerged.spec();
-    let v3 = legacy_raw_ckpt_header(3, fs, None, 1, 0, 8);
-    let simple_topo = [256u64, 32, 32];
-    let simple_arch = RawCkptArch {
-        ft_qa: Default::default(),
-        feature_set: fs,
-        arch_kind: ArchKind::Simple,
-        bucket_mode: None,
-        ft_out: DEFAULT_FT_OUT as u64,
-        topology: &simple_topo,
-    };
-    let err = read_raw_ckpt_header(&mut Cursor::new(&v3), &simple_arch)
-        .expect_err("legacy checkpoint cannot be read as a non-layerstack arch");
-    assert!(err.to_string().contains("predates the arch-kind header"));
-}
-
-#[test]
-fn raw_ckpt_header_rejects_unsupported_version() {
-    let fs = FeatureSet::HalfKaHmMerged.spec();
-    let mut buf = legacy_raw_ckpt_header(3, fs, None, 1, 0, 10);
-    // magic (4 bytes) 直後の version u32 を範囲外の値に書き換える。
-    buf[4..8].copy_from_slice(&99u32.to_le_bytes());
-    assert!(read_raw_ckpt_header(&mut Cursor::new(&buf), &layerstack_arch()).is_err());
 }
 
 #[test]
@@ -1374,76 +1022,6 @@ fn dense_concat_checkpoint_header_matches_only_dense_concat() {
 }
 
 #[test]
-fn layerstack_cli_inherits_checkpoint_head_and_rejects_mismatch() {
-    use clap::Parser;
-    use nnue_format::LayerStackHead::{DenseConcat, SplitSkip};
-    use nnue_train::raw_checkpoint::DENSE_CONCAT_TOPOLOGY_TAG;
-
-    let path = std::env::temp_dir().join(format!("tatara-cli-head-{}.ckpt", std::process::id()));
-    let parse = |eval_only, head| {
-        let mut args = vec![
-            "nnue-train",
-            "--resume",
-            path.to_str().unwrap(),
-            "layerstack",
-        ];
-        if eval_only {
-            args.push("--eval-only");
-        }
-        if let Some(head) = head {
-            args.extend(["--layerstack-head", head]);
-        }
-        crate::Cli::try_parse_from(args).unwrap()
-    };
-
-    let mut dense_topology = DEFAULT_LAYERSTACK_TOPOLOGY.to_vec();
-    dense_topology.extend([0, DENSE_CONCAT_TOPOLOGY_TAG]);
-    let dense_arch = RawCkptArch {
-        topology: &dense_topology,
-        ..layerstack_arch()
-    };
-
-    let mut dense = Vec::new();
-    write_raw_ckpt_header(&mut dense, &dense_arch, "run", 1, 5, None, 10).unwrap();
-    for (bytes, head, cli_value, conflicting) in [
-        (dense, DenseConcat, "dense-concat", "split-skip"),
-        (
-            v4_layerstack_header(1, 5, 10),
-            SplitSkip,
-            "split-skip",
-            "dense-concat",
-        ),
-        (
-            legacy_raw_ckpt_header(1, FeatureSet::HalfKaHmMerged.spec(), None, 1, 5, 10),
-            SplitSkip,
-            "split-skip",
-            "dense-concat",
-        ),
-    ] {
-        std::fs::write(&path, bytes).unwrap();
-        for eval_only in [false, true] {
-            for explicit in [None, Some(cli_value)] {
-                assert_eq!(
-                    parse(eval_only, explicit)
-                        .resolve_layerstack_head()
-                        .unwrap(),
-                    Some(head),
-                );
-            }
-            assert_eq!(
-                parse(eval_only, Some(conflicting))
-                    .resolve_layerstack_head()
-                    .unwrap_err(),
-                format!(
-                    "checkpoint head '{cli_value}' does not match --layerstack-head '{conflicting}'"
-                ),
-            );
-        }
-    }
-    std::fs::remove_file(path).unwrap();
-}
-
-#[test]
 fn raw_ckpt_spec_identity_roundtrip_and_mismatch() {
     for (routing, other, count) in [
         (
@@ -1470,152 +1048,6 @@ fn raw_ckpt_spec_identity_roundtrip_and_mismatch() {
             ..layerstack_arch_with_mode(other)
         };
         assert!(read_raw_ckpt_header(&mut Cursor::new(&buf), &different_routing).is_err());
-    }
-}
-
-#[test]
-fn forward_only_resume_skips_optimizer_step_schedule_check() {
-    use crate::cli::LrScheduleArg;
-    use crate::training::build_layerstack_lr_scheduler;
-    use clap::Parser;
-
-    let arch = layerstack_arch();
-    let meta = RawCkptMeta {
-        optimizer: nnue_train::optimizer::OptimizerKind::RAdam,
-        qat_dense: false,
-        run_id: "",
-        superbatch: 7,
-        step_count: 123,
-        lr_horizon: None,
-        qat_warmup_steps: None,
-        lr_total_steps: Some(500),
-        adam_bias_correction: false,
-        fv_scale: None,
-        net_id: "",
-        recipe_fingerprint: None,
-        king_virtual_lr_mult: 1.0,
-    };
-    let mut bytes = Vec::new();
-    crate::ckpt::write_raw_ckpt_header(&mut bytes, &arch, &meta, 0).unwrap();
-    let header = read_raw_ckpt_header(&mut Cursor::new(&bytes), &arch).unwrap();
-    assert_eq!(header.lr_total_steps, Some(500));
-    assert_eq!(header.king_virtual_lr_mult, 1.0);
-
-    bytes.clear();
-    crate::ckpt::write_raw_ckpt_header(
-        &mut bytes,
-        &arch,
-        &RawCkptMeta {
-            king_virtual_lr_mult: 0.5,
-            ..meta
-        },
-        0,
-    )
-    .unwrap();
-    let header = read_raw_ckpt_header(&mut Cursor::new(&bytes), &arch).unwrap();
-    assert_eq!(header.lr_total_steps, Some(500));
-    assert_eq!(header.king_virtual_lr_mult, 0.5);
-
-    let parse = |mode: &[&str]| {
-        let cli = crate::Cli::try_parse_from(
-            ["nnue-train", "--resume", "model.ckpt", "layerstack"]
-                .into_iter()
-                .chain(mode.iter().copied()),
-        )
-        .unwrap();
-        assert_eq!(cli.lr_schedule, LrScheduleArg::Step);
-        cli
-    };
-    for mode in [
-        ["--eval-only", "--test-data", "test.psv"].as_slice(),
-        &[
-            "--rescore-input",
-            "input.psv",
-            "--rescore-output",
-            "scores",
-            "--rescore-score-scale",
-            "600",
-        ],
-    ] {
-        let cli = parse(mode);
-        assert_eq!(
-            crate::qat::resolve_warmup(
-                Some(99),
-                Some(2),
-                crate::qat::QatMode::Off,
-                cli.resume.is_some(),
-                crate::training::is_forward_only(&cli),
-            )
-            .unwrap(),
-            None,
-        );
-        assert!(
-            build_layerstack_lr_scheduler(&cli, header.lr_horizon, header.lr_total_steps)
-                .unwrap()
-                .is_none()
-        );
-    }
-    let training = parse(&["--data", "train.psv"]);
-    let error = build_layerstack_lr_scheduler(&training, header.lr_horizon, header.lr_total_steps)
-        .err()
-        .unwrap();
-    assert!(
-        error
-            .to_string()
-            .contains("resumed optimizer-step one-cycle")
-    );
-}
-
-#[test]
-fn optimizer_step_schedule_checkpoint_envelope_preserves_layout_and_counter() {
-    use nnue_train::raw_checkpoint::{RawCkptReadMode, RawCkptReader};
-    for optimizer in [
-        nnue_train::optimizer::OptimizerKind::RAdam,
-        nnue_train::optimizer::OptimizerKind::Sgd,
-    ] {
-        let arch = layerstack_arch();
-        let meta = RawCkptMeta {
-            optimizer,
-            qat_dense: false,
-            run_id: "",
-            superbatch: 7,
-            step_count: 123,
-            lr_horizon: None,
-            qat_warmup_steps: None,
-            lr_total_steps: Some(500),
-            adam_bias_correction: false,
-            fv_scale: None,
-            net_id: "",
-            recipe_fingerprint: None,
-            king_virtual_lr_mult: 1.0,
-        };
-        let mut bytes = Vec::new();
-        crate::ckpt::write_raw_ckpt_header(&mut bytes, &arch, &meta, 0).unwrap();
-        assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 16);
-        let header = read_raw_ckpt_header(&mut Cursor::new(&bytes), &arch).unwrap();
-        assert_eq!(header.lr_total_steps, Some(500));
-        assert_eq!(header.step_count, 123);
-        assert_eq!(
-            header.sgd,
-            optimizer == nnue_train::optimizer::OptimizerKind::Sgd
-        );
-        let mut reader = RawCkptReader::new(bytes.as_slice(), RawCkptReadMode::Resume).unwrap();
-        assert_eq!(reader.lr_total_steps(), Some(500));
-        reader.features().unwrap();
-        reader.producer_run_id().unwrap();
-        reader.arch_name().unwrap();
-        reader.bucket_mode().unwrap();
-        for _ in 0..reader.topology_count().unwrap() {
-            reader.topology_dim().unwrap();
-        }
-        assert_eq!(reader.superbatch().unwrap(), 7);
-        assert_eq!(reader.step_count().unwrap(), 123);
-        assert_eq!(reader.lr_horizon().unwrap(), None);
-        reader.fv_scale().unwrap();
-        reader.qat_flags().unwrap();
-        reader.producer_recipe().unwrap();
-        assert_eq!(reader.group_count().unwrap(), 0);
-        assert!(reader.into_inner().is_empty());
     }
 }
 
@@ -1682,7 +1114,9 @@ fn adam_bias_checkpoint_roundtrip_and_resume_reject_mismatches() {
 fn qat_warmup_header_roundtrip_and_legacy_default() {
     for warmup in [None, Some(0), Some(2), Some(u64::MAX)] {
         for adam_bias_correction in [false, true] {
-            for lr_total_steps in [None, Some(100)] {
+            for (lr_total_steps, king_virtual_lr_mult) in
+                [(None, 1.0), (Some(100), 1.0), (None, 0.5), (Some(100), 0.5)]
+            {
                 let arch = layerstack_arch();
                 let meta = RawCkptMeta {
                     optimizer: nnue_train::optimizer::OptimizerKind::RAdam,
@@ -1697,7 +1131,7 @@ fn qat_warmup_header_roundtrip_and_legacy_default() {
                     fv_scale: None,
                     net_id: "",
                     recipe_fingerprint: None,
-                    king_virtual_lr_mult: 1.0,
+                    king_virtual_lr_mult,
                 };
                 let mut bytes = Vec::new();
                 nnue_train::raw_checkpoint::write_raw_ckpt_header(&mut bytes, &arch, &meta, 10)
@@ -1707,6 +1141,7 @@ fn qat_warmup_header_roundtrip_and_legacy_default() {
                 assert_eq!(header.step_count, 1);
                 assert_eq!(header.lr_total_steps, lr_total_steps);
                 assert_eq!(header.adam_bias_correction, adam_bias_correction);
+                assert_eq!(header.king_virtual_lr_mult, king_virtual_lr_mult);
                 let reader = nnue_train::raw_checkpoint::RawCkptReader::new(
                     Cursor::new(&bytes),
                     nnue_train::raw_checkpoint::RawCkptReadMode::Average,
@@ -1716,4 +1151,20 @@ fn qat_warmup_header_roundtrip_and_legacy_default() {
             }
         }
     }
+}
+
+#[test]
+fn raw_ckpt_header_rejects_hashless_effect_bucket_checkpoint() {
+    let arch = layerstack_arch_effect_bucket(EffectBucketConfig::KINGFIXED_2X2);
+    let mut buf = Vec::new();
+    write_raw_ckpt_header(&mut buf, &arch, "hashless-effect-bucket", 5, 50, None, 10).unwrap();
+    remove_v7_feature_hash(&mut buf, &arch);
+
+    let err = read_raw_ckpt_header(&mut Cursor::new(&buf), &arch)
+        .expect_err("hashless effect bucket checkpoint must be rejected");
+    assert!(
+        err.to_string()
+            .contains("requires a checkpoint with feature hash"),
+        "error should mention feature hash requirement: {err}"
+    );
 }

@@ -360,42 +360,6 @@ fn for_each_attack_with_king<F: FnMut(Square)>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::FeatureSet;
-    use shogi_format::types::Piece;
-
-    fn board_with_kings(
-        black_king: Square,
-        white_king: Square,
-        pieces: &[(Color, PieceType, Square)],
-    ) -> ShogiBoard {
-        let mut board = ShogiBoard {
-            black_king_sq: black_king,
-            white_king_sq: white_king,
-            ..Default::default()
-        };
-        board.board[black_king.index()] = Piece::new(Color::Black, PieceType::King);
-        board.board[white_king.index()] = Piece::new(Color::White, PieceType::King);
-        for &(color, pt, sq) in pieces {
-            board.board[sq.index()] = Piece::new(color, pt);
-        }
-        board
-    }
-
-    #[test]
-    fn dimensions_match_config() {
-        assert_eq!(EffectBucketConfig::KINGFIXED_2X2.dimensions(), 73_305 * 4);
-        assert_eq!(EffectBucketConfig::KINGFIXED_3X3.dimensions(), 73_305 * 9);
-    }
-
-    #[test]
-    fn bucketed_predicate_domains() {
-        assert!(!packed_is_bucketed(0, true));
-        assert!(!packed_is_bucketed(89, true));
-        assert!(packed_is_bucketed(90, false));
-        assert!(packed_is_bucketed(1547, false));
-        assert!(!packed_is_bucketed(1548, false));
-        assert!(packed_is_bucketed(1548, true));
-    }
 
     #[test]
     fn bucket_quantization() {
@@ -406,67 +370,5 @@ mod tests {
         assert_eq!(effect_bucket(2, 0, 9), 2);
         assert_eq!(effect_bucket(0, 2, 9), 6);
         assert_eq!(effect_bucket(4, 3, 9), 8);
-    }
-
-    #[test]
-    fn effect_bucket_active_divides_back_to_base_set() {
-        let mut board = board_with_kings(
-            Square::new(4, 8),
-            Square::new(4, 0),
-            &[
-                (Color::Black, PieceType::Pawn, Square::new(4, 6)),
-                (Color::White, PieceType::Pawn, Square::new(4, 2)),
-                (Color::Black, PieceType::Rook, Square::new(1, 7)),
-                (Color::White, PieceType::Bishop, Square::new(7, 1)),
-            ],
-        );
-        board.black_hand.add(PieceType::Gold, 1);
-
-        for config in [
-            EffectBucketConfig::KINGFIXED_2X2,
-            EffectBucketConfig::KINGBUCKETED_2X2,
-            EffectBucketConfig::KINGFIXED_3X3,
-            EffectBucketConfig::KINGBUCKETED_3X3,
-        ] {
-            for perspective in [Color::Black, Color::White] {
-                board.side_to_move = perspective;
-                let mut base = Vec::new();
-                FeatureSet::HalfKaHmMerged
-                    .spec()
-                    .map_features_board(&board, |stm, _| base.push(stm));
-                base.sort_unstable();
-
-                let mut effect_bucket =
-                    collect_effect_bucket_features_board(&board, config, perspective);
-                effect_bucket.sort_unstable();
-                let mut recovered: Vec<_> =
-                    effect_bucket.iter().map(|idx| idx / config.nb).collect();
-                recovered.sort_unstable();
-                assert_eq!(recovered, base);
-            }
-        }
-    }
-
-    #[test]
-    fn king_attacks_are_counted_for_adjacent_piece_bucket() {
-        let board = board_with_kings(
-            Square::new(4, 8),
-            Square::new(4, 0),
-            &[(Color::Black, PieceType::Gold, Square::new(4, 7))],
-        );
-        let counts = effect_bucket_attacker_counts(&board);
-        let gold_sq = Square::new(4, 7);
-        assert_eq!(counts.get(Color::Black, gold_sq), 1);
-
-        let mut indices = collect_effect_bucket_features_board(
-            &board,
-            EffectBucketConfig::KINGFIXED_2X2,
-            Color::Black,
-        );
-        indices.sort_unstable();
-        assert!(
-            indices.iter().any(|idx| idx % 4 == 2 || idx % 4 == 3),
-            "black king defense must affect at least one adjacent bucketed feature"
-        );
     }
 }

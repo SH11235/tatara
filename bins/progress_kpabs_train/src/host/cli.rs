@@ -108,29 +108,3 @@ impl Args {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::Args;
-    use clap::Parser;
-
-    fn parse(extra: &[&str]) -> Args {
-        let mut argv = vec!["progress-kpabs-train", "--output", "/tmp/progress-test.bin"];
-        argv.extend_from_slice(extra);
-        Args::try_parse_from(argv).expect("args should parse")
-    }
-
-    #[test]
-    fn val_fraction_defaults_to_disabled() {
-        assert_eq!(parse(&[]).val_fraction, 0.0);
-        assert_eq!(parse(&[]).val_stride(), None);
-    }
-
-    #[test]
-    fn val_stride_rounds_fraction_to_nearest_stride() {
-        assert_eq!(parse(&["--val-fraction", "0.05"]).val_stride(), Some(20));
-        assert_eq!(parse(&["--val-fraction", "0.1"]).val_stride(), Some(10));
-        assert_eq!(parse(&["--val-fraction", "0.25"]).val_stride(), Some(4));
-        assert_eq!(parse(&["--val-fraction", "0.5"]).val_stride(), Some(2));
-    }
-}

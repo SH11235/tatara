@@ -74,9 +74,6 @@ PowerShellで`$env:CL = '/utf-8'`を設定してから同じbenchmark commandを
 展開済みprecision flag、commit/dirty、platform（Windows/WSL/Linux）、GPU、driver、CUDA toolkit、rustc、Cargo
 feature、完全なcommand lineを記録する。
 
-通常のCPU-only CIではversioned schemaをcompileし、repository内の代表fixtureを検証する。
-native feature testでは実際のRust report型もserializeし、同じschemaへ通す。
-
 既定ではdirty worktreeを拒否する。開発中は`--allow-dirty`を使えるが、JSONには
 `dirty: true`が残る。raw reportはgitignore済みの`target/`に置く。結果を共有する際は、
 tataraのコミットと実行したコマンドを併記する。

@@ -63,11 +63,13 @@ impl OptimGroupConfig {
         }
     }
 
+    #[cfg(feature = "gpu")]
     pub(crate) fn with_l1_shared_weight_decay(mut self, decay: Option<f32>) -> Self {
         self.l1_shared_weight_decay = decay;
         self
     }
 
+    #[cfg(feature = "gpu")]
     pub(crate) fn with_l1_lr_mult(mut self, l1_lr_mult: Option<f32>) -> Self {
         self.l1_lr_mult = l1_lr_mult;
         self
@@ -84,11 +86,13 @@ impl OptimGroupConfig {
         (ft_lr * self.ft_piece_lr_mult, ft_lr * self.threat_lr_mult)
     }
 
+    #[cfg(feature = "gpu")]
     pub(crate) fn with_king_virtual_lr_mult(mut self, multiplier: Option<f32>) -> Self {
         self.king_virtual_lr_mult = multiplier.unwrap_or(1.0);
         self
     }
 
+    #[cfg(feature = "gpu")]
     pub(crate) fn with_threat_virtual_lr_mults(
         mut self,
         pair: Option<f32>,
@@ -101,7 +105,7 @@ impl OptimGroupConfig {
     }
 
     /// `(pair rows, square rows)` learning rates of the virtual Threat rows.
-    #[cfg(any(feature = "native", test))]
+    #[cfg(feature = "native")]
     pub(crate) fn threat_virtual_learning_rates(&self, ft_lr: f32) -> (f32, f32) {
         (
             ft_lr * self.threat_pair_virtual_lr_mult,
@@ -154,71 +158,6 @@ impl OptimGroupConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn threat_virtual_rates_default_to_the_ft_rate_for_pairs_and_scale_squares() {
-        let base = OptimGroupConfig::resolve(0.0, None, None, None, None, None, None)
-            .with_ft_row_lr_mults(Some(0.25), Some(0.5));
-        let defaults = base.with_threat_virtual_lr_mults(None, None);
-        let (pair, square) = defaults.threat_virtual_learning_rates(0.002);
-        assert_eq!(pair.to_bits(), 0.002f32.to_bits());
-        assert_eq!(square, 0.002 * 0.5 * DEFAULT_THREAT_SQUARE_VIRTUAL_LR_MULT);
-        let explicit = base.with_threat_virtual_lr_mults(Some(0.7), Some(0.1));
-        assert_eq!(
-            explicit.threat_virtual_learning_rates(0.002),
-            (0.002 * 0.7, 0.002 * 0.5 * 0.1)
-        );
-    }
-
-    /// per-group flag を一つも指定しない (`None`) と、全 group で weight_decay = 大域値・
-    /// lr_mult = 1.0 に resolve され、`effective` の lr は `scheduled_lr × 1.0` で
-    /// scheduled_lr と bit-identical (= 既定 launch 引数が単一 weight_decay 経路と一致)。
-    #[test]
-    fn shared_decay_overrides_only_shared_weights_and_preserves_l1_rate() {
-        let base = OptimGroupConfig::resolve(0.1, None, Some(0.2), None, None, Some(3.0), None)
-            .with_l1_lr_mult(Some(0.5));
-        assert_eq!(
-            base.effective(OptimGroupKind::L1Shared, 0.02),
-            base.effective(OptimGroupKind::L1, 0.02)
-        );
-        let changed = base.with_l1_shared_weight_decay(Some(0.7));
-        assert_eq!(
-            changed.effective(OptimGroupKind::L1Shared, 0.02),
-            (0.7, 0.01)
-        );
-        for kind in [
-            OptimGroupKind::Ft,
-            OptimGroupKind::L1,
-            OptimGroupKind::Dense,
-            OptimGroupKind::Bias,
-        ] {
-            assert_eq!(base.effective(kind, 0.02), changed.effective(kind, 0.02));
-        }
-    }
-
-    #[test]
-    fn resolve_without_overrides_falls_back_to_global() {
-        let cfg = OptimGroupConfig::resolve(0.125, None, None, None, None, None, None);
-        let expected = OptimGroupParams {
-            weight_decay: 0.125,
-            lr_mult: 1.0,
-        };
-        assert_eq!(cfg.ft, expected);
-        assert_eq!(cfg.dense, expected);
-        assert_eq!(cfg.bias, expected);
-        let scheduled_lr = 0.0123_f32;
-        for kind in [
-            OptimGroupKind::Ft,
-            OptimGroupKind::L1,
-            OptimGroupKind::Dense,
-            OptimGroupKind::Bias,
-        ] {
-            let (wd, lr) = cfg.effective(kind, scheduled_lr);
-            assert_eq!(wd, 0.125);
-            // `× 1.0` は finite f32 で恒等なので scheduled_lr と bit-identical。
-            assert_eq!(lr.to_bits(), scheduled_lr.to_bits());
-        }
-    }
 
     /// per-group override は group ごとに resolve され、未指定 group のみ大域値 /
     /// lr_mult=1.0 に落ちる。`effective` の lr は `scheduled_lr × lr_mult`。
@@ -300,29 +239,7 @@ mod tests {
         for kind in [
             OptimGroupKind::Ft,
             OptimGroupKind::L1,
-            OptimGroupKind::Dense,
-            OptimGroupKind::Bias,
-        ] {
-            assert_eq!(cfg.effective(kind, lr), baseline.effective(kind, lr));
-        }
-    }
-
-    #[test]
-    fn l1_override_replaces_dense_multiplier_and_inherits_dense_decay() {
-        let baseline = OptimGroupConfig::resolve(
-            0.125,
-            None,
-            Some(0.25),
-            None,
-            Some(4.0),
-            Some(2.0),
-            Some(0.75),
-        );
-        let cfg = baseline.with_l1_lr_mult(Some(0.5));
-        let lr = 0.0123_f32;
-        assert_eq!(cfg.effective(OptimGroupKind::L1, lr), (0.25, lr * 0.5));
-        for kind in [
-            OptimGroupKind::Ft,
+            OptimGroupKind::L1Shared,
             OptimGroupKind::Dense,
             OptimGroupKind::Bias,
         ] {

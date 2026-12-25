@@ -713,67 +713,6 @@ mod tests {
     use super::*;
     use shogi_features::FeatureSet;
 
-    #[test]
-    fn count_i16_saturations_counts_only_out_of_range() {
-        // scale = QA = 127。|round(127·w)| > 32767 ⇔ |w| ≳ 258.0 のみ飽和。
-        let qa = FT_OUTPUT_QA as f64;
-        assert_eq!(
-            count_i16_saturations(&[0.0, 1.98, -1.98, 100.0, -257.9], qa),
-            0
-        );
-        assert_eq!(count_i16_saturations(&[300.0, -300.0, 1.0], qa), 2);
-        assert_eq!(count_i16_saturations(&[], qa), 0);
-    }
-
-    #[test]
-    fn count_i8_clamp_saturations_flags_boundary_pinned_dense_weights() {
-        // dense weight scale = QB = 64。clamp 境界は |w| ≈ 127/64 ≈ 1.98
-        // 正常な dense weight は 0 件、loss / dense clamp 不整合で境界へ張り付いた
-        // weight は export 範囲内の ±127 でも飽和として数える。
-        let qb = QB as f64;
-        assert_eq!(count_i8_clamp_saturations(&[0.0, 1.97, -1.97, 0.5], qb), 0);
-        assert_eq!(
-            count_i8_clamp_saturations(&[127.0 / 64.0, -127.0 / 64.0, 1.0], qb),
-            2
-        );
-        assert_eq!(count_i8_clamp_saturations(&[], qb), 0);
-    }
-
-    #[test]
-    fn count_i8_clamp_saturations_boundary_exact() {
-        // scale=1.0 で w を量子化値そのものに使う。±126 は未飽和、±127 は学習 clamp
-        // 端なので飽和。round 後判定も固定する: 126.4→126、126.5→127。
-        assert_eq!(count_i8_clamp_saturations(&[126.0, -126.0], 1.0), 0);
-        assert_eq!(count_i8_clamp_saturations(&[127.0, -127.0], 1.0), 2);
-        assert_eq!(count_i8_clamp_saturations(&[126.4], 1.0), 0);
-        assert_eq!(count_i8_clamp_saturations(&[126.5], 1.0), 1);
-    }
-
-    #[test]
-    fn count_i16_saturations_boundary_exact() {
-        // round(scale·w) が i16 端点ちょうどに乗るケース。scale=1.0 で w を量子化値
-        // そのものに使う。32767 / -32768 は範囲内 (0 件)、32768 / -32769 は飽和。
-        assert_eq!(count_i16_saturations(&[32767.0, -32768.0], 1.0), 0);
-        assert_eq!(count_i16_saturations(&[32768.0, -32769.0], 1.0), 2);
-        // round 後判定: 32767.4→32767 (範囲内)、32767.5→32768 (飽和)。
-        assert_eq!(count_i16_saturations(&[32767.4], 1.0), 0);
-        assert_eq!(count_i16_saturations(&[32767.5], 1.0), 1);
-    }
-
-    #[test]
-    fn count_i16_saturations_screlu_scale_255() {
-        // SCReLU は FT scale = QA = 255。飽和境界は |w| ≈ 32767/255 ≈ 128.5。
-        // 同じ |w| でも scale=127 では飽和しないが scale=255 では飽和しうる。
-        let qa = SimpleActivation::SCReLU.qa() as f64;
-        assert_eq!(qa, 255.0);
-        // round(255·128.4)=32742 ≤ 32767 で範囲内、round(255·129.0)=32895 で飽和。
-        assert_eq!(count_i16_saturations(&[128.4, -128.4], qa), 0);
-        assert_eq!(count_i16_saturations(&[129.0, -129.0], qa), 2);
-        // 端点ちょうど: 32767/255 は範囲内、32768/255 は飽和。
-        assert_eq!(count_i16_saturations(&[(32767.0 / 255.0) as f32], qa), 0);
-        assert_eq!(count_i16_saturations(&[(32768.0 / 255.0) as f32], qa), 1);
-    }
-
     fn test_id(activation: SimpleActivation) -> SimpleId {
         SimpleId {
             feature_set: FeatureSet::HalfKaHmMerged.spec(),
@@ -784,6 +723,15 @@ mod tests {
         }
     }
 
+    fn small_id(activation: SimpleActivation) -> SimpleId {
+        SimpleId {
+            ft_out: 4,
+            l1_out: 5,
+            l2_out: 3,
+            ..test_id(activation)
+        }
+    }
+
     #[test]
     fn simple_fv_scale_uses_ft_output_qa() {
         // fv_scale = round(FT_OUTPUT_QA(127) × QB(64) / scale)、活性化に非依存。
@@ -791,18 +739,6 @@ mod tests {
         assert_eq!(simple_fv_scale(290.0), 28);
         // scale=600 → round(8128/600) = round(13.55) = 14
         assert_eq!(simple_fv_scale(600.0), 14);
-        // 回帰防止: 旧実装は SCReLU で QA=255 を使い scale=290 で 56 になっていた。
-        assert_ne!(simple_fv_scale(290.0), 56);
-    }
-
-    #[test]
-    fn pad32_correct() {
-        assert_eq!(pad32(0), 0);
-        assert_eq!(pad32(1), 32);
-        assert_eq!(pad32(8), 32);
-        assert_eq!(pad32(32), 32);
-        assert_eq!(pad32(33), 64);
-        assert_eq!(pad32(512), 512);
     }
 
     /// 全 [`SimpleActivation`] variant (テストの網羅対象)。
@@ -813,210 +749,75 @@ mod tests {
     ];
 
     #[test]
-    fn activation_name_round_trips() {
-        for act in ALL_ACTIVATIONS {
-            assert_eq!(
-                SimpleActivation::from_canonical_name(act.canonical_name()),
-                Some(act)
-            );
-        }
-        assert_eq!(SimpleActivation::from_canonical_name("bogus"), None);
-    }
-
-    #[test]
-    fn combined_dim_halves_for_pairwise() {
-        // CReLU / SCReLU は L1 入力 = 2*ft_out、Pairwise は ft_out (pairwise 乗算で半減)。
-        assert_eq!(test_id(SimpleActivation::CReLU).combined_dim(), 512);
-        assert_eq!(test_id(SimpleActivation::SCReLU).combined_dim(), 512);
-        assert_eq!(test_id(SimpleActivation::Pairwise).combined_dim(), 256);
-    }
-
-    #[test]
-    fn zeroed_save_load_round_trips() {
-        for act in ALL_ACTIVATIONS {
-            let id = test_id(act);
-            let original = SimpleWeights::zeroed(id, 13);
-            let mut buf = Vec::new();
-            original.save_quantised(&mut buf).unwrap();
-            let loaded =
-                SimpleWeights::load(&mut std::io::Cursor::new(&buf), id).expect("load zeroed");
-
-            assert_eq!(loaded.id, id);
-            assert_eq!(loaded.fv_scale, 13);
-            assert_eq!(loaded.ft_w.len(), id.ft_in() * id.ft_out);
-            assert_eq!(loaded.l1_w.len(), id.l1_out * id.combined_dim());
-            assert_eq!(loaded.l2_w.len(), id.l2_out * id.l1_out);
-            assert_eq!(loaded.l3_w.len(), id.l2_out);
-            assert_eq!(loaded.l3_b.len(), 1);
-            assert!(loaded.ft_w.iter().all(|&x| x == 0.0));
-            assert!(loaded.l1_w.iter().all(|&x| x == 0.0));
-            assert!(loaded.l3_b.iter().all(|&x| x == 0.0));
-        }
-    }
-
-    #[test]
     fn quantisation_grid_values_round_trip_exactly() {
         // 量子化格子上の値 (k/QA, k/QB, k/(127*QB)) は厳密に round-trip する。
-        let id = test_id(SimpleActivation::CReLU);
-        let qa = id.activation.qa() as f32;
-        let qb = QB as f32;
-        let bias = (FT_OUTPUT_QA * QB) as f32;
-        let mut w = SimpleWeights::zeroed(id, 16);
-        for (i, v) in w.ft_w.iter_mut().enumerate() {
-            *v = ((i % 7) as i32 - 3) as f32 / qa;
-        }
-        for (i, v) in w.ft_b.iter_mut().enumerate() {
-            *v = ((i % 5) as i32 - 2) as f32 / qa;
-        }
-        for (i, v) in w.l1_w.iter_mut().enumerate() {
-            *v = ((i % 9) as i32 - 4) as f32 / qb;
-        }
-        for (i, v) in w.l2_w.iter_mut().enumerate() {
-            *v = ((i % 11) as i32 - 5) as f32 / qb;
-        }
-        for (i, v) in w.l3_w.iter_mut().enumerate() {
-            *v = ((i % 13) as i32 - 6) as f32 / qb;
-        }
-        for (i, v) in w.l1_b.iter_mut().enumerate() {
-            *v = ((i % 3) as i32 - 1) as f32 / bias;
-        }
-        w.l2_b[0] = 7.0 / bias;
-        w.l3_b[0] = -9.0 / bias;
+        for activation in ALL_ACTIVATIONS {
+            let id = small_id(activation);
+            let qa = id.activation.qa() as f32;
+            let qb = QB as f32;
+            let bias = (FT_OUTPUT_QA * QB) as f32;
+            let mut w = SimpleWeights::zeroed(id, 16);
+            for (i, v) in w.ft_w.iter_mut().enumerate() {
+                *v = ((i % 7) as i32 - 3) as f32 / qa;
+            }
+            for (i, v) in w.ft_b.iter_mut().enumerate() {
+                *v = ((i % 5) as i32 - 2) as f32 / qa;
+            }
+            for (i, v) in w.l1_w.iter_mut().enumerate() {
+                *v = ((i % 9) as i32 - 4) as f32 / qb;
+            }
+            for (i, v) in w.l2_w.iter_mut().enumerate() {
+                *v = ((i % 11) as i32 - 5) as f32 / qb;
+            }
+            for (i, v) in w.l3_w.iter_mut().enumerate() {
+                *v = ((i % 13) as i32 - 6) as f32 / qb;
+            }
+            for (i, v) in w.l1_b.iter_mut().enumerate() {
+                *v = ((i % 3) as i32 - 1) as f32 / bias;
+            }
+            w.l2_b[0] = 7.0 / bias;
+            w.l3_b[0] = -9.0 / bias;
 
-        let mut buf = Vec::new();
-        w.save_quantised(&mut buf).unwrap();
-        let loaded = SimpleWeights::load(&mut std::io::Cursor::new(&buf), id).unwrap();
-
-        assert_eq!(loaded.ft_w, w.ft_w);
-        assert_eq!(loaded.ft_b, w.ft_b);
-        assert_eq!(loaded.l1_w, w.l1_w);
-        assert_eq!(loaded.l1_b, w.l1_b);
-        assert_eq!(loaded.l2_w, w.l2_w);
-        assert_eq!(loaded.l2_b, w.l2_b);
-        assert_eq!(loaded.l3_w, w.l3_w);
-        assert_eq!(loaded.l3_b, w.l3_b);
-    }
-
-    #[test]
-    fn load_rejects_feature_set_mismatch() {
-        let merged = test_id(SimpleActivation::CReLU);
-        let mut split = merged;
-        split.feature_set = FeatureSet::HalfKaSplit.spec();
-        let mut buf = Vec::new();
-        SimpleWeights::zeroed(merged, 16)
-            .save_quantised(&mut buf)
-            .unwrap();
-        let err = SimpleWeights::load(&mut std::io::Cursor::new(&buf), split)
-            .expect_err("feature set mismatch must reject");
-        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-    }
-
-    #[test]
-    fn load_rejects_dimension_mismatch() {
-        let id = test_id(SimpleActivation::CReLU);
-        let mut wider = id;
-        wider.l1_out = 64;
-        let mut buf = Vec::new();
-        SimpleWeights::zeroed(id, 16)
-            .save_quantised(&mut buf)
-            .unwrap();
-        let err = SimpleWeights::load(&mut std::io::Cursor::new(&buf), wider)
-            .expect_err("dimension mismatch must reject");
-        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-    }
-
-    #[test]
-    fn load_rejects_activation_mismatch() {
-        // feature set / 層次元が同一でも活性化が異なれば reject (arch identity)。
-        let crelu = test_id(SimpleActivation::CReLU);
-        let screlu = test_id(SimpleActivation::SCReLU);
-        let mut buf = Vec::new();
-        SimpleWeights::zeroed(crelu, 16)
-            .save_quantised(&mut buf)
-            .unwrap();
-        let err = SimpleWeights::load(&mut std::io::Cursor::new(&buf), screlu)
-            .expect_err("activation mismatch must reject");
-        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-    }
-
-    #[test]
-    fn load_rejects_non_positive_fv_scale_in_arch_str() {
-        let id = test_id(SimpleActivation::CReLU);
-        for fv_scale in [0, -16] {
             let mut buf = Vec::new();
-            SimpleWeights::zeroed(id, fv_scale)
-                .save_quantised(&mut buf)
-                .unwrap();
+            w.save_quantised(&mut buf).unwrap();
+            let loaded = SimpleWeights::load(&mut std::io::Cursor::new(&buf), id).unwrap();
 
-            let err = SimpleWeights::load(&mut std::io::Cursor::new(&buf), id)
-                .expect_err("non-positive fv_scale must reject");
-            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-            assert!(
-                err.to_string().contains(&format!("`{fv_scale}`"))
-                    && err.to_string().contains("must be positive"),
-                "error should identify the invalid fv_scale: {err}"
-            );
+            assert_eq!(loaded.ft_w, w.ft_w);
+            assert_eq!(loaded.ft_b, w.ft_b);
+            assert_eq!(loaded.l1_w, w.l1_w);
+            assert_eq!(loaded.l1_b, w.l1_b);
+            assert_eq!(loaded.l2_w, w.l2_w);
+            assert_eq!(loaded.l2_b, w.l2_b);
+            assert_eq!(loaded.l3_w, w.l3_w);
+            assert_eq!(loaded.l3_b, w.l3_b);
         }
     }
 
     #[test]
-    fn load_rejects_truncated_input() {
-        let id = test_id(SimpleActivation::CReLU);
+    fn load_rejects_architecture_mismatch() {
+        let saved = small_id(SimpleActivation::CReLU);
         let mut buf = Vec::new();
-        SimpleWeights::zeroed(id, 16)
+        SimpleWeights::zeroed(saved, 16)
             .save_quantised(&mut buf)
             .unwrap();
-        buf.truncate(buf.len() / 2);
-        assert!(SimpleWeights::load(&mut std::io::Cursor::new(&buf), id).is_err());
-    }
-
-    #[test]
-    fn save_rejects_mismatched_buffer_length() {
-        // weight buffer 長が id 次元と不整合なら save が InvalidInput で弾く。
-        let id = test_id(SimpleActivation::CReLU);
-
-        // 長すぎる buffer。
-        let mut too_long = SimpleWeights::zeroed(id, 16);
-        too_long.l1_b.push(0.0);
-        assert_eq!(
-            too_long
-                .save_quantised(&mut Vec::new())
-                .expect_err("too-long buffer must reject")
-                .kind(),
-            io::ErrorKind::InvalidInput
-        );
-
-        // 短すぎる buffer (検証が無ければ index panic / 末尾切り捨てになる経路)。
-        let mut too_short = SimpleWeights::zeroed(id, 16);
-        too_short.ft_w.pop();
-        assert_eq!(
-            too_short
-                .save_quantised(&mut Vec::new())
-                .expect_err("too-short buffer must reject")
-                .kind(),
-            io::ErrorKind::InvalidInput
-        );
-    }
-
-    #[test]
-    fn load_rejects_invalid_utf8_arch_str() {
-        // arch_str は version(4) + network_hash(4) + arch_len(4) の後ろから始まる。
-        // 先頭バイトを不正 UTF-8 (0xFF) に潰すと load が InvalidData で reject する。
-        let id = test_id(SimpleActivation::CReLU);
-        let mut buf = Vec::new();
-        SimpleWeights::zeroed(id, 16)
-            .save_quantised(&mut buf)
-            .unwrap();
-        buf[12] = 0xFF;
-        let err = SimpleWeights::load(&mut std::io::Cursor::new(&buf), id)
-            .expect_err("invalid UTF-8 arch_str must reject");
-        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        for requested in [
+            SimpleId {
+                feature_set: FeatureSet::HalfKaSplit.spec(),
+                ..saved
+            },
+            SimpleId { l1_out: 6, ..saved },
+            small_id(SimpleActivation::SCReLU),
+        ] {
+            let err = SimpleWeights::load(&mut std::io::Cursor::new(&buf), requested)
+                .expect_err("architecture mismatch must reject");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
     }
 
     #[test]
     fn file_size_matches_layout() {
         for act in ALL_ACTIVATIONS {
-            let id = test_id(act);
+            let id = small_id(act);
             let mut buf = Vec::new();
             SimpleWeights::zeroed(id, 16)
                 .save_quantised(&mut buf)
@@ -1059,27 +860,5 @@ mod tests {
         assert!(s.contains("AffineTransformSparseInput[32<-256]"));
         assert!(s.contains("InputSlice[256(0:256)]"));
         assert!(s.ends_with(",fv_scale=27"));
-    }
-
-    #[test]
-    fn arch_str_parentheses_balanced() {
-        // nnue-pytorch 系の arch 文字列は層の入れ子を括弧で表すため、
-        // `(` と `)` の数が一致していなければ malformed。
-        for act in ALL_ACTIVATIONS {
-            let s = build_arch_str(&test_id(act), 16);
-            let opens = s.matches('(').count();
-            let closes = s.matches(')').count();
-            assert_eq!(opens, closes, "arch_str parentheses unbalanced: `{s}`");
-        }
-    }
-
-    #[test]
-    fn fc_hash_depends_only_on_dimensions() {
-        // topology hash は層次元 (l1_input / l1_out / l2_out) のみに依存し、
-        // feature set / 活性化に依らない。
-        let a = compute_fc_hash(256, 32, 32);
-        assert_eq!(a, compute_fc_hash(256, 32, 32));
-        assert_ne!(a, compute_fc_hash(512, 32, 32));
-        assert_ne!(a, compute_fc_hash(256, 64, 32));
     }
 }

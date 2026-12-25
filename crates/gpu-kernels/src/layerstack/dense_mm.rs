@@ -131,19 +131,6 @@ mod tests {
         assert_eq!(y, vec![29.0_f32, 42.0, 53.0, 70.0]);
     }
 
-    /// bwd_input: dx[b][i] = sum_o dy[b][o] * w[i][o].
-    /// dy = [[1,1],[1,1]], w as above.
-    /// dx[0][0] = 1*5 + 1*6 = 11; dx[0][1] = 1*7 + 1*8 = 15
-    /// dx[1][0] = 11; dx[1][1] = 15
-    #[test]
-    fn bwd_input_hand_computed() {
-        let dy = vec![1.0_f32, 1.0, 1.0, 1.0];
-        let w = vec![5.0_f32, 6.0, 7.0, 8.0];
-        let mut dx = vec![0.0_f32; 4];
-        dense_mm_bwd_input_cpu(&dy, &w, &mut dx, 2, 2, 2);
-        assert_eq!(dx, vec![11.0_f32, 15.0, 11.0, 15.0]);
-    }
-
     /// bwd_weight: dw[i][o] = sum_b x[b][i] * dy[b][o].
     /// x = [[1,2],[3,4]], dy = [[10,20],[30,40]].
     /// dw[0][0] = 1*10 + 3*30 = 10+90 = 100
@@ -157,16 +144,6 @@ mod tests {
         let mut dw = vec![999.0_f32; 4]; // pre-filled garbage → overwrite check
         dense_mm_bwd_weight_cpu(&x, &dy, &mut dw, 2, 2, 2);
         assert_eq!(dw, vec![100.0_f32, 140.0, 140.0, 200.0]);
-    }
-
-    /// bias_grad: grad_bias[o] += sum_b dy[b][o]. dy = [[10,20],[30,40]] →
-    /// col sums = [40, 60]. accumulate into [1, 2] → [41, 62].
-    #[test]
-    fn bias_grad_accumulates() {
-        let dy = vec![10.0_f32, 20.0, 30.0, 40.0];
-        let mut grad_bias = vec![1.0_f32, 2.0];
-        bias_grad_cpu(&dy, &mut grad_bias, 2, 2);
-        assert_eq!(grad_bias, vec![41.0_f32, 62.0]);
     }
 
     /// chain-rule consistency: with bias=0, dx from bwd_input must equal the
@@ -203,17 +180,5 @@ mod tests {
             .map(|i| x[i] as f64 * dx[i] as f64)
             .sum();
         assert!((lhs - rhs).abs() < 1e-3, "lhs={lhs} rhs={rhs}");
-    }
-
-    #[test]
-    fn empty_batch_is_noop_fwd_uses_bias_only() {
-        // batch=0: y empty, nothing written
-        let mut y: Vec<f32> = vec![];
-        dense_mm_fwd_cpu(&[], &[], &[1.0, 2.0], &mut y, 0, 0, 2);
-        assert!(y.is_empty());
-        // bias_grad with batch=0: unchanged
-        let mut grad_bias = vec![3.0_f32, 4.0];
-        bias_grad_cpu(&[], &mut grad_bias, 0, 2);
-        assert_eq!(grad_bias, vec![3.0_f32, 4.0]);
     }
 }

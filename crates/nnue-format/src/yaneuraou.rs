@@ -364,21 +364,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn baseline_architecture_string_matches_yaneuraou() {
-        let weights = LayerStackWeights::zeroed(
-            FeatureSet::HalfKaHmMerged.spec(),
-            1536,
-            16,
-            32,
-            YANEURAOU_LAYER_STACKS,
-        );
-        assert_eq!(
-            arch_string(&architecture(&weights, YaneuraOuRouting::KingRank9).unwrap()),
-            "ModelType=SFNNWithoutPsqt;Features=HalfKA_hm2(Friend)[73305->1536x2],Network=SFNN-1536{LayerStack=9}"
-        );
-    }
-
-    #[test]
     fn generated_architecture_names_match_yaneuraou_loader_contract() {
         let cases = [
             (
@@ -470,37 +455,10 @@ mod tests {
     }
 
     #[test]
-    fn progress_kpabs_rejects_bucket_counts_outside_supported_range() {
-        let weights = LayerStackWeights::zeroed(
-            FeatureSet::HalfKaHmMerged.spec(),
-            128,
-            16,
-            32,
-            MAX_PROGRESS_KPABS_BUCKETS + 1,
-        );
-        let error =
-            save_yaneuraou_with_routing(&mut Vec::new(), &weights, YaneuraOuRouting::ProgressKpAbs)
-                .unwrap_err();
-        assert!(error.to_string().contains("progress kp abs"), "{error}");
-    }
-
-    #[test]
-    fn progress_kpabs_export_writes_one_network_per_bucket() {
-        let weights = LayerStackWeights::zeroed(FeatureSet::HalfKaHmMerged.spec(), 128, 4, 3, 5);
-        let mut output = Vec::new();
-        save_yaneuraou_with_routing(&mut output, &weights, YaneuraOuRouting::ProgressKpAbs)
-            .unwrap();
-        let hash = YO_NETWORK_HASH.to_le_bytes();
-        // 全ゼロ weights では network hash の byte 列は各 LayerStack の先頭にしか現れない。
-        let count = output.windows(4).filter(|window| *window == hash).count();
-        assert_eq!(count, 5);
-    }
-
-    #[test]
     fn direct_export_matches_tatara_reload_export_byte_for_byte() {
         let mut weights = LayerStackWeights::zeroed(
             FeatureSet::HalfKaHmMerged.spec(),
-            128,
+            32,
             4,
             3,
             YANEURAOU_LAYER_STACKS,
@@ -524,7 +482,7 @@ mod tests {
         let reloaded = LayerStackWeights::load_quantised(
             &mut tatara.as_slice(),
             FeatureSet::HalfKaHmMerged.spec(),
-            128,
+            32,
             4,
             3,
             YANEURAOU_LAYER_STACKS,

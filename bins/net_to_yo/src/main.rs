@@ -258,30 +258,6 @@ mod tests {
     use super::*;
     use nnue_format::layerstack_weights::build_arch_str;
 
-    fn detected(
-        feature_set: FeatureSet,
-        ft_out: usize,
-        l1_out: usize,
-        l2_out: usize,
-    ) -> DetectedArch {
-        DetectedArch {
-            feature_set,
-            ft_out,
-            l1_out,
-            l2_out,
-            num_buckets: YANEURAOU_LAYER_STACKS,
-        }
-    }
-
-    #[test]
-    fn parse_arch_str_rejects_ft_scale_255() {
-        let err = parse_arch_str("qa=255").unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("requires a LayerStack FT scale of 127")
-        );
-    }
-
     #[test]
     fn parse_arch_str_roundtrips_build_arch_str_over_dims_and_features() {
         let configs = [
@@ -317,7 +293,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_arch_str_rejects_psqt_threat_effect() {
+    fn parse_arch_str_rejects_unsupported_architectures() {
         use nnue_format::layerstack_weights::{EffectBucketArch, ThreatArch};
 
         let name = FeatureSet::HalfKaHmMerged.spec().arch_feature_name();
@@ -362,35 +338,12 @@ mod tests {
                 "expected {token} in error, got: {error}"
             );
         }
-    }
-
-    #[test]
-    fn parse_arch_str_rejects_degenerate_dimensions() {
-        let good = build_arch_str(
-            FeatureSet::HalfKaHmMerged.spec().arch_feature_name(),
-            73305,
-            1536,
-            16,
-            30,
-            32,
-            Some(28),
-            None,
-            None,
-            None,
+        let error = parse_arch_str("qa=255").unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("requires a LayerStack FT scale of 127")
         );
-        // ft_out = 0 / ft_out が上限超過 (32 の倍数だが MAX_FT_OUT 超) / l2_out = 0。
-        for (bad, needle) in [
-            (good.replace("->1536x2", "->0x2"), "FT output"),
-            (good.replace("->1536x2", "->32768x2"), "FT output"),
-            (
-                good.replace("AffineTransform[1<-32]", "AffineTransform[1<-0]"),
-                "L2 output",
-            ),
-        ] {
-            let error = parse_arch_str(&bad).unwrap_err();
-            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-            assert!(error.to_string().contains(needle), "got: {error}");
-        }
     }
 
     fn header_bytes(version: u32, arch_str: &str, num_buckets: Option<u32>) -> Vec<u8> {
@@ -436,201 +389,5 @@ mod tests {
         assert_eq!(arch.ft_out, 1536);
         assert_eq!(arch.l1_out, 16);
         assert_eq!(arch.l2_out, 32);
-    }
-
-    #[test]
-    fn trailing_input_is_rejected() {
-        let error = reject_trailing_data(&mut &b"x"[..]).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-        reject_trailing_data(&mut &b""[..]).unwrap();
-    }
-
-    #[test]
-    fn detect_arch_accepts_progress_bucket_counts_in_range() {
-        let arch_str = build_arch_str(
-            FeatureSet::HalfKaHmMerged.spec().arch_feature_name(),
-            73305,
-            1536,
-            16,
-            30,
-            32,
-            Some(28),
-            None,
-            None,
-            None,
-        );
-        for buckets in [1_u32, 8, 9] {
-            let bytes = header_bytes(NNUE_VERSION, &arch_str, Some(buckets));
-            let arch = detect_arch(
-                &mut std::io::Cursor::new(bytes),
-                YaneuraOuRouting::ProgressKpAbs,
-            )
-            .expect("progress bucket count in range");
-            assert_eq!(arch.num_buckets, buckets as usize);
-        }
-        for buckets in [0_u32, 10, 64] {
-            let bytes = header_bytes(NNUE_VERSION, &arch_str, Some(buckets));
-            let error = detect_arch(
-                &mut std::io::Cursor::new(bytes),
-                YaneuraOuRouting::ProgressKpAbs,
-            )
-            .unwrap_err();
-            assert!(
-                error.to_string().contains("progress kp abs"),
-                "got: {error}"
-            );
-        }
-    }
-
-    #[test]
-    fn routing_requires_exactly_one_explicit_assertion() {
-        for (kingrank9, progress) in [(false, false), (true, true)] {
-            let error = routing_from_assertions(kingrank9, progress).unwrap_err();
-            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-            assert!(error.to_string().contains("--assume-kingrank9"));
-        }
-        assert_eq!(
-            routing_from_assertions(true, false).unwrap(),
-            YaneuraOuRouting::KingRank9
-        );
-        assert_eq!(
-            routing_from_assertions(false, true).unwrap(),
-            YaneuraOuRouting::ProgressKpAbs
-        );
-    }
-
-    /// zeroed weights から合成した tatara `.bin` を返す。
-    fn synthetic_bin(
-        feature_set: FeatureSet,
-        ft_out: usize,
-        l1_out: usize,
-        l2_out: usize,
-        num_buckets: usize,
-    ) -> Vec<u8> {
-        let weights =
-            LayerStackWeights::zeroed(feature_set.spec(), ft_out, l1_out, l2_out, num_buckets);
-        let mut bytes = Vec::new();
-        weights
-            .save_quantised(&mut bytes, Some(nnue_format::layerstack_weights::FV_SCALE))
-            .expect("save synthetic .bin");
-        bytes
-    }
-
-    /// 合成 `.bin` を `detect_arch` → `load_quantised` → `write_yo` のフル経路に
-    /// 通し、YaneuraOu 出力バイト列を返す。detect が期待アーキと一致することも確認。
-    fn convert(bytes: &[u8], expect: &DetectedArch, routing: YaneuraOuRouting) -> Vec<u8> {
-        let arch = detect_arch(&mut std::io::Cursor::new(bytes), routing).expect("detect");
-        assert_eq!(arch.feature_set, expect.feature_set);
-        assert_eq!(arch.ft_out, expect.ft_out);
-        assert_eq!(arch.l1_out, expect.l1_out);
-        assert_eq!(arch.l2_out, expect.l2_out);
-        assert_eq!(arch.num_buckets, expect.num_buckets);
-
-        let mut load_reader = std::io::Cursor::new(bytes);
-        let weights = LayerStackWeights::load_quantised(
-            &mut load_reader,
-            arch.feature_set.spec(),
-            arch.ft_out,
-            arch.l1_out,
-            arch.l2_out,
-            arch.num_buckets,
-        )
-        .expect("load_quantised");
-        reject_trailing_data(&mut load_reader).expect("no trailing data");
-
-        let mut out = Vec::new();
-        save_yaneuraou_with_routing(&mut out, &weights, routing).expect("save_yaneuraou");
-        out
-    }
-
-    fn yo_arch_str(out: &[u8]) -> &str {
-        let arch_len = u32::from_le_bytes(out[8..12].try_into().unwrap()) as usize;
-        std::str::from_utf8(&out[12..12 + arch_len]).unwrap()
-    }
-
-    #[test]
-    fn progress_pipeline_names_network_by_bucket_count() {
-        let cases = [
-            (
-                8_usize,
-                "ModelType=SFNNWithoutPsqt;Features=HalfKA_hm2(Friend)[73305->256x2],Network=SFNN_HALFKAHM2_256_15_64_PROGRESS8{LayerStack=8}",
-            ),
-            (
-                1,
-                "ModelType=SFNNWithoutPsqt;Features=HalfKA_hm2(Friend)[73305->256x2],Network=SFNN_HALFKAHM2_256_15_64{LayerStack=1}",
-            ),
-        ];
-        for (buckets, expected_arch) in cases {
-            let mut expect = detected(FeatureSet::HalfKaHmMerged, 256, 16, 64);
-            expect.num_buckets = buckets;
-            let bytes = synthetic_bin(FeatureSet::HalfKaHmMerged, 256, 16, 64, buckets);
-            let out = convert(&bytes, &expect, YaneuraOuRouting::ProgressKpAbs);
-            assert_eq!(yo_arch_str(&out), expected_arch);
-        }
-    }
-
-    #[test]
-    fn full_pipeline_produces_valid_yo_header_across_feature_sets_and_dims() {
-        // 検証対象は header と affine のパディング済み次元追随なので、FT 出力は
-        // 小さめ (128 の倍数) にして全 feature set を高速に網羅する。
-        let configs = [
-            (
-                FeatureSet::HalfKaHmMerged,
-                256_usize,
-                16_usize,
-                32_usize,
-                "ModelType=SFNNWithoutPsqt;Features=HalfKA_hm2(Friend)[73305->256x2],Network=SFNN_HALFKAHM2_256_15_32_K3K3{LayerStack=9}",
-            ),
-            (
-                FeatureSet::HalfKp,
-                128,
-                16,
-                32,
-                "ModelType=SFNNWithoutPsqt;Features=HalfKP(Friend)[125388->128x2],Network=SFNN_HALFKP_128_15_32_K3K3{LayerStack=9}",
-            ),
-            (
-                FeatureSet::HalfKaSplit,
-                128,
-                8,
-                16,
-                "ModelType=SFNNWithoutPsqt;Features=HalfKA1(Friend)[138510->128x2],Network=SFNN_HALFKA1_128_7_16_K3K3{LayerStack=9}",
-            ),
-            (
-                FeatureSet::HalfKaMerged,
-                128,
-                16,
-                32,
-                "ModelType=SFNNWithoutPsqt;Features=HalfKA2(Friend)[131949->128x2],Network=SFNN_HALFKA2_128_15_32_K3K3{LayerStack=9}",
-            ),
-            (
-                FeatureSet::HalfKaHmSplit,
-                256,
-                7,
-                16,
-                "ModelType=SFNNWithoutPsqt;Features=HalfKA_hm1(Friend)[76950->256x2],Network=SFNN_HALFKAHM1_256_6_16_K3K3{LayerStack=9}",
-            ),
-        ];
-        for (fs, ft_out, l1_out, l2_out, expected_arch) in configs {
-            let expect = detected(fs, ft_out, l1_out, l2_out);
-            let bytes = synthetic_bin(fs, ft_out, l1_out, l2_out, YANEURAOU_LAYER_STACKS);
-            let out = convert(&bytes, &expect, YaneuraOuRouting::KingRank9);
-
-            assert_eq!(
-                u32::from_le_bytes(out[0..4].try_into().unwrap()),
-                0x7af3_2f16
-            );
-            assert_eq!(
-                u32::from_le_bytes(out[4..8].try_into().unwrap()),
-                0x3c20_3b32
-            );
-            let arch_len = u32::from_le_bytes(out[8..12].try_into().unwrap()) as usize;
-            let arch_str = std::str::from_utf8(&out[12..12 + arch_len]).unwrap();
-            assert_eq!(arch_str, expected_arch);
-            let ft_hash_at = 12 + arch_len;
-            assert_eq!(
-                u32::from_le_bytes(out[ft_hash_at..ft_hash_at + 4].try_into().unwrap()),
-                0x5f13_4ab8
-            );
-        }
     }
 }

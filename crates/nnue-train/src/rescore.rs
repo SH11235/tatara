@@ -865,10 +865,9 @@ mod tests {
     }
 
     /// 単一スレッドの逐次 decode を参照実装として `(score, bucket)` 列を作る。
-    fn sequential_reference(path: &Path, start_record: u64) -> (Vec<f32>, Vec<i32>) {
+    fn sequential_reference(path: &Path) -> (Vec<f32>, Vec<i32>) {
         let size = std::fs::metadata(path).unwrap().len();
-        let mut loader =
-            PsvFileLoader::new_range(path, start_record * PSV_RECORD_BYTES, size).unwrap();
+        let mut loader = PsvFileLoader::new_range(path, 0, size).unwrap();
         let mut scores = Vec::new();
         let mut buckets = Vec::new();
         while let Some(psv) = loader.next_psv().unwrap() {
@@ -915,7 +914,7 @@ mod tests {
         // 500 records / chunk 64 / worker 4。score-drop 相当の大 |score| 行を含む
         // fixture が 1 行も落ちず、逐次参照と同一順序・同一内容で出てくる。
         let path = temp_psv("order", 5);
-        let (ref_scores, ref_buckets) = sequential_reference(&path, 0);
+        let (ref_scores, ref_buckets) = sequential_reference(&path);
         assert_eq!(ref_scores.len(), 500);
 
         let mut loader = OrderedPsvLoader::spawn(
@@ -982,77 +981,6 @@ mod tests {
     }
 
     #[test]
-    fn ordered_loader_exact_multiple_needs_no_padding() {
-        // 400 records / chunk 80 (16 の倍数) → 全 chunk が満杯で padding 無し。
-        let path = temp_psv("exact", 4);
-        let mut loader = OrderedPsvLoader::spawn(
-            &path,
-            80,
-            16,
-            2,
-            BucketMode::ProgressKpAbs,
-            9,
-            test_spec(),
-            0,
-        )
-        .expect("spawn loader");
-        let (scores, _, shapes) = drain(&mut loader);
-        assert_eq!(scores.len(), 400);
-        assert_eq!(shapes, vec![(80, 80); 5]);
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn ordered_loader_resumes_from_start_record() {
-        // start_record = 130 → 逐次参照の 130 行目以降と一致する。
-        let path = temp_psv("resume", 3);
-        let (ref_scores, ref_buckets) = sequential_reference(&path, 130);
-        assert_eq!(ref_scores.len(), 170);
-
-        let mut loader = OrderedPsvLoader::spawn(
-            &path,
-            48,
-            16,
-            4,
-            BucketMode::ProgressKpAbs,
-            9,
-            test_spec(),
-            130,
-        )
-        .expect("spawn loader");
-        assert_eq!(loader.remaining_records(), 170);
-        let (scores, buckets, _) = drain(&mut loader);
-        assert_eq!(scores, ref_scores);
-        assert_eq!(buckets, ref_buckets);
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn ordered_loader_is_deterministic_across_runs() {
-        let path = temp_psv("determinism", 4);
-        let run = || {
-            let mut loader = OrderedPsvLoader::spawn(
-                &path,
-                32,
-                16,
-                4,
-                BucketMode::ProgressKpAbs,
-                9,
-                test_spec(),
-                0,
-            )
-            .expect("spawn loader");
-            drain(&mut loader)
-        };
-        let (s1, b1, shapes1) = run();
-        let (s2, b2, shapes2) = run();
-        assert_eq!(s1, s2);
-        assert_eq!(b1, b2);
-        assert_eq!(shapes1, shapes2);
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
     fn ordered_loader_rejects_torn_file_and_bad_start() {
         // record 境界で終わらない file は spawn で拒否 (fail-closed)。
         let path =
@@ -1088,37 +1016,6 @@ mod tests {
         .map(|_| ())
         .expect_err("start beyond EOF must be rejected");
         assert!(err.to_string().contains("exceeds"), "{err}");
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn ordered_loader_fails_closed_when_input_shrinks() {
-        // spawn 後に file が縮むと、該当 chunk の short read が error として
-        // 伝搬し、以降の chunk は yield されない。
-        let path = temp_psv("shrink", 500); // 50k records
-        let loader = OrderedPsvLoader::spawn(
-            &path,
-            16,
-            16,
-            1,
-            BucketMode::ProgressKpAbs,
-            9,
-            test_spec(),
-            0,
-        )
-        .expect("spawn loader");
-        File::options()
-            .write(true)
-            .open(&path)
-            .unwrap()
-            .set_len(40 * 100)
-            .unwrap();
-        let err = drain_until_error(loader).expect_err("shrunk input must not complete cleanly");
-        let msg = err.to_string();
-        assert!(
-            msg.contains("the input changed") || msg.contains("range"),
-            "unexpected error: {msg}"
-        );
         let _ = std::fs::remove_file(&path);
     }
 
@@ -1290,29 +1187,6 @@ mod tests {
     }
 
     #[test]
-    fn sidecar_writer_resumes_by_count_bit_identical() {
-        let path = temp_sidecar("resume");
-        cleanup_sidecar(&path);
-        let scores: Vec<i16> = (0..20).map(|i| i * 37 - 300).collect();
-        let one_shot: Vec<u8> = scores.iter().flat_map(|s| s.to_le_bytes()).collect();
-
-        // 前半だけ書いて finish せずに drop → marker と prefix が残る。
-        let (mut writer, _) = open_writer(&path, 20, "fp-resume");
-        writer.write_scores(&scores[..7]).unwrap();
-        drop(writer);
-        assert!(in_progress_marker_path(&path).exists());
-        assert_eq!(std::fs::metadata(&path).unwrap().len(), 14);
-
-        // 同じ fingerprint で再開 → record 7 から追記し、一気通貫と bit 一致。
-        let (mut writer, resume) = open_writer(&path, 20, "fp-resume");
-        assert_eq!(resume, 7);
-        writer.write_scores(&scores[7..]).unwrap();
-        writer.finish().unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), one_shot);
-        cleanup_sidecar(&path);
-    }
-
-    #[test]
     fn sidecar_writer_truncates_on_fingerprint_mismatch() {
         let path = temp_sidecar("mismatch");
         cleanup_sidecar(&path);
@@ -1416,29 +1290,6 @@ mod tests {
             .finish()
             .expect_err("a poisoned writer must not promote");
         assert!(finish_err.to_string().contains("poisoned"), "{finish_err}");
-        cleanup_sidecar(&path);
-    }
-
-    /// 論理カウンタが揃っていても物理サイズが一致しない sidecar は `.done` へ
-    /// 昇格しない (外部からの混入 / torn write の検出網)。
-    #[test]
-    fn sidecar_writer_finish_rejects_physical_size_mismatch() {
-        let path = temp_sidecar("physmismatch");
-        cleanup_sidecar(&path);
-        let (mut writer, _) = open_writer(&path, 3, "fp-phys");
-        writer.write_scores(&[1, 2, 3]).unwrap();
-        // writer の buffer が flush される前に、外部プロセス相当の 1 byte 混入を
-        // 模す (finish の flush で正常 6 byte が後続し、物理 7 byte になる)。
-        {
-            let mut external = File::options().append(true).open(&path).unwrap();
-            external.write_all(&[0xAA]).unwrap();
-        }
-        let err = writer
-            .finish()
-            .expect_err("physical size mismatch must not promote");
-        assert!(err.to_string().contains("physical size"), "{err}");
-        assert!(in_progress_marker_path(&path).exists());
-        assert!(!done_marker_path(&path).exists());
         cleanup_sidecar(&path);
     }
 

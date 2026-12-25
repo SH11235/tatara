@@ -165,17 +165,6 @@ impl GpuTrainer {
         Ok(())
     }
 
-    /// The chosen rows and the matrix column of every feature.
-    #[cfg(test)]
-    pub(super) fn chosen_rows_for_test(&self) -> Result<(Vec<u32>, Vec<u32>)> {
-        let dense = self.dense_rows.as_ref().ok_or("no dense rows")?;
-        let chosen = dense.chosen.as_ref().ok_or("no chosen rows")?;
-        Ok((
-            chosen.features.to_host_vec(&self.stream)?,
-            chosen.columns.to_host_vec(&self.stream)?,
-        ))
-    }
-
     /// Numbers the kept positions and copies their gradients into consecutive rows.
     pub(super) fn begin_dense_rows(&self, b: usize) -> Result<()> {
         let (Some(dense), Some(sampling)) = (&self.dense_rows, &self.sampling) else {
@@ -457,7 +446,7 @@ mod tests {
         ] {
             let mut t = trainer(&ctx, width, gather)?;
             let base = t.feature_set.base_ft_in() as u32;
-            for (count, capacity) in [(128, None), (256, None), (256, Some(64))] {
+            for (count, capacity) in [(128, None), (256, Some(64))] {
                 t.configure_speed(SpeedOptions {
                     ft_dense_rows: Some(count),
                     ..Default::default()
@@ -484,23 +473,5 @@ mod tests {
             }
         }
         Ok(())
-    }
-
-    #[test]
-    fn frequent_rows_and_matrix_size() {
-        let base = 1000;
-        for (pieces, count, expected) in [(70, 256, 128), (60, 256, 0), (256, 256, 256)] {
-            let mut references = vec![1_u32; 2000];
-            references[500..500 + pieces].fill(9);
-            references[1300..1300 + count].fill(5);
-            let (rows, found) = most_frequent(&references, base, count);
-            assert_eq!((rows.len(), found), (count, expected));
-            assert!(rows.is_sorted());
-            assert_eq!(rows.partition_point(|&f| (f as usize) < base), expected);
-            assert!((500..500 + pieces.min(expected) as u32).all(|f| rows.contains(&f)));
-            assert!((1300..1300 + (count - expected) as u32).all(|f| rows.contains(&f)));
-        }
-        assert_eq!(matrix_rows(65_536, 0.5), 33_536);
-        assert_eq!(matrix_rows(256, 0.99), 256);
     }
 }

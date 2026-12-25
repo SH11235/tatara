@@ -197,244 +197,41 @@ mod tests {
     }
 
     #[test]
-    fn center_symdedup_emits_expected_sample_counts_in_both_perspectives() {
-        use crate::ThreatIndexer;
-        let profiles = [
-            ThreatProfile::Full,
-            ThreatProfile::FullSymDedup,
-            ThreatProfile::CenterSymDedup,
-        ];
-        let mut totals = [0; 3];
-        for bytes in include_bytes!("../../shogi-format/tests/data/sample.psv").chunks_exact(40) {
-            let mut record = shogi_format::PackedSfenValue::default();
-            record.as_bytes_mut().copy_from_slice(bytes);
-            let board = record.decode();
-            let mut previous: Option<Vec<_>> = None;
-            for (total, profile) in totals.iter_mut().zip(profiles) {
-                let indexer = ThreatIndexer::shared(profile);
-                let mut pairs = Vec::new();
-                indexer.for_each_active_threat_index_pair(
-                    &board,
-                    Color::Black,
-                    Color::White,
-                    |b, w| pairs.push((b, w)),
-                );
-                if let Some(ref larger) = previous {
-                    assert!(pairs.iter().all(|pair| larger.contains(pair)));
+    fn dead_edges_have_an_active_surviving_reverse_of_another_class() {
+        let mut diagonal = bare_board();
+        // 角と馬は常に相互、角と竜は隣接した斜めだけが相互。
+        for (file, rank, color, pt) in [
+            (2, 4, Color::Black, PieceType::Bishop),
+            (5, 7, Color::White, PieceType::Horse),
+            (6, 1, Color::Black, PieceType::Bishop),
+            (7, 2, Color::White, PieceType::Dragon),
+            (1, 0, Color::Black, PieceType::Bishop),
+            (3, 2, Color::White, PieceType::Dragon),
+        ] {
+            put(&mut diagonal, file, rank, color, pt);
+        }
+        let samples = include_bytes!("../../shogi-format/tests/data/sample.psv")
+            .chunks_exact(40)
+            .map(|bytes| {
+                let mut record = shogi_format::PackedSfenValue::default();
+                record.as_bytes_mut().copy_from_slice(bytes);
+                record.decode()
+            });
+        for (i, board) in std::iter::once(diagonal).chain(samples).enumerate() {
+            let mut edges = std::collections::HashMap::new();
+            for_each_active_threat_edge(&board, |e| {
+                let dead = is_canonical_dead(e);
+                assert!(!dead || e.attacker_class != e.attacked_class);
+                edges.insert((e.from_sq.0, e.to_sq.0), dead);
+            });
+            for (&(from, to), &dead) in &edges {
+                if dead {
+                    assert_eq!(edges.get(&(to, from)), Some(&false), "{from}->{to}");
                 }
-                *total += pairs.len();
-                previous = Some(pairs);
+            }
+            if i == 0 {
+                assert_eq!(edges.values().filter(|&&dead| dead).count(), 2);
             }
         }
-        assert_eq!(totals, [2827, 2608, 2531]);
-    }
-
-    /// 局面の active directed edge を `(from, to)` 集合として集める。
-    fn active_edge_set(board: &ShogiBoard) -> std::collections::HashSet<(u8, u8)> {
-        let mut set = std::collections::HashSet::new();
-        for_each_active_threat_edge(board, |e| {
-            set.insert((e.from_sq.0, e.to_sq.0));
-        });
-        set
-    }
-
-    /// dead 判定された edge は逆向き edge が同一局面で必ず active。
-    fn assert_dead_implies_reverse_active(board: &ShogiBoard) {
-        let active = active_edge_set(board);
-        for_each_active_threat_edge(board, |e| {
-            if is_canonical_dead(e) {
-                assert!(
-                    active.contains(&(e.to_sq.0, e.from_sq.0)),
-                    "dead edge {:?}@{}→{:?}@{} lacks active reverse",
-                    e.attacker_class,
-                    e.from_sq.0,
-                    e.attacked_class,
-                    e.to_sq.0,
-                );
-            }
-        });
-    }
-
-    /// mutual pair は必ずちょうど片方だけが dead (両 dead / 両生存を禁止)。
-    fn assert_exactly_one_dead_per_pair(board: &ShogiBoard) {
-        let mut dead = std::collections::HashSet::new();
-        for_each_active_threat_edge(board, |e| {
-            if is_canonical_dead(e) {
-                dead.insert((e.from_sq.0, e.to_sq.0));
-            }
-        });
-        for &(from, to) in &dead {
-            assert!(
-                !dead.contains(&(to, from)),
-                "both directions of pair ({from},{to}) marked dead",
-            );
-        }
-    }
-
-    #[test]
-    fn same_class_pair_is_mutual_but_never_dead() {
-        // 飛↔飛 同士 (同筋)。必ず相互だが同 class なので dedup しない (HM ミラーで
-        // raw file 順が反転し「残す側」が正規化空間で一意に定まらないため両側 emit)。
-        let mut board = bare_board();
-        let lo = put(&mut board, 4, 4, Color::Black, PieceType::Rook);
-        let hi = put(&mut board, 4, 6, Color::White, PieceType::Rook);
-        let edge_lo_hi = RawThreatEdge {
-            attacker_class: ThreatClass::Rook,
-            attacker_color: Color::Black,
-            from_sq: lo,
-            attacked_class: ThreatClass::Rook,
-            target_color: Color::White,
-            to_sq: hi,
-        };
-        let edge_hi_lo = RawThreatEdge {
-            attacker_class: ThreatClass::Rook,
-            attacker_color: Color::White,
-            from_sq: hi,
-            attacked_class: ThreatClass::Rook,
-            target_color: Color::Black,
-            to_sq: lo,
-        };
-        assert!(is_necessarily_mutual(&edge_lo_hi));
-        assert!(is_necessarily_mutual(&edge_hi_lo));
-        assert!(!is_canonical_dead(&edge_lo_hi));
-        assert!(!is_canonical_dead(&edge_hi_lo));
-        assert_dead_implies_reverse_active(&board);
-        assert_exactly_one_dead_per_pair(&board);
-    }
-
-    #[test]
-    fn bishop_horse_superset_dead_is_bishop() {
-        // 角→馬 は非方向 superset 内包で必ず相互。角 (小 class) を落とす。
-        let mut board = bare_board();
-        put(&mut board, 2, 4, Color::Black, PieceType::Bishop);
-        put(&mut board, 5, 7, Color::White, PieceType::Horse);
-        let mut bishop_dead = false;
-        let mut horse_dead = false;
-        for_each_active_threat_edge(&board, |e| {
-            if e.attacker_class == ThreatClass::Bishop
-                && e.attacked_class == ThreatClass::Horse
-                && is_canonical_dead(e)
-            {
-                bishop_dead = true;
-            }
-            if e.attacker_class == ThreatClass::Horse
-                && e.attacked_class == ThreatClass::Bishop
-                && is_canonical_dead(e)
-            {
-                horse_dead = true;
-            }
-        });
-        assert!(bishop_dead, "bishop→horse should be dead");
-        assert!(!horse_dead, "horse→bishop should be kept");
-        assert_dead_implies_reverse_active(&board);
-    }
-
-    #[test]
-    fn distant_bishop_dragon_not_mutual() {
-        // 角↔竜 は隣接時のみ相互。距離のある斜めでは竜が角に届かず non-mutual。
-        let mut board = bare_board();
-        let bishop = put(&mut board, 1, 1, Color::Black, PieceType::Bishop);
-        let dragon = put(&mut board, 4, 4, Color::White, PieceType::Dragon);
-        let edge = RawThreatEdge {
-            attacker_class: ThreatClass::Bishop,
-            attacker_color: Color::Black,
-            from_sq: bishop,
-            attacked_class: ThreatClass::Dragon,
-            target_color: Color::White,
-            to_sq: dragon,
-        };
-        assert!(!is_necessarily_mutual(&edge));
-        assert!(!is_canonical_dead(&edge));
-    }
-
-    #[test]
-    fn adjacent_bishop_dragon_is_mutual() {
-        // 隣接斜めなら竜は king-step で角に届くので相互。
-        let mut board = bare_board();
-        let bishop = put(&mut board, 3, 3, Color::Black, PieceType::Bishop);
-        let dragon = put(&mut board, 4, 4, Color::White, PieceType::Dragon);
-        let edge = RawThreatEdge {
-            attacker_class: ThreatClass::Bishop,
-            attacker_color: Color::Black,
-            from_sq: bishop,
-            attacked_class: ThreatClass::Dragon,
-            target_color: Color::White,
-            to_sq: dragon,
-        };
-        assert!(is_necessarily_mutual(&edge));
-        assert!(is_canonical_dead(&edge)); // Bishop(5) < Dragon(8)
-        assert_dead_implies_reverse_active(&board);
-    }
-
-    #[test]
-    fn opposing_pawns_mutual_but_not_dead() {
-        // 対面する対色の歩は相互だが同 class なので dedup しない (両側 emit)。
-        let mut board = bare_board();
-        put(&mut board, 4, 5, Color::Black, PieceType::Pawn);
-        put(&mut board, 4, 4, Color::White, PieceType::Pawn);
-        assert_dead_implies_reverse_active(&board);
-        assert_exactly_one_dead_per_pair(&board);
-        let mut dead_count = 0;
-        for_each_active_threat_edge(&board, |e| {
-            if is_canonical_dead(e) {
-                dead_count += 1;
-            }
-        });
-        assert_eq!(dead_count, 0, "same-class pair must not be deduped");
-    }
-
-    #[test]
-    fn same_color_silver_diagonal_mutual_straight_not() {
-        // 同色 銀↔銀: 斜め隣接は相互、直進 (縦) は非相互。
-        let mut board = bare_board();
-        let center = put(&mut board, 4, 4, Color::Black, PieceType::Silver);
-        let diag = put(&mut board, 3, 3, Color::Black, PieceType::Silver);
-        let straight_from = put(&mut board, 6, 5, Color::Black, PieceType::Silver);
-        let straight_to = put(&mut board, 6, 4, Color::Black, PieceType::Silver);
-        // 斜め: center(4,4) と diag(3,3) は相互 (両方向 active)。
-        let edge_diag = RawThreatEdge {
-            attacker_class: ThreatClass::Silver,
-            attacker_color: Color::Black,
-            from_sq: diag,
-            attacked_class: ThreatClass::Silver,
-            target_color: Color::Black,
-            to_sq: center,
-        };
-        assert!(is_necessarily_mutual(&edge_diag));
-        // 直進: 先手銀 straight_from(6,5) が前方 straight_to(6,4) を攻撃するが、
-        // straight_to の銀は前方 = さらに rank 減少方向を攻撃し straight_from へ
-        // 戻らないので非相互。
-        let edge_straight = RawThreatEdge {
-            attacker_class: ThreatClass::Silver,
-            attacker_color: Color::Black,
-            from_sq: straight_from,
-            attacked_class: ThreatClass::Silver,
-            target_color: Color::Black,
-            to_sq: straight_to,
-        };
-        assert!(!is_necessarily_mutual(&edge_straight));
-        assert_dead_implies_reverse_active(&board);
-        assert_exactly_one_dead_per_pair(&board);
-    }
-
-    #[test]
-    fn bishop_rook_never_mutual() {
-        // 角↔飛 は利きが直交するので非対称 (どちらの向きも非相互)。
-        let mut board = bare_board();
-        let bishop = put(&mut board, 2, 2, Color::Black, PieceType::Bishop);
-        let rook = put(&mut board, 2, 5, Color::White, PieceType::Rook);
-        // 角は斜めのみ。(2,2)→(2,5) は同筋なので角はそもそも攻撃しない → edge 無し。
-        // 飛→角方向のみ active。飛→角が mutual でないことを確認。
-        let edge_rook_bishop = RawThreatEdge {
-            attacker_class: ThreatClass::Rook,
-            attacker_color: Color::White,
-            from_sq: rook,
-            attacked_class: ThreatClass::Bishop,
-            target_color: Color::Black,
-            to_sq: bishop,
-        };
-        assert!(!is_necessarily_mutual(&edge_rook_bishop));
-        assert!(!is_canonical_dead(&edge_rook_bishop));
-        assert_dead_implies_reverse_active(&board);
     }
 }

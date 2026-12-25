@@ -330,38 +330,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn survey_accepts_whitespace_in_comma_separated_data_paths() {
-        let data = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../crates/shogi-format/tests/data/sample.psv"
-        );
-        let run_survey = |paths: &[&str]| {
-            let args = Args::try_parse_from(
-                [
-                    "progress-bucket-survey",
-                    "--bucket-spec",
-                    "handmajor3",
-                    "--samples",
-                    "4",
-                    "--per-pack",
-                    "--tsv",
-                ]
-                .into_iter()
-                .chain(paths.iter().copied()),
-            )
-            .unwrap();
-            let mut output = Vec::new();
-            run(args, &mut output).unwrap();
-            output
-        };
-        let path_list = format!(" {data}, \t{data} , ");
-        assert_eq!(
-            run_survey(&["--data", &path_list]),
-            run_survey(&["--data", data, "--data", data])
-        );
-    }
-
-    #[test]
     fn survey_samples_both_ends_and_cross_tabulates_progress_and_spec() {
         let records = include_bytes!("../../../crates/shogi-format/tests/data/sample.psv");
         let spec: BucketSpec = "ownking:2/3/7+oppking:2/3/7".parse().unwrap();

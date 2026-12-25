@@ -5,6 +5,8 @@ use gpu_runtime::{CudaStream, DeviceBuffer};
 use nnue_format::ArchKind;
 use nnue_train::dataloader::BucketMode;
 use nnue_train::optimizer::OptimizerKind;
+#[cfg(test)]
+pub(crate) use nnue_train::raw_checkpoint::RAW_CKPT_MAGIC;
 #[cfg(any(feature = "gpu", test))]
 use nnue_train::raw_checkpoint::read_raw_ckpt_group_len;
 #[cfg(test)]
@@ -18,8 +20,6 @@ use nnue_train::raw_checkpoint::{
 };
 #[cfg(feature = "gpu")]
 use nnue_train::raw_checkpoint::{MAX_RUN_ID_BYTES, write_raw_ckpt_group};
-#[cfg(test)]
-pub(crate) use nnue_train::raw_checkpoint::{RAW_CKPT_MAGIC, RAW_CKPT_VERSION};
 pub(crate) use nnue_train::raw_checkpoint::{RawCkptArch, RawCkptMeta};
 use shogi_features::FeatureSet;
 

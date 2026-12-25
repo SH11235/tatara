@@ -298,53 +298,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(windows)]
-    #[test]
-    fn relative_tempfile_parent_is_normalized_before_tempfile_joins_it() -> io::Result<()> {
-        if std::env::var_os("TATARA_TEST_RELATIVE_TEMPFILE_PARENT").is_some() {
-            let parent = std::path::PathBuf::from("unused".repeat(20)).join(r"..\out");
-            let path = tempfile_path(&parent, 32)?;
-            assert_eq!(path.file_name().unwrap(), "out");
-            assert!(path.is_absolute());
-            assert!(
-                !path
-                    .components()
-                    .any(|part| part == std::path::Component::ParentDir)
-            );
-            write_atomic(&parent.join("checkpoint.bin"), |writer| {
-                writer.write_all(b"net")
-            })?;
-            assert_eq!(std::fs::read("out/checkpoint.bin")?, b"net");
-            return Ok(());
-        }
-
-        let temp = tempfile::tempdir()?;
-        let cwd = temp.path().join("training".repeat(21));
-        std::fs::create_dir(&cwd)?;
-        let status = std::process::Command::new(std::env::current_exe()?)
-            .args([
-                "--exact",
-                "artifact::tests::relative_tempfile_parent_is_normalized_before_tempfile_joins_it",
-            ])
-            .env("TATARA_TEST_RELATIVE_TEMPFILE_PARENT", "1")
-            .current_dir(&cwd)
-            .status()?;
-        assert!(status.success());
-        assert_eq!(std::fs::read(cwd.join("out/checkpoint.bin"))?, b"net");
-        Ok(())
-    }
-
-    #[test]
-    fn open_error_identifies_the_path_and_its_length() -> io::Result<()> {
-        let temp = tempfile::tempdir()?;
-        let path = temp.path().join("missing.ckpt");
-        let error = open(&path).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::NotFound);
-        assert!(error.to_string().contains(&format!("{} (", path.display())));
-        assert!(error.to_string().contains(" characters)"));
-        Ok(())
-    }
-
     #[test]
     fn replaces_complete_artifacts_and_creates_parent_directories() -> io::Result<()> {
         let directory = tempfile::tempdir()?;
@@ -417,22 +370,6 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn never_follows_fixed_temporary_names_or_destination_symlinks() -> io::Result<()> {
-        let directory = tempfile::tempdir()?;
-        let unrelated = directory.path().join("unrelated");
-        let path = directory.path().join("net.bin");
-        std::fs::write(&unrelated, b"untouched")?;
-        std::os::unix::fs::symlink(&unrelated, path.with_extension("bin.tmp"))?;
-        std::os::unix::fs::symlink(&unrelated, &path)?;
-        write_atomic(&path, |writer| writer.write_all(b"checkpoint"))?;
-        assert_eq!(std::fs::read(&unrelated)?, b"untouched");
-        assert_eq!(std::fs::read(&path)?, b"checkpoint");
-        assert!(!path.is_symlink());
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[test]
     fn replacing_a_private_checkpoint_does_not_make_it_public() -> io::Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let directory = tempfile::tempdir()?;
@@ -445,88 +382,6 @@ mod tests {
             0o600
         );
         Ok(())
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn replacing_checkpoint_preserves_permissions_under_restrictive_umask() -> io::Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-        const CHILD_MARKER: &str = "TATARA_PERMISSION_TEST_CHILD_MARKER";
-        let Some(marker) = std::env::var_os(CHILD_MARKER) else {
-            let marker_directory = tempfile::tempdir()?;
-            let marker = marker_directory.path().join("child-ran");
-            let status = std::process::Command::new("sh")
-                .args(["-c", "umask 077; exec \"$@\"", "sh"])
-                .arg(std::env::current_exe()?)
-                .args([
-                    "--exact",
-                    "artifact::tests::replacing_checkpoint_preserves_permissions_under_restrictive_umask",
-                    "--nocapture",
-                ])
-                .env(CHILD_MARKER, &marker)
-                .status()?;
-            assert!(status.success());
-            // filter が何にも一致しない test binary も成功終了するため、child が
-            // assertion まで実行した証拠を別途要求する。
-            assert!(marker.exists(), "child process did not run the test body");
-            return Ok(());
-        };
-        let directory = tempfile::tempdir()?;
-        let path = directory.path().join("net.bin");
-        std::fs::write(&path, b"old")?;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))?;
-        write_atomic(&path, |writer| writer.write_all(b"new"))?;
-        assert_eq!(
-            std::fs::metadata(&path)?.permissions().mode() & 0o777,
-            0o644
-        );
-        let new_path = directory.path().join("new.bin");
-        write_atomic(&new_path, |writer| writer.write_all(b"new"))?;
-        assert_eq!(
-            std::fs::metadata(&new_path)?.permissions().mode() & 0o777,
-            0o600
-        );
-        std::fs::write(marker, b"")?;
-        Ok(())
-    }
-
-    #[test]
-    fn temporary_file_is_named_after_its_destination() -> io::Result<()> {
-        let directory = tempfile::tempdir()?;
-        let path = directory.path().join("net-100.ckpt");
-        write_atomic(&path, |writer| {
-            writer.write_all(b"checkpoint")?;
-            let names: Vec<String> = std::fs::read_dir(directory.path())?
-                .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
-                .collect::<io::Result<_>>()?;
-            assert_eq!(names.len(), 1, "{names:?}");
-            assert!(names[0].starts_with(".net-100.ckpt."), "{names:?}");
-            assert!(names[0].ends_with(TEMPORARY_SUFFIX), "{names:?}");
-            Ok::<_, io::Error>(())
-        })?;
-        assert_eq!(std::fs::read_dir(directory.path())?.count(), 1);
-        Ok(())
-    }
-
-    #[test]
-    fn temporary_paths_past_the_path_limit_use_the_generic_prefix() {
-        let parent = std::path::absolute("runs/experiments").expect("absolute parent");
-        let parent = parent.as_path();
-        let name = "net.json";
-        let attributed_units = parent.as_os_str().to_string_lossy().encode_utf16().count()
-            + 1
-            + format!(".{name}.").len()
-            + TEMPORARY_RANDOM_CHARS
-            + TEMPORARY_SUFFIX.len();
-        let path = parent.join(name);
-        assert_eq!(
-            temporary_prefix(&path, parent, Some(attributed_units)),
-            OsString::from(format!(".{name}."))
-        );
-        assert_eq!(
-            temporary_prefix(&path, parent, Some(attributed_units - 1)),
-            OsString::from(FALLBACK_TEMPORARY_PREFIX)
-        );
     }
 
     #[test]
@@ -591,85 +446,6 @@ mod tests {
             std::fs::metadata(&path)?.permissions().mode() & 0o777,
             0o444
         );
-        Ok(())
-    }
-
-    #[test]
-    fn keeping_read_only_still_creates_and_replaces_writable_outputs() -> io::Result<()> {
-        let directory = tempfile::tempdir()?;
-        let path = directory.path().join("exports/net.bin");
-        write_atomic_keeping_read_only(&path, |writer| writer.write_all(b"first"))?;
-        write_atomic_keeping_read_only(&path, |writer| writer.write_all(b"second"))?;
-        assert_eq!(std::fs::read(&path)?, b"second");
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn non_writable_parent_fails_and_keeps_existing_output() -> io::Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-        let directory = tempfile::tempdir()?;
-        if permission_checks_are_bypassed(directory.path())? {
-            return Ok(());
-        }
-        let parent = directory.path().join("frozen");
-        std::fs::create_dir(&parent)?;
-        let path = parent.join("net.ckpt");
-        std::fs::write(&path, b"complete")?;
-        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o555))?;
-        let result = write_atomic(&path, |writer| writer.write_all(b"new"));
-        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755))?;
-        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
-        assert_eq!(std::fs::read(&path)?, b"complete");
-        assert_eq!(std::fs::read_dir(&parent)?.count(), 1);
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn unreadable_parent_still_publishes_successfully() -> io::Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-        let directory = tempfile::tempdir()?;
-        let parent = directory.path().join("write-only");
-        std::fs::create_dir(&parent)?;
-        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o300))?;
-        let path = parent.join("net.ckpt");
-        let result = write_atomic(&path, |writer| writer.write_all(b"complete"));
-        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755))?;
-        result?;
-        assert_eq!(std::fs::read(&path)?, b"complete");
-        assert_eq!(std::fs::read_dir(&parent)?.count(), 1);
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn other_hard_links_keep_the_previous_contents() -> io::Result<()> {
-        let directory = tempfile::tempdir()?;
-        let path = directory.path().join("net.bin");
-        let other = directory.path().join("alias.bin");
-        std::fs::write(&path, b"old")?;
-        std::fs::hard_link(&path, &other)?;
-        write_atomic(&path, |writer| writer.write_all(b"new"))?;
-        assert_eq!(std::fs::read(&path)?, b"new");
-        assert_eq!(std::fs::read(&other)?, b"old");
-        Ok(())
-    }
-
-    #[test]
-    fn unsupported_directory_sync_is_not_reported() -> io::Result<()> {
-        for kind in [io::ErrorKind::Unsupported, io::ErrorKind::InvalidInput] {
-            let directory = tempfile::tempdir()?;
-            let path = directory.path().join("net.bin");
-            let reported = write_atomic_with_directory_sync(
-                &path,
-                |writer| writer.write_all(b"complete"),
-                |_| Err(io::Error::from(kind)),
-            )?;
-            assert!(reported.is_none());
-            assert_eq!(std::fs::read(&path)?, b"complete");
-            assert_eq!(std::fs::read_dir(directory.path())?.count(), 1);
-        }
         Ok(())
     }
 

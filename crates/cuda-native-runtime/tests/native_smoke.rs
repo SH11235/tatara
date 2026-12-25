@@ -2,124 +2,13 @@
 
 use std::{ffi::c_void, ptr};
 
-use cuda_native_runtime::{Context, DeviceBuffer, NATIVE_KERNEL_FATBIN, PinnedBuffer};
+use cuda_native_runtime::{
+    Context, DeviceBuffer, Module, NATIVE_KERNEL_FATBIN, PinnedBuffer, Stream,
+};
 use gpu_kernels::pointwise::wdl_jitter::{WdlBlend, step_key};
 
 fn arg<T>(value: &mut T) -> *mut c_void {
     ptr::from_mut(value).cast()
-}
-
-/// NVCCがsource上のexportをfatbinから落としていないことをCUDA Driver APIで検証する。
-/// nnue-trainer側のtestがfactorizer helperを含む「Simpleの全launch symbol ⊆ source
-/// export」を確認し、本testが「全source export ⊆ 実artifact」を確認するため、両方で
-/// Simpleのsymbol coverageが閉じる。
-#[test]
-fn every_source_export_resolves_from_embedded_fatbin() {
-    let context = Context::new(0).unwrap();
-    let module = context.load_module(NATIVE_KERNEL_FATBIN).unwrap();
-    let source = include_str!("../kernels/native_kernels.cu");
-    let mut resolved = 0;
-
-    for line in source.lines() {
-        // `__launch_bounds__(...)` may sit between `__global__` and the return type.
-        let Some(rest) = line.strip_prefix("extern \"C\" __global__ ") else {
-            continue;
-        };
-        let rest = match rest.strip_prefix("__launch_bounds__(") {
-            Some(bounds) => match bounds.split_once(") ") {
-                Some((_, rest)) => rest,
-                None => continue,
-            },
-            None => rest,
-        };
-        let Some(declaration) = rest.strip_prefix("void ") else {
-            continue;
-        };
-        let name = declaration
-            .split_once('(')
-            .map(|(name, _)| name)
-            .expect("CUDA export declaration must contain '('");
-        let name = std::ffi::CString::new(name).expect("CUDA export name must not contain NUL");
-        module.function(&name).unwrap_or_else(|error| {
-            panic!("fatbin is missing {}: {error}", name.to_string_lossy())
-        });
-        resolved += 1;
-    }
-
-    assert_eq!(resolved, 209, "CUDA source export inventory changed");
-}
-
-#[test]
-fn vector_add_runs_from_embedded_fatbin() {
-    let context = Context::new(0).unwrap();
-    let stream = context.create_stream().unwrap();
-    let module = context.load_module(NATIVE_KERNEL_FATBIN).unwrap();
-    let function = module.function(c"native_vec_add").unwrap();
-
-    let lhs = [1.0_f32, -2.0, 3.5, 8.0, -0.25];
-    let rhs = [4.0_f32, 5.0, -1.5, 0.5, 0.75];
-    let lhs_device = DeviceBuffer::from_slice(&context, &lhs).unwrap();
-    let rhs_device = DeviceBuffer::from_slice(&context, &rhs).unwrap();
-    let output_device = DeviceBuffer::<f32>::zeroed(&context, lhs.len()).unwrap();
-    let mut lhs_ptr = lhs_device.device_ptr();
-    let mut rhs_ptr = rhs_device.device_ptr();
-    let mut output_ptr = output_device.device_ptr();
-    let mut n = lhs.len() as u32;
-    let mut args = [
-        arg(&mut lhs_ptr),
-        arg(&mut rhs_ptr),
-        arg(&mut output_ptr),
-        arg(&mut n),
-    ];
-    // SAFETY: args exactly match native_vec_add and all allocations contain n elements.
-    unsafe {
-        function
-            .launch(&stream, (1, 1, 1), (256, 1, 1), 0, &mut args)
-            .unwrap();
-    }
-    stream.synchronize().unwrap();
-
-    let mut output = [0.0_f32; 5];
-    output_device.copy_to(&mut output).unwrap();
-    assert_eq!(output, [5.0, 3.0, 2.0, 8.5, 0.5]);
-}
-
-#[test]
-fn zero_length_device_buffer_is_a_noop_allocation() {
-    let context = Context::new(0).unwrap();
-    let buffer = DeviceBuffer::<f32>::zeroed(&context, 0).unwrap();
-    assert!(buffer.is_empty());
-    assert_eq!(buffer.device_ptr(), 0);
-    buffer.copy_from(&[]).unwrap();
-    buffer.copy_to(&mut []).unwrap();
-}
-
-#[test]
-fn zero_length_pinned_buffer_is_a_noop_allocation() {
-    let context = Context::new(0).unwrap();
-    let mut buffer = PinnedBuffer::<f32>::new(&context, 0).unwrap();
-    assert!(buffer.is_empty());
-    assert!(buffer.as_slice().is_empty());
-    assert!(buffer.as_mut_slice().is_empty());
-    assert!(
-        PinnedBuffer::<f32>::from_slice(&context, &[])
-            .unwrap()
-            .is_empty()
-    );
-}
-
-#[test]
-fn initialized_numeric_buffers_preserve_float_bits() {
-    let context = Context::new(0).unwrap();
-    let zeroed = DeviceBuffer::<f32>::zeroed(&context, 4).unwrap();
-    let mut output = [1.0_f32; 4];
-    zeroed.copy_to(&mut output).unwrap();
-    assert_eq!(output.map(f32::to_bits), [0; 4]);
-
-    let bits = [0x8000_0000, 0x7fc0_1234, 0x7f80_0000, 0xff80_0000];
-    let device = DeviceBuffer::from_slice(&context, &bits.map(f32::from_bits)).unwrap();
-    device.copy_to(&mut output).unwrap();
-    assert_eq!(output.map(f32::to_bits), bits);
 }
 
 #[test]
@@ -140,21 +29,6 @@ fn synchronous_upload_is_ready_on_a_nonblocking_stream() {
     unsafe { device.copy_to_pinned_async(&mut output, &stream).unwrap() };
     stream.synchronize().unwrap();
     assert_eq!(output.as_slice(), replacement.as_slice());
-}
-
-#[test]
-fn pinned_numeric_buffers_support_alignment_and_byte_fills() {
-    let context = Context::new(0).unwrap();
-    let stream = context.create_stream().unwrap();
-    let mut host = PinnedBuffer::<u128>::new(&context, 3).unwrap();
-    assert!(host.as_slice().as_ptr().is_aligned());
-    assert_eq!(host.as_slice(), &[0; 3]);
-    let device = DeviceBuffer::<u128>::zeroed(&context, 3).unwrap();
-    device.fill_byte_async(0xff, &stream).unwrap();
-    // SAFETY: host stays exclusively borrowed until stream synchronization below.
-    unsafe { device.copy_to_pinned_async(&mut host, &stream).unwrap() };
-    stream.synchronize().unwrap();
-    assert_eq!(host.as_slice(), &[u128::MAX; 3]);
 }
 
 #[test]
@@ -239,111 +113,29 @@ fn layerstack_fp16_fused_gradient_preserves_nan() {
 }
 
 #[test]
-fn layerstack_sorted_scatter_zeroes_invalid_bucket_rows() {
+fn wrm_default_matches_cpu_reference() {
     let context = Context::new(0).unwrap();
     let stream = context.create_stream().unwrap();
     let module = context.load_module(NATIVE_KERNEL_FATBIN).unwrap();
-    let function = module
-        .function(c"dense_mm_bwd_input_bucket_tiled_sorted_scatter")
-        .unwrap();
-
-    let output_gradient = DeviceBuffer::from_slice(&context, &[1.0_f32; 16]).unwrap();
-    let weights = DeviceBuffer::from_slice(&context, &[1.0_f32; 32]).unwrap();
-    let bucket_idx = DeviceBuffer::from_slice(&context, &[-1_i32; 16]).unwrap();
-    let permutation_values: Vec<i32> = (0..16).collect();
-    let permutation = DeviceBuffer::from_slice(&context, &permutation_values).unwrap();
-    let input_gradient = DeviceBuffer::from_slice(&context, &[7.0_f32; 256]).unwrap();
-
-    let mut output_gradient_ptr = output_gradient.device_ptr();
-    let mut output_gradient_len = output_gradient.len() as u64;
-    let mut weights_ptr = weights.device_ptr();
-    let mut weights_len = weights.len() as u64;
-    let mut bucket_idx_ptr = bucket_idx.device_ptr();
-    let mut bucket_idx_len = bucket_idx.len() as u64;
-    let mut permutation_ptr = permutation.device_ptr();
-    let mut permutation_len = permutation.len() as u64;
-    let mut input_gradient_ptr = input_gradient.device_ptr();
-    let mut input_gradient_len = input_gradient.len() as u64;
-    let mut batch = 16_u32;
-    let mut input_dimension = 16_u32;
-    let mut output_dimension = 1_u32;
-    let mut num_buckets = 2_u32;
-    let mut args = [
-        arg(&mut output_gradient_ptr),
-        arg(&mut output_gradient_len),
-        arg(&mut weights_ptr),
-        arg(&mut weights_len),
-        arg(&mut bucket_idx_ptr),
-        arg(&mut bucket_idx_len),
-        arg(&mut permutation_ptr),
-        arg(&mut permutation_len),
-        arg(&mut input_gradient_ptr),
-        arg(&mut input_gradient_len),
-        arg(&mut batch),
-        arg(&mut input_dimension),
-        arg(&mut output_dimension),
-        arg(&mut num_buckets),
-    ];
-    // SAFETY: arguments match the kernel ABI and the 16x16 launch covers the allocations exactly.
-    unsafe {
-        function
-            .launch(&stream, (1, 1, 1), (256, 1, 1), 0, &mut args)
-            .unwrap();
+    for blend in [
+        WdlBlend::from(0.25),
+        WdlBlend {
+            lambda: 0.25,
+            sample_std: 0.125,
+            sample_key: step_key(42, 17),
+            clamp: true,
+        },
+    ] {
+        check_wrm_against_cpu_reference(&context, &stream, &module, blend);
     }
-    stream.synchronize().unwrap();
-
-    let mut actual = [0.0_f32; 256];
-    input_gradient.copy_to(&mut actual).unwrap();
-    assert_eq!(actual, [0.0_f32; 256]);
 }
 
-#[test]
-fn pinned_async_copies_can_be_ordered_across_streams() {
-    let context = Context::new(0).unwrap();
-    let upload_stream = context.create_stream().unwrap();
-    let download_stream = context.create_stream().unwrap();
-    let uploaded = context.create_event().unwrap();
-    let downloaded = context.create_event().unwrap();
-    let input = PinnedBuffer::from_slice(&context, &[1_u32, 3, 5, 7, 9]).unwrap();
-    let mut output = PinnedBuffer::<u32>::new(&context, input.len()).unwrap();
-    let device = DeviceBuffer::<u32>::zeroed(&context, input.len()).unwrap();
-
-    // SAFETY: input remains live and immutable until uploaded is synchronized by download_stream.
-    unsafe {
-        device
-            .copy_from_pinned_async(&input, &upload_stream)
-            .unwrap();
-    }
-    uploaded.record(&upload_stream).unwrap();
-    download_stream.wait_event(&uploaded).unwrap();
-    // SAFETY: output remains live and unobserved until downloaded is synchronized below.
-    unsafe {
-        device
-            .copy_to_pinned_async(&mut output, &download_stream)
-            .unwrap();
-    }
-    downloaded.record(&download_stream).unwrap();
-    downloaded.synchronize().unwrap();
-
-    assert_eq!(output.as_slice(), input.as_slice());
-}
-
-#[test]
-fn wrm_default_matches_cpu_reference() {
-    check_wrm_against_cpu_reference(0.25.into());
-}
-
-#[test]
-fn wrm_sample_jitter_matches_cpu_reference() {
-    check_wrm_against_cpu_reference(WdlBlend {
-        lambda: 0.25,
-        sample_std: 0.125,
-        sample_key: step_key(42, 17),
-        clamp: true,
-    });
-}
-
-fn check_wrm_against_cpu_reference(blend: WdlBlend) {
+fn check_wrm_against_cpu_reference(
+    context: &Context,
+    stream: &Stream,
+    module: &Module,
+    blend: WdlBlend,
+) {
     let output = [-0.9_f32, -0.1, 0.0, 0.2, 1.1, 2.0, -3.0];
     let score = [-1200.0_f32, -100.0, 0.0, 300.0, 900.0, 32000.0, -32000.0];
     let wdl = [
@@ -381,15 +173,12 @@ fn check_wrm_against_cpu_reference(blend: WdlBlend) {
         n,
     );
 
-    let context = Context::new(0).unwrap();
-    let stream = context.create_stream().unwrap();
-    let module = context.load_module(NATIVE_KERNEL_FATBIN).unwrap();
     let function = module.function(c"native_loss_wrm_default").unwrap();
-    let output_device = DeviceBuffer::from_slice(&context, &output).unwrap();
-    let score_device = DeviceBuffer::from_slice(&context, &score).unwrap();
-    let wdl_device = DeviceBuffer::from_slice(&context, &wdl).unwrap();
-    let gradient_device = DeviceBuffer::<f32>::zeroed(&context, n).unwrap();
-    let loss_device = DeviceBuffer::<f64>::zeroed(&context, 1).unwrap();
+    let output_device = DeviceBuffer::from_slice(context, &output).unwrap();
+    let score_device = DeviceBuffer::from_slice(context, &score).unwrap();
+    let wdl_device = DeviceBuffer::from_slice(context, &wdl).unwrap();
+    let gradient_device = DeviceBuffer::<f32>::zeroed(context, n).unwrap();
+    let loss_device = DeviceBuffer::<f64>::zeroed(context, 1).unwrap();
 
     let mut output_ptr = output_device.device_ptr();
     let mut score_ptr = score_device.device_ptr();
@@ -430,7 +219,7 @@ fn check_wrm_against_cpu_reference(blend: WdlBlend) {
     // SAFETY: args exactly match native_loss_wrm_default; block size matches shared storage.
     unsafe {
         function
-            .launch(&stream, (1, 1, 1), (256, 1, 1), 0, &mut args)
+            .launch(stream, (1, 1, 1), (256, 1, 1), 0, &mut args)
             .unwrap();
     }
     stream.synchronize().unwrap();

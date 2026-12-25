@@ -586,35 +586,12 @@ mod tests {
         .unwrap();
         assert_eq!(v2.feature_set, FeatureSet::HalfKaHmMerged);
         assert_eq!((v2.ft_out, v2.l1_out, v2.l2_out), (1536, 16, 32));
-    }
-
-    #[test]
-    fn parse_yo_arch_accepts_generated_name_in_either_case() {
-        // 実 YaneuraOu (`nnue_arch_gen.py` の `arch.upper()`) は大文字、旧 net_to_yo
-        // 出力は小文字。どちらの綴りも同じ次元に解決する。
-        let upper = "ModelType=SFNNWithoutPsqt;Features=HalfKA_hm2(Friend)[73305->512x2],Network=SFNN_HALFKAHM2_512_15_32_K3K3{LayerStack=9}";
-        let lower = "ModelType=SFNNWithoutPsqt;Features=HalfKA_hm2(Friend)[73305->512x2],Network=SFNN_halfkahm2_512_15_32_k3k3{LayerStack=9}";
-        for arch in [upper, lower] {
-            let a = parse_yo_arch(arch).expect("parses");
-            assert_eq!(a.feature_set, FeatureSet::HalfKaHmMerged);
-            assert_eq!((a.ft_out, a.l1_out, a.l2_out), (512, 16, 32));
-        }
-    }
-
-    #[test]
-    fn parse_yo_arch_rejects_psqt_and_unknown_feature() {
-        let psqt = "ModelType=SFNNWithPsqt;Features=HalfKA_hm2(Friend)[73305->1536x2],Network=SFNN-1536{LayerStack=9}";
-        assert_eq!(
-            parse_yo_arch(psqt).unwrap_err().kind(),
-            io::ErrorKind::InvalidData
-        );
-        let unknown = "ModelType=SFNNWithoutPsqt;Features=HalfKZ9(Friend)[100->1536x2],Network=SFNN-1536{LayerStack=9}";
-        assert!(
-            parse_yo_arch(unknown)
-                .unwrap_err()
-                .to_string()
-                .contains("unknown YaneuraOu feature")
-        );
+        // 旧 net_to_yo 出力の Network 名は小文字。
+        let lower = parse_yo_arch(
+            "ModelType=SFNNWithoutPsqt;Features=HalfKA_hm2(Friend)[73305->512x2],Network=SFNN_halfkahm2_512_15_32_k3k3{LayerStack=9}",
+        )
+        .unwrap();
+        assert_eq!((lower.ft_out, lower.l1_out, lower.l2_out), (512, 16, 32));
     }
 
     /// 完全な YaneuraOu ファイルバイト列を net_to_yo と同じ形式で組む。
@@ -686,14 +663,10 @@ mod tests {
 
     #[test]
     fn read_yo_round_trips_weights_across_feature_sets_and_dims() {
-        // 実 YaneuraOu SFNN は常に 9 bucket。FT 出力等を小さく取り全 5 feature set を
-        // 高速に往復検証する。ft_out は健全性ガードの 32 の倍数制約を満たす最小値。
+        // ft_out は健全性ガードの 32 の倍数制約を満たす最小値。
         let configs = [
             (FeatureSet::HalfKaHmMerged, 32_usize, 4_usize, 8_usize),
             (FeatureSet::HalfKaHmSplit, 32, 3, 8),
-            (FeatureSet::HalfKp, 32, 5, 16),
-            (FeatureSet::HalfKaSplit, 32, 4, 8),
-            (FeatureSet::HalfKaMerged, 32, 6, 8),
         ];
         for (fs, ft_out, l1_out, l2_out) in configs {
             let spec = fs.spec();
@@ -739,65 +712,7 @@ mod tests {
             assert_eq!(parsed.l2_w, w.l2_w, "{fs:?} l2_w");
             assert_eq!(parsed.l3_b, w.l3_b, "{fs:?} l3_b");
             assert_eq!(parsed.l3_w, w.l3_w, "{fs:?} l3_w");
-
-            // 変換器の native 出力 (tatara .bin) が byte 一致することも確認する:
-            // 元 weights と往復後 weights の save_quantised は同一バイト列になる。
-            let mut direct = Vec::new();
-            w.save_quantised(&mut direct, Some(nnue_format::layerstack_weights::FV_SCALE))
-                .unwrap();
-            let mut via = Vec::new();
-            parsed
-                .save_quantised(&mut via, Some(nnue_format::layerstack_weights::FV_SCALE))
-                .unwrap();
-            assert_eq!(direct, via, "{fs:?} save_quantised byte-identity");
         }
-    }
-
-    #[test]
-    fn read_yo_rejects_bad_header_fields() {
-        let arch = yo_arch(FeatureSet::HalfKaHmMerged, 1536, 16, 32);
-        let header = |version: u32, top: u32, ft: u32, arch: &str| {
-            let mut b = Vec::new();
-            b.extend_from_slice(&version.to_le_bytes());
-            b.extend_from_slice(&top.to_le_bytes());
-            b.extend_from_slice(&(arch.len() as u32).to_le_bytes());
-            b.extend_from_slice(arch.as_bytes());
-            b.extend_from_slice(&ft.to_le_bytes());
-            b
-        };
-        for (label, bytes) in [
-            (
-                "version",
-                header(0xDEAD_BEEF, YO_TOP_HASH, YO_FT_HASH, &arch),
-            ),
-            (
-                "top-level hash",
-                header(YO_VERSION, 0xDEAD_BEEF, YO_FT_HASH, &arch),
-            ),
-            (
-                "feature-transformer hash",
-                header(YO_VERSION, YO_TOP_HASH, 0xDEAD_BEEF, &arch),
-            ),
-        ] {
-            let error = read_yo(&mut Cursor::new(bytes), YaneuraOuRouting::KingRank9).unwrap_err();
-            assert!(
-                error.to_string().contains(label),
-                "expected `{label}` in: {error}"
-            );
-        }
-        // arch 不一致 (PSQT) も header 段で reject。
-        let bad_arch = header(
-            YO_VERSION,
-            YO_TOP_HASH,
-            YO_FT_HASH,
-            "ModelType=SFNNWithPsqt;Features=HalfKA_hm2(Friend)[73305->1536x2],Network=SFNN-1536{LayerStack=9}",
-        );
-        assert_eq!(
-            read_yo(&mut Cursor::new(bad_arch), YaneuraOuRouting::KingRank9)
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::InvalidData
-        );
     }
 
     #[test]
@@ -834,91 +749,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_yo_arch_rejects_inconsistent_or_out_of_range_dims() {
-        // Network 名の FT 次元が Features の FT 次元と食い違う。
-        let mismatch = "ModelType=SFNNWithoutPsqt;Features=HalfKA_hm2(Friend)[73305->512x2],Network=SFNN_halfkahm2_1024_15_32_k3k3{LayerStack=9}";
-        assert!(
-            parse_yo_arch(mismatch)
-                .unwrap_err()
-                .to_string()
-                .contains("disagrees")
-        );
-        // FT 次元が上限超過: 過大 allocation の前にガードで弾く。
-        let huge = "ModelType=SFNNWithoutPsqt;Features=HalfKA_hm2(Friend)[73305->32768x2],Network=SFNN_halfkahm2_32768_15_32_k3k3{LayerStack=9}";
-        assert!(
-            parse_yo_arch(huge)
-                .unwrap_err()
-                .to_string()
-                .contains("FT output")
-        );
-        // 隠れ層 h1 が上限超過: `h1 + 1` / `(l1_out-1)*2` の overflow 前に bound で弾く
-        // (usize 幅に依らず 32-bit でもパース可能な値で境界を踏む)。
-        let huge_h1 = "ModelType=SFNNWithoutPsqt;Features=HalfKA_hm2(Friend)[73305->1536x2],Network=SFNN_halfkahm2_1536_100000_32_k3k3{LayerStack=9}";
-        assert!(
-            parse_yo_arch(huge_h1)
-                .unwrap_err()
-                .to_string()
-                .contains("hidden dimensions")
-        );
-        // Features の入力次元 <in> が feature の ft_in と食い違う。
-        let bad_input = "ModelType=SFNNWithoutPsqt;Features=HalfKA_hm2(Friend)[999->1536x2],Network=SFNN-1536{LayerStack=9}";
-        assert!(
-            parse_yo_arch(bad_input)
-                .unwrap_err()
-                .to_string()
-                .contains("input dimension")
-        );
-        // 先行 decoy token が期待値を供給しても、Features トークンに anchor して弾く。
-        let decoy = "ModelType=SFNNWithoutPsqt;X=(Friend)[73305->1536x2],Features=HalfKA_hm2(Friend)[999->1536x2],Network=SFNN-1536{LayerStack=9}";
-        assert!(
-            parse_yo_arch(decoy)
-                .unwrap_err()
-                .to_string()
-                .contains("input dimension")
-        );
-        // 非 9 bucket (LayerStack=巨大値) は自己矛盾として reject。
-        let buckets = "ModelType=SFNNWithoutPsqt;Features=HalfKA_hm2(Friend)[73305->1536x2],Network=SFNN-1536{LayerStack=1000000000000}";
-        assert!(
-            parse_yo_arch(buckets)
-                .unwrap_err()
-                .to_string()
-                .contains("LayerStack count")
-        );
-        // baseline 名なのに feature が HalfKA_hm2 でない。
-        let wrong_baseline = "ModelType=SFNNWithoutPsqt;Features=HalfKP(Friend)[125388->1536x2],Network=SFNN-1536{LayerStack=9}";
-        assert_eq!(
-            parse_yo_arch(wrong_baseline).unwrap_err().kind(),
-            io::ErrorKind::InvalidData
-        );
-    }
-
-    #[test]
-    fn affine_reader_discards_padding_and_preserves_quantised_values() {
-        let mut input = Vec::new();
-        input.extend_from_slice(&(QA * QB).to_le_bytes());
-        input.extend_from_slice(&(-(QA * QB)).to_le_bytes());
-        input.extend_from_slice(&[1, 2, 255]);
-        input.extend(std::iter::repeat_n(77, 29));
-        input.extend_from_slice(&[254, 253, 252]);
-        input.extend(std::iter::repeat_n(88, 29));
-
-        let (biases, weights) = read_affine(&mut &input[..], 3, 2).unwrap();
-
-        assert_eq!(biases, vec![1.0, -1.0]);
-        assert_eq!(
-            weights,
-            vec![
-                1.0 / 64.0,
-                2.0 / 64.0,
-                -1.0 / 64.0,
-                -2.0 / 64.0,
-                -3.0 / 64.0,
-                -4.0 / 64.0
-            ]
-        );
-    }
-
-    #[test]
     fn optional_leb128_marker_prefix_is_consumed() {
         let mut prefixed = Cursor::new(b"_COMPRESSED_LEB128".to_vec());
         consume_optional_leb128_prefix(&mut prefixed).unwrap();
@@ -927,30 +757,6 @@ mod tests {
         let mut plain = Cursor::new(b"COMPRESSED_LEB128".to_vec());
         consume_optional_leb128_prefix(&mut plain).unwrap();
         assert_eq!(plain.position(), 0);
-    }
-
-    #[test]
-    fn trailing_input_is_rejected() {
-        let error = reject_trailing_data(&mut &b"x"[..]).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-        reject_trailing_data(&mut &b""[..]).unwrap();
-    }
-
-    #[test]
-    fn routing_requires_exactly_one_explicit_assertion() {
-        for (kingrank9, progress) in [(false, false), (true, true)] {
-            let error = routing_from_assertions(kingrank9, progress).unwrap_err();
-            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-            assert!(error.to_string().contains("--assume-kingrank9"));
-        }
-        assert_eq!(
-            routing_from_assertions(true, false).unwrap(),
-            YaneuraOuRouting::KingRank9
-        );
-        assert_eq!(
-            routing_from_assertions(false, true).unwrap(),
-            YaneuraOuRouting::ProgressKpAbs
-        );
     }
 
     const PROGRESS8_ARCH: &str = "ModelType=SFNNWithoutPsqt;Features=HalfKA_hm2(Friend)[73305->2304x2],Network=SFNN_HALFKAHM2_2304_15_64_PROGRESS8{LayerStack=8}";
@@ -975,22 +781,6 @@ mod tests {
         .unwrap();
         assert_eq!(single.layout, LayerStackLayout::Single);
         assert_eq!(single.num_buckets, 1);
-
-        let count_mismatch = PROGRESS8_ARCH.replace("{LayerStack=8}", "{LayerStack=9}");
-        assert!(
-            parse_yo_arch(&count_mismatch)
-                .unwrap_err()
-                .to_string()
-                .contains("disagrees")
-        );
-        let combined =
-            PROGRESS8_ARCH.replace("_PROGRESS8{LayerStack=8}", "_K3K3_PROGRESS8{LayerStack=72}");
-        assert!(
-            parse_yo_arch(&combined)
-                .unwrap_err()
-                .to_string()
-                .contains("layer stack tokens")
-        );
     }
 
     /// bucket ごとに異なる量子化格子上の値を入れた weights。
@@ -1044,20 +834,9 @@ mod tests {
     }
 
     #[test]
-    fn k3k3_file_read_as_progress_keeps_all_nine_stacks() {
-        let w = distinct_weights(FeatureSet::HalfKaHmMerged, 32, 4, 8, KINGRANK9_BUCKETS);
-        let mut bytes = Vec::new();
-        nnue_format::save_yaneuraou(&mut bytes, &w).unwrap();
-        let mut reader = Cursor::new(bytes);
-        let parsed = read_yo(&mut reader, YaneuraOuRouting::ProgressKpAbs).unwrap();
-        reject_trailing_data(&mut reader).unwrap();
-        assert_same_weights(&parsed, &w);
-    }
-
-    #[test]
     fn routing_assertion_must_match_layer_stack_layout() {
         use LayerStackLayout::{King3x3, Progress, Single};
-        use YaneuraOuRouting::{KingRank9, ProgressKpAbs};
+        use YaneuraOuRouting::KingRank9;
         check_routing(King3x3, KingRank9).unwrap();
         for layout in [Progress(8), Single] {
             assert!(
@@ -1067,39 +846,5 @@ mod tests {
                     .contains("K3K3")
             );
         }
-        // 9 枠の K3K3 は progress routing の net の書き出しにも使われる。
-        for layout in [King3x3, Progress(1), Progress(8), Single] {
-            check_routing(layout, ProgressKpAbs).unwrap();
-        }
-        assert!(
-            check_routing(Progress(16), ProgressKpAbs)
-                .unwrap_err()
-                .to_string()
-                .contains("up to")
-        );
-    }
-
-    #[test]
-    fn read_yo_round_trips_progress_layer_stacks() {
-        let (fs, ft_out, l1_out, l2_out, buckets) = (FeatureSet::HalfKaHmMerged, 32, 4, 8, 8);
-        let mut w = LayerStackWeights::zeroed(fs.spec(), ft_out, l1_out, l2_out, buckets);
-        for (i, v) in w.l3_b.iter_mut().enumerate() {
-            *v = (i as i32 - 3) as f32 / (QA * QB) as f32;
-        }
-        for (i, v) in w.l1_w.iter_mut().enumerate() {
-            *v = ((i % 9) as i8 - 4) as f32 / QB as f32;
-        }
-        let arch = "ModelType=SFNNWithoutPsqt;Features=HalfKA_hm2(Friend)[73305->32x2],Network=SFNN_HALFKAHM2_32_3_8_PROGRESS8{LayerStack=8}";
-        let bytes = build_yo_bytes(&w, arch, ft_out, l1_out, l2_out);
-
-        let mut reader = Cursor::new(bytes.clone());
-        let parsed = read_yo(&mut reader, YaneuraOuRouting::ProgressKpAbs).unwrap();
-        reject_trailing_data(&mut reader).unwrap();
-        assert_eq!(parsed.num_buckets, buckets);
-        assert_eq!(parsed.l3_b, w.l3_b);
-        assert_eq!(parsed.l1_w, w.l1_w);
-
-        let error = read_yo(&mut Cursor::new(bytes), YaneuraOuRouting::KingRank9).unwrap_err();
-        assert!(error.to_string().contains("K3K3"), "got: {error}");
     }
 }

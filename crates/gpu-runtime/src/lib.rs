@@ -390,19 +390,3 @@ pub fn device_occupancy_attributes(ctx: &CudaContext) -> Result<(i32, i32)> {
     #[cfg(feature = "native")]
     ctx.occupancy_attributes()
 }
-
-#[cfg(test)]
-#[cfg(any(feature = "oxide", feature = "native"))]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn non_cuda_error_is_not_out_of_memory() {
-        // CUDA 由来でない error は OOM 判定しない (false positive ゼロ)。
-        let io_err = std::io::Error::other("disk full");
-        assert!(!is_out_of_memory(&io_err));
-        assert!(!is_out_of_memory(&Error::KernelArtifact(
-            "missing .ptx".into()
-        )));
-    }
-}

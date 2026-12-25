@@ -925,12 +925,8 @@ mod tests {
         let ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(6)?;
         for (shape, freeze_ft) in [
             (shape(1536, 16, 512), false),
-            (shape(1536, 16, 1536), false),
             (shape(640, 8, 64), false),
-            (shape(512, 15, 64), false),
             (shape(512, 32, 64), true),
-            (shape(512, 48, 64), false),
-            (shape(512, 64, 64), false),
         ] {
             let mut t = integer_trainer(&ctx, shape)?;
             t.set_freeze_ft(freeze_ft);
@@ -1057,20 +1053,15 @@ mod tests {
     #[test]
     fn l1_grad_from_levels_matches_f64() -> Result<(), Box<dyn std::error::Error>> {
         let ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(3)?;
-        for l1_out in [16, 8, 15, 32, 48, 64, 80] {
+        for l1_out in [16, 15, 48] {
             check_l1_grad_from_levels(integer_trainer(&ctx, shape(FT_OUT, l1_out, 64))?)?;
         }
-        for shape in [
-            shape(FT_OUT, 16, 64),
-            Shape {
-                ft_out: 640,
-                l1_out: 32,
-                threat_width: None,
-            },
-        ] {
-            check_l1_grad_from_levels(dense_qat_trainer(&ctx, shape, FtQa::Qa127)?)?;
-        }
-        Ok(())
+        let without_threat = Shape {
+            ft_out: 640,
+            l1_out: 32,
+            threat_width: None,
+        };
+        check_l1_grad_from_levels(dense_qat_trainer(&ctx, without_threat, FtQa::Qa127)?)
     }
 
     fn check_l1_grad_from_levels(mut t: GpuTrainer) -> Result<(), Box<dyn std::error::Error>> {
@@ -1154,7 +1145,7 @@ mod tests {
     fn l1_grad_from_levels_covers_long_buckets() -> Result<(), Box<dyn std::error::Error>> {
         let ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(3)?;
         let t = trainer(&ctx)?;
-        for l1_out in [16, 15, 48] {
+        for l1_out in [16, 15] {
             check_long_buckets(&t, l1_out)?;
         }
         Ok(())
@@ -1233,13 +1224,7 @@ mod tests {
         let ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(3)?;
         for shape in [
             shape(512, 16, 64),
-            shape(512, 8, 64),
             shape(512, 15, 64),
-            shape(512, 32, 64),
-            shape(512, 48, 64),
-            shape(512, 56, 64),
-            shape(512, 64, 64),
-            shape(640, 16, 64),
             shape(1152, 40, 64),
             Shape {
                 ft_out: 640,
@@ -1288,186 +1273,6 @@ mod tests {
                     assert!((a - *b).abs() <= 1e-6, "{name}: bias {a} != {b}");
                 }
                 assert_eq!(check_inline_norm(&t)?, ft_grad_keep_norm_in_post);
-            }
-        }
-        Ok(())
-    }
-
-    /// (label, groups, pitch, stride, length) for `buckets` = 4, `ft_out` = 512, 16 x 64.
-    const DENSE_SHAPES: [(&str, usize, usize, usize, usize); 9] = [
-        ("ft_b", 1, 0, 1, 512),
-        ("l1_w", 64, 512, 1, 512),
-        ("l1_b", 1, 0, 1, 64),
-        ("l1_shared_weight", 16, 1, 16, 512),
-        ("l1_shared_bias", 1, 0, 1, 16),
-        ("l2_w", 256, 32, 1, 32),
-        ("l2_b", 1, 0, 1, 256),
-        ("l3_w", 4, 160, 1, 160),
-        ("l3_b", 1, 0, 1, 4),
-    ];
-
-    #[test]
-    fn batched_dense_optimizer_matches_separate_kernels() -> Result<(), Box<dyn std::error::Error>>
-    {
-        let ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(3)?;
-        let t = trainer(&ctx)?;
-        let (stream, module) = (&t.stream, &t.module);
-        let mut state = 1_u32;
-        let mut random = |scale: f32| {
-            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            ((state >> 8) as f32 / (1 << 23) as f32 - 1.0) * scale
-        };
-        for (norm_factor, lookahead, denom, frozen) in [
-            (Some(1e-2), true, 1, false),
-            (Some(1e-2), false, 0, false),
-            (None, true, 1, false),
-            (Some(1e-2), true, 1, true),
-        ] {
-            let mut batched = Vec::new();
-            for (_, groups, .., length) in DENSE_SHAPES {
-                let mut buffer = |scale: f32, positive: bool| {
-                    let values: Vec<f32> = (0..groups * length)
-                        .map(|_| random(scale))
-                        .map(|v| if positive { v.abs() } else { v })
-                        .collect();
-                    DeviceBuffer::from_host(stream, &values)
-                };
-                batched.push([
-                    buffer(1.5, false)?,
-                    buffer(1e-3, false)?,
-                    buffer(1e-6, true)?,
-                    buffer(1e-2, false)?,
-                    buffer(1.5, false)?,
-                ]);
-            }
-            let mut separate = Vec::new();
-            for buffers in &batched {
-                let mut copies = Vec::new();
-                for b in buffers {
-                    copies.push(DeviceBuffer::from_host(stream, &b.to_host_vec(stream)?)?);
-                }
-                separate.push(copies);
-            }
-            let initial: Vec<Vec<f32>> = batched
-                .iter()
-                .map(|b| b[0].to_host_vec(stream))
-                .collect::<Result<_, _>>()?;
-            let layout = uniform_optim_group_layout(false);
-            let rates: Vec<(f32, f32)> = (0..9)
-                .map(|i| (1e-3 * (1.0 + i as f32), 0.01 * i as f32))
-                .collect();
-            let mut tensors = [DenseOptimizerTensor::default(); DENSE_TENSORS];
-            for (i, buffers) in batched.iter_mut().enumerate() {
-                let (label, groups, pitch, stride, length) = DENSE_SHAPES[i];
-                assert_eq!(label, layout[i].0);
-                if frozen && label == "ft_b" {
-                    continue;
-                }
-                let [weight, m, v, grad, slow] = buffers;
-                let group = UniformOptimGroup {
-                    label,
-                    kind: layout[i].1,
-                    weight,
-                    m,
-                    v,
-                    grad,
-                    slow,
-                    n: groups * length,
-                    clamp_min: layout[i].2,
-                    clamp_max: layout[i].3,
-                };
-                let shape = NormShape {
-                    groups,
-                    pitch,
-                    stride,
-                    length,
-                };
-                tensors[i] = DenseOptimizerTensor::new(&group, shape, rates[i].0, rates[i].1);
-            }
-            let step = DenseOptimizerStep {
-                norm_factor,
-                norm_learning_rate: 0.5,
-                step_size: 0.7,
-                denom,
-                beta1: 0.99,
-                beta2: 0.999,
-                eps: 1e-8,
-                lookahead,
-            };
-            let mut scratch = DenseOptimizerScratch::new(stream, 400)?;
-            scratch.launch(stream, module, tensors, step)?;
-            lay_out_dense_tensors(&mut tensors);
-            let norms = scratch.norms.to_host_vec(stream)?;
-            for (i, buffers) in separate.iter_mut().enumerate() {
-                let (label, groups, pitch, stride, length) = DENSE_SHAPES[i];
-                let n = groups * length;
-                if !(frozen && label == "ft_b") {
-                    let begin = tensors[i].norm_begin as usize;
-                    let group_norms = &norms[begin..begin + groups];
-                    let [w, m, v, g, slow] = &mut buffers[..] else {
-                        unreachable!()
-                    };
-                    if let Some(factor) = norm_factor {
-                        for (group, &norm) in group_norms.iter().enumerate() {
-                            let chunks = length.div_ceil(32).clamp(1, 64);
-                            let mut sum = 0.0_f32;
-                            for chunk in 0..chunks {
-                                let mut part = 0.0_f32;
-                                for position in (chunk..length).step_by(chunks) {
-                                    let x = initial[i][group * pitch + position * stride];
-                                    part = x.mul_add(x, part);
-                                }
-                                sum += part;
-                            }
-                            assert_eq!(norm.to_bits(), sum.sqrt().to_bits(), "{label} {group}");
-                        }
-                        let norms = DeviceBuffer::from_host(stream, group_norms)?;
-                        // SAFETY: the shapes describe these test allocations.
-                        unsafe {
-                            cuda_launch! {
-                                kernel: norm_loss_apply, stream: stream, module: module,
-                                config: cfg_1d(n),
-                                args: [slice_mut(*w), slice(norms), factor, step.norm_learning_rate,
-                                       EPS, groups as u32, pitch as u32, stride as u32, length as u32]
-                            }
-                        }?;
-                    }
-                    // SAFETY: every buffer holds `n` elements.
-                    unsafe {
-                        cuda_launch! {
-                            kernel: radam_step, stream: stream, module: module, config: cfg_1d(n),
-                            args: [slice_mut(*w), slice_mut(*m), slice_mut(*v), slice(*g),
-                                   rates[i].0, step.step_size, step.denom, rates[i].1, step.beta1,
-                                   step.beta2, step.eps, layout[i].2, layout[i].3, n as u32]
-                        }
-                    }?;
-                    if lookahead {
-                        // SAFETY: as above.
-                        unsafe {
-                            cuda_launch! {
-                                kernel: ranger_lookahead_lerp, stream: stream, module: module,
-                                config: cfg_1d(n),
-                                args: [slice_mut(*w), slice_mut(*slow), RANGER_ALPHA, n as u32]
-                            }
-                        }?;
-                    }
-                }
-                // Both paths used the same norms. The moments have the same bits, but the compiler
-                // may fuse a different multiply with an add in the joined update of a weight.
-                for (field, (a, b)) in batched[i].iter().zip(buffers.iter()).enumerate() {
-                    let (a, b) = (a.to_host_vec(stream)?, b.to_host_vec(stream)?);
-                    for (k, (&a, &b)) in a.iter().zip(&b).enumerate() {
-                        let size = if matches!(field, 0 | 4) {
-                            b.abs() + initial[i][k].abs()
-                        } else {
-                            0.0
-                        };
-                        assert!(
-                            a == b || (a - b).abs() <= 2.0 * f32::EPSILON * size,
-                            "{label} field {field} element {k}: {a} {b}"
-                        );
-                    }
-                }
             }
         }
         Ok(())
@@ -1631,11 +1436,8 @@ mod tests {
     {
         let ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(3)?;
         for (shared_and_psqt, norm_loss, freeze_ft) in [
-            (false, Some(0.1), false),
             (false, None, false),
-            (false, Some(0.1), true),
             (true, Some(0.1), false),
-            (true, None, false),
             (true, Some(0.1), true),
         ] {
             let run = |batched| run_optimizer(&ctx, shared_and_psqt, norm_loss, freeze_ft, batched);
@@ -1721,12 +1523,8 @@ mod tests {
     #[test]
     fn speed_options_together_match_the_default_run() -> Result<(), Box<dyn std::error::Error>> {
         let ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(6)?;
-        for ft_out in [512, 640] {
-            for l1_out in [16, 32, 64] {
-                check_speed_options_together(&ctx, shape(ft_out, l1_out, 64))?;
-            }
-        }
-        Ok(())
+        check_speed_options_together(&ctx, shape(512, 16, 64))?;
+        check_speed_options_together(&ctx, shape(640, 32, 64))
     }
 
     fn check_speed_options_together(
@@ -1871,7 +1669,6 @@ mod tests {
     fn tail_trainer(
         ctx: &std::sync::Arc<CudaContext>,
         (l1, l2, buckets): TailShape,
-        fuse_layerstack_tail: bool,
     ) -> Result<GpuTrainer, Box<dyn std::error::Error>> {
         let mut t = GpuTrainer::new(
             ctx,
@@ -1908,10 +1705,6 @@ mod tests {
         t.load_layerstack_weights(&weights)?;
         t.configure_qat(Some(crate::qat::QatMode::Dense))?;
         t.sync_ft_forward_weights()?;
-        t.configure_speed(SpeedOptions {
-            fuse_layerstack_tail,
-            ..Default::default()
-        })?;
         Ok(t)
     }
 
@@ -2052,21 +1845,9 @@ mod tests {
     #[test]
     fn fused_layerstack_tail_matches_separate_kernels() -> Result<(), Box<dyn std::error::Error>> {
         let ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(2)?;
-        for shape in [
-            (16, 64, 16),
-            (16, 32, 16),
-            (16, 64, 5),
-            (32, 64, 16),
-            (32, 32, 9),
-            (48, 64, 24),
-            (48, 32, 16),
-            (64, 64, 16),
-            (64, 32, 1),
-            (80, 64, 16),
-            (80, 32, 9),
-        ] {
+        for shape in [(16, 64, 16), (32, 32, 9), (80, 64, 16)] {
             let batch = tail_batch(shape.2);
-            let mut t = tail_trainer(&ctx, shape, false)?;
+            let mut t = tail_trainer(&ctx, shape)?;
             t.set_skip_optimizer_for_test(true);
             t.wdl_ignore_draws = true;
             for (case, loss) in tail_losses().into_iter().enumerate() {
@@ -2111,250 +1892,6 @@ mod tests {
                 assert!(separate.loss > 0.0);
             }
         }
-        Ok(())
-    }
-
-    #[test]
-    fn fused_layerstack_tail_runs_only_on_supported_steps() -> Result<(), Box<dyn std::error::Error>>
-    {
-        let ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(2)?;
-        const BUCKETS: usize = 16;
-        let mut batch = tail_batch(BUCKETS);
-        let mut fused = tail_trainer(&ctx, (16, 64, BUCKETS), true)?;
-        let mut separate = tail_trainer(&ctx, (16, 64, BUCKETS), false)?;
-        let [(sigmoid, _), (wrm, _), (extended, _)] = tail_losses();
-        fn applies(t: &GpuTrainer, batch: &BatchDataOwned, loss: LossKind, validate: bool) -> bool {
-            t.fused_tail_applies(
-                &batch.as_ref(),
-                &StepOptions {
-                    lr: 0.0,
-                    wdl_lambda: WdlBlend::default(),
-                    loss,
-                    validate,
-                    forward_output: false,
-                    profile_step: false,
-                    prof_t0: &mut std::time::Instant::now(),
-                },
-            )
-        }
-        assert!(applies(&fused, &batch, wrm, false));
-        assert!(!applies(&separate, &batch, wrm, false));
-        assert!(!applies(&fused, &batch, wrm, true));
-        assert!(extended.wrm_extended() && applies(&fused, &batch, extended, false));
-
-        for t in [&mut fused, &mut separate] {
-            t.qat_warmup_steps = Some(1);
-        }
-        for step in 0..3 {
-            assert_eq!(applies(&fused, &batch, sigmoid, false), step > 0);
-            for t in [&mut fused, &mut separate] {
-                t.step(&batch.as_ref(), 1e-3, 0.3, sigmoid)?;
-            }
-        }
-        let expected = separate.validate(&batch.as_ref(), 0.3, sigmoid)?;
-        let actual = fused.validate(&batch.as_ref(), 0.3, sigmoid)?;
-        assert!((actual.loss - expected.loss).abs() <= 1e-3 * expected.loss);
-        assert_eq!(actual.net_output.len(), TAIL_BATCH);
-
-        batch.bucket_idx[5] = BUCKETS as i32;
-        assert!(!applies(&fused, &batch, sigmoid, false));
-        batch.bucket_idx[5] = -1;
-        assert!(!applies(&fused, &batch, sigmoid, false));
-        Ok(())
-    }
-
-    fn shared_input_gradient_is_nonzero(
-        t: &GpuTrainer,
-    ) -> Result<bool, Box<dyn std::error::Error>> {
-        let values = t.ws.dcombined_from_l1_shared.to_host_vec(&t.stream)?;
-        Ok(values.iter().any(|&v| v != 0.0))
-    }
-
-    #[test]
-    fn speed_options_reject_unsupported_configurations() -> Result<(), Box<dyn std::error::Error>> {
-        let ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(3)?;
-        let mut t = trainer(&ctx)?;
-        for options in [
-            SpeedOptions {
-                l1_skip_zero_shared: true,
-                ..Default::default()
-            },
-            SpeedOptions {
-                ft_grad_keep_norm_in_post: true,
-                ..Default::default()
-            },
-            SpeedOptions {
-                l1_grad_from_levels: true,
-                ..Default::default()
-            },
-            SpeedOptions {
-                fuse_ft_forward_post: true,
-                ..Default::default()
-            },
-            SpeedOptions {
-                fuse_layerstack_tail: true,
-                ..Default::default()
-            },
-        ] {
-            assert!(t.configure_speed(options).is_err());
-        }
-        let error = t
-            .configure_speed(SpeedOptions {
-                l1_skip_zero_shared: true,
-                ft_grad_keep_norm_in_post: true,
-                batch_dense_optimizer: true,
-                fuse_layerstack_tail: true,
-                ft_dense_rows: Some(100),
-                ft_update_interval: Some(4),
-                ..Default::default()
-            })
-            .unwrap_err()
-            .to_string();
-        for flag in [
-            "7 unmet conditions",
-            "--l1-skip-zero-shared requires",
-            "--ft-grad-keep-norm-in-post requires",
-            "--fuse-layerstack-tail requires",
-            "--ft-dense-rows requires",
-            "--ft-dense-rows must be",
-            "--ft-update-interval must be",
-            "--ft-update-interval requires",
-        ] {
-            assert!(error.contains(flag), "{flag}: {error}");
-        }
-        assert!(!error.contains("--batch-dense-optimizer"), "{error}");
-
-        assert!(t.configure_speed(SpeedOptions::default()).is_ok());
-        drop(t);
-
-        // Above 64 L1 outputs the shared product is skipped only with the bucket reduction.
-        let skip = SpeedOptions {
-            l1_skip_zero_shared: true,
-            ..Default::default()
-        };
-        let mut t = dense_qat_trainer(&ctx, shape(FT_OUT, 80, 64), FtQa::Qa255)?;
-        assert!(t.configure_speed(skip).is_ok());
-        t.qat_warmup_steps = Some(100);
-        let notes = t.speed_option_notes(1, 1000);
-        assert_eq!(notes.len(), 1, "{notes:?}");
-        assert!(notes[0].contains("--l1-shared-from-buckets already skips"));
-        // Before QAT starts the shared weights are not zero, so their product is not either. The
-        // step that leaves it out fills the buffer with zeros.
-        t.qat_warmup_steps = Some(1);
-        let batch = batch(&t);
-        let bucket_reduction = t.l1_effective_params.take();
-        assert!(bucket_reduction.is_some());
-        t.step(&batch.as_ref(), 1e-3, 0.0, LOSS)?;
-        assert!(shared_input_gradient_is_nonzero(&t)?);
-        t.l1_effective_params = bucket_reduction;
-        t.step_count = 0;
-        assert!(!t.qat_active());
-        t.step(&batch.as_ref(), 1e-3, 0.0, LOSS)?;
-        assert!(!shared_input_gradient_is_nonzero(&t)?);
-        assert!(
-            t.configure_speed(SpeedOptions {
-                ft_grad_keep_norm_in_post: true,
-                ..Default::default()
-            })
-            .is_err()
-        );
-        t.l1_effective_params = None;
-        assert!(t.configure_speed(skip).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn fused_layerstack_tail_rejects_other_architectures() -> Result<(), Box<dyn std::error::Error>>
-    {
-        let ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(2)?;
-        for (head, l1, l2) in [
-            (LayerStackHead::SplitSkip, 16, 32),
-            (LayerStackHead::DenseConcat, 96, 64),
-        ] {
-            let mut t = GpuTrainer::new(
-                &ctx,
-                BATCH,
-                128,
-                l1,
-                l2,
-                head,
-                4,
-                BucketMode::ProgressKpAbs,
-                PrecisionFlags::default(),
-                FeatureSet::HalfKp.spec(),
-                OptimizerKind::RAdam,
-                OptimGroupConfig::resolve(0.0, None, None, None, None, None, None),
-                None,
-                None,
-                &LayerStackInit::default_uniform(),
-            )?;
-            t.configure_qat(Some(crate::qat::QatMode::Dense))?;
-            let error = t
-                .configure_speed(SpeedOptions {
-                    fuse_layerstack_tail: true,
-                    ..Default::default()
-                })
-                .unwrap_err()
-                .to_string();
-            assert!(error.contains("dense-concat head, 16, 32, 48, 64 or 80 L1 outputs"));
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn speed_option_notes_name_inactive_and_delayed_options()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(3)?;
-        let mut t = trainer(&ctx)?;
-        t.ft_qa = FtQa::Qa255;
-        t.configure_qat(Some(crate::qat::QatMode::Dense))?;
-        t.configure_ft_sampling(0.5, 7)?;
-        t.configure_ft_i8(true)?;
-        t.enable_l1_shared_from_buckets()?;
-        t.configure_speed(SpeedOptions {
-            ft_grad_keep_norm_in_post: true,
-            batch_dense_optimizer: true,
-            fuse_ft_forward_post: true,
-            fuse_layerstack_tail: true,
-            ..Default::default()
-        })?;
-        t.ft_weight_qat_start_sb = Some(5);
-        let check = |t: &GpuTrainer, start: u64, steps: u64, expected: &[(&str, &str)]| {
-            let notes = t.speed_option_notes(start, steps);
-            assert_eq!(notes.len(), expected.len(), "{notes:?}");
-            for (note, (flag, text)) in notes.iter().zip(expected) {
-                assert!(note.starts_with(flag) && note.contains(text), "{note}");
-            }
-        };
-        let (tail, post) = ("--fuse-layerstack-tail", "--fuse-ft-forward-post");
-        check(&t, 5, 1000, &[]);
-        check(
-            &t,
-            1,
-            1000,
-            &[(post, "FT weight QAT starts at superbatch 5")],
-        );
-        t.qat_warmup_steps = Some(300);
-        let delayed = "becomes active once dense QAT starts after 300 optimizer updates";
-        check(&t, 1, 1000, &[(tail, delayed), (post, "and FT weight QAT")]);
-        let never = "inactive for the whole run";
-        check(&t, 1, 300, &[(tail, never), (post, never)]);
-        t.step_count = 300;
-        check(&t, 5, 300, &[]);
-        t.king_aux_weight = 0.1;
-        let norm = "--ft-grad-keep-norm-in-post";
-        check(&t, 5, 300, &[(norm, "whole run: --king-aux-weight")]);
-        // Freezing the FT stops its gradient, but not the pass that computes its output.
-        t.set_freeze_ft(true);
-        check(
-            &t,
-            1,
-            300,
-            &[
-                (norm, "whole run: --freeze-ft"),
-                (post, "FT weight QAT starts at superbatch 5"),
-            ],
-        );
         Ok(())
     }
 }

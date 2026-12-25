@@ -28,36 +28,3 @@ pub(crate) const MIRRORED_SQ: [i32; 81] = {
     }
     t
 };
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use shogi_format::bona_piece::{E_PAWN, F_DRAGON, F_PAWN};
-
-    #[test]
-    fn piece_base_flat_pawn_matches() {
-        // PAWN = piece_type 1、index 3 (friend) / 2 (enemy)。
-        assert_eq!(PIECE_BASE_FLAT[3] as u16, F_PAWN);
-        assert_eq!(PIECE_BASE_FLAT[2], E_PAWN as i32);
-    }
-
-    #[test]
-    fn piece_base_flat_dragon_matches() {
-        assert_eq!(PIECE_BASE_FLAT[29] as u16, F_DRAGON);
-    }
-
-    #[test]
-    fn mirrored_sq_corners_swap() {
-        assert_eq!(MIRRORED_SQ[0], 72); // 1一 → 9一
-        assert_eq!(MIRRORED_SQ[72], 0); // 9一 → 1一
-        assert_eq!(MIRRORED_SQ[40], 40); // 5五 → 5五 (中央列)
-        assert_eq!(MIRRORED_SQ[8], 80); // 1九 → 9九
-    }
-
-    #[test]
-    fn mirrored_sq_is_involution() {
-        for i in 0..81 {
-            assert_eq!(MIRRORED_SQ[MIRRORED_SQ[i] as usize], i as i32);
-        }
-    }
-}

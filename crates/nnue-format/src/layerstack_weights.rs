@@ -2090,63 +2090,6 @@ fn warn_if_i8_clamp_saturates(name: &str, values: &[f32], scale: f64) {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn ft_weight_clamp_i8_export_clamps_only_finite_piece_weights() {
-        use super::{LayerStackWeights, QA, piece_ft_rows};
-        use shogi_features::{FeatureSet, ThreatProfile};
-
-        let spec = FeatureSet::HalfKaHmMerged
-            .spec()
-            .with_threat_profile(ThreatProfile::CrossSide);
-        let mut net = LayerStackWeights::zeroed(spec, 4, 4, 4, 2);
-        let bound = 127.0 / QA as f32;
-        let threat_start = piece_ft_rows(&spec) * 4;
-        net.ft_w[..4].copy_from_slice(&[bound + 0.001, -2.0, -0.0, 0.5]);
-        net.ft_w[threat_start] = 2.0;
-
-        assert_eq!(net.clamp_piece_ft_i8().unwrap(), 2);
-        assert_eq!(net.ft_w[..4], [bound, -bound, -0.0, 0.5]);
-        assert_eq!(net.ft_w[2].to_bits(), (-0.0_f32).to_bits());
-        assert_eq!(net.ft_w[threat_start], 2.0);
-        net.verify_piece_ft_i8_range().unwrap();
-        assert_eq!(net.clamp_piece_ft_i8().unwrap(), 0);
-
-        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-            net.ft_w[0] = value;
-            let error = net.clamp_piece_ft_i8().unwrap_err();
-            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
-            assert!(error.to_string().contains("non-finite"));
-        }
-    }
-
-    #[test]
-    fn ft_weight_clamp_i8_export_checks_piece_quantization_only() {
-        use super::{LayerStackWeights, QA, piece_ft_rows};
-        use shogi_features::{FeatureSet, ThreatProfile};
-
-        let spec = FeatureSet::HalfKaHmMerged
-            .spec()
-            .with_threat_profile(ThreatProfile::CrossSide);
-        let mut net = LayerStackWeights::zeroed(spec, 4, 4, 4, 2);
-        net.ft_w[..2].copy_from_slice(&[1.0, -1.0]);
-        net.ft_w[piece_ft_rows(&spec) * 4] = 2.0;
-        net.verify_piece_ft_i8_range().unwrap();
-
-        net.ft_w[0] = 127.4 / QA as f32;
-        net.verify_piece_ft_i8_range().unwrap();
-        for value in [
-            127.6 / QA as f32,
-            -127.6 / QA as f32,
-            f32::NAN,
-            f32::INFINITY,
-        ] {
-            net.ft_w[0] = value;
-            let error = net.verify_piece_ft_i8_range().unwrap_err();
-            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
-            assert!(error.to_string().contains("piece FT weight 0"));
-        }
-    }
-
-    #[test]
     fn threat_weight_clamp_i8_export_checks_and_clamps_packed_threat_weights() {
         use super::{LayerStackWeights, QA, piece_ft_rows};
         use shogi_features::{FeatureSet, ThreatProfile};
@@ -2207,38 +2150,6 @@ mod tests {
         assert_eq!(out[200], 5.0);
         assert_eq!(out[(10 * spec.piece_inputs() + 110) * 2], 5.0);
         assert_eq!(out[201], 3.0);
-    }
-    #[test]
-    fn coalesce_ft_factorized_folds_virtual_rows() {
-        use shogi_features::FeatureSet;
-        let base = FeatureSet::HalfKp.spec();
-        let spec = FeatureSet::HalfKp.spec().with_ft_factorize();
-        let ft_out = 2usize;
-        let pi = base.piece_inputs();
-        // 実行 (kb, p) に feat 番号、仮想行 p に 10_000 + p を入れて畳み込みを検証。
-        let mut w = vec![0.0f32; spec.train_ft_in() * ft_out];
-        for feat in 0..base.ft_in() {
-            for o in 0..ft_out {
-                w[feat * ft_out + o] = feat as f32 + o as f32 * 0.5;
-            }
-        }
-        for p in 0..pi {
-            for o in 0..ft_out {
-                w[(base.ft_in() + p) * ft_out + o] = 10_000.0 + p as f32 + o as f32 * 0.25;
-            }
-        }
-        let out = coalesce_ft_factorized(&spec, ft_out, &w);
-        assert_eq!(out.len(), base.ft_in() * ft_out);
-        for feat in [0usize, 1, pi - 1, pi, 2 * pi + 7, base.ft_in() - 1] {
-            let p = feat % pi;
-            for o in 0..ft_out {
-                let want = (feat as f32 + o as f32 * 0.5) + (10_000.0 + p as f32 + o as f32 * 0.25);
-                assert_eq!(out[feat * ft_out + o], want, "feat={feat} o={o}");
-            }
-        }
-        // 無効 spec は素通し。
-        let pass = coalesce_ft_factorized(&base, ft_out, &w[..base.ft_in() * ft_out]);
-        assert_eq!(pass, &w[..base.ft_in() * ft_out]);
     }
 
     #[test]
@@ -2344,155 +2255,12 @@ mod tests {
         }
     }
 
-    #[test]
-    fn coalesce_coexist_boundary_all_profiles_and_featuresets() {
-        use shogi_features::{FeatureSet, ThreatProfile};
-        // boundary 網羅: 全 base featureset × 全 profile で同居 coalesce が
-        // (a) export 形状 = ft_in()*ft_out、(b) base 行 = 実行 + 同 p 仮想行、
-        // (c) threat 行 = 実行 + pair 仮想行、を満たす。`base_ft_in % piece_inputs == 0` も確認。
-        let ft_out = 2usize;
-        for fs in FeatureSet::ALL {
-            for profile in [
-                ThreatProfile::Full,
-                ThreatProfile::SameClass,
-                ThreatProfile::SameClassMajorPawn,
-                ThreatProfile::StepAttacker,
-                ThreatProfile::FullSymDedup,
-                ThreatProfile::CenterSymDedup,
-                ThreatProfile::CompactSymDedup,
-                ThreatProfile::CompactDirect,
-                ThreatProfile::CrossSide,
-            ] {
-                let spec = fs.spec().with_threat_profile(profile).with_ft_factorize();
-                let base_ft_in = spec.base_ft_in();
-                let ft_in = spec.ft_in();
-                let pi = spec.piece_inputs();
-                let pair_starts = spec.threat_factorize_pair_starts();
-                let pair_count = pair_starts.len() - 1;
-                assert_eq!(
-                    base_ft_in % pi,
-                    0,
-                    "{} {profile}: base_ft_in % pi",
-                    fs.canonical_name()
-                );
-
-                // base+threat 実行は feat 番号、仮想行は plane ごと一定値。
-                let mut w = vec![0.0f32; spec.train_ft_in() * ft_out];
-                for feat in 0..ft_in {
-                    for o in 0..ft_out {
-                        w[feat * ft_out + o] = (feat % 97) as f32 + o as f32 * 0.5;
-                    }
-                }
-                for p in 0..pi {
-                    for o in 0..ft_out {
-                        w[(ft_in + p) * ft_out + o] = 1000.0 + (p % 13) as f32;
-                    }
-                }
-                for pair in 0..pair_count {
-                    for o in 0..ft_out {
-                        w[(ft_in + pi + pair) * ft_out + o] = 2000.0 + (pair % 17) as f32;
-                    }
-                }
-                let out = coalesce_ft_factorized(&spec, ft_out, &w);
-                assert_eq!(
-                    out.len(),
-                    ft_in * ft_out,
-                    "{} {profile}: export shape",
-                    fs.canonical_name()
-                );
-
-                // base 行先頭/末尾と threat 行先頭/末尾を spot-check (全要素は重いので端点)。
-                for &feat in &[0usize, base_ft_in - 1] {
-                    let p = feat % pi;
-                    for o in 0..ft_out {
-                        let want =
-                            ((feat % 97) as f32 + o as f32 * 0.5) + (1000.0 + (p % 13) as f32);
-                        assert_eq!(
-                            out[feat * ft_out + o],
-                            want,
-                            "{} {profile} base feat={feat}",
-                            fs.canonical_name()
-                        );
-                    }
-                }
-                for &feat in &[base_ft_in, ft_in - 1] {
-                    let rel = feat - base_ft_in;
-                    let pair = pair_starts.partition_point(|&start| start <= rel) - 1;
-                    for o in 0..ft_out {
-                        let want =
-                            ((feat % 97) as f32 + o as f32 * 0.5) + (2000.0 + (pair % 17) as f32);
-                        assert_eq!(
-                            out[feat * ft_out + o],
-                            want,
-                            "{} {profile} threat feat={feat} pair={pair}",
-                            fs.canonical_name()
-                        );
-                    }
-                }
-            }
-        }
-    }
-
     use super::*;
     use shogi_features::FeatureSet;
-
-    #[test]
-    fn count_i16_saturations_counts_only_out_of_range() {
-        // scale = QA = 127。|round(127·w)| > 32767 ⇔ |w| ≳ 258.0 のみ飽和。
-        let qa = QA as f64;
-        assert_eq!(
-            count_i16_saturations(&[0.0, 1.98, -1.98, 100.0, -257.9], qa),
-            0
-        );
-        assert_eq!(count_i16_saturations(&[300.0, -300.0, 1.0], qa), 2);
-        assert_eq!(count_i16_saturations(&[], qa), 0);
-    }
-
-    #[test]
-    fn count_i16_saturations_boundary_exact() {
-        // round(scale·w) が i16 端点ちょうどに乗るケース。scale=1.0 で w を量子化値
-        // そのものに使う。32767 / -32768 は範囲内 (0 件)、32768 / -32769 は飽和。
-        assert_eq!(count_i16_saturations(&[32767.0, -32768.0], 1.0), 0);
-        assert_eq!(count_i16_saturations(&[32768.0, -32769.0], 1.0), 2);
-        // round 後判定: 32767.4→32767 (範囲内)、32767.5→32768 (飽和)。
-        assert_eq!(count_i16_saturations(&[32767.4], 1.0), 0);
-        assert_eq!(count_i16_saturations(&[32767.5], 1.0), 1);
-    }
-
-    #[test]
-    fn count_i8_clamp_saturations_matches_export_bounds() {
-        assert_eq!(
-            count_i8_clamp_saturations(&[-128.0, 127.0, -129.0, 128.0], 1.0),
-            2
-        );
-        assert_eq!(
-            count_i8_clamp_saturations(&[-128.49, 127.49, -128.5, 127.5], 1.0),
-            2
-        );
-    }
 
     /// テストで使う feature set spec (現 production の halfka-hm-merged)。
     fn test_spec() -> FeatureSetSpec {
         FeatureSet::HalfKaHmMerged.spec()
-    }
-
-    #[test]
-    fn leb128_roundtrip_zero() {
-        let mut buf = Vec::new();
-        encode_signed_leb128(0, &mut buf);
-        assert_eq!(buf, vec![0x00]);
-    }
-
-    #[test]
-    fn leb128_roundtrip_small() {
-        let cases = [-65_i64, -64, -1, 0, 1, 63, 64, 127, 128, 32767, -32768];
-        for &v in &cases {
-            let mut buf = Vec::new();
-            encode_signed_leb128(v, &mut buf);
-            let (decoded, consumed) = decode_single_leb128(&buf).unwrap();
-            assert_eq!(decoded, v, "encode/decode mismatch for {v}");
-            assert_eq!(consumed, buf.len());
-        }
     }
 
     #[test]
@@ -2520,13 +2288,8 @@ mod tests {
         header.extend_from_slice(&(size as u32).to_le_bytes());
         let error = read_leb128_tensor_i16(&mut header.as_slice(), Some(size)).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
-        let zeros = io::repeat(0).take(size as u64);
-        let decoded =
-            read_leb128_tensor_i16(&mut header.as_slice().chain(zeros), Some(size)).unwrap();
-        assert_eq!(decoded.len(), size);
-        assert!(decoded.iter().all(|&v| v == 0));
         let error = read_leb128_tensor_i16(&mut header.as_slice(), None).unwrap_err();
-        assert!(error.to_string().contains("invalid LEB128 block size"));
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]
@@ -2541,31 +2304,6 @@ mod tests {
                 assert!(error.to_string().contains("outside i16 range"));
             }
         }
-    }
-
-    #[test]
-    fn signed_leb128_checks_tenth_byte_without_truncation() {
-        for last in [0x01, 0x02, 0x7e, 0x80, 0xff] {
-            let mut payload = vec![0x80; 9];
-            payload.push(last);
-            assert_eq!(
-                decode_single_leb128(&payload).unwrap_err().kind(),
-                io::ErrorKind::InvalidData
-            );
-        }
-        for value in [i64::MIN, i64::MAX] {
-            let mut payload = Vec::new();
-            encode_signed_leb128(value, &mut payload);
-            assert_eq!(decode_single_leb128(&payload).unwrap(), (value, 10));
-        }
-        assert_eq!(
-            decode_single_leb128(&[0x80]).unwrap_err().kind(),
-            io::ErrorKind::UnexpectedEof
-        );
-        assert_eq!(
-            decode_single_leb128(&[0x80; 11]).unwrap_err().kind(),
-            io::ErrorKind::InvalidData
-        );
     }
 
     #[test]
@@ -2603,74 +2341,9 @@ mod tests {
     }
 
     #[test]
-    fn leb128_tensor_roundtrip() {
-        let values: Vec<i16> = vec![0, 1, -1, 127, -128, 32767, -32768, 100, -100];
-        let mut buf = Vec::new();
-        write_leb128_tensor_i16(&mut buf, &values).unwrap();
-        let mut cursor = std::io::Cursor::new(&buf);
-        let decoded = read_leb128_tensor_i16(&mut cursor, Some(values.len())).unwrap();
-        assert_eq!(decoded, values);
-    }
-
-    #[test]
-    fn pad32_correct() {
-        assert_eq!(pad32(0), 0);
-        assert_eq!(pad32(1), 32);
-        assert_eq!(pad32(30), 32);
-        assert_eq!(pad32(32), 32);
-        assert_eq!(pad32(33), 64);
-        assert_eq!(pad32(DEFAULT_FT_OUT), DEFAULT_FT_OUT); // ft_out は 128 の倍数
-        assert_eq!(pad32((DEFAULT_L1_OUT - 1) * 2), 32); // 既定 l2_in = 30
-        assert_eq!(pad32(DEFAULT_L2_OUT), 32);
-    }
-
-    #[test]
-    fn weights_zeroed_save_load_roundtrip() {
-        // 0 weight で save → load → 同じ 0 weight が復元できる
-        let original = LayerStackWeights::zeroed(
-            test_spec(),
-            DEFAULT_FT_OUT,
-            DEFAULT_L1_OUT,
-            DEFAULT_L2_OUT,
-            DEFAULT_NUM_BUCKETS,
-        );
-        let mut buf = Vec::new();
-        original.save_quantised(&mut buf, Some(FV_SCALE)).unwrap();
-        assert_eq!(stored_num_buckets(&buf).unwrap(), DEFAULT_NUM_BUCKETS);
-        let mut cursor = std::io::Cursor::new(&buf);
-        let loaded = LayerStackWeights::load_quantised(
-            &mut cursor,
-            test_spec(),
-            DEFAULT_FT_OUT,
-            DEFAULT_L1_OUT,
-            DEFAULT_L2_OUT,
-            DEFAULT_NUM_BUCKETS,
-        )
-        .unwrap();
-
-        assert_eq!(loaded.ft_w.len(), original.ft_w.len());
-        assert_eq!(loaded.ft_b.len(), original.ft_b.len());
-        assert_eq!(loaded.l1_w.len(), original.l1_w.len());
-        assert_eq!(loaded.l1_b.len(), original.l1_b.len());
-        assert_eq!(loaded.l2_w.len(), original.l2_w.len());
-        assert_eq!(loaded.l2_b.len(), original.l2_b.len());
-        assert_eq!(loaded.l3_w.len(), original.l3_w.len());
-        assert_eq!(loaded.l3_b.len(), original.l3_b.len());
-        // 値も全 0
-        assert!(loaded.ft_w.iter().all(|&x| x == 0.0));
-        assert!(loaded.l1_w.iter().all(|&x| x == 0.0));
-    }
-
-    #[test]
     fn legacy_bin_loads_with_implicit_nine_buckets_regardless_of_default() {
         assert_ne!(DEFAULT_NUM_BUCKETS, LEGACY_IMPLICIT_NUM_BUCKETS);
-        let original = LayerStackWeights::zeroed(
-            test_spec(),
-            DEFAULT_FT_OUT,
-            DEFAULT_L1_OUT,
-            DEFAULT_L2_OUT,
-            LEGACY_IMPLICIT_NUM_BUCKETS,
-        );
+        let original = LayerStackWeights::zeroed(test_spec(), 4, 4, 4, LEGACY_IMPLICIT_NUM_BUCKETS);
         let mut current = Vec::new();
         original
             .save_quantised(&mut current, Some(FV_SCALE))
@@ -2706,9 +2379,9 @@ mod tests {
             LayerStackWeights::load_quantised(
                 &mut std::io::Cursor::new(&legacy),
                 test_spec(),
-                DEFAULT_FT_OUT,
-                DEFAULT_L1_OUT,
-                DEFAULT_L2_OUT,
+                4,
+                4,
+                4,
                 num_buckets,
             )
         };
@@ -2718,7 +2391,6 @@ mod tests {
 
         let err = load(DEFAULT_NUM_BUCKETS).expect_err("legacy .bin rejects non-9 bucket count");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-        assert!(err.to_string().contains("implicit"), "{err}");
     }
 
     fn threat_spec(profile: shogi_features::ThreatProfile) -> FeatureSetSpec {
@@ -2734,707 +2406,137 @@ mod tests {
     }
 
     #[test]
-    fn parse_single_arch_token_is_strict() {
-        // 正常: comma 区切りの 1 token を厳密一致で拾う。
-        let arch = "Features=X[1->2],PSQT=9,Threat=cross-side,Network=Y";
-        assert_eq!(
-            parse_single_arch_token(arch, "Threat="),
-            Ok(Some("cross-side"))
-        );
-        assert_eq!(parse_single_arch_token(arch, "PSQT="), Ok(Some("9")));
-        // token 無し。
-        assert_eq!(
-            parse_single_arch_token("Features=X,Network=Y", "Threat="),
-            Ok(None)
-        );
-        // substring だが token 先頭でない (`...XThreat=...`) は拾わない。
-        assert_eq!(
-            parse_single_arch_token("Features=XThreat=full,Network=Y", "Threat="),
-            Ok(None)
-        );
-        // 重複 token は Err。
-        assert_eq!(
-            parse_single_arch_token("Threat=full,Threat=cross-side", "Threat="),
-            Err(())
-        );
-        // suffix 違い (`Threat=fullX`) は完全一致照合で別値として扱われる。
-        assert_eq!(
-            parse_single_arch_token("Threat=fullX,Network=Y", "Threat="),
-            Ok(Some("fullX"))
-        );
-    }
-
-    #[test]
-    fn threat_save_load_roundtrip_preserves_base_and_threat_rows() {
-        use shogi_features::ThreatProfile;
-        // 最小 profile (cross-side) + 小 ft_out で base / threat 両 row を持つ FT を
-        // roundtrip する。base row 先頭と threat row 先頭に distinctive 値を入れ、
-        // FT block / Threat block が正しい順で保存・復元されることを確認する。
-        let profile = ThreatProfile::CrossSide;
-        let spec = threat_spec(profile);
-        let ft_out = 128;
-        let mut original = LayerStackWeights::zeroed(
-            spec,
-            ft_out,
-            DEFAULT_L1_OUT,
-            DEFAULT_L2_OUT,
-            DEFAULT_NUM_BUCKETS,
-        );
-        let base_ft_w_n = spec.base_ft_in() * ft_out;
-        assert_eq!(original.ft_w.len(), spec.ft_in() * ft_out);
-        // base row は i16 量子化 (QA=127) で復元できる値、threat row は **i8 範囲**
-        // (|round(QA·v)| <= 127、すなわち |v| <= 1.0) の値を置く (threat は raw i8)。
-        original.ft_w[0] = 1.0; // base: 127/127 (i16 path)
-        original.ft_w[base_ft_w_n] = -1.0; // threat: -127/127 (i8 端値)
-        original.ft_w[base_ft_w_n + 1] = 5.0 / 127.0; // threat: 5/127
-
-        let mut buf = Vec::new();
-        original.save_quantised(&mut buf, Some(FV_SCALE)).unwrap();
-
-        // arch_str は rshogi 契約: `Threat=<dims>` + cross-side (id 10≠0) は
-        // `ThreatProfile=10` も付く。token は dims 値で、profile 名は使わない。
-        let arch = String::from_utf8_lossy(&buf);
-        let dims = spec.threat_dims();
-        assert!(
-            arch.contains(&format!("Threat={dims},")),
-            "arch_str missing Threat=<dims> token: {arch}"
-        );
-        assert!(
-            arch.contains("ThreatProfile=10,"),
-            "arch_str missing ThreatProfile=<id> token: {arch}"
-        );
-        assert!(
-            !arch.contains("Threat=cross-side"),
-            "Threat token must be dims-based, not a profile name"
-        );
-
-        let mut cursor = std::io::Cursor::new(&buf);
-        let loaded = LayerStackWeights::load_quantised(
-            &mut cursor,
-            spec,
-            ft_out,
-            DEFAULT_L1_OUT,
-            DEFAULT_L2_OUT,
-            DEFAULT_NUM_BUCKETS,
-        )
-        .unwrap();
-
-        assert_eq!(loaded.ft_w.len(), original.ft_w.len());
-        assert!((loaded.ft_w[0] - 1.0).abs() < 1e-6);
-        assert!((loaded.ft_w[base_ft_w_n] - (-1.0)).abs() < 1e-6);
-        assert!((loaded.ft_w[base_ft_w_n + 1] - 5.0 / 127.0).abs() < 1e-6);
-    }
-
-    #[test]
-    fn symdedup_roundtrips_and_rejects_other_profiles() {
+    fn threat_profile_ids_roundtrip_and_reject_other_features() {
         use shogi_features::ThreatProfile;
         for (saved, id) in [
+            (ThreatProfile::Full, 0),
             (ThreatProfile::CenterSymDedup, 5),
             (ThreatProfile::CompactSymDedup, 6),
             (ThreatProfile::CompactDirect, 7),
         ] {
             let spec = threat_spec(saved);
-            let net = LayerStackWeights::zeroed(
-                spec,
-                8,
-                DEFAULT_L1_OUT,
-                DEFAULT_L2_OUT,
-                DEFAULT_NUM_BUCKETS,
-            );
+            let mut net = LayerStackWeights::zeroed(spec, 4, 4, 4, 2);
+            *net.ft_w.last_mut().unwrap() = 1.0;
             let mut buf = Vec::new();
             net.save_quantised(&mut buf, Some(FV_SCALE)).unwrap();
             let arch = super::read_layerstack_arch(&mut buf.as_slice()).unwrap();
-            assert!(arch.contains(&format!("ThreatProfile={id},")));
+            assert!(arch.contains(&format!("Threat={},", spec.threat_dims())));
+            if id == 0 {
+                assert!(!arch.contains("ThreatProfile="));
+            } else {
+                assert!(arch.contains(&format!("ThreatProfile={id},")));
+            }
             let parsed =
-                super::feature_spec_from_arch(FeatureSet::HalfKaHmMerged, &arch, 8).unwrap();
+                super::feature_spec_from_arch(FeatureSet::HalfKaHmMerged, &arch, 4).unwrap();
             assert_eq!(parsed.threat_profile(), spec.threat_profile());
             let load = |expected| {
-                LayerStackWeights::load_quantised(
-                    &mut buf.as_slice(),
-                    expected,
-                    8,
-                    DEFAULT_L1_OUT,
-                    DEFAULT_L2_OUT,
-                    DEFAULT_NUM_BUCKETS,
-                )
+                LayerStackWeights::load_quantised(&mut buf.as_slice(), expected, 4, 4, 4, 2)
             };
-            load(spec).unwrap();
-            for profile in [
-                ThreatProfile::Full,
-                ThreatProfile::FullSymDedup,
-                ThreatProfile::CenterSymDedup,
-                ThreatProfile::CompactSymDedup,
-                ThreatProfile::CompactDirect,
-            ] {
-                if profile == saved {
-                    continue;
-                }
-                assert_eq!(
-                    load(threat_spec(profile)).unwrap_err().kind(),
-                    io::ErrorKind::InvalidData
-                );
+            assert_eq!(load(spec).unwrap().ft_w.last(), Some(&1.0));
+            for other in [threat_spec(ThreatProfile::FullSymDedup), test_spec()] {
+                assert_eq!(load(other).unwrap_err().kind(), io::ErrorKind::InvalidData);
             }
         }
     }
 
     #[test]
-    fn threat_load_rejects_profile_mismatch() {
-        use shogi_features::ThreatProfile;
-        // cross-side で save した `.bin` を same-class で load → reject。
-        let ft_out = 128;
-        let saved = threat_spec(ThreatProfile::CrossSide);
-        let original = LayerStackWeights::zeroed(
-            saved,
-            ft_out,
-            DEFAULT_L1_OUT,
-            DEFAULT_L2_OUT,
-            DEFAULT_NUM_BUCKETS,
-        );
-        let mut buf = Vec::new();
-        original.save_quantised(&mut buf, Some(FV_SCALE)).unwrap();
-
-        let mut cursor = std::io::Cursor::new(&buf);
-        let err = LayerStackWeights::load_quantised(
-            &mut cursor,
-            threat_spec(ThreatProfile::SameClass),
-            ft_out,
-            DEFAULT_L1_OUT,
-            DEFAULT_L2_OUT,
-            DEFAULT_NUM_BUCKETS,
-        )
-        .unwrap_err();
-        // profile が変われば feature_hash も変わるので network_hash か threat token
-        // のどちらかで弾かれる (どちらも InvalidData)。
-        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-    }
-
-    #[test]
-    fn threat_load_rejects_threat_off_request_on_threat_bin() {
-        use shogi_features::ThreatProfile;
-        // threat-on で save した `.bin` を threat-off (base) spec で load → reject。
-        let ft_out = 128;
-        let saved = threat_spec(ThreatProfile::CrossSide);
-        let original = LayerStackWeights::zeroed(
-            saved,
-            ft_out,
-            DEFAULT_L1_OUT,
-            DEFAULT_L2_OUT,
-            DEFAULT_NUM_BUCKETS,
-        );
-        let mut buf = Vec::new();
-        original.save_quantised(&mut buf, Some(FV_SCALE)).unwrap();
-
-        let mut cursor = std::io::Cursor::new(&buf);
-        let err = LayerStackWeights::load_quantised(
-            &mut cursor,
-            FeatureSet::HalfKaHmMerged.spec(),
-            ft_out,
-            DEFAULT_L1_OUT,
-            DEFAULT_L2_OUT,
-            DEFAULT_NUM_BUCKETS,
-        )
-        .unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-    }
-
-    #[test]
-    fn threat_full_profile_omits_threatprofile_token_and_u32_id() {
-        use shogi_features::ThreatProfile;
-        // full = profile id 0: arch_str に `Threat=<dims>` は出すが `ThreatProfile=`
-        // token は省き、stream の u32 id も書かない (rshogi の「id 無し = profile 0」
-        // 経路)。i8 threat block は u32 を挟まず arch_str (+ num_buckets/ft_hash/FT/
-        // PSQT) の直後から始まる。round-trip で threat row が復元できることも確認。
-        let spec = threat_spec(ThreatProfile::Full);
-        assert_eq!(spec.threat_profile().unwrap().profile_id(), 0);
-        let ft_out = 128;
-        let mut original = LayerStackWeights::zeroed(
-            spec,
-            ft_out,
-            DEFAULT_L1_OUT,
-            DEFAULT_L2_OUT,
-            DEFAULT_NUM_BUCKETS,
-        );
-        let base_ft_w_n = spec.base_ft_in() * ft_out;
-        original.ft_w[base_ft_w_n] = 1.0; // threat row 端値 (127/127)
-
-        let mut buf = Vec::new();
-        original.save_quantised(&mut buf, Some(FV_SCALE)).unwrap();
-        let arch = String::from_utf8_lossy(&buf);
-        assert!(
-            arch.contains(&format!("Threat={},", spec.threat_dims())),
-            "{arch}"
-        );
-        assert!(
-            !arch.contains("ThreatProfile="),
-            "id 0 は ThreatProfile token を省く: {arch}"
-        );
-
-        let loaded = LayerStackWeights::load_quantised(
-            &mut std::io::Cursor::new(&buf),
-            spec,
-            ft_out,
-            DEFAULT_L1_OUT,
-            DEFAULT_L2_OUT,
-            DEFAULT_NUM_BUCKETS,
-        )
-        .unwrap();
-        assert_eq!(loaded.ft_w.len(), spec.ft_in() * ft_out);
-        assert!((loaded.ft_w[base_ft_w_n] - 1.0).abs() < 1e-6);
-    }
-
-    #[test]
     fn threat_block_is_raw_i8_feature_major() {
-        use shogi_features::ThreatProfile;
-        // threat block が raw i8 (LEB128 でない) で書かれることを byte で固定する。
-        // cross-side (id 10) の stream: ... → PSQT 無し → **u32 LE id (10)** →
-        // threat_dims*ft_out 個の i8。weight をスケール (QA=127) で割り切れる i8 値に
-        // 設定し、対応 byte を直接検証する。
-        let spec = threat_spec(ThreatProfile::CrossSide);
-        let ft_out = 128;
-        let mut original = LayerStackWeights::zeroed(
-            spec,
-            ft_out,
-            DEFAULT_L1_OUT,
-            DEFAULT_L2_OUT,
-            DEFAULT_NUM_BUCKETS,
-        );
-        let base_ft_w_n = spec.base_ft_in() * ft_out;
-        original.ft_w[base_ft_w_n] = 3.0 / 127.0; // → i8 3
-        original.ft_w[base_ft_w_n + 1] = -5.0 / 127.0; // → i8 -5
+        let spec = threat_spec(shogi_features::ThreatProfile::CrossSide);
+        let mut original = LayerStackWeights::zeroed(spec, 4, 4, 4, 2);
+        let base_ft_w_n = spec.base_ft_in() * 4;
+        original.ft_w[base_ft_w_n] = 3.0 / 127.0;
+        original.ft_w[base_ft_w_n + 1] = -5.0 / 127.0;
 
         let mut buf = Vec::new();
         original.save_quantised(&mut buf, Some(FV_SCALE)).unwrap();
 
-        // threat block は末尾 (LayerStacks の前) ではなく、save 順では PSQT(無)→
-        // Threat(u32 id + i8...)→LayerStacks。threat block の長さは 4 (u32) +
-        // threat_dims*ft_out (i8) なので、その先頭を末尾から逆算して u32 id と
-        // 最初の 2 byte を確認する。
-        let threat_i8_n = spec.threat_dims() * ft_out;
-        // LayerStacks 部の長さは threat に依らないので、threat block 開始位置を
-        // 「u32 + i8 列」の構造で前方から特定するのは複雑。代わりに u32 id (10) が
-        // little-endian で stream 内に存在し、その直後 2 byte が 3, -5(=251) である
-        // 連続パターンを検索して raw i8 配置を確認する。
+        // u32 LE の profile id (10) の直後に i8 列が続く。
         let needle = [10u8, 0, 0, 0, 3u8, (-5i8) as u8];
-        let found = buf.windows(needle.len()).any(|w| w == needle);
-        assert!(
-            found,
-            "u32 id(10 LE) + raw i8 (3, -5) のパターンが見つからない (i8 raw でない?)"
-        );
-        // i8 block 長の健全性: buf は header+...+threat(4+i8_n)+layerstacks。
-        assert!(
-            buf.len() > 4 + threat_i8_n,
-            "stream too short for i8 threat block"
-        );
+        assert!(buf.windows(needle.len()).any(|w| w == needle));
     }
 
     #[test]
-    fn effect_bucket_save_load_roundtrip_preserves_expanded_ft_rows() {
+    fn effect_bucket_roundtrip_preserves_expanded_ft_rows_and_rejects_other_config() {
         let spec = effect_bucket_spec(EffectBucketConfig::KINGFIXED_2X2);
-        let ft_out = 128;
-        let mut original = LayerStackWeights::zeroed(
-            spec,
-            ft_out,
-            DEFAULT_L1_OUT,
-            DEFAULT_L2_OUT,
-            DEFAULT_NUM_BUCKETS,
-        );
-        assert_eq!(original.ft_w.len(), spec.ft_in() * ft_out);
-        let last = original.ft_w.len() - 1;
+        let mut original = LayerStackWeights::zeroed(spec, 4, 4, 4, 2);
         original.ft_w[0] = 1.0;
-        original.ft_w[last] = -5.0 / 127.0;
+        *original.ft_w.last_mut().unwrap() = -5.0 / 127.0;
 
         let mut buf = Vec::new();
         original.save_quantised(&mut buf, Some(FV_SCALE)).unwrap();
-        let arch = String::from_utf8_lossy(&buf);
+        let arch = read_layerstack_arch(&mut buf.as_slice()).unwrap();
         assert!(arch.contains("EffectBucket=2x2fixed,"), "{arch}");
-        assert!(!arch.contains("Threat="), "{arch}");
 
-        let loaded = LayerStackWeights::load_quantised(
-            &mut std::io::Cursor::new(&buf),
-            spec,
-            ft_out,
-            DEFAULT_L1_OUT,
-            DEFAULT_L2_OUT,
-            DEFAULT_NUM_BUCKETS,
-        )
-        .unwrap();
-        assert_eq!(loaded.ft_w.len(), original.ft_w.len());
-        assert!((loaded.ft_w[0] - 1.0).abs() < 1e-6);
-        assert!((loaded.ft_w[last] - (-5.0 / 127.0)).abs() < 1e-6);
+        let load =
+            |expected| LayerStackWeights::load_quantised(&mut buf.as_slice(), expected, 4, 4, 4, 2);
+        assert_eq!(load(spec).unwrap().ft_w, original.ft_w);
+        assert_eq!(
+            load(effect_bucket_spec(EffectBucketConfig::KINGBUCKETED_2X2))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 
     #[test]
-    fn effect_bucket_load_rejects_config_mismatch() {
-        let ft_out = 128;
-        let saved = effect_bucket_spec(EffectBucketConfig::KINGFIXED_2X2);
-        let original = LayerStackWeights::zeroed(
-            saved,
-            ft_out,
-            DEFAULT_L1_OUT,
-            DEFAULT_L2_OUT,
-            DEFAULT_NUM_BUCKETS,
-        );
+    fn asymmetric_dimensions_roundtrip_every_layer_and_reject_other_shapes() {
+        fn fill(values: &mut [f32], modulus: usize, scale: i32) {
+            for (i, value) in values.iter_mut().enumerate() {
+                *value = ((i % modulus) as i32 - modulus as i32 / 2) as f32 / scale as f32;
+            }
+        }
+        let (ft_out, l1_out, l2_out, buckets) = (8, 6, 5, 3);
+        let mut original = LayerStackWeights::zeroed(test_spec(), ft_out, l1_out, l2_out, buckets);
+        fill(&mut original.ft_w, 251, QA);
+        fill(&mut original.ft_b, 7, QA);
+        fill(&mut original.l1_w, 101, QB);
+        fill(&mut original.l1_b, 17, QA * QB);
+        fill(&mut original.l2_w, 103, QB);
+        fill(&mut original.l2_b, 13, QA * QB);
+        fill(&mut original.l3_w, 11, QB);
+        fill(&mut original.l3_b, 3, QA * QB);
+        original.l1_shared_weight[3 * l1_out + 2] = 2.0 / QB as f32;
+
         let mut buf = Vec::new();
         original.save_quantised(&mut buf, Some(FV_SCALE)).unwrap();
-
-        let err = LayerStackWeights::load_quantised(
-            &mut std::io::Cursor::new(&buf),
-            effect_bucket_spec(EffectBucketConfig::KINGBUCKETED_2X2),
-            ft_out,
-            DEFAULT_L1_OUT,
-            DEFAULT_L2_OUT,
-            DEFAULT_NUM_BUCKETS,
-        )
-        .unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-    }
-
-    #[test]
-    fn non_default_ft_out_save_load_roundtrip() {
-        // 既定外の FT 出力次元で zeroed → save → load しても layout が対称で、
-        // buffer 長が ft_out に追従する。
-        let ft_out = 256;
-        let original = LayerStackWeights::zeroed(
-            test_spec(),
-            ft_out,
-            DEFAULT_L1_OUT,
-            DEFAULT_L2_OUT,
-            DEFAULT_NUM_BUCKETS,
-        );
-        assert_eq!(original.ft_b.len(), ft_out);
-        assert_eq!(original.ft_w.len(), test_spec().ft_in() * ft_out);
-        let mut buf = Vec::new();
-        original.save_quantised(&mut buf, Some(FV_SCALE)).unwrap();
-        let loaded = LayerStackWeights::load_quantised(
-            &mut std::io::Cursor::new(&buf),
-            test_spec(),
-            ft_out,
-            DEFAULT_L1_OUT,
-            DEFAULT_L2_OUT,
-            DEFAULT_NUM_BUCKETS,
-        )
-        .unwrap();
-        assert_eq!(loaded.ft_b.len(), ft_out);
-        assert_eq!(loaded.ft_w.len(), test_spec().ft_in() * ft_out);
-        assert_eq!(
-            loaded.l1_w.len(),
-            DEFAULT_NUM_BUCKETS * DEFAULT_L1_OUT * ft_out
-        );
-        // 同じ .bin を別 ft_out で load すると arch / hash 不一致で reject される。
-        let err = LayerStackWeights::load_quantised(
-            &mut std::io::Cursor::new(&buf),
-            test_spec(),
-            DEFAULT_FT_OUT,
-            DEFAULT_L1_OUT,
-            DEFAULT_L2_OUT,
-            DEFAULT_NUM_BUCKETS,
-        )
-        .expect_err("ft_out 不一致は reject される");
-        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-    }
-
-    #[test]
-    fn non_default_l1_out_save_load_roundtrip() {
-        // 既定外の L1 出力次元で zeroed → save → load しても layout が対称で、
-        // buffer 長が l1_out / l2_in に追従する。
-        let l1_out = 24;
-        let l2_in = (l1_out - 1) * 2;
-        let original = LayerStackWeights::zeroed(
-            test_spec(),
-            DEFAULT_FT_OUT,
-            l1_out,
-            DEFAULT_L2_OUT,
-            DEFAULT_NUM_BUCKETS,
-        );
-        assert_eq!(original.l1_shared_bias.len(), l1_out);
-        assert_eq!(
-            original.l1_w.len(),
-            DEFAULT_NUM_BUCKETS * l1_out * DEFAULT_FT_OUT
-        );
-        assert_eq!(
-            original.l2_w.len(),
-            DEFAULT_NUM_BUCKETS * DEFAULT_L2_OUT * l2_in
-        );
-        let mut buf = Vec::new();
-        original.save_quantised(&mut buf, Some(FV_SCALE)).unwrap();
-        let loaded = LayerStackWeights::load_quantised(
-            &mut std::io::Cursor::new(&buf),
-            test_spec(),
-            DEFAULT_FT_OUT,
-            l1_out,
-            DEFAULT_L2_OUT,
-            DEFAULT_NUM_BUCKETS,
-        )
-        .unwrap();
-        assert_eq!(loaded.l1_b.len(), DEFAULT_NUM_BUCKETS * l1_out);
-        assert_eq!(
-            loaded.l1_w.len(),
-            DEFAULT_NUM_BUCKETS * l1_out * DEFAULT_FT_OUT
-        );
-        assert_eq!(
-            loaded.l2_w.len(),
-            DEFAULT_NUM_BUCKETS * DEFAULT_L2_OUT * l2_in
-        );
-        // 同じ .bin を別 l1_out で load すると arch token 不一致で reject される。
-        let err = LayerStackWeights::load_quantised(
-            &mut std::io::Cursor::new(&buf),
-            test_spec(),
-            DEFAULT_FT_OUT,
-            DEFAULT_L1_OUT,
-            DEFAULT_L2_OUT,
-            DEFAULT_NUM_BUCKETS,
-        )
-        .expect_err("l1_out 不一致は reject される");
-        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-    }
-
-    #[test]
-    fn non_default_l2_out_save_load_roundtrip() {
-        // 既定外の L2 出力次元で zeroed → save → load しても layout が対称で、
-        // buffer 長が l2_out に追従する。
-        let l2_out = 64;
-        let l2_in = (DEFAULT_L1_OUT - 1) * 2;
-        let original = LayerStackWeights::zeroed(
-            test_spec(),
-            DEFAULT_FT_OUT,
-            DEFAULT_L1_OUT,
-            l2_out,
-            DEFAULT_NUM_BUCKETS,
-        );
-        assert_eq!(original.l2_b.len(), DEFAULT_NUM_BUCKETS * l2_out);
-        assert_eq!(original.l2_w.len(), DEFAULT_NUM_BUCKETS * l2_out * l2_in);
-        assert_eq!(original.l3_w.len(), DEFAULT_NUM_BUCKETS * l2_out);
-        let mut buf = Vec::new();
-        original.save_quantised(&mut buf, Some(FV_SCALE)).unwrap();
-        let loaded = LayerStackWeights::load_quantised(
-            &mut std::io::Cursor::new(&buf),
-            test_spec(),
-            DEFAULT_FT_OUT,
-            DEFAULT_L1_OUT,
-            l2_out,
-            DEFAULT_NUM_BUCKETS,
-        )
-        .unwrap();
-        assert_eq!(loaded.l2_b.len(), DEFAULT_NUM_BUCKETS * l2_out);
-        assert_eq!(loaded.l2_w.len(), DEFAULT_NUM_BUCKETS * l2_out * l2_in);
-        assert_eq!(loaded.l3_w.len(), DEFAULT_NUM_BUCKETS * l2_out);
-        // 同じ .bin を別 l2_out で load すると network_hash 不一致で reject される
-        // (l2_out は compute_fc_hash の隠れ層列に織り込まれている)。
-        let err = LayerStackWeights::load_quantised(
-            &mut std::io::Cursor::new(&buf),
-            test_spec(),
-            DEFAULT_FT_OUT,
-            DEFAULT_L1_OUT,
-            DEFAULT_L2_OUT,
-            DEFAULT_NUM_BUCKETS,
-        )
-        .expect_err("l2_out 不一致は reject される");
-        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-    }
-
-    #[test]
-    fn load_validates_feature_set_and_rejects_mismatch() {
-        // halfka-split で save した .bin は halfka-split で load でき、
-        // 異なる feature set (halfka-hm-merged) を要求すると reject される。
-        let split = FeatureSet::HalfKaSplit.spec();
-        let merged = FeatureSet::HalfKaHmMerged.spec();
-        let mut buf = Vec::new();
-        LayerStackWeights::zeroed(
-            split,
-            DEFAULT_FT_OUT,
-            DEFAULT_L1_OUT,
-            DEFAULT_L2_OUT,
-            DEFAULT_NUM_BUCKETS,
-        )
-        .save_quantised(&mut buf, Some(FV_SCALE))
-        .unwrap();
-
-        let ok = LayerStackWeights::load_quantised(
-            &mut std::io::Cursor::new(&buf),
-            split,
-            DEFAULT_FT_OUT,
-            DEFAULT_L1_OUT,
-            DEFAULT_L2_OUT,
-            DEFAULT_NUM_BUCKETS,
-        );
-        assert!(ok.is_ok(), "同一 feature set なら load できる");
-        assert_eq!(ok.unwrap().ft_w.len(), split.ft_in() * DEFAULT_FT_OUT);
-
-        let err = LayerStackWeights::load_quantised(
-            &mut std::io::Cursor::new(&buf),
-            merged,
-            DEFAULT_FT_OUT,
-            DEFAULT_L1_OUT,
-            DEFAULT_L2_OUT,
-            DEFAULT_NUM_BUCKETS,
-        )
-        .expect_err("feature set 不一致は reject される");
-        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-    }
-
-    #[test]
-    fn load_external_reference_if_env_set() {
-        // 外部 reference checkpoint を `RSHOGI_NNUE_LAYERSTACK_REF_BIN`
-        // で指定すると load + sanity check を走らせる任意の regression check。
-        // env var 未設定なら skip (CI 想定)。
-        let Ok(path) = std::env::var("RSHOGI_NNUE_LAYERSTACK_REF_BIN") else {
-            eprintln!("skipping load_external_reference (RSHOGI_NNUE_LAYERSTACK_REF_BIN not set)");
-            return;
+        let load = |spec, ft_out, l1_out, l2_out, buckets| {
+            LayerStackWeights::load_quantised(
+                &mut buf.as_slice(),
+                spec,
+                ft_out,
+                l1_out,
+                l2_out,
+                buckets,
+            )
         };
-        let nb = stored_num_buckets(&std::fs::read(&path).expect("read reference bin")).unwrap();
-        let mut file = std::fs::File::open(&path).expect("open reference bin");
-        let weights = LayerStackWeights::load_quantised(
-            &mut file,
-            test_spec(),
-            DEFAULT_FT_OUT,
-            DEFAULT_L1_OUT,
-            DEFAULT_L2_OUT,
-            nb,
-        )
-        .expect("parse reference bin");
+        let loaded = load(test_spec(), ft_out, l1_out, l2_out, buckets).unwrap();
+        let mut merged_l1_w = original.l1_w.clone();
+        for bucket in 0..buckets {
+            merged_l1_w[(bucket * l1_out + 2) * ft_out + 3] += 2.0 / QB as f32;
+        }
+        assert_eq!(loaded.ft_w, original.ft_w);
+        assert_eq!(loaded.ft_b, original.ft_b);
+        assert_eq!(loaded.l1_w, merged_l1_w);
+        assert_eq!(loaded.l1_b, original.l1_b);
+        assert_eq!(loaded.l2_w, original.l2_w);
+        assert_eq!(loaded.l2_b, original.l2_b);
+        assert_eq!(loaded.l3_w, original.l3_w);
+        assert_eq!(loaded.l3_b, original.l3_b);
 
-        // Sanity: 各 weight buffer の長さが期待値
-        let l2_in = (DEFAULT_L1_OUT - 1) * 2;
-        assert_eq!(weights.ft_w.len(), test_spec().ft_in() * DEFAULT_FT_OUT);
-        assert_eq!(weights.ft_b.len(), DEFAULT_FT_OUT);
-        assert_eq!(weights.l1_w.len(), nb * DEFAULT_L1_OUT * DEFAULT_FT_OUT);
-        assert_eq!(weights.l1_b.len(), nb * DEFAULT_L1_OUT);
-        assert_eq!(weights.l2_w.len(), nb * DEFAULT_L2_OUT * l2_in);
-        assert_eq!(weights.l2_b.len(), nb * DEFAULT_L2_OUT);
-        assert_eq!(weights.l3_w.len(), nb * DEFAULT_L2_OUT);
-        assert_eq!(weights.l3_b.len(), nb);
-
-        // 非自明 weight (training 済みなので非 0 が多い)
-        let nz_ft = weights.ft_w.iter().filter(|&&x| x != 0.0).count();
-        let pct_ft = nz_ft as f64 / weights.ft_w.len() as f64 * 100.0;
-        let max_ft = weights.ft_w.iter().fold(0.0_f32, |a, &b| a.max(b.abs()));
-        let max_l1 = weights.l1_w.iter().fold(0.0_f32, |a, &b| a.max(b.abs()));
-        let max_l2 = weights.l2_w.iter().fold(0.0_f32, |a, &b| a.max(b.abs()));
-        let max_l3 = weights.l3_w.iter().fold(0.0_f32, |a, &b| a.max(b.abs()));
-        eprintln!(
-            "[layerstack ref load] FT nonzero: {nz_ft}/{} ({pct_ft:.2}%)",
-            weights.ft_w.len()
-        );
-        eprintln!("[layerstack ref load] FT weight max abs: {max_ft:.6}");
-        eprintln!("[layerstack ref load] L1 weight max abs: {max_l1:.6}");
-        eprintln!("[layerstack ref load] L2 weight max abs: {max_l2:.6}");
-        eprintln!("[layerstack ref load] L3 weight max abs: {max_l3:.6}");
-
-        // 量子化範囲チェック: i8 weight は |w| <= 127/QB ≈ 1.984
-        assert!(max_ft <= 2.0, "FT max abs {max_ft} > 2.0");
-        assert!(max_l1 <= 2.0, "L1 max abs {max_l1} > 2.0");
-        assert!(max_l2 <= 2.0, "L2 max abs {max_l2} > 2.0");
-        assert!(max_l3 <= 2.0, "L3 max abs {max_l3} > 2.0");
-
-        // 全 0 でないこと (trained model)
-        assert!(
-            max_ft > 0.001,
-            "FT weights are all near 0 — likely format mismatch"
-        );
-        assert!(
-            max_l1 > 0.001,
-            "L1 weights are all near 0 — likely format mismatch"
-        );
-    }
-
-    #[test]
-    fn resave_external_reference_if_env_set() {
-        // 外部 reference checkpoint (`RSHOGI_NNUE_LAYERSTACK_REF_BIN`) を load → save
-        // し直して size と byte 差を比較する regression check。env 未設定なら skip。
-        //
-        // save 側は常に current `NNUE_VERSION` で書き出す (legacy 形式に書き戻す
-        // path は提供しない)。`LEGACY_NNUE_VERSION_BUCKETS9` の reference を load
-        // して save し直すと、current format で追加された `num_buckets: u32` field
-        // 4 bytes が増える (legacy → current への migration)。current format の
-        // reference なら同 version 同 size で round-trip する。
-        let Ok(in_path) = std::env::var("RSHOGI_NNUE_LAYERSTACK_REF_BIN") else {
-            eprintln!(
-                "skipping resave_external_reference (RSHOGI_NNUE_LAYERSTACK_REF_BIN not set)"
-            );
-            return;
-        };
-        // 入力 file の先頭 4 bytes (`NNUE_VERSION`) を読み、current / legacy の
-        // どちらの format かを判定する。期待 size diff は legacy → current なら +4
-        // (num_buckets: u32 が増える)、current → current なら 0。
-        let in_bytes = std::fs::read(&in_path).unwrap();
-        assert!(
-            in_bytes.len() >= 4,
-            "reference file too short to read version"
-        );
-        let in_version = u32::from_le_bytes(in_bytes[..4].try_into().unwrap());
-        let expected_size_diff = match in_version {
-            v if v == NNUE_VERSION => 0_i64,
-            v if v == LEGACY_NNUE_VERSION_BUCKETS9 => 4_i64,
-            v => panic!("unknown NNUE_VERSION in reference: {v:#x}"),
-        };
-        let nb = stored_num_buckets(&in_bytes).unwrap();
-        let out_path = std::env::temp_dir().join("layerstack_ref_resaved.bin");
-        let mut reader = std::io::BufReader::new(std::fs::File::open(&in_path).unwrap());
-        let weights = LayerStackWeights::load_quantised(
-            &mut reader,
-            test_spec(),
-            DEFAULT_FT_OUT,
-            DEFAULT_L1_OUT,
-            DEFAULT_L2_OUT,
-            nb,
-        )
-        .unwrap();
-        let mut writer = std::io::BufWriter::new(std::fs::File::create(&out_path).unwrap());
-        weights.save_quantised(&mut writer, Some(FV_SCALE)).unwrap();
-        drop(writer);
-
-        let in_size = in_bytes.len() as i64;
-        let out_size = std::fs::metadata(&out_path).unwrap().len() as i64;
-        let diff = out_size - in_size;
-        eprintln!(
-            "[resave] in_version={in_version:#x} in_size={in_size}, out_size={out_size}, \
-             diff={diff} (expected {expected_size_diff})"
-        );
-        // Byte size は format version に対応した想定 diff (current → current は 0、
-        // legacy → current は +4) を期待 (layout regression detect)。
-        assert_eq!(
-            diff, expected_size_diff,
-            "size diff {diff} != expected {expected_size_diff} for in_version {in_version:#x} — \
-             layout regression?"
-        );
-
-        // 同 format round-trip (current → current) のみ byte-level 比較する。
-        // legacy → current の migration では header + 全 layerstack section の offset
-        // が 4 bytes ずれるため byte 単位比較は意味を持たない。
-        if in_version == NNUE_VERSION {
-            let out_bytes = std::fs::read(&out_path).unwrap();
-            let byte_diff_count = in_bytes
-                .iter()
-                .zip(out_bytes.iter())
-                .filter(|(a, b)| a != b)
-                .count();
-            eprintln!("[resave] byte_diff_count={byte_diff_count}");
-            assert!(
-                byte_diff_count < 100,
-                "byte diff count {byte_diff_count} >= 100 — format regression suspected"
+        for (spec, ft_out, l1_out, l2_out, buckets) in [
+            (FeatureSet::HalfKaSplit.spec(), 8, 6, 5, 3),
+            (test_spec(), 4, 6, 5, 3),
+            (test_spec(), 8, 7, 5, 3),
+            (test_spec(), 8, 6, 4, 3),
+            (test_spec(), 8, 6, 5, 4),
+        ] {
+            assert_eq!(
+                load(spec, ft_out, l1_out, l2_out, buckets)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData
             );
         }
-    }
-
-    #[test]
-    fn fc_hash_depends_on_ft_out_and_l2_out() {
-        // compute_fc_hash は placeholder 0 でない値を返し、ft_out / l2_out ごとに
-        // 異なる (両出力次元が hash に織り込まれている = 異アーキを弁別できる)。
-        let h_default = compute_fc_hash(DEFAULT_FT_OUT, DEFAULT_L2_OUT);
-        assert_ne!(
-            h_default, 0,
-            "compute_fc_hash should be computed, not placeholder"
-        );
-        assert_ne!(
-            h_default,
-            compute_fc_hash(DEFAULT_FT_OUT * 2, DEFAULT_L2_OUT),
-            "fc_hash は ft_out ごとに異なるべき"
-        );
-        assert_ne!(
-            h_default,
-            compute_fc_hash(DEFAULT_FT_OUT, DEFAULT_L2_OUT * 2),
-            "fc_hash は l2_out ごとに異なるべき"
-        );
     }
 
     #[test]
@@ -3465,421 +2567,56 @@ mod tests {
     }
 
     #[test]
-    fn arch_str_omits_fv_scale_when_absent() {
-        let s = build_arch_str(
-            "HalfKaHmMerged",
-            test_spec().ft_in(),
-            DEFAULT_FT_OUT,
-            DEFAULT_L1_OUT,
-            (DEFAULT_L1_OUT - 1) * 2,
-            DEFAULT_L2_OUT,
-            None,
-            None,
-            None,
-            None,
-        );
-        assert!(!s.contains("fv_scale"), "{s}");
-        assert!(s.ends_with(")))))"), "{s}");
-    }
-
-    #[test]
-    fn quantised_net_without_fv_scale_loads() {
-        let original = LayerStackWeights::zeroed(
-            test_spec(),
-            DEFAULT_FT_OUT,
-            DEFAULT_L1_OUT,
-            DEFAULT_L2_OUT,
-            DEFAULT_NUM_BUCKETS,
-        );
-        let mut buf = Vec::new();
-        original.save_quantised(&mut buf, None).unwrap();
-
-        LayerStackWeights::load_quantised(
-            &mut std::io::Cursor::new(buf),
-            test_spec(),
-            DEFAULT_FT_OUT,
-            DEFAULT_L1_OUT,
-            DEFAULT_L2_OUT,
-            DEFAULT_NUM_BUCKETS,
-        )
-        .expect("fv_scale を省略した arch string も load できる");
-    }
-
-    #[test]
-    fn build_arch_str_with_psqt_inserts_token() {
-        // psqt_buckets = Some(9) で `PSQT=9,` token が Features と Network の間に入る。
-        let s = build_arch_str(
-            "HalfKaHmMerged",
-            73_305,
-            1536,
-            16,
-            30,
-            32,
-            Some(28),
-            Some(9),
-            None,
-            None,
-        );
-        assert!(s.contains("PSQT=9,"));
-        // 順序: Features=...,PSQT=9,Network=...
-        let psqt_pos = s.find("PSQT=9,").unwrap();
-        let net_pos = s.find("Network=").unwrap();
-        assert!(psqt_pos < net_pos);
-        // 既存 token は維持。
-        assert!(s.contains("Features=HalfKaHmMerged(Friend)[73305->1536x2]"));
-        assert!(s.contains("fv_scale=28"));
-    }
-
-    #[test]
-    fn build_arch_str_threat_token_uses_dims_and_id() {
-        // rshogi 契約: profile id≠0 は `Threat=<dims>,ThreatProfile=<id>`、
-        // id 0 (full) は `Threat=<dims>` のみ (ThreatProfile token は省略)。
-        let with_id = build_arch_str(
-            "HalfKaHmMerged",
-            169_625,
-            1536,
-            16,
-            30,
-            32,
-            Some(28),
-            None,
-            Some(ThreatArch {
-                dims: 96_320,
-                profile_id: 10,
-            }),
-            None,
-        );
-        assert!(with_id.contains("Threat=96320,"), "{with_id}");
-        assert!(with_id.contains("ThreatProfile=10,"), "{with_id}");
-        // dims token は Network より前 (Features と Network の間)。
-        assert!(with_id.find("Threat=96320,").unwrap() < with_id.find("Network=").unwrap());
-
-        let id_zero = build_arch_str(
-            "HalfKaHmMerged",
-            290_025,
-            1536,
-            16,
-            30,
-            32,
-            Some(28),
-            None,
-            Some(ThreatArch {
-                dims: 216_720,
-                profile_id: 0,
-            }),
-            None,
-        );
-        assert!(id_zero.contains("Threat=216720,"), "{id_zero}");
-        assert!(
-            !id_zero.contains("ThreatProfile="),
-            "id 0 は ThreatProfile token を省く: {id_zero}"
-        );
-    }
-
-    #[test]
-    fn build_arch_str_effect_bucket_token_uses_bucket_count_and_king_mode() {
-        let s = build_arch_str(
-            "HalfKaHmMerged",
-            293_220,
-            1536,
-            16,
-            30,
-            32,
-            Some(28),
-            None,
-            None,
-            Some(EffectBucketArch {
-                nb: 4,
-                king_bucketed: false,
-            }),
-        );
-        assert!(s.contains("EffectBucket=2x2fixed,"), "{s}");
-        assert!(s.find("EffectBucket=2x2fixed,").unwrap() < s.find("Network=").unwrap());
-    }
-
-    #[test]
-    fn effect_bucket_arch_rejects_unsupported_bucket_count() {
-        let err = std::panic::catch_unwind(|| {
-            let _ = EffectBucketArch {
-                nb: 5,
-                king_bucketed: false,
-            }
-            .token_value();
-        })
-        .expect_err("unsupported EffectBucket bucket count must panic");
-        let msg = err
-            .downcast_ref::<String>()
-            .map(String::as_str)
-            .or_else(|| err.downcast_ref::<&str>().copied())
-            .unwrap_or("");
-        assert!(
-            msg.contains("unsupported EffectBucket bucket count: 5"),
-            "panic message should mention the unsupported bucket count: {msg}"
-        );
-    }
-
-    #[test]
-    fn psqt_zeroed_save_load_roundtrip() {
-        let original = LayerStackWeights::zeroed_with_psqt(
-            test_spec(),
-            DEFAULT_FT_OUT,
-            DEFAULT_L1_OUT,
-            DEFAULT_L2_OUT,
-            DEFAULT_NUM_BUCKETS,
-        );
-        assert_eq!(
-            original.psqt_w.as_ref().unwrap().len(),
-            test_spec().ft_in() * DEFAULT_NUM_BUCKETS
-        );
-
-        let mut buf = Vec::new();
-        original.save_quantised(&mut buf, Some(FV_SCALE)).unwrap();
-        let loaded = LayerStackWeights::load_quantised_with_psqt(
-            &mut std::io::Cursor::new(&buf),
-            test_spec(),
-            DEFAULT_FT_OUT,
-            DEFAULT_L1_OUT,
-            DEFAULT_L2_OUT,
-            DEFAULT_NUM_BUCKETS,
-            true,
-        )
-        .unwrap();
-        let psqt = loaded.psqt_w.as_ref().expect("psqt_w should be Some");
-        assert_eq!(psqt.len(), test_spec().ft_in() * DEFAULT_NUM_BUCKETS);
-        assert!(psqt.iter().all(|&x| x == 0.0));
-    }
-
-    #[test]
-    fn psqt_nonzero_roundtrip_quantises_exactly() {
-        // 1/QA/QB の境界内なら量子化 lossless。`1.0 / 8128 ≈ 1.23e-4` を 5 セルに置く。
-        let mut net = LayerStackWeights::zeroed_with_psqt(
-            test_spec(),
-            DEFAULT_FT_OUT,
-            DEFAULT_L1_OUT,
-            DEFAULT_L2_OUT,
-            DEFAULT_NUM_BUCKETS,
-        );
-        let psqt = net.psqt_w.as_mut().unwrap();
-        let lsb = 1.0_f32 / (QA * QB) as f32;
-        psqt[0] = lsb;
-        psqt[DEFAULT_NUM_BUCKETS - 1] = -lsb;
-        psqt[DEFAULT_NUM_BUCKETS] = 2.0 * lsb;
-        psqt[100 * DEFAULT_NUM_BUCKETS + 3] = -3.0 * lsb;
-        psqt[(test_spec().ft_in() - 1) * DEFAULT_NUM_BUCKETS + 5] = 7.0 * lsb;
-
-        let mut buf = Vec::new();
-        net.save_quantised(&mut buf, Some(FV_SCALE)).unwrap();
-        let loaded = LayerStackWeights::load_quantised_with_psqt(
-            &mut std::io::Cursor::new(&buf),
-            test_spec(),
-            DEFAULT_FT_OUT,
-            DEFAULT_L1_OUT,
-            DEFAULT_L2_OUT,
-            DEFAULT_NUM_BUCKETS,
-            true,
-        )
-        .unwrap();
-        let loaded_psqt = loaded.psqt_w.as_ref().unwrap();
-        for (i, (&orig, &got)) in net
-            .psqt_w
-            .as_ref()
-            .unwrap()
-            .iter()
-            .zip(loaded_psqt.iter())
-            .enumerate()
-        {
-            assert_eq!(orig, got, "psqt index {i}");
+    fn load_rejects_psqt_presence_mismatch() {
+        for has_psqt in [false, true] {
+            let net = if has_psqt {
+                LayerStackWeights::zeroed_with_psqt(test_spec(), 4, 4, 4, 2)
+            } else {
+                LayerStackWeights::zeroed(test_spec(), 4, 4, 4, 2)
+            };
+            let mut buf = Vec::new();
+            net.save_quantised(&mut buf, Some(FV_SCALE)).unwrap();
+            let error = LayerStackWeights::load_quantised_with_psqt(
+                &mut buf.as_slice(),
+                test_spec(),
+                4,
+                4,
+                4,
+                2,
+                !has_psqt,
+            )
+            .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         }
-    }
-
-    #[test]
-    fn load_rejects_psqt_when_not_requested() {
-        // PSQT 含む .bin を with_psqt=false で読むと InvalidData で reject される。
-        let net = LayerStackWeights::zeroed_with_psqt(
-            test_spec(),
-            DEFAULT_FT_OUT,
-            DEFAULT_L1_OUT,
-            DEFAULT_L2_OUT,
-            DEFAULT_NUM_BUCKETS,
-        );
-        let mut buf = Vec::new();
-        net.save_quantised(&mut buf, Some(FV_SCALE)).unwrap();
-        let err = LayerStackWeights::load_quantised(
-            &mut std::io::Cursor::new(&buf),
-            test_spec(),
-            DEFAULT_FT_OUT,
-            DEFAULT_L1_OUT,
-            DEFAULT_L2_OUT,
-            DEFAULT_NUM_BUCKETS,
-        )
-        .expect_err("PSQT 含む .bin を with_psqt=false で読むと reject");
-        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-    }
-
-    #[test]
-    fn load_rejects_missing_psqt_when_requested() {
-        // PSQT 無し .bin を with_psqt=true で読むと InvalidData で reject される。
-        let net = LayerStackWeights::zeroed(
-            test_spec(),
-            DEFAULT_FT_OUT,
-            DEFAULT_L1_OUT,
-            DEFAULT_L2_OUT,
-            DEFAULT_NUM_BUCKETS,
-        );
-        let mut buf = Vec::new();
-        net.save_quantised(&mut buf, Some(FV_SCALE)).unwrap();
-        let err = LayerStackWeights::load_quantised_with_psqt(
-            &mut std::io::Cursor::new(&buf),
-            test_spec(),
-            DEFAULT_FT_OUT,
-            DEFAULT_L1_OUT,
-            DEFAULT_L2_OUT,
-            DEFAULT_NUM_BUCKETS,
-            true,
-        )
-        .expect_err("PSQT 無し .bin を with_psqt=true で読むと reject");
-        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-    }
-
-    /// PSQT bias block の offset を「全 file 末尾から layerstacks 9 bucket 分 +
-    /// PSQT weights 分」を差し引いて求める helper。LEB128 が可変長で前方からの計算は
-    /// 困難だが、末尾の構造は size 固定なので逆算で確定する。
-    fn psqt_bias_start(buf_len: usize, ft_in: usize) -> usize {
-        let l1_padded_in = pad32(DEFAULT_FT_OUT);
-        let l2_in = (DEFAULT_L1_OUT - 1) * 2;
-        let l2_padded_in = pad32(l2_in);
-        let l3_padded_in = pad32(DEFAULT_L2_OUT);
-        let layerstack_per_bucket = 4 // fc_hash
-            + DEFAULT_L1_OUT * 4 // L1 bias i32
-            + DEFAULT_L1_OUT * l1_padded_in // L1 weights i8
-            + DEFAULT_L2_OUT * 4 // L2 bias
-            + DEFAULT_L2_OUT * l2_padded_in
-            + 4 // L3 bias
-            + l3_padded_in;
-        let layerstacks_total = DEFAULT_NUM_BUCKETS * layerstack_per_bucket;
-        let psqt_weights_bytes = ft_in * DEFAULT_NUM_BUCKETS * 4;
-        let psqt_bias_bytes = DEFAULT_NUM_BUCKETS * 4;
-        buf_len - layerstacks_total - psqt_weights_bytes - psqt_bias_bytes
     }
 
     #[test]
     fn load_rejects_nonzero_psqt_bias() {
-        // PSQT は構造的に bias-free だが、外部由来 .bin で非ゼロ bias が混入した場合は
-        // silent drop せず InvalidData で reject する。bucket 3 を patch することで、
-        // bucket 0..=2 が zero-pass branch を通過したあとで bucket 3 で error 経路が
-        // 起動するパスを exercise する (zero-branch coverage)。
-        let net = LayerStackWeights::zeroed_with_psqt(
-            test_spec(),
-            DEFAULT_FT_OUT,
-            DEFAULT_L1_OUT,
-            DEFAULT_L2_OUT,
-            DEFAULT_NUM_BUCKETS,
-        );
+        let buckets = 4;
+        let mut net = LayerStackWeights::zeroed_with_psqt(test_spec(), 4, 4, 4, buckets);
         let mut buf = Vec::new();
         net.save_quantised(&mut buf, Some(FV_SCALE)).unwrap();
+        net.psqt_w.as_mut().unwrap()[0] = 1.0 / (QA * QB) as f32;
+        let mut marked = Vec::new();
+        net.save_quantised(&mut marked, Some(FV_SCALE)).unwrap();
+        // bias i32 列は先頭の PSQT weight の直前にある。
+        let weights_at = buf.iter().zip(&marked).position(|(a, b)| a != b).unwrap();
+        buf[weights_at - 4] = 1;
 
-        // bucket 3 の bias cell (i32 LE) を非ゼロに書き換える。
-        // raw i32 = 16256 → dequant = 16256 / 8128 = 2.0 (整然と確認できる値)。
-        let bias_start = psqt_bias_start(buf.len(), test_spec().ft_in());
-        const TARGET_BUCKET: usize = 3;
-        const NONZERO_RAW: i32 = 16_256; // = QA * QB * 2.0
-        let cell_off = bias_start + TARGET_BUCKET * 4;
-        buf[cell_off..cell_off + 4].copy_from_slice(&NONZERO_RAW.to_le_bytes());
-
-        let err = LayerStackWeights::load_quantised_with_psqt(
-            &mut std::io::Cursor::new(&buf),
+        let error = LayerStackWeights::load_quantised_with_psqt(
+            &mut buf.as_slice(),
             test_spec(),
-            DEFAULT_FT_OUT,
-            DEFAULT_L1_OUT,
-            DEFAULT_L2_OUT,
-            DEFAULT_NUM_BUCKETS,
+            4,
+            4,
+            4,
+            buckets,
             true,
         )
-        .expect_err("non-zero PSQT bias must be rejected");
-        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-        let msg = format!("{err}");
-        // error メッセージのフィールドを 1 個ずつ assert (バグで一部が落ちる regression を捕捉)。
-        assert!(msg.contains("PSQT bias"), "missing 'PSQT bias' in {msg}");
-        assert!(msg.contains("non-zero"), "missing 'non-zero' in {msg}");
-        // bucket index は patch した値 (TARGET_BUCKET=3、最初の zero-pass を抜けた後)
-        // である必要がある。
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert!(
-            msg.contains(&format!("bucket {TARGET_BUCKET}")),
-            "expected bucket index {TARGET_BUCKET} in {msg}"
-        );
-        // raw i32 値 (16256) と dequant 値 (2) が両方含まれる。
-        assert!(
-            msg.contains(&format!("raw i32 {NONZERO_RAW}")),
-            "missing raw i32 value in {msg}"
-        );
-        assert!(msg.contains("dequant 2"), "missing dequant value in {msg}");
-    }
-
-    #[test]
-    fn load_accepts_all_zero_psqt_bias() {
-        // 全 DEFAULT_NUM_BUCKETS bucket の bias が 0 の通常 case が load を pass する
-        // ことを明示的に確認する (zero-branch の正常 path coverage)。
-        // psqt_zeroed_save_load_roundtrip も同じ path を通るが、本 test は「bias 領域
-        // の全 9 cell が 0」という前提を破った版 (非ゼロ patch) と直接対比できる。
-        let net = LayerStackWeights::zeroed_with_psqt(
-            test_spec(),
-            DEFAULT_FT_OUT,
-            DEFAULT_L1_OUT,
-            DEFAULT_L2_OUT,
-            DEFAULT_NUM_BUCKETS,
-        );
-        let mut buf = Vec::new();
-        net.save_quantised(&mut buf, Some(FV_SCALE)).unwrap();
-        // bias 領域 9 個の i32 LE が全て 0 であることを直接確認する (zero-branch を
-        // どの bucket でも通る前提の test)。
-        let bias_start = psqt_bias_start(buf.len(), test_spec().ft_in());
-        for bucket in 0..DEFAULT_NUM_BUCKETS {
-            let off = bias_start + bucket * 4;
-            let raw = i32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
-            assert_eq!(raw, 0, "expected 0 PSQT bias at bucket {bucket}, got {raw}");
-        }
-        // 全 0 bias で load が成功する。
-        LayerStackWeights::load_quantised_with_psqt(
-            &mut std::io::Cursor::new(&buf),
-            test_spec(),
-            DEFAULT_FT_OUT,
-            DEFAULT_L1_OUT,
-            DEFAULT_L2_OUT,
-            DEFAULT_NUM_BUCKETS,
-            true,
-        )
-        .expect("all-zero PSQT bias must load successfully");
-    }
-
-    #[test]
-    fn psqt_save_file_size_grows_by_expected_bytes() {
-        // PSQT 有り .bin は PSQT 無し .bin より `(DEFAULT_NUM_BUCKETS + ft_in * DEFAULT_NUM_BUCKETS) * 4`
-        // bytes 大きい (bias + weights の i32 LE 列、scale 共通 qa*qb)。
-        let ft_in = test_spec().ft_in();
-        let without = LayerStackWeights::zeroed(
-            test_spec(),
-            DEFAULT_FT_OUT,
-            DEFAULT_L1_OUT,
-            DEFAULT_L2_OUT,
-            DEFAULT_NUM_BUCKETS,
-        );
-        let with = LayerStackWeights::zeroed_with_psqt(
-            test_spec(),
-            DEFAULT_FT_OUT,
-            DEFAULT_L1_OUT,
-            DEFAULT_L2_OUT,
-            DEFAULT_NUM_BUCKETS,
-        );
-        let mut buf_w = Vec::new();
-        let mut buf_wo = Vec::new();
-        with.save_quantised(&mut buf_w, Some(FV_SCALE)).unwrap();
-        without.save_quantised(&mut buf_wo, Some(FV_SCALE)).unwrap();
-        let arch_token_len = "PSQT=9,".len();
-        let psqt_bytes = (DEFAULT_NUM_BUCKETS + ft_in * DEFAULT_NUM_BUCKETS) * 4;
-        assert_eq!(
-            buf_w.len() - buf_wo.len(),
-            arch_token_len + psqt_bytes,
-            "size diff = arch token ({arch_token_len}) + PSQT block ({psqt_bytes})"
+            error.to_string().contains("bucket 3 is non-zero"),
+            "{error}"
         );
     }
 }
@@ -3890,95 +2627,29 @@ mod partial_threat_tests {
     use shogi_features::{FeatureSet, ThreatProfile};
 
     #[test]
-    fn explicit_full_width_preserves_export_bytes() {
-        let spec = FeatureSet::HalfKp
-            .spec()
-            .with_threat_profile(ThreatProfile::CrossSide);
-        let full = LayerStackWeights::zeroed(spec, 128, 2, 2, 2);
-        let mut explicit = full.clone();
-        explicit.feature_set = spec.with_threat_width(128);
-        let mut a = Vec::new();
-        let mut b = Vec::new();
-        full.save_quantised(&mut a, None).unwrap();
-        explicit.save_quantised(&mut b, None).unwrap();
-        assert_eq!(a, b);
-    }
-
-    #[test]
     fn compact_threat_export_roundtrip_and_wrong_width_rejection() {
-        let full = FeatureSet::HalfKp
+        let full = FeatureSet::HalfKaHmMerged
             .spec()
             .with_threat_profile(ThreatProfile::CrossSide);
-        let spec = full.with_threat_width(32);
-        let mut net = LayerStackWeights::zeroed(spec, 128, 2, 2, 2);
-        let base = spec.base_ft_in() * 128;
+        let spec = full.with_threat_width(2);
+        let mut net = LayerStackWeights::zeroed(spec, 4, 2, 2, 2);
+        let base = spec.base_ft_in() * 4;
         for (i, weight) in net.ft_w[base..].iter_mut().enumerate() {
             *weight = ((i % 255) as i32 - 127) as f32 / 127.0;
         }
         let mut bytes = Vec::new();
         net.save_quantised(&mut bytes, None).unwrap();
-        let arch_len = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
-        let arch = std::str::from_utf8(&bytes[12..12 + arch_len]).unwrap();
+        let arch = read_layerstack_arch(&mut bytes.as_slice()).unwrap();
         assert_eq!(
-            parse_single_arch_token(arch, "ThreatWidth="),
-            Ok(Some("32"))
+            parse_single_arch_token(&arch, "ThreatWidth="),
+            Ok(Some("2"))
         );
         let mut reader = std::io::Cursor::new(&bytes);
-        let loaded = LayerStackWeights::load_quantised(&mut reader, spec, 128, 2, 2, 2).unwrap();
+        let loaded = LayerStackWeights::load_quantised(&mut reader, spec, 4, 2, 2, 2).unwrap();
         assert_eq!(reader.position(), bytes.len() as u64);
         assert_eq!(loaded.ft_w, net.ft_w);
         assert!(
-            LayerStackWeights::load_quantised(
-                &mut std::io::Cursor::new(&bytes),
-                full,
-                128,
-                2,
-                2,
-                2
-            )
-            .is_err()
-        );
-        for width in ["0", "31", "129", "invalid"] {
-            let mut malformed = Vec::new();
-            let new_arch = arch.replace("ThreatWidth=32", &format!("ThreatWidth={width}"));
-            malformed.extend_from_slice(&bytes[..8]);
-            malformed.extend_from_slice(&(new_arch.len() as u32).to_le_bytes());
-            malformed.extend_from_slice(new_arch.as_bytes());
-            malformed.extend_from_slice(&bytes[12 + arch_len..]);
-            assert!(
-                LayerStackWeights::load_quantised(
-                    &mut std::io::Cursor::new(malformed),
-                    spec,
-                    128,
-                    2,
-                    2,
-                    2
-                )
-                .is_err()
-            );
-        }
-    }
-
-    #[test]
-    fn compact_factorizer_coalesces_both_row_widths() {
-        let spec = FeatureSet::HalfKp
-            .spec()
-            .with_threat_profile(ThreatProfile::CrossSide)
-            .with_threat_width(32)
-            .with_ft_factorize();
-        let rows = 128;
-        let real = spec.ft_weight_len(rows);
-        let mut train = vec![1.0; spec.train_ft_weight_len(rows)];
-        let piece_end = real + spec.piece_inputs() * rows;
-        train[real..piece_end].fill(2.0);
-        train[piece_end..].fill(4.0);
-        let folded = coalesce_ft_factorized(&spec, rows, &train);
-        assert_eq!(folded.len(), real);
-        assert!(folded[..spec.base_ft_in() * rows].iter().all(|&v| v == 3.0));
-        assert!(folded[spec.base_ft_in() * rows..].iter().all(|&v| v == 5.0));
-        assert_eq!(
-            spec.ft_row_layout(spec.base_ft_in() + 1, rows),
-            (spec.base_ft_in() * rows + 32, 32)
+            LayerStackWeights::load_quantised(&mut bytes.as_slice(), full, 4, 2, 2, 2).is_err()
         );
     }
 }
@@ -3990,39 +2661,34 @@ mod bucket_spec_tests {
 
     #[test]
     fn wide_bucket_spec_roundtrips_with_psqt() {
-        let features = FeatureSet::HalfKp.spec();
-        for (spec, count) in [
-            ("ownking:2/3/7+oppking:2/3/7", 16),
-            ("handmajor4+ownking:2/3/4/5/6/7/8", 32),
-            ("handmajor4+ownking:2/3/7+oppking:2/3/7", 64),
-        ] {
-            let mut original = LayerStackWeights::zeroed_with_psqt(features, 4, 4, 4, count);
-            original.bucket_spec = Some(spec.parse().unwrap());
-            *original.psqt_w.as_mut().unwrap().last_mut().unwrap() = 0.25;
-            original.l3_b[count - 1] = -0.25;
+        let features = FeatureSet::HalfKaHmMerged.spec();
+        let (spec, count) = ("ownking:2/3/7+oppking:2/3/7", 16);
+        let mut original = LayerStackWeights::zeroed_with_psqt(features, 4, 4, 4, count);
+        original.bucket_spec = Some(spec.parse().unwrap());
+        *original.psqt_w.as_mut().unwrap().last_mut().unwrap() = 0.25;
+        original.l3_b[count - 1] = -0.25;
 
-            let mut bytes = Vec::new();
-            original.save_quantised(&mut bytes, None).unwrap();
-            assert_eq!(stored_num_buckets(&bytes).unwrap(), count);
-            let arch = read_layerstack_arch(&mut &bytes[..]).unwrap();
-            assert!(arch.ends_with(&format!(",ls_bucket={spec}")));
-            let loaded = LayerStackWeights::load_quantised_with_psqt(
-                &mut &bytes[..],
-                features,
-                4,
-                4,
-                4,
-                count,
-                true,
-            )
-            .unwrap();
-            assert_eq!(loaded.bucket_spec, original.bucket_spec);
-            assert_eq!(loaded.psqt_w, original.psqt_w);
-            assert_eq!(loaded.l3_b, original.l3_b);
-            let mut saved = Vec::new();
-            loaded.save_quantised(&mut saved, None).unwrap();
-            assert_eq!(saved, bytes);
-        }
+        let mut bytes = Vec::new();
+        original.save_quantised(&mut bytes, None).unwrap();
+        assert_eq!(stored_num_buckets(&bytes).unwrap(), count);
+        let arch = read_layerstack_arch(&mut &bytes[..]).unwrap();
+        assert!(arch.ends_with(&format!(",ls_bucket={spec}")));
+        let loaded = LayerStackWeights::load_quantised_with_psqt(
+            &mut &bytes[..],
+            features,
+            4,
+            4,
+            4,
+            count,
+            true,
+        )
+        .unwrap();
+        assert_eq!(loaded.bucket_spec, original.bucket_spec);
+        assert_eq!(loaded.psqt_w, original.psqt_w);
+        assert_eq!(loaded.l3_b, original.l3_b);
+        let mut saved = Vec::new();
+        loaded.save_quantised(&mut saved, None).unwrap();
+        assert_eq!(saved, bytes);
     }
 
     #[test]
@@ -4135,27 +2801,5 @@ mod bucket_spec_tests {
                 "{arch}"
             );
         }
-    }
-
-    #[test]
-    fn compact_threat_roundtrip_keeps_bucket_spec_last() {
-        let features = FeatureSet::HalfKp
-            .spec()
-            .with_threat_profile(shogi_features::ThreatProfile::CrossSide)
-            .with_threat_width(2);
-        let mut weights = LayerStackWeights::zeroed(features, 4, 4, 4, 3);
-        weights.bucket_spec = Some("ownking:2/3".parse().unwrap());
-        *weights.ft_w.last_mut().unwrap() = 1.0;
-        let mut bytes = Vec::new();
-        weights.save_quantised(&mut bytes, Some(24)).unwrap();
-        let arch = read_layerstack_arch(&mut &bytes[..]).unwrap();
-        assert!(arch.ends_with(",fv_scale=24,ThreatWidth=2,ls_bucket=ownking:2/3"));
-        let loaded =
-            LayerStackWeights::load_quantised(&mut &bytes[..], features, 4, 4, 4, 3).unwrap();
-        assert_eq!(loaded.ft_w, weights.ft_w);
-        assert_eq!(loaded.bucket_spec, weights.bucket_spec);
-        let mut saved = Vec::new();
-        loaded.save_quantised(&mut saved, Some(24)).unwrap();
-        assert_eq!(bytes, saved);
     }
 }

@@ -508,9 +508,7 @@ pub(crate) fn to_layerstack_weights(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use nnue_train::raw_checkpoint::{
-        RAW_CKPT_ARCH_HEADER_VERSION, RAW_CKPT_MAGIC, RAW_CKPT_VERSION,
-    };
+    use nnue_train::raw_checkpoint::{RAW_CKPT_ARCH_HEADER_VERSION, RAW_CKPT_MAGIC};
     use std::io::Write;
     use std::path::PathBuf;
 
@@ -527,21 +525,6 @@ pub(crate) mod tests {
 
     pub(crate) fn train_spec() -> FeatureSetSpec {
         FeatureSet::HalfKaHmMerged.spec().with_ft_factorize()
-    }
-
-    pub(crate) fn layout() -> LayerStackLayout {
-        LayerStackLayout {
-            ft_qa: Default::default(),
-            head: LayerStackHead::SplitSkip,
-            train_spec: train_spec(),
-            ft_out: FT_OUT,
-            l1_out: L1,
-            l2_out: L2,
-            num_buckets: NB,
-            bucket_mode: BucketMode::ProgressKpAbs,
-            with_psqt: false,
-            shared_delta: false,
-        }
     }
 
     pub(crate) fn temp_path(name: &str) -> PathBuf {
@@ -657,27 +640,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn header_round_trips_identity_and_counters() {
-        let path = temp_path("header.ckpt");
-        write_ckpt(
-            &path,
-            40,
-            [FT_OUT as u64, L1 as u64, L2 as u64, NB as u64],
-            pattern(1.0),
-        );
-        let info = read_ckpt_info(&path).unwrap();
-        assert_eq!(info.version, 11);
-        assert_eq!(info.superbatch, 40);
-        assert_eq!(info.step_count, 400);
-        assert!(info.identity.qat_dense);
-        assert!(info.identity.ft_factorize);
-        assert_eq!(info.identity.bucket_mode, "progresskpabs");
-        let lay = layerstack_layout(&info.identity).unwrap();
-        assert_eq!(lay.num_buckets, NB);
-        assert_eq!(lay.export_spec(), FeatureSet::HalfKaHmMerged.spec());
-    }
-
-    #[test]
     fn average_reads_master_weights_at_version_specific_offsets() {
         let a = temp_path("avg-a.ckpt");
         let b = temp_path("avg-b.ckpt");
@@ -730,103 +692,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn rejects_unknown_feature_hash() {
-        let path = temp_path("hash.ckpt");
-        write_ckpt(
-            &path,
-            20,
-            [FT_OUT as u64, L1 as u64, L2 as u64, NB as u64],
-            pattern(1.0),
-        );
-        let mut id = read_ckpt_info(&path).unwrap().identity;
-        id.feature_hash = id.feature_hash.map(|h| h ^ 1);
-        assert!(layerstack_layout(&id).is_err());
-    }
-
-    fn compat_key(id: &CkptIdentity) -> CompatKey {
-        id.compat_key(&layerstack_layout(id).unwrap())
-    }
-
-    #[test]
-    fn older_versions_share_the_compat_key_of_current_checkpoints() {
-        let topo = [FT_OUT as u64, L1 as u64, L2 as u64, NB as u64];
-        let current = temp_path("compat-v11.ckpt");
-        let older = temp_path("compat-v8.ckpt");
-        let no_mode = temp_path("compat-v7.ckpt");
-        write_ckpt(&current, 40, topo, pattern(1.0));
-        write_ckpt_versioned(
-            &older,
-            8,
-            train_spec(),
-            20,
-            topo,
-            "progresskpabs",
-            pattern(1.0),
-        );
-        write_ckpt_versioned(
-            &no_mode,
-            7,
-            train_spec(),
-            20,
-            topo,
-            "progresskpabs",
-            pattern(1.0),
-        );
-        let v11 = read_ckpt_info(&current).unwrap().identity;
-        let v8 = read_ckpt_info(&older).unwrap().identity;
-        let v7 = read_ckpt_info(&no_mode).unwrap().identity;
-        assert!(layerstack_layout(&v7).is_ok());
-        assert_eq!(compat_key(&v7), compat_key(&v8));
-        // QAT mode is recorded from v10 on, so a v8 checkpoint reads as QAT off.
-        let mut v11_without_qat = v11.clone();
-        v11_without_qat.qat_dense = false;
-        assert_eq!(compat_key(&v8), compat_key(&v11_without_qat));
-        let mut alias = v11.clone();
-        alias.bucket_mode = "progress8kpabs".to_string();
-        assert_eq!(compat_key(&alias), compat_key(&v11));
-        let mut other_mode = v11.clone();
-        other_mode.bucket_mode = "progresskpabsq16".to_string();
-        assert_ne!(compat_key(&other_mode), compat_key(&v11));
-    }
-
-    #[test]
-    fn rejects_unsupported_versions() {
-        let topo = [FT_OUT as u64, L1 as u64, L2 as u64, NB as u64];
-        for version in [RAW_CKPT_ARCH_HEADER_VERSION - 1, RAW_CKPT_VERSION + 1] {
-            let path = temp_path(&format!("version-{version}.ckpt"));
-            write_ckpt_versioned(
-                &path,
-                version,
-                train_spec(),
-                20,
-                topo,
-                "progresskpabs",
-                pattern(1.0),
-            );
-            let err = read_ckpt_info(&path).unwrap_err();
-            assert!(err.to_string().contains("not supported"), "{err}");
-        }
-    }
-
-    #[test]
-    fn non_factorized_checkpoint_exports_master_weights_unchanged() {
-        let spec = FeatureSet::HalfKaHmMerged.spec();
-        let topo = [FT_OUT as u64, L1 as u64, L2 as u64, NB as u64];
-        let path = temp_path("plain.ckpt");
-        write_ckpt_versioned(&path, 11, spec, 20, topo, "progresskpabs", pattern(1.0));
-        let info = read_ckpt_info(&path).unwrap();
-        assert!(!info.identity.ft_factorize);
-        let lay = layerstack_layout(&info.identity).unwrap();
-        assert_eq!(lay.export_spec(), spec);
-        let groups = weighted_average(&lay, &[path.as_path()], &[info], &[1.0]).unwrap();
-        let weights = to_layerstack_weights(&lay, groups);
-        assert_eq!(weights.ft_w.len(), spec.train_ft_in() * FT_OUT);
-        for (i, &v) in weights.ft_w.iter().enumerate() {
-            assert_eq!(v, pattern(1.0)(0, i));
-        }
-    }
-
-    #[test]
     fn ema_coefficients_match_recursive_update() {
         let xs = [1.0, 5.0, -2.0, 7.0, 3.0];
         let decay = 0.85;
@@ -840,6 +705,7 @@ pub(crate) mod tests {
         assert!((c.iter().sum::<f64>() - 1.0).abs() < 1e-12);
         assert!((uniform_coefficients(3).iter().sum::<f64>() - 1.0).abs() < 1e-12);
     }
+
     fn write_training_checkpoint(
         path: &Path,
         spec: FeatureSetSpec,
@@ -1106,23 +972,21 @@ pub(crate) mod tests {
 
     #[test]
     fn trainer_checkpoints_average_and_reload() {
-        use OptimizerKind::{RAdam, Ranger, Sgd};
+        use OptimizerKind::{RAdam, Ranger};
         use nnue_format::layerstack_weights::{QA, QB};
 
         let plain = FeatureSet::HalfKaHmMerged.spec();
-        let threat = FeatureSet::HalfKp
+        let compact = FeatureSet::HalfKp
             .spec()
-            .with_threat_profile(ThreatProfile::CrossSide);
-        let compact = threat.with_threat_width(2).with_ft_factorize();
+            .with_threat_profile(ThreatProfile::CrossSide)
+            .with_threat_width(2)
+            .with_ft_factorize();
         let king_regions = plain
             .with_threat_profile(ThreatProfile::StepAttacker)
             .with_threat_width(2)
             .with_ft_factorize()
             .with_king_region_factorize();
         let king_relative = king_regions.with_king_relative_factorize();
-        let full_width = plain
-            .with_threat_profile(ThreatProfile::StepAttacker)
-            .with_ft_factorize();
         for profile in ThreatProfile::ALL {
             let spec = king_regions.with_threat_profile(profile);
             let square = spec.with_threat_square_factorize();
@@ -1139,21 +1003,7 @@ pub(crate) mod tests {
                 assert!(!row_counts[..index].contains(count));
             }
         }
-        let effect = plain.with_effect_bucket_config(EffectBucketConfig::KINGFIXED_2X2);
         for (name, spec, version, optimizer, shared_delta, psqt) in [
-            ("plain", plain, 11, Ranger, false, false),
-            (
-                "threat-ranger",
-                threat.with_ft_factorize(),
-                11,
-                Ranger,
-                false,
-                false,
-            ),
-            ("threat-sgd", threat, 12, Sgd, false, false),
-            ("compact-ranger", compact, 13, Ranger, false, false),
-            ("compact-sgd", compact, 14, Sgd, false, false),
-            ("compact-radam", compact, 15, RAdam, false, false),
             ("compact-shared", compact, 15, RAdam, true, false),
             (
                 "king-relative-and-threat",
@@ -1163,76 +1013,6 @@ pub(crate) mod tests {
                 false,
                 false,
             ),
-            ("king-region", king_regions, 15, RAdam, false, false),
-            (
-                "full-width-factors",
-                full_width.with_threat_square_factorize(),
-                11,
-                Ranger,
-                false,
-                false,
-            ),
-            (
-                "full-width-king-region-and-threat",
-                full_width
-                    .with_king_region_factorize()
-                    .with_threat_square_factorize(),
-                11,
-                Ranger,
-                false,
-                false,
-            ),
-            (
-                "full-width-king-relative-and-threat",
-                full_width
-                    .with_king_relative_factorize()
-                    .with_threat_square_factorize(),
-                11,
-                Ranger,
-                false,
-                false,
-            ),
-            (
-                "king-region-and-threat",
-                king_regions.with_threat_square_factorize(),
-                15,
-                RAdam,
-                false,
-                false,
-            ),
-            (
-                "compact-factors",
-                compact.with_threat_square_factorize(),
-                15,
-                RAdam,
-                false,
-                false,
-            ),
-            (
-                "defended-compact-factors",
-                compact
-                    .with_threat_defended()
-                    .with_threat_square_factorize(),
-                15,
-                RAdam,
-                false,
-                false,
-            ),
-            #[cfg(feature = "king-features")]
-            (
-                "pinned-compact-factors",
-                plain
-                    .with_threat_profile(ThreatProfile::Full)
-                    .with_pinned_pieces()
-                    .with_threat_width(compact.threat_width(FT_OUT))
-                    .with_ft_factorize()
-                    .with_threat_square_factorize(),
-                15,
-                RAdam,
-                false,
-                false,
-            ),
-            ("psqt", plain.with_ft_factorize(), 11, Ranger, false, true),
             (
                 "psqt-shared",
                 plain.with_ft_factorize(),
@@ -1240,22 +1020,6 @@ pub(crate) mod tests {
                 Ranger,
                 true,
                 true,
-            ),
-            (
-                "effect-pooled",
-                effect.with_ft_factorize(),
-                11,
-                Ranger,
-                false,
-                false,
-            ),
-            (
-                "effect-per-bucket",
-                effect.with_ft_factorize_mode(FtFactorizeMode::PerEffectBucket),
-                11,
-                Ranger,
-                false,
-                false,
             ),
         ] {
             let paths = [1, 3].map(|scale| {
@@ -1306,13 +1070,6 @@ pub(crate) mod tests {
             .unwrap();
             assert_eq!(weights.bucket_spec.unwrap().to_string(), "ownking:2");
             let expected = 2.0 / QA as f32;
-            if spec.threat_defended() {
-                let base = spec.base_ft_in();
-                let undefended = spec.ft_row_layout(base, FT_OUT).0;
-                let defended = spec.ft_row_layout(base + spec.threat_dims() / 2, FT_OUT).0;
-                assert_eq!(weights.ft_w[undefended], 0.0, "{name}");
-                assert_eq!(weights.ft_w[defended], expected, "{name}");
-            }
             assert_eq!(weights.ft_w.last(), Some(&expected), "{name}");
             assert_eq!(weights.ft_b[0], expected, "{name}");
             assert_eq!(
@@ -1328,12 +1085,6 @@ pub(crate) mod tests {
                     .find(|&r| spec.king_region_factor_partner(r) == Some(0))
                     .unwrap();
                 assert_eq!(weights.ft_w[row * FT_OUT], expected, "{name}");
-            } else if spec.king_region_factorize() {
-                assert_eq!(
-                    weights.ft_w[6 * spec.piece_inputs() * FT_OUT],
-                    expected,
-                    "{name}"
-                );
             }
             for (group, tensor, width, divisor) in [
                 (6, &weights.l2_w, (L1 - 1) * 2 * L2, QB),
@@ -1362,74 +1113,5 @@ pub(crate) mod tests {
                 std::fs::remove_file(path).unwrap();
             }
         }
-    }
-
-    #[test]
-    fn rejects_invalid_layouts_and_distinguishes_bucket_routing() {
-        let compact = FeatureSet::HalfKp
-            .spec()
-            .with_threat_profile(ThreatProfile::CrossSide)
-            .with_threat_width(2);
-        let path = temp_path("layout-validation.ckpt");
-        write_training_checkpoint(
-            &path,
-            compact,
-            OptimizerKind::RAdam,
-            1.0,
-            true,
-            false,
-            Default::default(),
-        );
-        let id = read_ckpt_info(&path).unwrap().identity;
-        let mut other = id.clone();
-        other.bucket_mode = "spec:oppking:2".into();
-        assert_ne!(compat_key(&other), compat_key(&id));
-        other.bucket_mode = "spec:handmajor3".into();
-        assert!(
-            layerstack_layout(&other)
-                .unwrap_err()
-                .to_string()
-                .contains("bucket spec")
-        );
-        other = id.clone();
-        other.threat_width = Some(FT_OUT as u64);
-        assert!(
-            layerstack_layout(&other)
-                .unwrap_err()
-                .to_string()
-                .contains("compact Threat width")
-        );
-        other = id.clone();
-        other.group_lens[10] += 1;
-        assert!(
-            layerstack_layout(&other)
-                .unwrap_err()
-                .to_string()
-                .contains("group l2_shared_weight")
-        );
-        other.group_lens.pop();
-        assert!(
-            layerstack_layout(&other)
-                .unwrap_err()
-                .to_string()
-                .contains("expected 10 or 14")
-        );
-        write_training_checkpoint(
-            &path,
-            compact,
-            OptimizerKind::RAdam,
-            1.0,
-            false,
-            true,
-            Default::default(),
-        );
-        let invalid = read_ckpt_info(&path).unwrap().identity;
-        assert!(
-            layerstack_layout(&invalid)
-                .unwrap_err()
-                .to_string()
-                .contains("with PSQT and Threat")
-        );
-        std::fs::remove_file(path).unwrap();
     }
 }

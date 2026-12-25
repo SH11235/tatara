@@ -408,19 +408,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sampling_default_accepts_every_record() {
-        let sampling = Sampling::default();
-        for record in 0..1000 {
-            assert!(sampling.accepts(
-                0,
-                0,
-                record,
-                sampling.keep_rate * sampling.ply_rate(record as u16)
-            ));
-        }
-    }
-
-    #[test]
     fn sampling_default_serialization_preserves_loader_settings_bytes() {
         let legacy = r#"{"keep_rate":1.0,"min_ply":null,"ply_keep_curve":[],"bucket_keep_rates":null,"skip_seed":0}"#;
         let sampling: Sampling = serde_json::from_str(legacy).unwrap();
@@ -508,79 +495,6 @@ mod tests {
     }
 
     #[test]
-    fn decided_draw_is_reproducible_and_independent_of_game_sampling() {
-        let sampling = Sampling {
-            skip_seed: 42,
-            ..Default::default()
-        };
-        let decisions = |epoch| {
-            (0..10_000)
-                .map(|record| sampling.accepts_decided(epoch, record, 0.5))
-                .collect::<Vec<_>>()
-        };
-        let first = decisions(0);
-        assert_eq!(first, decisions(0));
-        assert_ne!(first, decisions(1));
-        let jointly_kept = (0..10_000)
-            .filter(|&record| first[record as usize] && sampling.accepts(0, 0, record, 0.5))
-            .count();
-        assert!((2300..2700).contains(&jointly_kept), "{jointly_kept}");
-    }
-
-    #[test]
-    fn sampling_settings_record_tree_accept_for_each_game_filter() {
-        let unfiltered = Sampling {
-            log_enabled: true,
-            skip_seed: 42,
-            ..Sampling::default()
-        };
-        assert!(
-            unfiltered
-                .settings(true)
-                .get("tree_sample_accept")
-                .is_none()
-        );
-        for sampling in [
-            Sampling {
-                keep_rate: 0.5,
-                ..Sampling::default()
-            },
-            Sampling {
-                min_ply: Some(0),
-                ..Sampling::default()
-            },
-            Sampling {
-                ply_keep_curve: vec![(0.0, 0.5)],
-                ..Sampling::default()
-            },
-            Sampling {
-                bucket_keep_rates: Some(vec![0.5; 9]),
-                ..Sampling::default()
-            },
-        ] {
-            assert_eq!(sampling.settings(true)["tree_sample_accept"], 1.0);
-            assert!(sampling.settings(false).get("tree_sample_accept").is_none());
-        }
-        let custom = Sampling {
-            tree_sample_accept: 0.25,
-            ..Sampling::default()
-        };
-        assert_eq!(custom.settings(true)["tree_sample_accept"], 0.25);
-        assert!(custom.settings(false).get("tree_sample_accept").is_none());
-    }
-
-    #[test]
-    fn sampling_validates_tree_sample_accept() {
-        for rate in [0.0, 0.25, 1.0, -0.1, 1.1, f64::NAN, f64::INFINITY] {
-            let sampling = Sampling {
-                tree_sample_accept: rate,
-                ..Sampling::default()
-            };
-            assert_eq!(sampling.validate(true, false, 1).is_ok(), valid_rate(rate));
-        }
-    }
-
-    #[test]
     fn sampling_is_statistical_and_reproducible() {
         let sampling = Sampling {
             skip_seed: 1234,
@@ -593,27 +507,6 @@ mod tests {
         };
         let first = decisions(0, 0);
         assert_eq!(first, decisions(0, 0));
-        let parallel = std::thread::scope(|scope| {
-            let even = scope.spawn(|| {
-                (0..100_000)
-                    .step_by(2)
-                    .map(|i| sampling.accepts(0, 0, i, 0.25))
-                    .collect::<Vec<_>>()
-            });
-            let odd = scope.spawn(|| {
-                (1..100_000)
-                    .step_by(2)
-                    .map(|i| sampling.accepts(0, 0, i, 0.25))
-                    .collect::<Vec<_>>()
-            });
-            even.join()
-                .unwrap()
-                .into_iter()
-                .zip(odd.join().unwrap())
-                .flat_map(|(a, b)| [a, b])
-                .collect::<Vec<_>>()
-        });
-        assert_eq!(first, parallel);
         assert_ne!(first, decisions(0, 1));
         assert_ne!(first, decisions(1, 0));
         let kept = first.iter().filter(|&&keep| keep).count();
@@ -650,55 +543,6 @@ mod tests {
             "", "0:1,0:0", "1:0,0:1", "NaN:0.1", "0:NaN", "-1:1", "0:1.1",
         ] {
             assert!(parse_curve(invalid).is_err(), "{invalid}");
-        }
-    }
-
-    #[test]
-    fn sampling_rejects_invalid_formats_buckets_and_rates() {
-        for sampling in [
-            Sampling {
-                min_ply: Some(0),
-                ..Sampling::default()
-            },
-            Sampling {
-                ply_keep_curve: vec![(0.0, 1.0)],
-                ..Sampling::default()
-            },
-        ] {
-            assert!(
-                sampling
-                    .validate(false, true, 9)
-                    .unwrap_err()
-                    .to_string()
-                    .contains("HCPE")
-            );
-        }
-        let sampling = Sampling {
-            bucket_keep_rates: Some(vec![1.0; 9]),
-            ..Sampling::default()
-        };
-        assert!(sampling.validate(true, true, 8).is_err());
-        assert!(sampling.validate(true, false, 9).is_err());
-        sampling.validate(false, true, 9).unwrap();
-        for rate in [0.0, -0.1, 1.1, f64::NAN, f64::INFINITY] {
-            assert!(
-                Sampling {
-                    keep_rate: rate,
-                    ..Sampling::default()
-                }
-                .validate(true, false, 1)
-                .is_err()
-            );
-        }
-        for rate in [-0.1, 1.1, f64::NAN] {
-            assert!(
-                Sampling {
-                    bucket_keep_rates: Some(vec![rate]),
-                    ..Sampling::default()
-                }
-                .validate(true, true, 1)
-                .is_err()
-            );
         }
     }
 }

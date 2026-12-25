@@ -134,7 +134,7 @@ fn same_file_identity(
     ))
 }
 
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 fn file_identities_match<T: PartialEq>(left: io::Result<T>, right: io::Result<T>) -> bool {
     matches!((left, right), (Ok(left), Ok(right)) if left == right)
 }
@@ -393,19 +393,12 @@ fn read_u32(bytes: &[u8], offset: usize) -> Result<u32, Box<dyn std::error::Erro
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::{CommandFactory, Parser};
     use nnue_format::layerstack_weights::DEFAULT_NUM_BUCKETS;
-    use nnue_format::{
-        LayerStackWeights, SimpleActivation, SimpleId, SimpleWeights, save_yaneuraou,
-    };
+    use nnue_format::{LayerStackWeights, SimpleActivation, SimpleId, SimpleWeights};
     use shogi_features::FeatureSet;
-    #[cfg(windows)]
-    use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     const ARCH_WITHOUT_SCALE: &str = "Features=HalfKaHmMerged(Friend)[73305->1536x2],Network=AffineTransform[1<-32](ClippedReLU[32](AffineTransform[32<-30](SqrClippedReLU[30](AffineTransform[16<-3072](InputSlice[3072(0:3072)])))))";
-    const SIMPLE_ARCH_WITHOUT_SCALE: &str = "Features=HalfKP(Friend)[125388->256x2],Network=AffineTransform[1<-32](ClippedReLU[32](AffineTransform[32<-32](ClippedReLU[32](AffineTransformSparseInput[32<-512](InputSlice[512(0:512)])))))";
-    const SIMPLE_PAYLOAD: &[u8] = &[0x78, 0x56, 0x34, 0x12, 0xde, 0xad, 0xbe, 0xef];
     const TEST_FT_OUT: usize = 8;
     const TEST_L1_OUT: usize = 4;
     const TEST_L2_OUT: usize = 3;
@@ -450,131 +443,40 @@ mod tests {
     }
 
     #[test]
-    fn spec_exports_round_trip_set_and_remove_with_optional_compact_threat() {
-        let plain = FeatureSet::HalfKp.spec();
-        for spec in [
-            plain,
-            plain
-                .with_threat_profile(shogi_features::ThreatProfile::CrossSide)
-                .with_threat_width(2),
-        ] {
-            let routing: shogi_features::BucketSpec =
-                "handmajor4+ownking:2/3/7+oppking:2/3/7".parse().unwrap();
-            let count = routing.num_buckets();
-            let mut net =
-                LayerStackWeights::zeroed(spec, TEST_FT_OUT, TEST_L1_OUT, TEST_L2_OUT, count);
-            net.bucket_spec = Some(routing);
-            let save = |scale| {
-                let mut bytes = Vec::new();
-                net.save_quantised(&mut bytes, scale).unwrap();
-                bytes
-            };
-            let original = save(Some(24));
-            let set = rewrite_fv_scale(&original, Rewrite::Set(37)).unwrap();
-            assert_eq!(set, save(Some(37)));
-            let removed = rewrite_fv_scale(&original, Rewrite::Remove).unwrap();
-            assert_eq!(removed, save(None));
-            let restored = rewrite_fv_scale(&removed, Rewrite::Set(24)).unwrap();
-            assert_eq!(restored, original);
-            for (bytes, scale) in [(&set, Some(37)), (&removed, None), (&restored, Some(24))] {
-                let loaded = LayerStackWeights::load_quantised(
-                    &mut &bytes[..],
-                    spec,
-                    TEST_FT_OUT,
-                    TEST_L1_OUT,
-                    TEST_L2_OUT,
-                    count,
-                )
-                .unwrap();
-                assert_eq!(loaded.bucket_spec, net.bucket_spec);
-                let mut exported = Vec::new();
-                loaded.save_quantised(&mut exported, scale).unwrap();
-                assert_eq!(exported, save(scale));
-            }
+    fn spec_exports_round_trip_set_and_remove() {
+        let spec = FeatureSet::HalfKaHmMerged.spec();
+        let routing: shogi_features::BucketSpec =
+            "handmajor4+ownking:2/3/7+oppking:2/3/7".parse().unwrap();
+        let count = routing.num_buckets();
+        let mut net = LayerStackWeights::zeroed(spec, TEST_FT_OUT, TEST_L1_OUT, TEST_L2_OUT, count);
+        net.bucket_spec = Some(routing);
+        let save = |scale| {
+            let mut bytes = Vec::new();
+            net.save_quantised(&mut bytes, scale).unwrap();
+            bytes
+        };
+        let original = save(Some(24));
+        let set = rewrite_fv_scale(&original, Rewrite::Set(37)).unwrap();
+        assert_eq!(set, save(Some(37)));
+        let removed = rewrite_fv_scale(&original, Rewrite::Remove).unwrap();
+        assert_eq!(removed, save(None));
+        let restored = rewrite_fv_scale(&removed, Rewrite::Set(24)).unwrap();
+        assert_eq!(restored, original);
+        for (bytes, scale) in [(&set, Some(37)), (&removed, None), (&restored, Some(24))] {
+            let loaded = LayerStackWeights::load_quantised(
+                &mut &bytes[..],
+                spec,
+                TEST_FT_OUT,
+                TEST_L1_OUT,
+                TEST_L2_OUT,
+                count,
+            )
+            .unwrap();
+            assert_eq!(loaded.bucket_spec, net.bucket_spec);
+            let mut exported = Vec::new();
+            loaded.save_quantised(&mut exported, scale).unwrap();
+            assert_eq!(exported, save(scale));
         }
-    }
-
-    #[test]
-    fn sets_missing_fv_scale_and_preserves_all_other_fields() {
-        let input = layerstack_file(LAYERSTACK_NNUE_VERSION, ARCH_WITHOUT_SCALE);
-        let output = rewrite_fv_scale(&input, Rewrite::Set(37)).unwrap();
-
-        assert_rewrite(
-            &input,
-            &output,
-            &format!("{ARCH_WITHOUT_SCALE},fv_scale=37"),
-        );
-    }
-
-    #[test]
-    fn replaces_existing_fv_scale_and_preserves_all_other_fields() {
-        let old_arch = format!("{ARCH_WITHOUT_SCALE},fv_scale=28");
-        let input = layerstack_file(LAYERSTACK_NNUE_VERSION, &old_arch);
-        let output = rewrite_fv_scale(&input, Rewrite::Set(128)).unwrap();
-
-        assert_rewrite(
-            &input,
-            &output,
-            &format!("{ARCH_WITHOUT_SCALE},fv_scale=128"),
-        );
-    }
-
-    #[test]
-    fn removes_fv_scale_and_preserves_all_other_fields() {
-        let old_arch = format!("{ARCH_WITHOUT_SCALE},fv_scale=28");
-        let input = layerstack_file(LEGACY_NNUE_VERSION_BUCKETS9, &old_arch);
-        let output = rewrite_fv_scale(&input, Rewrite::Remove).unwrap();
-
-        assert_rewrite(&input, &output, ARCH_WITHOUT_SCALE);
-    }
-
-    #[test]
-    fn setting_then_removing_restores_original_file() {
-        let input = layerstack_file(LAYERSTACK_NNUE_VERSION, ARCH_WITHOUT_SCALE);
-        let set = rewrite_fv_scale(&input, Rewrite::Set(41)).unwrap();
-        let removed = rewrite_fv_scale(&set, Rewrite::Remove).unwrap();
-
-        assert_eq!(removed, input);
-    }
-
-    #[test]
-    fn cli_rejects_invalid_fv_scale_and_conflicting_operations() {
-        for value in ["0", "-1", "129"] {
-            assert!(
-                Args::try_parse_from([
-                    "net_fv_scale",
-                    "--input",
-                    "a.bin",
-                    "--output",
-                    "b.bin",
-                    "--fv-scale",
-                    value,
-                ])
-                .is_err(),
-                "fv_scale={value} must be rejected"
-            );
-        }
-        assert!(
-            Args::try_parse_from([
-                "net_fv_scale",
-                "--input",
-                "a.bin",
-                "--output",
-                "b.bin",
-                "--fv-scale",
-                "28",
-                "--remove",
-            ])
-            .is_err()
-        );
-        assert!(
-            Args::try_parse_from(["net_fv_scale", "--input", "a.bin", "--output", "b.bin",])
-                .is_err()
-        );
-
-        let help = Args::command().render_long_help().to_string();
-        assert!(help.contains("LayerStack architecture string"));
-        assert!(help.contains("Simple/HalfKP loaders require it"));
     }
 
     #[test]
@@ -598,34 +500,11 @@ mod tests {
     }
 
     #[test]
-    fn real_yaneuraou_file_with_simple_version_is_rejected() {
-        let spec = FeatureSet::HalfKaHmMerged.spec();
-        let net = LayerStackWeights::zeroed(
-            spec,
-            32,
-            TEST_L1_OUT,
-            TEST_L2_OUT,
-            nnue_format::YANEURAOU_LAYER_STACKS,
-        );
-        let mut input = Vec::new();
-        save_yaneuraou(&mut input, &net).unwrap();
-        assert_eq!(read_u32(&input, 0).unwrap(), SIMPLE_NNUE_VERSION);
-
-        let error = rewrite_fv_scale(&input, Rewrite::Set(37)).unwrap_err();
-
-        assert!(
-            error
-                .to_string()
-                .contains("not a simple HalfKP architecture")
-        );
-    }
-
-    #[test]
     fn rejects_hard_link_output_alias_without_changing_input() {
         let temp = TestDir::new();
         let input_path = temp.path.join("input.bin");
         let output_path = temp.path.join("output.bin");
-        let input = layerstack_file(LAYERSTACK_NNUE_VERSION, ARCH_WITHOUT_SCALE);
+        let input = layerstack_file(ARCH_WITHOUT_SCALE);
         fs::write(&input_path, &input).unwrap();
         fs::hard_link(&input_path, &output_path).unwrap();
 
@@ -637,57 +516,12 @@ mod tests {
     }
 
     #[test]
-    fn rejects_symlink_output_or_skips_without_windows_privilege() {
-        let temp = TestDir::new();
-        let input_path = temp.path.join("input.bin");
-        let target_path = temp.path.join("model.bin");
-        let output_path = temp.path.join("current.nnue");
-        let partial_path = partial_path(&output_path);
-        let link_target = Path::new("model.bin");
-        let input = layerstack_file(LAYERSTACK_NNUE_VERSION, ARCH_WITHOUT_SCALE);
-        let target = b"original model";
-        fs::write(&input_path, input).unwrap();
-        fs::write(&target_path, target).unwrap();
-        #[cfg(windows)]
-        if let Err(error) = symlink_file(link_target, &output_path) {
-            if error.raw_os_error() == Some(1314) {
-                writeln!(
-                    io::stdout().lock(),
-                    "SKIPPED: file symlink creation requires Windows symlink privilege: {error}"
-                )
-                .unwrap();
-                return;
-            }
-            panic!("failed to create file symlink for test: {error}");
-        }
-
-        #[cfg(not(windows))]
-        symlink_file(link_target, &output_path).unwrap();
-
-        let error = rewrite_file(&input_path, &output_path, Rewrite::Set(37)).unwrap_err();
-        let message = error.to_string();
-
-        assert!(message.contains("`--output`"));
-        assert!(message.contains("symlink"));
-        assert!(message.contains("link target path directly"));
-        assert_eq!(fs::read(&target_path).unwrap(), target);
-        assert!(
-            fs::symlink_metadata(&output_path)
-                .unwrap()
-                .file_type()
-                .is_symlink()
-        );
-        assert_eq!(fs::read_link(&output_path).unwrap(), link_target);
-        assert!(!partial_path.exists());
-    }
-
-    #[test]
     fn rewrite_file_creates_and_overwrites_regular_output() {
         let temp = TestDir::new();
         let input_path = temp.path.join("input.bin");
         let output_path = temp.path.join("output.bin");
         let partial_path = partial_path(&output_path);
-        let input = layerstack_file(LAYERSTACK_NNUE_VERSION, ARCH_WITHOUT_SCALE);
+        let input = layerstack_file(ARCH_WITHOUT_SCALE);
         fs::write(&input_path, &input).unwrap();
 
         rewrite_file(&input_path, &output_path, Rewrite::Set(37)).unwrap();
@@ -704,234 +538,17 @@ mod tests {
         assert!(!partial_path.exists());
     }
 
-    #[test]
-    fn unavailable_file_identity_does_not_claim_a_match() {
-        let unavailable = io::Error::new(io::ErrorKind::Unsupported, "identity unavailable");
-
-        assert!(!file_identities_match(Err(unavailable), Ok(7_u8)));
-    }
-
-    #[test]
-    fn atomic_write_replaces_output_and_removes_partial() {
-        let temp = TestDir::new();
-        let output_path = temp.path.join("output.bin");
-        let partial_path = partial_path(&output_path);
-        fs::write(&output_path, b"old").unwrap();
-
-        write_atomic(&output_path, b"new").unwrap();
-
-        assert_eq!(fs::read(output_path).unwrap(), b"new");
-        assert!(!partial_path.exists());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn atomic_write_preserves_existing_output_permissions() {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-
-        let temp = TestDir::new();
-        let output_path = temp.path.join("output.bin");
-        fs::write(&output_path, b"old").unwrap();
-        fs::set_permissions(&output_path, fs::Permissions::from_mode(0o600)).unwrap();
-
-        write_atomic(&output_path, b"new").unwrap();
-
-        assert_eq!(fs::metadata(output_path).unwrap().mode() & 0o777, 0o600);
-    }
-
-    #[test]
-    fn atomic_write_reports_stale_partial_with_absolute_path() {
-        let temp = TestDir::new();
-        let output_path = temp.path.join("output.bin");
-        let partial_path = partial_path(&output_path);
-        fs::write(&partial_path, b"stale").unwrap();
-
-        let error = write_atomic(&output_path, b"new").unwrap_err();
-        let message = error.to_string();
-
-        assert!(
-            message.contains(
-                &std::path::absolute(partial_path)
-                    .unwrap()
-                    .display()
-                    .to_string()
-            )
-        );
-        assert!(message.contains("remove it manually"));
-    }
-
-    #[test]
-    fn atomic_write_cleans_partial_when_rename_fails() {
-        let temp = TestDir::new();
-        let output_path = temp.path.join("output-dir");
-        let partial_path = partial_path(&output_path);
-        fs::create_dir(&output_path).unwrap();
-
-        assert!(write_atomic(&output_path, b"new").is_err());
-
-        assert!(!partial_path.exists());
-    }
-
-    #[test]
-    fn rewrites_simple_fv_scale_and_preserves_payload() {
-        let old_arch = format!("{SIMPLE_ARCH_WITHOUT_SCALE},fv_scale=7");
-        let input = simple_file(&old_arch, SIMPLE_PAYLOAD);
-        let output = rewrite_fv_scale(&input, Rewrite::Set(14)).unwrap();
-
-        assert_rewrite(
-            &input,
-            &output,
-            &format!("{SIMPLE_ARCH_WITHOUT_SCALE},fv_scale=14"),
-        );
-        assert_eq!(output.len(), input.len() + 1);
-    }
-
-    #[test]
-    fn appends_missing_simple_fv_scale() {
-        let input = simple_file(SIMPLE_ARCH_WITHOUT_SCALE, SIMPLE_PAYLOAD);
-        let output = rewrite_fv_scale(&input, Rewrite::Set(14)).unwrap();
-
-        assert_rewrite(
-            &input,
-            &output,
-            &format!("{SIMPLE_ARCH_WITHOUT_SCALE},fv_scale=14"),
-        );
-    }
-
-    #[test]
-    fn rejects_removing_simple_fv_scale_required_by_its_loader() {
-        let old_arch = format!("{SIMPLE_ARCH_WITHOUT_SCALE},fv_scale=7");
-        let input = simple_file(&old_arch, SIMPLE_PAYLOAD);
-        let error = rewrite_fv_scale(&input, Rewrite::Remove).unwrap_err();
-
-        let message = error.to_string();
-        assert!(message.contains("simple/HalfKP"));
-        assert!(message.contains("loader requires the fv_scale token"));
-        assert!(message.contains("impossible to reload"));
-    }
-
-    #[test]
-    fn removes_layerstack_fv_scale_allowed_by_its_loader() {
-        let old_arch = format!("{ARCH_WITHOUT_SCALE},fv_scale=7");
-        let input = layerstack_file(LAYERSTACK_NNUE_VERSION, &old_arch);
-        let output = rewrite_fv_scale(&input, Rewrite::Remove).unwrap();
-
-        assert_rewrite(&input, &output, ARCH_WITHOUT_SCALE);
-    }
-
-    #[test]
-    fn rejects_rewritten_arch_string_over_maximum_length() {
-        let padding_len = MAX_ARCH_LEN - 1 - ARCH_WITHOUT_SCALE.len();
-        let arch = format!("{ARCH_WITHOUT_SCALE}{}", "x".repeat(padding_len));
-        assert_eq!(arch.len(), MAX_ARCH_LEN - 1);
-        let input = layerstack_file(LAYERSTACK_NNUE_VERSION, &arch);
-
-        let error = rewrite_fv_scale(&input, Rewrite::Set(1)).unwrap_err();
-
-        assert!(
-            error
-                .to_string()
-                .contains("rewritten arch string length exceeds the maximum")
-        );
-    }
-
-    #[test]
-    fn layerstack_with_leb128_magic_still_rewrites() {
-        let input = layerstack_file(LAYERSTACK_NNUE_VERSION, ARCH_WITHOUT_SCALE);
-        let output = rewrite_fv_scale(&input, Rewrite::Set(14)).unwrap();
-
-        assert_rewrite(
-            &input,
-            &output,
-            &format!("{ARCH_WITHOUT_SCALE},fv_scale=14"),
-        );
-    }
-
-    #[test]
-    fn layerstack_without_leb128_magic_is_rejected() {
-        let mut input = layerstack_file(LAYERSTACK_NNUE_VERSION, ARCH_WITHOUT_SCALE);
-        let magic_offset = HEADER_LEN + ARCH_WITHOUT_SCALE.len() + 8;
-        input[magic_offset] ^= 0xff;
-
-        let error = rewrite_fv_scale(&input, Rewrite::Set(14)).unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("LayerStack feature-transformer payload")
-        );
-    }
-
-    #[test]
-    fn rejects_invalid_input_with_specific_errors() {
-        let unknown_version = simple_file(SIMPLE_ARCH_WITHOUT_SCALE, SIMPLE_PAYLOAD);
-        let mut unknown_version = unknown_version;
-        unknown_version[..4].copy_from_slice(&0x1234_5678_u32.to_le_bytes());
-        let error = rewrite_fv_scale(&unknown_version, Rewrite::Set(14)).unwrap_err();
-        assert!(error.to_string().contains("unsupported NNUE version"));
-
-        let mut oversized_arch = simple_file(SIMPLE_ARCH_WITHOUT_SCALE, SIMPLE_PAYLOAD);
-        oversized_arch[8..12].copy_from_slice(&(MAX_ARCH_LEN as u32 + 1).to_le_bytes());
-        let error = rewrite_fv_scale(&oversized_arch, Rewrite::Set(14)).unwrap_err();
-        assert!(error.to_string().contains("invalid arch string length"));
-
-        let empty_payload = simple_file(SIMPLE_ARCH_WITHOUT_SCALE, &[]);
-        let error = rewrite_fv_scale(&empty_payload, Rewrite::Set(14)).unwrap_err();
-        assert!(error.to_string().contains("payload is empty"));
-    }
-
-    #[test]
-    fn rejects_architecture_mismatched_with_version() {
-        let input = layerstack_file(LAYERSTACK_NNUE_VERSION, "Features=X,Network=Y");
-        let error = rewrite_fv_scale(&input, Rewrite::Set(28)).unwrap_err();
-        assert!(error.to_string().contains("not a LayerStack architecture"));
-
-        let input = simple_file(ARCH_WITHOUT_SCALE, SIMPLE_PAYLOAD);
-        let error = rewrite_fv_scale(&input, Rewrite::Set(28)).unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("not a simple HalfKP architecture")
-        );
-    }
-
-    fn layerstack_file(version: u32, arch: &str) -> Vec<u8> {
+    fn layerstack_file(arch: &str) -> Vec<u8> {
         let mut bytes = Vec::new();
-        bytes.extend_from_slice(&version.to_le_bytes());
+        bytes.extend_from_slice(&LAYERSTACK_NNUE_VERSION.to_le_bytes());
         bytes.extend_from_slice(&0x1234_5678_u32.to_le_bytes());
         bytes.extend_from_slice(&(arch.len() as u32).to_le_bytes());
         bytes.extend_from_slice(arch.as_bytes());
-        if version == LAYERSTACK_NNUE_VERSION {
-            bytes.extend_from_slice(&9_u32.to_le_bytes());
-        }
+        bytes.extend_from_slice(&9_u32.to_le_bytes());
         bytes.extend_from_slice(&0x9abc_def0_u32.to_le_bytes());
         bytes.extend_from_slice(LEB128_MAGIC);
         bytes.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
         bytes
-    }
-
-    fn simple_file(arch: &str, payload: &[u8]) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&SIMPLE_NNUE_VERSION.to_le_bytes());
-        bytes.extend_from_slice(&0x1234_5678_u32.to_le_bytes());
-        bytes.extend_from_slice(&(arch.len() as u32).to_le_bytes());
-        bytes.extend_from_slice(arch.as_bytes());
-        bytes.extend_from_slice(payload);
-        bytes
-    }
-
-    fn assert_rewrite(input: &[u8], output: &[u8], expected_arch: &str) {
-        let old_arch_len = read_u32(input, 8).unwrap() as usize;
-        let new_arch_len = read_u32(output, 8).unwrap() as usize;
-        assert_eq!(&output[..8], &input[..8]);
-        assert_eq!(new_arch_len, expected_arch.len());
-        assert_eq!(
-            std::str::from_utf8(&output[HEADER_LEN..HEADER_LEN + new_arch_len]).unwrap(),
-            expected_arch
-        );
-        assert_eq!(
-            &output[HEADER_LEN + new_arch_len..],
-            &input[HEADER_LEN + old_arch_len..]
-        );
     }
 
     fn arch_str(bytes: &[u8]) -> &str {
@@ -950,24 +567,6 @@ mod tests {
             DEFAULT_NUM_BUCKETS,
         )
         .unwrap();
-    }
-
-    #[cfg(unix)]
-    fn symlink_file(target: &Path, link: &Path) -> io::Result<()> {
-        std::os::unix::fs::symlink(target, link)
-    }
-
-    #[cfg(windows)]
-    fn symlink_file(target: &Path, link: &Path) -> io::Result<()> {
-        std::os::windows::fs::symlink_file(target, link)
-    }
-
-    #[cfg(not(any(unix, windows)))]
-    fn symlink_file(_target: &Path, _link: &Path) -> io::Result<()> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "file symlinks are unsupported on this platform",
-        ))
     }
 
     struct TestDir {

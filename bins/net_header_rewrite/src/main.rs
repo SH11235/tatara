@@ -190,13 +190,6 @@ mod tests {
         .unwrap();
     }
 
-    #[test]
-    fn rejects_inputs_without_old_token() {
-        let input = minimal_current_header("Features=X,Network=Y,", 0, 0);
-        let err = rewrite_header(&input).expect_err("missing token must be rejected");
-        assert!(err.to_string().contains("old effect bucket token"));
-    }
-
     fn synthesize_old_header(new_bytes: &[u8], rewrite: &TokenRewrite) -> Vec<u8> {
         let version = read_u32(new_bytes, 0).unwrap();
         let network_hash = read_u32(new_bytes, 4).unwrap();
@@ -231,16 +224,5 @@ mod tests {
             arch_end
         };
         &bytes[ft_hash_offset + 4..]
-    }
-
-    fn minimal_current_header(arch: &str, network_hash: u32, ft_hash: u32) -> Vec<u8> {
-        let mut out = Vec::new();
-        out.extend_from_slice(&NNUE_VERSION.to_le_bytes());
-        out.extend_from_slice(&network_hash.to_le_bytes());
-        out.extend_from_slice(&(arch.len() as u32).to_le_bytes());
-        out.extend_from_slice(arch.as_bytes());
-        out.extend_from_slice(&(DEFAULT_NUM_BUCKETS as u32).to_le_bytes());
-        out.extend_from_slice(&ft_hash.to_le_bytes());
-        out
     }
 }

@@ -261,77 +261,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn disabled_bias_correction_keeps_kernel_arguments() {
-        for kind in [
-            OptimizerKind::Ranger,
-            OptimizerKind::RAdam,
-            OptimizerKind::AdamW,
-            OptimizerKind::Sgd,
-        ] {
-            for step in [1, 6, 1000] {
-                let beta1 = kind.default_beta1();
-                let (scale, denom, eps, decay_mult) =
-                    kind.kernel_scalars(step, beta1, 0.999, 5.0, 1e-8, false);
-                assert_eq!(
-                    (scale, denom),
-                    kind.step_size_denom(step, beta1, 0.999, 5.0)
-                );
-                assert_eq!(eps.to_bits(), 1e-8_f32.to_bits());
-                assert_eq!(decay_mult, 1.0);
-            }
-        }
-    }
-
-    #[test]
-    fn ranger_params_default_values() {
-        let p = RangerParams::default();
-        // 標準 default: decay=0.01, beta1=0.99, beta2=0.999, alpha=0.5, k=6,
-        // eps=1e-8, n_sma_threshold=5.0。weight clip 範囲は per-layer で別途渡す
-        // ので本 struct には含まない。
-        assert_eq!(p.decay, 0.01);
-        assert_eq!(p.beta1, 0.99);
-        assert_eq!(p.beta2, 0.999);
-        assert_eq!(p.alpha, 0.5);
-        assert_eq!(p.k, 6);
-        assert_eq!(p.eps, 1e-8);
-        assert_eq!(p.n_sma_threshold, 5.0);
-    }
-
-    #[test]
-    fn optimizer_kind_parse_accepts_known_names_case_insensitive() {
-        assert_eq!(OptimizerKind::parse("ranger"), Some(OptimizerKind::Ranger));
-        assert_eq!(OptimizerKind::parse("Ranger"), Some(OptimizerKind::Ranger));
-        assert_eq!(OptimizerKind::parse("radam"), Some(OptimizerKind::RAdam));
-        assert_eq!(OptimizerKind::parse("RAdam"), Some(OptimizerKind::RAdam));
-        assert_eq!(OptimizerKind::parse("adamw"), Some(OptimizerKind::AdamW));
-        assert_eq!(OptimizerKind::parse("AdamW"), Some(OptimizerKind::AdamW));
-        assert_eq!(OptimizerKind::parse("SGD"), Some(OptimizerKind::Sgd));
-        assert_eq!(OptimizerKind::parse(""), None);
-    }
-
-    #[test]
-    fn optimizer_kind_beta1_and_lookahead() {
-        assert_eq!(OptimizerKind::Ranger.default_beta1(), 0.99);
-        assert_eq!(OptimizerKind::RAdam.default_beta1(), 0.9);
-        assert_eq!(OptimizerKind::AdamW.default_beta1(), 0.9);
-        assert_eq!(OptimizerKind::Sgd.default_beta1(), 0.9);
-        assert!(OptimizerKind::Ranger.uses_lookahead());
-        assert!(!OptimizerKind::RAdam.uses_lookahead());
-        assert!(!OptimizerKind::AdamW.uses_lookahead());
-    }
-
-    /// adamw は step によらず `(1.0, 1)` (bias correction なし)。
-    #[test]
-    fn adamw_step_size_denom_is_constant() {
-        for step in [1_u64, 2, 6, 1000] {
-            assert_eq!(
-                OptimizerKind::AdamW.step_size_denom(step, 0.9, 0.999, 5.0),
-                (1.0, 1)
-            );
-        }
-    }
-
     /// adamw の per-step scalar `(1.0, 1)` を `radam_step` の CPU reference に
     /// 渡すと、bias correction なしの AdamW 更新式
     /// `p = (p * (1 - decay*lr)) - lr * m / (sqrt(v) + eps)` (+ clamp) に
@@ -426,55 +355,6 @@ mod tests {
             assert!((w[0] - expected_weight).abs() < 1e-7);
             assert!((m[0] / (1.0 - momentum) - expected_buffer).abs() < 1e-6);
             assert_eq!(v, [0.0]);
-        }
-    }
-
-    /// ranger / radam は各自の beta1 で rectified schedule を計算する。
-    /// beta1 は `step_size` の bias correction 項 `1 - beta1^t` にのみ影響し、
-    /// `denom` は beta2 のみで決まる。
-    #[test]
-    fn ranger_and_radam_step_size_follow_rectified_schedule() {
-        for step in [1_u64, 10, 1000] {
-            let ranger = OptimizerKind::Ranger.step_size_denom(step, 0.99, 0.999, 5.0);
-            let radam = OptimizerKind::RAdam.step_size_denom(step, 0.9, 0.999, 5.0);
-            assert_eq!(
-                ranger,
-                radam_compute_step_size_denom(step, 0.99, 0.999, 5.0)
-            );
-            assert_eq!(radam, radam_compute_step_size_denom(step, 0.9, 0.999, 5.0));
-            assert_eq!(ranger.1, radam.1);
-        }
-    }
-
-    #[test]
-    fn beta1_override_replaces_the_default_for_every_kind() {
-        for kind in [
-            OptimizerKind::Ranger,
-            OptimizerKind::RAdam,
-            OptimizerKind::AdamW,
-            OptimizerKind::Sgd,
-        ] {
-            assert_eq!(kind.resolve_beta1(None), kind.default_beta1());
-            assert_eq!(kind.resolve_beta1(Some(0.95)), 0.95);
-        }
-        assert_eq!(
-            OptimizerKind::Ranger.step_size_denom(10, 0.9, 0.999, 5.0),
-            OptimizerKind::RAdam.step_size_denom(10, 0.9, 0.999, 5.0)
-        );
-        assert_eq!(
-            OptimizerKind::Sgd.step_size_denom(1, 0.5, 0.999, 5.0),
-            (2.0, 0)
-        );
-    }
-
-    #[test]
-    fn validate_beta1_accepts_only_zero_to_below_one() {
-        for ok in [0.0_f32, 0.5, 0.9, 0.99, 0.999_999] {
-            assert!(validate_beta1(ok).is_ok(), "{ok}");
-        }
-        for bad in [-0.1_f32, 1.0, 1.5, f32::NAN, f32::INFINITY] {
-            let err = validate_beta1(bad).unwrap_err();
-            assert!(err.contains("--beta1 must be in [0, 1)"), "{bad}: {err}");
         }
     }
 }

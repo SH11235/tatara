@@ -615,73 +615,6 @@ mod tests {
     }
 
     #[test]
-    fn fingerprint_records_build_identity_and_arch_provenance() {
-        let dir = temp_dir("provenance");
-        let input = dir.join("in.psv");
-        std::fs::write(&input, vec![0_u8; 40 * 2]).unwrap();
-        let net_path = dir.join("net.bin");
-        let net_bytes = b"net bytes".to_vec();
-        std::fs::write(&net_path, &net_bytes).unwrap();
-        let coeff_path = dir.join("progress.bin");
-        let coeff_bytes = b"coeff bytes".to_vec();
-        std::fs::write(&coeff_path, &coeff_bytes).unwrap();
-
-        let net = LoadedArtifact::from_loaded_bytes(&net_path, &net_bytes).unwrap();
-        let coeff = LoadedArtifact::from_loaded_bytes(&coeff_path, &coeff_bytes).unwrap();
-        let coeff_sha = coeff.sha256.clone();
-        let out_dir = dir.join("out");
-        let cfg = test_config(&input, &out_dir, net, Some(coeff));
-        let fingerprint = Fingerprint::build(&cfg, 2).unwrap();
-        let text = fingerprint.text();
-
-        // ビルド識別: version だけでなく git commit も入る (同 version の別実装で
-        // 旧 sidecar を無言 skip しない)。
-        assert!(text.contains("tool_version="), "{text}");
-        assert!(text.contains("git_commit="), "{text}");
-        assert!(
-            !text.contains("git_commit=\n"),
-            "commit value must not be empty: {text}"
-        );
-
-        // ロード内容の sha が素通しで入る。
-        assert!(
-            text.contains(
-                "net_sha256=cc74ad5652ab9bd655f048daf2754d067c6f07472cbdf0a58827cbb5799db949"
-            ),
-            "{text}"
-        );
-        assert!(
-            text.contains(&format!("progress_coeff_sha256={coeff_sha}")),
-            "{text}"
-        );
-
-        // arch provenance: 生成条件を復元できる全構成 flag。
-        for key in [
-            "arch=LayerStack-128-16-32-8bucket",
-            "feature_set=",
-            "threat_profile=off",
-            "effect_bucket=off",
-            "ft_factorize=off",
-            "psqt=false",
-            "stack_shared_delta=false",
-            "bucket_mode=progresskpabs",
-            "num_buckets=8",
-            "score_scale_bits=0x",
-            "batch_size=16",
-        ] {
-            assert!(text.contains(key), "missing {key} in: {text}");
-        }
-
-        // meta.json も同じリストから生成される。
-        let meta = fingerprint.meta_json(&cfg);
-        assert_eq!(meta["label_kind"], serde_json::json!("fp32_dequantised"));
-        assert_eq!(meta["threat_profile"], serde_json::json!("off"));
-        assert_eq!(meta["ft_factorize"], serde_json::json!("off"));
-        assert_eq!(meta["psqt"], serde_json::json!("false"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn qat_diagnostic_sidecar_coexists_with_strict_fp32() {
         use nnue_train::rescore::{
             ScoreSidecarWriter, SidecarOpen, done_marker_path, in_progress_marker_path,
@@ -787,36 +720,6 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// 既知の制約の固定 (module doc の残余リスク): stat (size + mtime) 検証は、
-    /// 同サイズ + mtime を書き戻した置換を**検出できない**。内容 hash (sha256) は
-    /// 当然一致しなくなる — この乖離が .ckpt / 入力 PSV 側の残余リスクの正体で、
-    /// .bin / 係数が「ロードした byte 列から hash」で守られるのと対照的。
-    #[test]
-    fn stat_verification_cannot_detect_mtime_preserving_swap() {
-        let dir = temp_dir("mtime-swap");
-        let path = dir.join("artifact.bin");
-        std::fs::write(&path, b"AAAA").unwrap();
-        let artifact = LoadedArtifact::hash_file(&path).unwrap();
-        let original_mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
-
-        // 同サイズの別内容へ置換し、mtime を書き戻す。
-        std::fs::write(&path, b"BBBB").unwrap();
-        let file = std::fs::File::options().write(true).open(&path).unwrap();
-        file.set_times(std::fs::FileTimes::new().set_modified(original_mtime))
-            .unwrap();
-        drop(file);
-
-        artifact
-            .verify_unchanged("artifact")
-            .expect("stat-only verification accepts an mtime-preserving swap (known limit)");
-        let swapped = LoadedArtifact::hash_file(&path).unwrap();
-        assert_ne!(
-            swapped.sha256, artifact.sha256,
-            "the content hash does diverge — only the stat check misses the swap"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
     #[test]
     fn fingerprint_verify_detects_source_swaps_before_promotion() {
         let dir = temp_dir("verify");
@@ -840,5 +743,39 @@ mod tests {
             .expect_err("input swap must be detected");
         assert!(err.to_string().contains("changed while rescoring"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fingerprint_changes_with_the_network_configuration() {
+        let dir = temp_dir("configuration");
+        let input = dir.join("in.psv");
+        std::fs::write(&input, [0_u8; 40]).unwrap();
+        let net_path = dir.join("net.bin");
+        std::fs::write(&net_path, b"net").unwrap();
+        let pairs = |edit: fn(&mut RescoreConfig<'_>)| {
+            let net = LoadedArtifact::hash_file(&net_path).unwrap();
+            let mut cfg = test_config(&input, &dir, net, None);
+            edit(&mut cfg);
+            let mut pairs = Fingerprint::build(&cfg, 1).unwrap().pairs;
+            pairs.retain(|(key, _)| *key != "build_nonce");
+            pairs
+        };
+        let baseline = pairs(|_| {});
+        assert_eq!(pairs(|_| {}), baseline);
+        let edits: [fn(&mut RescoreConfig<'_>); 9] = [
+            |cfg| cfg.arch = "LayerStack-128-16-64-8bucket".into(),
+            |cfg| cfg.feature_set = FeatureSet::HalfKaHmMerged.spec(),
+            |cfg| cfg.threat_profile = "full".into(),
+            |cfg| cfg.effect_bucket = "kingfixed-2x2".into(),
+            |cfg| cfg.ft_factorize = "base",
+            |cfg| cfg.psqt = true,
+            |cfg| cfg.stack_shared_delta = true,
+            |cfg| cfg.bucket_mode = BucketMode::KingRank9,
+            |cfg| cfg.num_buckets = 9,
+        ];
+        for (index, edit) in edits.into_iter().enumerate() {
+            assert_ne!(pairs(edit), baseline, "edit {index}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

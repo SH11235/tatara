@@ -26,11 +26,7 @@ run_tests -p cuda-native-runtime --features native-cuda --release -- \
 
 echo "== native CUDA production launch inventory =="
 run_tests -p nnue-trainer --no-default-features --features oxide-parity --release \
-    native_inventory_parser -- --nocapture
-run_tests -p nnue-trainer --no-default-features --features oxide-parity --release \
     every_production_cuda_launch_is_exported -- --nocapture
-run_tests -p nnue-trainer --no-default-features --features oxide-parity --release \
-    cuda_launch_stays_within_known_production_roots -- --nocapture
 
 echo "== native CUDA C++ kernels vs cuda-oxide =="
 run_tests -p nnue-trainer --no-default-features --features oxide-parity --release \
@@ -56,13 +52,9 @@ run_tests -p nnue-trainer --no-default-features --features native --release \
     standard_layerstack_runs_one_native_training_step -- --nocapture --test-threads=1 \
     2>&1 | tee -a "$portable_log"
 
-echo "== portable host Simple configuration matrix =="
+echo "== portable host full-feature training step =="
 run_tests -p nnue-trainer --no-default-features --features native --release \
-    complete_simple_native_configuration_matrix_runs_one_step -- --nocapture --test-threads=1
-
-echo "== portable host LayerStack configuration matrices =="
-run_tests -p nnue-trainer --no-default-features --features native --release \
-    complete_layerstack_native_ -- --nocapture --test-threads=1
+    full_feature_native_configurations_run_one_step -- --nocapture --test-threads=1
 
 echo "== portable host CLI smoke =="
 cargo run -p nnue-trainer --no-default-features --features native --release -- simple

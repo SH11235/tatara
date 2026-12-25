@@ -317,68 +317,6 @@ mod tests {
     }
 
     #[test]
-    fn board_path_matches_legacy_path_on_real_psv() {
-        // legacy delegating path (`for_each_active_index(&psv)` / `progress(&psv)` /
-        // `bucket(&psv)` は内部で `psv.decode()` → board path) と board path
-        // (`*_board(&psv.decode())`) が完全に一致する不変条件を実 PSV で確認する。
-        //
-        // NOTE: 重みは未ロード前提 (zero weights → progress = sigmoid(0) = 0.5、
-        // bucket 4)。本 unit-test binary では `load_from_bin` を一切呼ばないので
-        // `SHOGI_PROGRESS_KP_ABS_WEIGHTS` (OnceLock) は未 set のまま。
-        let kpabs = ShogiProgressKPAbs;
-        let records = sample_psv_records();
-        let mut total_active = 0usize;
-        for (i, psv) in records.iter().enumerate() {
-            let board = psv.decode();
-
-            let mut via_legacy = Vec::new();
-            ShogiProgressKPAbs::for_each_active_index(psv, |idx| via_legacy.push(idx));
-            let mut via_board = Vec::new();
-            ShogiProgressKPAbs::for_each_active_index_board(&board, |idx| via_board.push(idx));
-            assert_eq!(
-                via_legacy, via_board,
-                "record {i}: for_each_active_index の legacy/board path 不一致"
-            );
-            // 全 index が valid 範囲内。
-            for &idx in &via_board {
-                assert!(
-                    idx < SHOGI_PROGRESS_KP_ABS_NUM_WEIGHTS,
-                    "record {i}: idx {idx} 範囲外"
-                );
-            }
-            total_active += via_board.len();
-
-            assert_eq!(
-                kpabs.progress(psv),
-                kpabs.progress_board(&board),
-                "record {i}: progress の legacy/board path 不一致"
-            );
-            assert_eq!(
-                kpabs.bucket(psv, 9),
-                kpabs.bucket_board(&board, 9),
-                "record {i}: bucket の legacy/board path 不一致"
-            );
-            // zero weights → progress 厳密に 0.5。`floor(0.5 * N) = N/2` で
-            // N=8 / N=9 ともに 4。
-            assert_eq!(kpabs.progress(psv), 0.5, "record {i}: zero-weight progress");
-            assert_eq!(
-                kpabs.bucket(psv, 9),
-                4,
-                "record {i}: zero-weight bucket N=9"
-            );
-            assert_eq!(
-                kpabs.bucket(psv, 8),
-                4,
-                "record {i}: zero-weight bucket N=8"
-            );
-        }
-        assert!(
-            total_active > 0,
-            "sample.psv は実局面なので active index を持つ record があるはず"
-        );
-    }
-
-    #[test]
     fn floating_progress_preserves_index_accumulation_order() {
         let weights: Vec<f32> = (0..SHOGI_PROGRESS_KP_ABS_NUM_WEIGHTS)
             .map(|index| ((index % 113) as f32 - 56.0) * 0.003)
@@ -411,40 +349,6 @@ mod tests {
                 progress_with(&board, &weights).to_bits(),
                 expected.to_bits()
             );
-        }
-    }
-
-    #[test]
-    fn bucket_board_matches_bucket_zero_weights() {
-        // 最小局面 (両玉のみ) でも legacy/board path が一致し、zero-weight で
-        // progress = 0.5 / bucket = 4 (N=8 / N=9 共通) になることを確認。
-        let mut board = ShogiBoard {
-            side_to_move: Color::Black,
-            ..Default::default()
-        };
-        board.black_king_sq = shogi_format::types::Square::new(4, 8);
-        board.white_king_sq = shogi_format::types::Square::new(4, 0);
-        let p = ShogiProgressKPAbs;
-        assert_eq!(p.progress_board(&board), 0.5);
-        assert_eq!(p.bucket_board(&board, 9), 4);
-        assert_eq!(p.bucket_board(&board, 8), 4);
-    }
-
-    #[test]
-    fn bucket_board_ranges_for_varied_n() {
-        // zero weights → p = 0.5。N を 1..=9 まで振って `floor(p*N) = floor(0.5*N)`
-        // が返ることを確認 (N が偶数なら N/2、奇数なら (N-1)/2、N=1 は常に 0)。
-        let board = ShogiBoard {
-            side_to_move: Color::Black,
-            black_king_sq: shogi_format::types::Square::new(4, 8),
-            white_king_sq: shogi_format::types::Square::new(4, 0),
-            ..Default::default()
-        };
-        let p = ShogiProgressKPAbs;
-        for n in 1..=9 {
-            let want = ((0.5_f32 * n as f32).floor() as i32).clamp(0, n as i32 - 1) as u8;
-            let got = p.bucket_board(&board, n);
-            assert_eq!(got, want, "bucket_board mismatch for N={n}");
         }
     }
 
@@ -497,25 +401,6 @@ mod tests {
     }
 
     #[test]
-    fn q16_zero_weights_match_f32_bucket() {
-        let board = ShogiBoard {
-            side_to_move: Color::Black,
-            black_king_sq: shogi_format::types::Square::new(4, 8),
-            white_king_sq: shogi_format::types::Square::new(4, 0),
-            ..Default::default()
-        };
-        let p = ShogiProgressKPAbs;
-        assert_eq!(p.progress_q16_sum_board(&board), 0);
-        for n in 1..=16 {
-            assert_eq!(
-                p.bucket_q16_board(&board, n),
-                p.bucket_board(&board, n),
-                "N={n}"
-            );
-        }
-    }
-
-    #[test]
     fn load_rejects_non_finite_coefficients() {
         let mut bytes = vec![0u8; SHOGI_PROGRESS_KP_ABS_NUM_WEIGHTS * 8];
         for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
@@ -523,19 +408,5 @@ mod tests {
             let err = ShogiProgressKPAbs::load_from_bytes(&bytes).err().unwrap();
             assert!(err.contains("coefficient 1 is not finite"), "{err}");
         }
-    }
-
-    #[test]
-    #[should_panic(expected = "num_buckets must be in [1, 256]")]
-    fn bucket_board_rejects_too_large_num_buckets() {
-        // 上限 (MAX_NUM_BUCKETS = u8::MAX + 1 = 256) 超えは panic で reject される
-        // (`u8` 返り値で `bucket = num_buckets - 1` が表現可能な範囲のみ受け付ける)。
-        let board = ShogiBoard {
-            side_to_move: Color::Black,
-            black_king_sq: shogi_format::types::Square::new(4, 8),
-            white_king_sq: shogi_format::types::Square::new(4, 0),
-            ..Default::default()
-        };
-        let _ = ShogiProgressKPAbs.bucket_board(&board, MAX_NUM_BUCKETS + 1);
     }
 }

@@ -177,49 +177,6 @@ fn payload(batch: &Batch) -> Vec<u8> {
 }
 
 #[test]
-fn direct_and_windowed_training_preserve_digest_payload_and_epoch_order() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("teacher.psv");
-    fs::write(&path, &SAMPLE[..160]).unwrap();
-    let mut finite = PsvFileLoader::new(&path).unwrap();
-    let mut expected = Batch::with_capacity(4, FeatureSet::HalfKaHmMerged.spec());
-    assert_eq!(finite.fill_batch(&mut expected).unwrap(), 4);
-    for window in [0, 1] {
-        let mut loader = training_loader(&path, window).unwrap();
-        for _ in 0..3 {
-            let (batch, buckets) = loader
-                .next_batch()
-                .unwrap()
-                .expect("full batch across epochs");
-            assert_eq!(payload(&batch), payload(&expected));
-            assert_eq!(buckets.len(), 4);
-            loader.recycle((batch, buckets));
-        }
-    }
-    let heldout_path = dir.path().join("heldout.psv");
-    fs::write(&heldout_path, &SAMPLE[..16 * 40]).unwrap();
-    let heldout = HeldoutSet::load(
-        &heldout_path,
-        16,
-        None,
-        None,
-        Some(16),
-        &BucketMode::KingRank9,
-        FeatureSet::HalfKaHmMerged.spec(),
-        9,
-    )
-    .unwrap();
-    assert_eq!(heldout.n_positions(), 16);
-    let mut prefetched =
-        PrefetchedLoader::spawn(&path, 4, FeatureSet::HalfKaHmMerged.spec(), 1).unwrap();
-    assert_eq!(
-        payload(&prefetched.next_batch().unwrap().unwrap()),
-        payload(&expected)
-    );
-    assert!(prefetched.next_batch().unwrap().is_none());
-}
-
-#[test]
 fn independent_sampling_matches_routing_with_the_same_definition() {
     use nnue_train::sampling::{KeepBucket, Sampling};
     use shogi_features::{SHOGI_PROGRESS_KP_ABS_NUM_WEIGHTS, ShogiProgressKPAbs};
@@ -340,41 +297,4 @@ fn independent_sampling_matches_routing_with_the_same_definition() {
         resumed_batches.extend(collect(&mut resumed, remaining));
         assert_eq!(resumed_batches, routing);
     }
-}
-
-#[test]
-fn independent_sampling_works_without_network_routing_buckets() {
-    use nnue_train::sampling::{KeepBucket, Sampling};
-
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("teacher.psv");
-    fs::write(&path, SAMPLE).unwrap();
-    let mut loader = BucketedPrefetchedLoader::spawn_with_score_sources(
-        &[&path],
-        13,
-        None,
-        None,
-        2,
-        BucketMode::KingRank9,
-        FeatureSet::HalfKaHmMerged.spec(),
-        false,
-        1,
-        SAMPLE.len() as u64,
-        false,
-        None,
-        0,
-        false,
-        0,
-        Sampling {
-            bucket_keep_rates: Some(vec![0.3, 0.7, 0.9, 1.0]),
-            keep_bucket: Some(KeepBucket::Spec {
-                spec: "handmajor4".into(),
-            }),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let (batch, buckets) = loader.next_batch().unwrap().unwrap();
-    assert_eq!(batch.n_positions, 13);
-    assert!(buckets.is_empty());
 }

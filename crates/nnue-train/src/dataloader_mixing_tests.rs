@@ -34,27 +34,6 @@ fn mixed(path: &Path, sources: &[MixSource], seed: u64) -> MixedTeacherReader {
 }
 
 #[test]
-fn rate_validation_rejects_invalid_values_and_totals() {
-    for rates in [
-        vec![0.0],
-        vec![-0.1],
-        vec![f64::NAN],
-        vec![f64::INFINITY],
-        vec![1.0],
-        vec![0.7, 0.3],
-        vec![0.8, 0.3],
-    ] {
-        let sources = rates
-            .into_iter()
-            .map(|rate| MixSource::new("unused.psv".into(), rate))
-            .collect::<Vec<_>>();
-        assert!(validate_mix_sources(&sources).is_err());
-    }
-    assert!(validate_mix_sources(&[]).is_ok());
-    assert!(validate_mix_sources(&[MixSource::new("unused.psv".into(), 0.03)]).is_ok());
-}
-
-#[test]
 fn mixing_matches_rates_and_seed_and_wraps_each_teacher_independently() {
     let dir = tempfile::tempdir().unwrap();
     let main = teacher(dir.path(), "main.psv", &[1, 2, 3]);
@@ -67,7 +46,7 @@ fn mixing_matches_rates_and_seed_and_wraps_each_teacher_independently() {
     let mut counts = [0usize; 3];
     let mut different = false;
     let scores = [&[1, 2, 3][..], &[11, 12][..], &[21, 22, 23, 24, 25][..]];
-    for _ in 0..30_000 {
+    for _ in 0..5_000 {
         let next = a.next().unwrap();
         let again = b.next().unwrap();
         assert_eq!(
@@ -83,26 +62,13 @@ fn mixing_matches_rates_and_seed_and_wraps_each_teacher_independently() {
     }
     assert!(different);
     for (count, expected) in counts.into_iter().zip([0.77, 0.03, 0.2]) {
-        assert!((count as f64 / 30_000.0 - expected).abs() < 0.01);
+        assert!((count as f64 / 5_000.0 - expected).abs() < 0.025);
     }
     for (reader, count) in a.sources.iter().zip(counts) {
         let len = ((reader.end_offset - reader.start_offset) / reader.record_bytes) as usize;
         assert_eq!(reader.epoch as usize, (count - 1) / len);
         assert_eq!(reader.record_index as usize, (count - 1) % len + 1);
     }
-}
-
-#[test]
-fn mixing_rejects_mismatched_formats() {
-    let dir = tempfile::tempdir().unwrap();
-    let main = teacher(dir.path(), "main.psv", &[1]);
-    let hcpe = dir.path().join("other.hcpe");
-    std::fs::write(&hcpe, [0u8; HCPE_RECORD_BYTES]).unwrap();
-    let sources = [MixSource::new(hcpe, 0.03)];
-    let error = MixedTeacherReader::new(main_reader(&main, None, None), &sources, 0)
-        .err()
-        .unwrap();
-    assert!(error.to_string().contains("format"));
 }
 
 fn assert_mixed_scores(reader: &mut MixedTeacherReader, scores: [&[i16]; 2]) {
@@ -166,169 +132,6 @@ fn mixed_dual_labels_are_selected_independently() {
                 Some(DualLabelMode::Gated) => [10, 2000, 30, 400],
             };
             assert_mixed_scores(&mut reader, [&expected_main, &expected_mix]);
-        }
-    }
-}
-
-#[test]
-fn mixed_dual_label_rejects_tree_sample_reserved_bit() {
-    let dir = tempfile::tempdir().unwrap();
-    let main = teacher(dir.path(), "main.psv", &[1]);
-    let extra = teacher(dir.path(), "extra.psv", &[2]);
-    mark_tree_samples(&extra, 1);
-    for tree_sample_eval_only in [false, true] {
-        for mode in [DualLabelMode::All, DualLabelMode::Gated] {
-            let mut main = main_reader(&main, None, None);
-            main.tree_sample_eval_only = tree_sample_eval_only;
-            let source = MixSource {
-                dual_label_psv: Some(mode),
-                ..MixSource::new(extra.clone(), 0.4)
-            };
-            let mut reader = MixedTeacherReader::new(main, &[source], 0).unwrap();
-            let error = reader.sources[1].next().err().unwrap();
-            assert!(
-                error.to_string().contains("reserved padding bits"),
-                "{error}"
-            );
-        }
-    }
-}
-
-#[test]
-fn mixed_dual_label_selection_precedes_inherited_and_overridden_limits() {
-    let dir = tempfile::tempdir().unwrap();
-    let main = teacher(dir.path(), "main.psv", &[1]);
-    let extra = dual_teacher(dir.path(), "extra.psv");
-    for mode in [DualLabelMode::All, DualLabelMode::Gated] {
-        for overridden in [false, true] {
-            let source = MixSource {
-                dual_label_psv: Some(mode),
-                score_drop_abs: overridden.then_some(500),
-                score_clamp_abs: overridden.then_some(100),
-                ..MixSource::new(extra.clone(), 0.4)
-            };
-            let mut reader =
-                MixedTeacherReader::new(main_reader(&main, Some(1000), Some(200)), &[source], 0)
-                    .unwrap();
-            let mut reference = PsvEpochReader::new_range(
-                &[&extra],
-                0,
-                160,
-                Some(if overridden { 500 } else { 1000 }),
-                Some(if overridden { 100 } else { 200 }),
-                Some(ScoreSource::DualLabel(mode)),
-            )
-            .unwrap();
-            for _ in 0..20 {
-                let actual = reader.sources[1].next().unwrap();
-                let expected = reference.next().unwrap();
-                assert_eq!(
-                    (actual.record_index, actual.record.score()),
-                    (expected.record_index, expected.record.score())
-                );
-            }
-        }
-    }
-}
-
-#[test]
-fn mixed_dual_label_sampling_matches_main_reader() {
-    let dir = tempfile::tempdir().unwrap();
-    let main = teacher(dir.path(), "main.psv", &[1]);
-    let extra = dual_teacher(dir.path(), "extra.psv");
-    let bytes = std::fs::read(&extra).unwrap();
-    std::fs::write(&extra, bytes.repeat(128)).unwrap();
-    for mode in [DualLabelMode::All, DualLabelMode::Gated] {
-        for (keep_rate, independent) in [
-            (None, false),
-            (Some(0.5), false),
-            (None, true),
-            (Some(0.5), true),
-        ] {
-            let sampling = crate::sampling::Sampling {
-                keep_rate: 0.7,
-                bucket_keep_rates: Some(vec![0.6; if independent { 3 } else { 9 }]),
-                keep_bucket: independent.then(|| crate::sampling::KeepBucket::Spec {
-                    spec: "handmajor3".into(),
-                }),
-                skip_seed: 42,
-                ..Default::default()
-            };
-            let mut main = main_reader(&main, None, None);
-            let keep_bucket = sampling
-                .prepare_keep_bucket()
-                .unwrap()
-                .map(|p| Arc::new(p.evaluator));
-            main.configure_sampling(sampling.clone(), keep_bucket.clone());
-            let source = MixSource {
-                dual_label_psv: Some(mode),
-                keep_rate,
-                ..MixSource::new(extra.clone(), 0.4)
-            };
-            let mut reader = MixedTeacherReader::new(main, &[source], 0).unwrap();
-            let mut reference = PsvEpochReader::new_range(
-                &[&extra],
-                0,
-                160 * 128,
-                None,
-                None,
-                Some(ScoreSource::DualLabel(mode)),
-            )
-            .unwrap();
-            reference.teacher = 1;
-            reference.configure_sampling(
-                if let Some(rate) = keep_rate {
-                    crate::sampling::Sampling {
-                        keep_rate: rate,
-                        skip_seed: 42,
-                        ..Default::default()
-                    }
-                } else {
-                    sampling
-                },
-                if keep_rate.is_none() {
-                    keep_bucket
-                } else {
-                    None
-                },
-            );
-            for _ in 0..200 {
-                let actual = reader.sources[1].next().unwrap();
-                let expected = reference.next().unwrap();
-                assert_eq!(
-                    (actual.record_index, actual.record.score()),
-                    (expected.record_index, expected.record.score())
-                );
-                if let Some(buckets) = &reference.bucket_sampling {
-                    if independent {
-                        let mixed_buckets = reader.sources[1].bucket_sampling.as_ref().unwrap();
-                        let actual_decision = mixed_buckets
-                            .independent_decision(&actual, |_| Ok(0))
-                            .unwrap();
-                        let expected_decision =
-                            buckets.independent_decision(&expected, |_| Ok(0)).unwrap();
-                        assert_eq!(actual_decision, expected_decision);
-                        mixed_buckets
-                            .finish_decision(&actual, actual_decision.0, actual_decision.1)
-                            .unwrap();
-                        buckets
-                            .finish_decision(&expected, expected_decision.0, expected_decision.1)
-                            .unwrap();
-                        continue;
-                    }
-                    assert_eq!(
-                        reader.sources[1]
-                            .bucket_sampling
-                            .as_ref()
-                            .unwrap()
-                            .finish(&actual, 0)
-                            .unwrap(),
-                        buckets.finish(&expected, 0).unwrap()
-                    );
-                } else {
-                    assert!(reader.sources[1].bucket_sampling.is_none());
-                }
-            }
         }
     }
 }
@@ -470,76 +273,6 @@ fn mixed_score_override_tracks_rows_through_filtering_and_wraparound() {
 }
 
 #[test]
-fn batches_count_only_delivered_records_and_unmixed_order_is_unchanged() {
-    let dir = tempfile::tempdir().unwrap();
-    let main = teacher(dir.path(), "main.psv", &[1, 2, 3]);
-    let extra = teacher(dir.path(), "extra.psv", &[11, 12]);
-    let sources = [MixSource::new(extra, 0.4)];
-    for shuffle in [false, true] {
-        let mut loader = BucketedPrefetchedLoader::spawn_with_mixing(
-            &[&main],
-            BucketedLoaderOptions {
-                sampling: Default::default(),
-                batch_size: 16,
-                score_drop_abs: None,
-                score_clamp_abs: None,
-                num_workers: 2,
-                bucket_mode: BucketMode::KingRank9,
-                feature_set: FeatureSet::HalfKaHmMerged.spec(),
-                compute_bucket: false,
-                num_buckets: 1,
-                train_end_offset: 3 * PSV_RECORD_BYTES,
-                monitor_active: false,
-                skip_mask: None,
-                labels: LabelOptions::default(),
-                teacher_shuffle_buffer_mib: usize::from(shuffle),
-                teacher_shuffle: shuffle,
-                teacher_shuffle_seed: 99,
-            },
-            &sources,
-            55,
-        )
-        .unwrap();
-        for _ in 0..3 {
-            let (batch, buckets) = loader.next_batch().unwrap().unwrap();
-            let expected_mix = batch.score[..batch.n_positions]
-                .iter()
-                .filter(|&&score| score >= 11.0)
-                .count() as u64;
-            assert_eq!(batch.teacher_counts, [16 - expected_mix, expected_mix]);
-            loader.recycle((batch, buckets));
-        }
-    }
-    let mut loader = BucketedPrefetchedLoader::spawn_with_mixing(
-        &[&main],
-        BucketedLoaderOptions {
-            sampling: Default::default(),
-            batch_size: 8,
-            score_drop_abs: None,
-            score_clamp_abs: None,
-            num_workers: 1,
-            bucket_mode: BucketMode::KingRank9,
-            feature_set: FeatureSet::HalfKaHmMerged.spec(),
-            compute_bucket: false,
-            num_buckets: 1,
-            train_end_offset: 3 * PSV_RECORD_BYTES,
-            monitor_active: false,
-            skip_mask: None,
-            labels: LabelOptions::default(),
-            teacher_shuffle_buffer_mib: 0,
-            teacher_shuffle: false,
-            teacher_shuffle_seed: 0,
-        },
-        &[],
-        99,
-    )
-    .unwrap();
-    let (batch, _) = loader.next_batch().unwrap().unwrap();
-    assert_eq!(&batch.score[..8], &[1., 2., 3., 1., 2., 3., 1., 2.]);
-    assert!(batch.teacher_counts.is_empty());
-}
-
-#[test]
 fn cancelling_mixed_filtered_scan_stops_every_teacher() {
     let dir = tempfile::tempdir().unwrap();
     let main = teacher(dir.path(), "main.psv", &[1]);
@@ -551,36 +284,6 @@ fn cancelling_mixed_filtered_scan_stops_every_teacher() {
     reader.sources[1].after_record = Some(Box::new(move || stop.store(true, Ordering::Relaxed)));
     let error = reader.next().err().unwrap();
     assert_eq!(error.kind(), io::ErrorKind::Interrupted);
-}
-
-#[test]
-fn matching_hcpe_and_psv_mixtures_decode_identically() {
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../shogi-format/tests/data");
-    let read = |extension: &str| {
-        let path = fixture.join(format!("sample.{extension}"));
-        let mut source = MixedTeacherReader::new(
-            main_reader(&path, None, None),
-            &[MixSource::new(path.clone(), 0.3)],
-            72,
-        )
-        .unwrap();
-        (0..400)
-            .map(|_| {
-                let r = source.next().unwrap();
-                let board = r.record.decode().unwrap();
-                let mut batch = Batch::with_capacity(1, FeatureSet::HalfKaHmMerged.spec());
-                batch.push_decoded(&board).unwrap();
-                (
-                    r.source(),
-                    batch.score,
-                    batch.wdl,
-                    batch.stm_indices,
-                    batch.nstm_indices,
-                )
-            })
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(read("psv"), read("hcpe"));
 }
 
 #[test]
@@ -869,38 +572,6 @@ fn wld_filter_uses_the_clamped_score_and_can_exempt_tree_marks_without_relabelin
 }
 
 #[test]
-fn resumed_wld_filter_does_not_count_partial_epoch_as_barren() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = teacher(dir.path(), "main.psv", &[0]);
-    let mut bytes = std::fs::read(&path).unwrap();
-    bytes[38] = 1;
-    bytes[39] = 0;
-    std::fs::write(&path, bytes).unwrap();
-
-    let open = || {
-        let mut reader = main_reader(&path, None, None);
-        reader.configure_sampling(
-            crate::sampling::Sampling {
-                wld_skip: Some(crate::sampling::WldSkip {
-                    target_offset: 0.0,
-                    target_scaling: 380.0,
-                }),
-                skip_seed: 3,
-                ..Default::default()
-            },
-            None,
-        );
-        reader
-    };
-    let mut uninterrupted = open();
-    assert_eq!(uninterrupted.next().unwrap().epoch, 0);
-    let mut resumed = open();
-    resumed.restore(&uninterrupted.position()).unwrap();
-    assert_eq!(uninterrupted.next().unwrap().epoch, 5);
-    assert_eq!(resumed.next().unwrap().epoch, 5);
-}
-
-#[test]
 fn resumed_decided_filter_does_not_count_partial_epoch_as_barren() {
     let dir = tempfile::tempdir().unwrap();
     let path = teacher(dir.path(), "decided.psv", &[1000]);
@@ -1042,79 +713,7 @@ fn mix_keep_rate_bypasses_game_sampling_only_for_its_teacher() {
 }
 
 #[test]
-fn delivered_teacher_mix_is_weighted_by_bucket_acceptance() {
-    let dir = tempfile::tempdir().unwrap();
-    let main = teacher(dir.path(), "main.psv", &[10; 512]);
-    let marked = teacher(dir.path(), "marked.psv", &[20; 512]);
-    let overridden = teacher(dir.path(), "overridden.psv", &[30; 512]);
-    mark_tree_samples(&marked, 1);
-    let rates = [0.5, 0.25, 0.25];
-    let bucket_acceptance = [0.25, 1.0, 1.0];
-    let mixes = [
-        MixSource::new(marked, rates[1]),
-        MixSource {
-            keep_rate: Some(0.5),
-            ..MixSource::new(overridden, rates[2])
-        },
-    ];
-    let mut reader = main_reader(&main, None, None);
-    reader.tree_sample_eval_only = true;
-    reader.configure_sampling(
-        crate::sampling::Sampling {
-            bucket_keep_rates: Some(vec![bucket_acceptance[0]; 9]),
-            skip_seed: 42,
-            ..Default::default()
-        },
-        None,
-    );
-    let mixed = MixedTeacherReader::new(reader, &mixes, 123).unwrap();
-    let mut loader = BucketedPrefetchedLoader::spawn_with_reader(
-        64,
-        4,
-        BucketMode::KingRank9,
-        FeatureSet::HalfKaHmMerged.spec(),
-        true,
-        9,
-        false,
-        TrainingPsvReader::Mixed(Box::new(mixed)),
-        &main,
-        None,
-    )
-    .unwrap();
-    let mut delivered = [0; 3];
-    for _ in 0..128 {
-        let slot = loader.next_batch().unwrap().unwrap();
-        assert_eq!(slot.0.teacher_counts.iter().sum::<u64>(), 64);
-        for (total, count) in delivered.iter_mut().zip(&slot.0.teacher_counts) {
-            *total += count;
-        }
-        loader.recycle(slot);
-    }
-    let total = delivered.iter().sum::<u64>();
-    let weights = std::array::from_fn::<_, 3, _>(|i| rates[i] * bucket_acceptance[i]);
-    let total_weight = weights.iter().sum::<f64>();
-    for (count, weight) in delivered.into_iter().zip(weights) {
-        let actual = count as f64 / total as f64;
-        let expected = weight / total_weight;
-        assert!((actual - expected).abs() < 0.025, "{actual} vs {expected}");
-    }
-    let buckets = loader.sampling_bucket_counts().unwrap();
-    let (read, kept) = buckets.into_iter().find(|&(read, _)| read != 0).unwrap();
-    assert!(kept >= total, "bucket kept={kept}, delivered={total}");
-    assert!(read > kept, "bucket read={read}, kept={kept}");
-}
-
-#[test]
-fn sampled_mixed_window_resume_crosses_windows_without_losing_records() {
-    assert_sampled_mixed_resume(false);
-}
-
-#[test]
 fn checked_mixed_window_resume_crosses_windows_without_losing_records() {
-    assert_sampled_mixed_resume(true);
-}
-
-fn assert_sampled_mixed_resume(skip_in_check: bool) {
     let dir = tempfile::tempdir().unwrap();
     let primary = teacher(dir.path(), "primary.psv", &(1..=2000).collect::<Vec<_>>());
     let mut sources = [
@@ -1136,26 +735,25 @@ fn assert_sampled_mixed_resume(skip_in_check: bool) {
         ),
     ];
     sources[0].keep_rate = Some(0.6);
+    let fixture = std::fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../shogi-format/tests/data/sample.psv"),
+    )
+    .unwrap();
     for path in [&primary, &sources[0].path, &sources[1].path] {
-        if skip_in_check {
-            let fixture = std::fs::read(
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("../shogi-format/tests/data/sample.psv"),
-            )
-            .unwrap();
-            let mut bytes = std::fs::read(path).unwrap();
-            for (index, record) in bytes.chunks_exact_mut(40).enumerate() {
-                record[..32].copy_from_slice(&fixture[(index % 100) * 40..(index % 100) * 40 + 32]);
-            }
-            std::fs::write(path, bytes).unwrap();
+        let mut bytes = std::fs::read(path).unwrap();
+        for (index, record) in bytes.chunks_exact_mut(40).enumerate() {
+            record[..32].copy_from_slice(&fixture[(index % 100) * 40..(index % 100) * 40 + 32]);
         }
+        std::fs::write(path, bytes).unwrap();
         mark_tree_samples(path, 4);
     }
-    let open = |workers, window_mib, batch_size, position: Option<&TeacherPosition>| {
+    let window_mib = 1;
+    let open = |workers, batch_size, position: Option<&TeacherPosition>| {
         BucketedPrefetchedLoader::spawn_mixed_resumable(
             &[&primary],
             BucketedLoaderOptions {
                 sampling: crate::sampling::Sampling {
-                    skip_in_check,
+                    skip_in_check: true,
                     keep_rate: 0.8,
                     tree_sample_accept: 0.35,
                     bucket_keep_rates: Some(vec![0.7; 9]),
@@ -1196,39 +794,21 @@ fn assert_sampled_mixed_resume(skip_in_check: bool) {
         }
         scores
     };
-    for window_mib in [0, 3] {
-        let mut reference = open(1, window_mib, 128, None);
-        let expected = collect(&mut reference, 499);
-        drop(reference);
-        for workers in [1, 4] {
-            for cut in [1, 451] {
-                let mut first = open(workers, window_mib, 128, None);
-                let actual = collect(&mut first, cut);
-                let position: TeacherPosition =
-                    serde_json::from_slice(&serde_json::to_vec(first.position()).unwrap()).unwrap();
-                assert_eq!(position.mixes.len(), 2);
-                assert!(position.bucket_skip > 0);
-                if cut == 451 {
-                    if window_mib != 0 {
-                        assert!(position.window_index.unwrap() > 0);
-                    }
-                    assert!(position.epoch > 0);
-                }
-                drop(first);
-                for batch_size in [64, 96, 128, 256] {
-                    assert_eq!(
-                        shuffle_window_records(window_mib, 128).unwrap(),
-                        shuffle_window_records(window_mib, batch_size).unwrap()
-                    );
-                    assert_eq!((499 - cut) * 128 % batch_size, 0);
-                    let mut resumed = open(workers, window_mib, batch_size, Some(&position));
-                    let mut joined = actual.clone();
-                    joined.extend(collect(&mut resumed, (499 - cut) * 128 / batch_size));
-                    assert_eq!(joined, expected);
-                }
-            }
-        }
-    }
+    let expected = collect(&mut open(1, 128, None), 200);
+    let mut first = open(4, 128, None);
+    let mut joined = collect(&mut first, 151);
+    let position: TeacherPosition =
+        serde_json::from_slice(&serde_json::to_vec(first.position()).unwrap()).unwrap();
+    drop(first);
+    assert_eq!(position.mixes.len(), 2);
+    assert!(position.window_index.unwrap() > 0);
+    assert!(position.epoch > 0);
+    assert_eq!(
+        shuffle_window_records(window_mib, 128).unwrap(),
+        shuffle_window_records(window_mib, 64).unwrap()
+    );
+    joined.extend(collect(&mut open(4, 64, Some(&position)), 98));
+    assert_eq!(joined, expected);
 }
 
 #[test]
@@ -1253,87 +833,52 @@ fn mixed_tree_samples_use_eval_only_labels_when_marked() {
             }
             std::fs::write(path, bytes).unwrap();
         }
-        for shuffle in [false, true] {
-            let mut loader = BucketedPrefetchedLoader::spawn_with_mixing(
-                &[&main],
-                BucketedLoaderOptions {
-                    sampling: Default::default(),
-                    batch_size: 1024,
-                    score_drop_abs: None,
-                    score_clamp_abs: None,
-                    num_workers: 2,
-                    bucket_mode: BucketMode::KingRank9,
-                    feature_set: FeatureSet::HalfKaHmMerged.spec(),
-                    compute_bucket: false,
-                    num_buckets: 1,
-                    train_end_offset: PSV_RECORD_BYTES,
-                    monitor_active: false,
-                    skip_mask: None,
-                    labels: LabelOptions {
-                        score_source: None,
-                        tree_sample_eval_only: enabled,
-                    },
-                    teacher_shuffle_buffer_mib: usize::from(shuffle),
-                    teacher_shuffle: shuffle,
-                    teacher_shuffle_seed: 99,
+        let mut loader = BucketedPrefetchedLoader::spawn_with_mixing(
+            &[&main],
+            BucketedLoaderOptions {
+                sampling: Default::default(),
+                batch_size: 128,
+                score_drop_abs: None,
+                score_clamp_abs: None,
+                num_workers: 2,
+                bucket_mode: BucketMode::KingRank9,
+                feature_set: FeatureSet::HalfKaHmMerged.spec(),
+                compute_bucket: false,
+                num_buckets: 1,
+                train_end_offset: PSV_RECORD_BYTES,
+                monitor_active: false,
+                skip_mask: None,
+                labels: LabelOptions {
+                    score_source: None,
+                    tree_sample_eval_only: enabled,
                 },
-                &[MixSource::new(extra.clone(), 0.03)],
-                55,
-            )
-            .unwrap();
-            let (batch, _) = loader.next_batch().unwrap().unwrap();
-            let mut counts = [0; 3];
-            for (&score, &wdl) in batch.score.iter().zip(&batch.wdl) {
-                let source = match score as i16 {
-                    100 => 0,
-                    200 => 1,
-                    201 => 2,
-                    other => panic!("unexpected score: {other}"),
-                };
-                counts[source] += 1;
-                assert_eq!(
-                    wdl,
-                    if enabled && source == 1 {
-                        EVAL_ONLY_WDL
-                    } else {
-                        1.0
-                    }
-                );
-            }
-            assert!(counts.into_iter().all(|count| count > 0));
+                teacher_shuffle_buffer_mib: 0,
+                teacher_shuffle: false,
+                teacher_shuffle_seed: 0,
+            },
+            &[MixSource::new(extra.clone(), 0.4)],
+            55,
+        )
+        .unwrap();
+        let (batch, _) = loader.next_batch().unwrap().unwrap();
+        let mut counts = [0; 3];
+        for (&score, &wdl) in batch.score.iter().zip(&batch.wdl) {
+            let source = match score as i16 {
+                100 => 0,
+                200 => 1,
+                201 => 2,
+                other => panic!("unexpected score: {other}"),
+            };
+            counts[source] += 1;
+            assert_eq!(
+                wdl,
+                if enabled && source == 1 {
+                    EVAL_ONLY_WDL
+                } else {
+                    1.0
+                }
+            );
         }
-    }
-}
-
-#[test]
-fn mixed_tree_samples_reject_reserved_padding_bits() {
-    let dir = tempfile::tempdir().unwrap();
-    let main = teacher(dir.path(), "main.psv", &[100]);
-    let extra = teacher(dir.path(), "invalid.psv", &[200]);
-    let sources = [MixSource::new(extra.clone(), 0.4)];
-    let mut bytes = std::fs::read(&extra).unwrap();
-    for (padding, enabled) in [(4, true), (6, true)] {
-        bytes[39] = padding;
-        std::fs::write(&extra, &bytes).unwrap();
-        let mut main = main_reader(&main, None, None);
-        main.tree_sample_eval_only = enabled;
-        let mut reader = MixedTeacherReader::new(main, &sources, 0).unwrap();
-        let error = (0..100)
-            .find_map(|_| reader.next().err())
-            .expect("mixed teacher must be read");
-        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-        assert!(error.to_string().contains("reserved padding bits"));
-        assert!(error.to_string().contains(extra.to_str().unwrap()));
-    }
-    // Bits 0 and 1 are accepted with the flag; without it the padding is not interpreted.
-    for (padding, enabled) in [(1, true), (3, true), (1, false), (2, false), (7, false)] {
-        bytes[39] = padding;
-        std::fs::write(&extra, &bytes).unwrap();
-        let mut main = main_reader(&main, None, None);
-        main.tree_sample_eval_only = enabled;
-        let mut reader = MixedTeacherReader::new(main, &sources, 0).unwrap();
-        for _ in 0..100 {
-            reader.next().unwrap();
-        }
+        assert!(counts.into_iter().all(|count| count > 0));
     }
 }

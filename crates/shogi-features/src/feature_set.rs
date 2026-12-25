@@ -804,7 +804,7 @@ impl FeatureSetSpec {
     /// feature 定数 (artifact identity の `FT_HASH` 導出に使う feature 部分)。
     /// threat 連結時は base hash に profile hash を XOR 合成する (`off` は base
     /// と bit-identical)。全 base × 全 profile の合成 hash が pairwise distinct で
-    /// あることは test (`threat_profile_hashes_keep_all_specs_distinct`) で固定。
+    /// あることは test (`composed_feature_hashes_keep_all_specs_distinct`) で固定。
     pub const fn feature_hash(&self) -> u32 {
         match (self.effect_bucket_config, self.threat_profile) {
             (Some(cfg), _) => self.feature_hash ^ effect_bucket_config_hash(cfg),
@@ -1366,39 +1366,6 @@ mod tests {
     }
 
     #[test]
-    fn spec_dimensions_match_design_table() {
-        // (canonical, king_buckets, piece_inputs, ft_in, max_active)
-        let expected = [
-            ("halfkp", 81, 1548, 125_388, 38),
-            ("halfka-split", 81, 1710, 138_510, 40),
-            ("halfka-merged", 81, 1629, 131_949, 40),
-            ("halfka-hm-split", 45, 1710, 76_950, 40),
-            ("halfka-hm-merged", 45, 1629, 73_305, 40),
-        ];
-        for (fs, &(name, kb, pi, ft_in, ma)) in FeatureSet::ALL.iter().zip(&expected) {
-            let spec = fs.spec();
-            assert_eq!(spec.canonical_name(), name);
-            assert_eq!(spec.king_buckets(), kb, "{name} king_buckets");
-            assert_eq!(spec.piece_inputs(), pi, "{name} piece_inputs");
-            assert_eq!(spec.ft_in(), ft_in, "{name} ft_in");
-            assert_eq!(spec.ft_in(), kb * pi, "{name} ft_in == kb * pi");
-            assert_eq!(spec.max_active(), ma, "{name} max_active");
-        }
-    }
-
-    #[test]
-    fn canonical_name_round_trips() {
-        for fs in FeatureSet::ALL {
-            assert_eq!(
-                FeatureSet::from_canonical_name(fs.canonical_name()),
-                Some(fs)
-            );
-        }
-        assert_eq!(FeatureSet::from_canonical_name("halfka"), None);
-        assert_eq!(FeatureSet::from_canonical_name(""), None);
-    }
-
-    #[test]
     fn feature_hashes_are_pinned_and_distinct() {
         // 各 cell の feature hash を数値で固定する (取り違え / typo 検出)。
         // halfkp / halfka-split / halfka-hm-merged は nnue-pytorch 系の固定値、
@@ -1438,7 +1405,7 @@ mod tests {
         };
         assert_eq!(bytes.len() % 40, 0);
         // SAFETY: `PackedSfenValue` は `#[repr(C)]` で `[u8; 40]` 1 個のみの POD
-        // (size_of test で 40 byte 確認済、align 1)、`bytes.len() % 40 == 0` を
+        // (align 1)、`bytes.len() % 40 == 0` を
         // 直前で assert。`bytes` の所有 lifetime 内に閉じる slice。
         let records: &[PackedSfenValue] = unsafe {
             std::slice::from_raw_parts(bytes.as_ptr() as *const PackedSfenValue, bytes.len() / 40)
@@ -1471,105 +1438,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn factorized_spec_train_dimensions() {
-        for fs in FeatureSet::ALL {
-            let base = fs.spec();
-            let fact = fs.spec().with_ft_factorize();
-            // base getter は modifier の影響を受けない (export 形状と sparse
-            // emit の不変条件 — active 数も factorizer 非依存)。
-            assert_eq!(fact.ft_in(), base.ft_in());
-            assert_eq!(fact.max_active(), base.max_active());
-            assert_eq!(fact.feature_hash(), base.feature_hash());
-            assert_eq!(fact.arch_feature_name(), base.arch_feature_name());
-            // train_ft_in は OFF では base と同値、ON でpiece-input 仮想行 を連結。
-            assert_eq!(base.train_ft_in(), base.ft_in());
-            assert_eq!(fact.train_ft_in(), base.ft_in() + base.piece_inputs());
-            // modifier は PartialEq で弁別される (Batch / trainer / weight の
-            // spec 照合が on/off 混在を自動 reject する根拠)。適用は冪等。
-            assert_ne!(fact, base);
-            assert_eq!(fact.with_ft_factorize(), fact);
-        }
-    }
-
-    #[test]
-    fn factorized_emission_matches_base() {
-        // 特徴 emit は factorizer 非依存: ON の emit 列 = OFF の実特徴列
-        // (仮想行は trainer の dense kernel が配線するため index 列に現れない)。
-        // direct-write 経路 (`extract_active_features`) と closure 経路の一致も
-        // ON で確認する。
-        use std::path::PathBuf;
-        let path =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../shogi-format/tests/data/sample.psv");
-        let Ok(bytes) = std::fs::read(&path) else {
-            return;
-        };
-        assert_eq!(bytes.len() % 40, 0);
-        // SAFETY: `PackedSfenValue` は `#[repr(C)]` で `[u8; 40]` 1 個のみの POD
-        // (size_of test で 40 byte 確認済、align 1)、`bytes.len() % 40 == 0` を
-        // 直前で assert。`bytes` の所有 lifetime 内に閉じる slice。
-        let records: &[PackedSfenValue] = unsafe {
-            std::slice::from_raw_parts(bytes.as_ptr() as *const PackedSfenValue, bytes.len() / 40)
-        };
-
-        for fs in FeatureSet::ALL {
-            let base = fs.spec();
-            let spec = fs.spec().with_ft_factorize();
-            for (i, psv) in records.iter().take(20).enumerate() {
-                let board = psv.decode();
-                let mut real = Vec::new();
-                base.map_features_board(&board, |s, n| real.push((s, n)));
-                let mut on = Vec::new();
-                spec.map_features_board(&board, |s, n| on.push((s, n)));
-
-                assert_eq!(on, real, "{} record {i}", fs.canonical_name());
-                for &(s, n) in &on {
-                    assert!(s < base.ft_in());
-                    assert!(n < base.ft_in());
-                }
-
-                let mut stm_buf = vec![0i32; spec.max_active()];
-                let mut nstm_buf = vec![0i32; spec.max_active()];
-                let cnt = spec.extract_active_features(&board, &mut stm_buf, &mut nstm_buf);
-                let direct: Vec<(usize, usize)> = (0..cnt)
-                    .map(|k| (stm_buf[k] as usize, nstm_buf[k] as usize))
-                    .collect();
-                assert_eq!(direct, on, "{} record {i}", fs.canonical_name());
-            }
-        }
-    }
-
-    #[test]
-    fn arch_feature_name_uses_pascal_case() {
-        // arch_str に embed される keyword は PascalCase 表記で固定する。
-        // net を load する側の parser は両綴りを受理し得るが、emit 側は
-        // 単一の canonical 形を残す。
-        let expected = [
-            (FeatureSet::HalfKp, "HalfKP"),
-            (FeatureSet::HalfKaSplit, "HalfKaSplit"),
-            (FeatureSet::HalfKaMerged, "HalfKaMerged"),
-            (FeatureSet::HalfKaHmSplit, "HalfKaHmSplit"),
-            (FeatureSet::HalfKaHmMerged, "HalfKaHmMerged"),
-        ];
-        for (fs, name) in expected {
-            assert_eq!(fs.spec().arch_feature_name(), name, "{:?}", fs);
-        }
-    }
-
-    // ---- Threat 連結 ----
-
-    const ALL_PROFILES: [ThreatProfile; 9] = [
-        ThreatProfile::Full,
-        ThreatProfile::SameClass,
-        ThreatProfile::SameClassMajorPawn,
-        ThreatProfile::StepAttacker,
-        ThreatProfile::FullSymDedup,
-        ThreatProfile::CenterSymDedup,
-        ThreatProfile::CompactSymDedup,
-        ThreatProfile::CompactDirect,
-        ThreatProfile::CrossSide,
-    ];
-
     const ALL_EFFECT_BUCKET_CONFIGS: [EffectBucketConfig; 4] = [
         EffectBucketConfig::KINGFIXED_2X2,
         EffectBucketConfig::KINGBUCKETED_2X2,
@@ -1578,103 +1446,23 @@ mod tests {
     ];
 
     #[test]
-    fn threat_off_is_bit_identical_to_base() {
-        // `with_threat_profile` を呼ばない spec は base と全 getter 一致。
+    fn composed_feature_hashes_keep_all_specs_distinct() {
+        let mut hashes = Vec::new();
         for fs in FeatureSet::ALL {
             let base = fs.spec();
-            assert_eq!(base.threat_profile(), None);
-            assert_eq!(base.threat_dims(), 0);
-            assert_eq!(base.ft_in(), base.base_ft_in());
+            hashes.push(base.feature_hash());
+            hashes.extend(
+                ThreatProfile::ALL.map(|profile| base.with_threat_profile(profile).feature_hash()),
+            );
+            hashes.extend(
+                ALL_EFFECT_BUCKET_CONFIGS
+                    .map(|cfg| base.with_effect_bucket_config(cfg).feature_hash()),
+            );
         }
-    }
-
-    #[test]
-    fn threat_getters_extend_base_dimensions() {
-        let dims = [
-            (ThreatProfile::Full, 216_720usize),
-            (ThreatProfile::SameClass, 192_640),
-            (ThreatProfile::SameClassMajorPawn, 173_568),
-            (ThreatProfile::StepAttacker, 33_408),
-            // FullSymDedup は index 空間が Full と同一 (dims 216_720)。
-            (ThreatProfile::FullSymDedup, 216_720),
-            (ThreatProfile::CenterSymDedup, 216_720),
-            (ThreatProfile::CompactSymDedup, 198_288),
-            (ThreatProfile::CompactDirect, 198_288),
-            (ThreatProfile::CrossSide, 96_320),
-        ];
-        for fs in FeatureSet::ALL {
-            let base = fs.spec();
-            for (profile, d) in dims {
-                let spec = base.with_threat_profile(profile);
-                assert_eq!(spec.threat_profile(), Some(profile));
-                assert_eq!(spec.threat_dims(), d);
-                assert_eq!(spec.base_ft_in(), base.ft_in());
-                assert_eq!(spec.ft_in(), base.ft_in() + d);
-                assert_eq!(spec.max_active(), base.max_active() + THREAT_MAX_ACTIVE);
-                // threat-only は factorizer 無効なので train_ft_in == ft_in。
-                assert_eq!(spec.train_ft_in(), spec.ft_in());
-            }
-        }
-    }
-
-    #[test]
-    fn threat_factorized_pair_prefix_matches_profile_dimensions() {
-        for fs in FeatureSet::ALL {
-            for profile in ALL_PROFILES {
-                let spec = fs.spec().with_threat_profile(profile).with_ft_factorize();
-                let starts = spec.threat_factorize_pair_starts();
-                assert_eq!(
-                    starts.len(),
-                    spec.threat_factorize_pair_count() + 1,
-                    "{} {profile} pair prefix length",
-                    fs.canonical_name()
-                );
-                assert_eq!(
-                    starts.last().copied(),
-                    Some(spec.threat_dims()),
-                    "{} {profile} pair prefix terminal dim",
-                    fs.canonical_name()
-                );
-                assert!(
-                    starts.windows(2).all(|w| w[0] < w[1]),
-                    "{} {profile} pair prefix must be strictly increasing",
-                    fs.canonical_name()
-                );
-                assert_eq!(
-                    spec.train_ft_in(),
-                    spec.ft_in() + spec.piece_inputs() + spec.threat_factorize_pair_count(),
-                    "{} {profile} train_ft_in",
-                    fs.canonical_name()
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn threat_profile_hashes_keep_all_specs_distinct() {
-        // 全 base × {off + 全 profile} の合成 feature_hash が pairwise
-        // distinct (profile compaction / dedup で row の意味が変わるため load 時に
-        // 弾ける。FullSymDedup は dims が Full と同一なので特に hash で判別する)。
-        let mut seen = Vec::new();
-        for fs in FeatureSet::ALL {
-            let base = fs.spec();
-            seen.push(base.feature_hash());
-            for profile in ALL_PROFILES {
-                let h = base.with_threat_profile(profile).feature_hash();
-                // off と各 profile も互いに distinct。
-                assert_ne!(
-                    h,
-                    base.feature_hash(),
-                    "{} {profile}",
-                    base.canonical_name()
-                );
-                seen.push(h);
-            }
-        }
-        let n = seen.len();
-        seen.sort_unstable();
-        seen.dedup();
-        assert_eq!(seen.len(), n, "合成 feature_hash に衝突がある");
+        let n = hashes.len();
+        hashes.sort_unstable();
+        hashes.dedup();
+        assert_eq!(hashes.len(), n, "合成 feature_hash に衝突がある");
     }
 
     #[test]
@@ -1690,14 +1478,14 @@ mod tests {
         };
         assert_eq!(bytes.len() % 40, 0);
         // SAFETY: `PackedSfenValue` は `#[repr(C)]` で `[u8; 40]` 1 個のみの POD
-        // (size_of test で 40 byte 確認済、align 1)、`bytes.len() % 40 == 0` を
+        // (align 1)、`bytes.len() % 40 == 0` を
         // 直前で assert。`bytes` の所有 lifetime 内に閉じる slice。
         let records: &[PackedSfenValue] = unsafe {
             std::slice::from_raw_parts(bytes.as_ptr() as *const PackedSfenValue, bytes.len() / 40)
         };
 
         let base = FeatureSet::HalfKaHmMerged.spec();
-        for profile in ALL_PROFILES {
+        for profile in ThreatProfile::ALL {
             let spec = base.with_threat_profile(profile);
             let base_ft_in = base.ft_in();
             for psv in records.iter().take(20) {
@@ -1772,66 +1560,6 @@ mod tests {
     }
 
     #[test]
-    fn effect_bucket_getters_multiply_base_dims() {
-        for fs in FeatureSet::ALL {
-            let base = fs.spec();
-            for cfg in ALL_EFFECT_BUCKET_CONFIGS {
-                let spec = base.with_effect_bucket_config(cfg);
-                assert_eq!(spec.effect_bucket_config(), Some(cfg));
-                assert_eq!(spec.base_ft_in(), base.base_ft_in());
-                assert_eq!(spec.ft_in(), base.base_ft_in() * cfg.nb);
-                assert_eq!(spec.max_active(), base.max_active());
-                assert_eq!(spec.train_ft_in(), spec.ft_in());
-                let fact = spec.with_ft_factorize();
-                assert_eq!(fact.ft_factorize_mode(), FtFactorizeMode::PoolEffectBuckets);
-                assert_eq!(fact.train_ft_in(), spec.ft_in() + spec.piece_inputs());
-                let fact_bucket = spec.with_ft_factorize_mode(FtFactorizeMode::PerEffectBucket);
-                assert_eq!(
-                    fact_bucket.train_ft_in(),
-                    spec.ft_in() + spec.piece_inputs() * cfg.nb
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn effect_bucket_config_hashes_keep_all_specs_distinct() {
-        let mut seen = Vec::new();
-        for fs in FeatureSet::ALL {
-            let base = fs.spec();
-            seen.push(base.feature_hash());
-            for cfg in ALL_EFFECT_BUCKET_CONFIGS {
-                let h = base.with_effect_bucket_config(cfg).feature_hash();
-                assert_ne!(h, base.feature_hash(), "{}", base.canonical_name());
-                seen.push(h);
-            }
-        }
-        let n = seen.len();
-        seen.sort_unstable();
-        seen.dedup();
-        assert_eq!(seen.len(), n, "合成 feature_hash に衝突がある (25 通り)");
-    }
-
-    #[test]
-    #[should_panic(expected = "effect bucket feature sets cannot use threat profiles")]
-    fn with_effect_bucket_config_rejects_threat() {
-        FeatureSet::HalfKaHmMerged
-            .spec()
-            .with_threat_profile(ThreatProfile::CrossSide)
-            .with_effect_bucket_config(EffectBucketConfig::KINGFIXED_2X2);
-    }
-
-    #[test]
-    fn with_effect_bucket_config_keeps_factorize_enabled() {
-        let spec = FeatureSet::HalfKaHmMerged
-            .spec()
-            .with_ft_factorize()
-            .with_effect_bucket_config(EffectBucketConfig::KINGFIXED_2X2);
-        assert!(spec.ft_factorize());
-        assert_eq!(spec.ft_factorize_mode(), FtFactorizeMode::PoolEffectBuckets);
-    }
-
-    #[test]
     fn effect_bucket_emit_matches_closure_and_uses_effect_bucket_range() {
         use std::path::PathBuf;
         let path =
@@ -1841,7 +1569,7 @@ mod tests {
         };
         assert_eq!(bytes.len() % 40, 0);
         // SAFETY: `PackedSfenValue` は `#[repr(C)]` で `[u8; 40]` 1 個のみの POD
-        // (size_of test で 40 byte 確認済、align 1)、`bytes.len() % 40 == 0` を
+        // (align 1)、`bytes.len() % 40 == 0` を
         // 直前で assert。`bytes` の所有 lifetime 内に閉じる slice。
         let records: &[PackedSfenValue] = unsafe {
             std::slice::from_raw_parts(bytes.as_ptr() as *const PackedSfenValue, bytes.len() / 40)

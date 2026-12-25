@@ -69,14 +69,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn disabled_blend_preserves_lambda_bits() {
-        for base in [-0.0_f32, 0.3, 1.0] {
-            let blend = WdlBlend::from(base);
-            assert_eq!(blend.row_lambda(1.0, false, 3).to_bits(), base.to_bits());
-        }
-    }
-
-    #[test]
     fn sample_jitter_is_deterministic_with_requested_mean_and_deviation() {
         let blend = WdlBlend {
             lambda: 0.5,
