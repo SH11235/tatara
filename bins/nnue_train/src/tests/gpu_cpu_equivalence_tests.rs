@@ -2190,7 +2190,7 @@ fn inverse_index_phase_kernels_match_cpu() -> Result<(), Box<dyn std::error::Err
         // stream の完了を待つ同期点まで生存する device allocation。
         cuda_launch! {
             kernel: build_feature_counts, stream: stream, module: module,
-            config: cfg_1d(batch * max_active),
+            config: cfg_active_features(batch, max_active),
             args: [slice(idx_dev), slice(nnz_dev), slice(counts_dev),
                    batch as u32, max_active as u32, ft_in as u32]
         }
@@ -2209,7 +2209,7 @@ fn inverse_index_phase_kernels_match_cpu() -> Result<(), Box<dyn std::error::Err
         // stream の完了を待つ同期点まで生存する device allocation。
         cuda_launch! {
             kernel: scatter_positions, stream: stream, module: module,
-            config: cfg_1d(batch * max_active),
+            config: cfg_active_features(batch, max_active),
             args: [slice(idx_dev), slice(nnz_dev), slice(offsets_dev), slice(write_ctr_dev),
                    slice(positions_dev), batch as u32, max_active as u32, ft_in as u32]
         }
@@ -2378,7 +2378,7 @@ fn inverse_index_pipeline_matches_sparse_ft_backward_cpu() -> Result<(), Box<dyn
             // stream の完了を待つ同期点まで生存する device allocation。
             cuda_launch! {
                 kernel: build_feature_counts, stream: stream, module: module,
-                config: cfg_1d(batch * nnz),
+                config: cfg_active_features(batch, nnz),
                 args: [slice(idx_dev), slice(nnz_arr_dev), slice(counts_dev),
                        batch as u32, nnz as u32, ft_in as u32]
             }
@@ -2397,7 +2397,7 @@ fn inverse_index_pipeline_matches_sparse_ft_backward_cpu() -> Result<(), Box<dyn
             // stream の完了を待つ同期点まで生存する device allocation。
             cuda_launch! {
                 kernel: scatter_positions, stream: stream, module: module,
-                config: cfg_1d(batch * nnz),
+                config: cfg_active_features(batch, nnz),
                 args: [slice(idx_dev), slice(nnz_arr_dev), slice(offsets_dev), slice(write_ctr_dev),
                        slice(positions_dev), batch as u32, nnz as u32, ft_in as u32]
             }

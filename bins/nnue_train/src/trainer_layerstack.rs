@@ -554,9 +554,8 @@ impl GpuTrainer {
         Ok(())
     }
 
-    /// Marks the FT rows either perspective uses in this batch in `ws.ft_active_rows`.
+    /// Marks the FT rows either perspective uses in this batch in the zeroed `ws.ft_active_rows`.
     fn mark_ft_active_rows(&self, b: usize) -> Result<(), Box<dyn std::error::Error>> {
-        memset_zero(&self.stream, &self.ws.ft_active_rows)?;
         let max_active = self.ws.max_active;
         unsafe {
             // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
@@ -565,7 +564,7 @@ impl GpuTrainer {
             // kernel が捨てる。
             cuda_launch! {
                 kernel: mark_active_feature_rows,
-                stream: self.stream, module: self.module, config: cfg_1d(b * max_active),
+                stream: self.stream, module: self.module, config: cfg_active_features(b, max_active),
                 args: [slice(self.ws.stm_idx_dev), slice(self.ws.nstm_idx_dev),
                        slice(self.gather_counts()), slice(self.ws.ft_active_rows),
                        b as u32, max_active as u32, self.ws.ft_in as u32]
@@ -8258,8 +8257,18 @@ impl GpuTrainer {
         {
             self.ft_grad_active_rows_only = active_rows_only;
             if active_rows_only {
-                self.mark_ft_active_rows(b)?;
+                memset_zero(&self.stream, &self.ws.ft_active_rows)?;
             }
+        }
+        #[cfg(feature = "native")]
+        let interleaved = self.stm_index.as_ref().filter(|_| active_rows_only);
+        // The interleaved gather runs once both indices exist, so counting their references can
+        // mark the rows. The other gathers need the rows of both sides before the second index.
+        #[cfg(feature = "native")]
+        let mark_while_counting = interleaved.is_some();
+        #[cfg(feature = "native")]
+        if active_rows_only && !mark_while_counting {
+            self.mark_ft_active_rows(b)?;
         }
         #[cfg(feature = "native")]
         let tiled = self.sampling.is_none()
@@ -8275,8 +8284,6 @@ impl GpuTrainer {
         if tiled {
             memset_zero(&self.stream, &self.ft_w_grad)?;
         }
-        #[cfg(feature = "native")]
-        let interleaved = self.stm_index.as_ref().filter(|_| active_rows_only);
         for (iter_idx, idx_dev) in [&self.ws.stm_idx_dev, &self.ws.nstm_idx_dev]
             .into_iter()
             .enumerate()
@@ -8314,14 +8321,25 @@ impl GpuTrainer {
                 )?;
                 &plan.indices
             } else if let Some(dense) = &self.dense_rows {
-                self.split_dense_rows(dense, iter_idx, idx_dev, b)?;
+                self.split_dense_rows(dense, iter_idx, idx_dev, b, mark_while_counting)?;
                 &dense.lists[iter_idx]
+            } else if mark_while_counting {
+                // SAFETY: the mask and the counts have one entry per real row.
+                unsafe {
+                    cuda_launch! {
+                        kernel: count_and_mark_features, stream: self.stream, module: self.module,
+                        config: cfg_active_features(b, max_active),
+                        args: [slice(idx_dev), slice(counts), slice(self.ws.feat_counts),
+                               slice(self.ws.ft_active_rows), b_u32, max_active as u32, ft_in as u32]
+                    }
+                }?;
+                idx_dev
             } else {
                 idx_dev
             };
             let index_rows = self.ws.feat_counts.len();
             #[cfg(feature = "native")]
-            let counted = self.dense_rows.is_some();
+            let counted = self.dense_rows.is_some() || mark_while_counting;
             #[cfg(not(feature = "native"))]
             let counted = false;
             if index_rows == ft_in && !counted {
@@ -8332,7 +8350,7 @@ impl GpuTrainer {
                     cuda_launch! {
                         kernel: build_feature_counts,
                         stream: self.stream, module: self.module,
-                        config: cfg_1d(b * max_active),
+                        config: cfg_active_features(b, max_active),
                         args: [
                             slice(idx_dev),
                             slice(counts),
@@ -8413,7 +8431,7 @@ impl GpuTrainer {
                 cuda_launch! {
                     kernel: scatter_positions,
                     stream: self.stream, module: self.module,
-                    config: cfg_1d(b * max_active),
+                    config: cfg_active_features(b, max_active),
                     args: [
                         slice(idx_dev),
                         slice(counts),

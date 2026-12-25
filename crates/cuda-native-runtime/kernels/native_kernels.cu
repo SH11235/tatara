@@ -3647,6 +3647,29 @@ extern "C" __global__ void dense_bias_grad_tiled(
     }
 }
 
+// Calls `visit(position, i)` for every active slot `i` of the position this warp owns, 32 slots at a
+// time up to the position's own count.
+template <typename Visit>
+__device__ __forceinline__ void visit_active_slots(
+    const int* nonzero_counts, unsigned int batch, unsigned int max_active, Visit visit
+) {
+    const unsigned int position = blockIdx.x * (blockDim.x / warpSize) + threadIdx.x / warpSize;
+    if (position >= batch) {
+        return;
+    }
+    const int count = min(nonzero_counts[position], static_cast<int>(max_active));
+    for (int slot = threadIdx.x % warpSize; slot < count; slot += warpSize) {
+        visit(position, position * max_active + slot);
+    }
+}
+
+// Every store writes the same value, so threads that reach a row together need no atomic.
+__device__ __forceinline__ void mark_feature_row(unsigned int* active_rows, unsigned int feature) {
+    if (active_rows[feature] == 0) {
+        active_rows[feature] = 1;
+    }
+}
+
 extern "C" __global__ void build_feature_counts(
     const int* indices,
     unsigned long long,
@@ -3658,19 +3681,28 @@ extern "C" __global__ void build_feature_counts(
     unsigned int max_active,
     unsigned int columns
 ) {
-    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= batch * max_active) {
-        return;
-    }
-    const unsigned int row = i / max_active;
-    const unsigned int slot = i % max_active;
-    if (static_cast<int>(slot) >= nonzero_counts[row]) {
-        return;
-    }
-    const int feature = indices[i];
-    if (feature >= 0 && static_cast<unsigned int>(feature) < columns) {
-        atomicAdd(counts + feature, 1U);
-    }
+    visit_active_slots(nonzero_counts, batch, max_active, [&](unsigned int, unsigned int i) {
+        const int feature = indices[i];
+        if (feature >= 0 && static_cast<unsigned int>(feature) < columns) {
+            atomicAdd(counts + feature, 1U);
+        }
+    });
+}
+
+// `build_feature_counts` that also sets `active_rows` for the counted features.
+extern "C" __global__ void count_and_mark_features(
+    const int* indices, unsigned long long, const int* nonzero_counts, unsigned long long,
+    unsigned int* counts, unsigned long long, unsigned int* active_rows, unsigned long long,
+    unsigned int batch, unsigned int max_active, unsigned int columns
+) {
+    visit_active_slots(nonzero_counts, batch, max_active, [&](unsigned int, unsigned int i) {
+        const int feature = indices[i];
+        if (feature >= 0 && static_cast<unsigned int>(feature) < columns) {
+            if (atomicAdd(counts + feature, 1U) == 0) {
+                active_rows[feature] = 1;
+            }
+        }
+    });
 }
 
 // Sets `active_rows[feature] = 1` for every feature either perspective uses in the batch. The
@@ -3688,21 +3720,13 @@ extern "C" __global__ void mark_active_feature_rows(
     unsigned int max_active,
     unsigned int columns
 ) {
-    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= batch * max_active) {
-        return;
-    }
-    if (static_cast<int>(i % max_active) >= nonzero_counts[i / max_active]) {
-        return;
-    }
-    const int stm_feature = stm_indices[i];
-    if (stm_feature >= 0 && static_cast<unsigned int>(stm_feature) < columns) {
-        atomicOr(active_rows + stm_feature, 1U);
-    }
-    const int nstm_feature = nstm_indices[i];
-    if (nstm_feature >= 0 && static_cast<unsigned int>(nstm_feature) < columns) {
-        atomicOr(active_rows + nstm_feature, 1U);
-    }
+    visit_active_slots(nonzero_counts, batch, max_active, [&](unsigned int, unsigned int i) {
+        for (const int feature : {stm_indices[i], nstm_indices[i]}) {
+            if (feature >= 0 && static_cast<unsigned int>(feature) < columns) {
+                mark_feature_row(active_rows, feature);
+            }
+        }
+    });
 }
 
 extern "C" __global__ void prefix_sum_block_local(
@@ -3800,20 +3824,13 @@ extern "C" __global__ void scatter_positions(
     unsigned int max_active,
     unsigned int columns
 ) {
-    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= batch * max_active) {
-        return;
-    }
-    const unsigned int row = i / max_active;
-    const unsigned int slot = i % max_active;
-    if (static_cast<int>(slot) >= nonzero_counts[row]) {
-        return;
-    }
-    const int feature = indices[i];
-    if (feature >= 0 && static_cast<unsigned int>(feature) < columns) {
-        const unsigned int rank = atomicAdd(write_counters + feature, 1U);
-        positions[offsets[feature] + rank] = row;
-    }
+    visit_active_slots(nonzero_counts, batch, max_active, [&](unsigned int row, unsigned int i) {
+        const int feature = indices[i];
+        if (feature >= 0 && static_cast<unsigned int>(feature) < columns) {
+            const unsigned int rank = atomicAdd(write_counters + feature, 1U);
+            positions[offsets[feature] + rank] = row;
+        }
+    });
 }
 
 __device__ void gather_feature_gradient(
@@ -7415,35 +7432,38 @@ extern "C" __global__ void ft_dense_rows_slots(
 
 // Moves the references to `n` chosen rows from the index into a matrix of sampling factors with
 // one row per position, and counts the remaining references per feature. `columns` maps a feature
-// and `slots` a position to its place in the matrix (`UINT_MAX` without one). The caller zeroes
-// the matrix and `row_counts`.
+// and `slots` a position to its place in the matrix (`UINT_MAX` without one). `mark` also sets
+// `active_rows` for every referenced row, moved or not. `n` is even. The caller zeroes the matrix
+// and `row_counts`.
 extern "C" __global__ void ft_dense_rows_split(
     const int* indices, unsigned long long, const int* counts, unsigned long long,
     const unsigned* columns, unsigned long long, const unsigned* slots, unsigned long long,
     const float* factors, unsigned long long, int* rest, unsigned long long,
     unsigned* row_counts, unsigned long long, __half* matrix, unsigned long long,
-    unsigned batch, unsigned max_active, unsigned n, unsigned rows) {
-    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= batch * max_active) return;
-    const unsigned position = i / max_active;
-    if (static_cast<int>(i % max_active) >= counts[position]) return;
-    const int feature = indices[i];
-    if (feature < 0 || static_cast<unsigned>(feature) >= rows) {
-        rest[i] = -1;
-        return;
-    }
-    const unsigned slot = slots[position];
-    bool move = columns[feature] != 0xffffffffU && slot != 0xffffffffU
-        && factors[position] < 65504.f;
-    // The matrix holds one reference per position and row, so a repeated one stays in the index.
-    for (unsigned k = position * max_active; move && k < i; ++k) move = indices[k] != feature;
-    if (move) {
-        rest[i] = -1;
-        matrix[static_cast<unsigned long long>(slot) * n + columns[feature]] = __float2half(factors[position]);
-    } else {
-        rest[i] = feature;
-        atomicAdd(row_counts + feature, 1U);
-    }
+    unsigned* active_rows, unsigned long long,
+    unsigned batch, unsigned max_active, unsigned n, unsigned rows, unsigned mark) {
+    visit_active_slots(counts, batch, max_active, [&](unsigned position, unsigned i) {
+        const int feature = indices[i];
+        if (feature < 0 || static_cast<unsigned>(feature) >= rows) {
+            rest[i] = -1;
+            return;
+        }
+        if (mark) mark_feature_row(active_rows, feature);
+        const unsigned column = columns[feature], slot = slots[position];
+        bool move = column != 0xffffffffU && slot != 0xffffffffU && factors[position] < 65504.f;
+        if (move) {
+            // The matrix holds one reference per position and row, so a repeated one stays in the
+            // index. The nonzero factor is the same for the whole matrix row, so OR-ing it in
+            // again changes nothing and returns that the cell was taken.
+            const auto cell = static_cast<unsigned long long>(slot) * n + column;
+            const unsigned shift = 16 * (cell % 2);
+            const unsigned value = __half_as_ushort(__float2half(factors[position]));
+            const unsigned old = atomicOr(reinterpret_cast<unsigned*>(matrix) + cell / 2, value << shift);
+            move = (old >> shift & 0xffffU) == 0;
+        }
+        rest[i] = move ? -1 : feature;
+        if (!move) atomicAdd(row_counts + feature, 1U);
+    });
 }
 
 // Copies the FP16 gradient rows of the kept positions of both perspectives to `slots`.
