@@ -45,7 +45,7 @@ impl FtUpdateWindow {
 pub(super) struct FtInterval {
     interval: u64,
     /// Steps whose gradients `ft_w_grad` holds.
-    steps: u32,
+    pub(super) steps: u32,
     rate_sums: [f32; 6],
     weight_scales: [f32; 6],
     /// Rows with a gradient from the earlier steps of the open window.

@@ -4050,6 +4050,7 @@ mod tests {
             (&["--ft-update-interval", "3"], "ft_update_interval", "3"),
             (&["--ft-u8-activation"], "ft_u8_activation", "true"),
             (&["--ft-grad-keep-from-l1"], "ft_grad_keep_from_l1", "true"),
+            (&["--ft-lazy-moments"], "ft_lazy_moments", "true"),
             (&["--ft-qa", "255"], "ft_qa", "255"),
             (&["--ft-weight-qat"], "ft_weight_qat", "true"),
             (&["--ft-weight-clamp-i8"], "ft_weight_clamp_i8", "true"),
