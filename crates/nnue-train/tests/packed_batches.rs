@@ -73,6 +73,7 @@ impl Reader<'_> {
             train_end_offset: SAMPLE.len() as u64,
             monitor_active: false,
             skip_mask: None,
+            in_check_mask: None,
             labels: LabelOptions::default(),
             teacher_shuffle_buffer_mib: self.window_mib,
             teacher_shuffle: self.window_mib != 0,

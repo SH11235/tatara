@@ -73,6 +73,7 @@ fn loader(
         train_end_offset: std::fs::metadata(&path)?.len(),
         monitor_active: false,
         skip_mask: None,
+        in_check_mask: None,
         labels: LabelOptions::default(),
         teacher_shuffle_buffer_mib: 0,
         teacher_shuffle: false,

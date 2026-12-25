@@ -238,6 +238,7 @@ fn independent_sampling_matches_routing_with_the_same_definition() {
                         train_end_offset: SAMPLE.len() as u64,
                         monitor_active: false,
                         skip_mask: None,
+                        in_check_mask: None,
                         labels: LabelOptions::default(),
                         teacher_shuffle_buffer_mib: 1,
                         teacher_shuffle: true,

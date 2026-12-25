@@ -235,6 +235,7 @@ change for real training are:
 | `--transfer-radam-momentum` | off | Use with `--optimizer sgd --resume <RAdam .ckpt> --lr <SGD learning rate>`. Imports the unquantized weights and the first gradient moment. Starts the SGD step count, learning-rate schedule, and teacher input from the beginning. Confirm the source run used `--optimizer radam` and select a new output directory or net ID. |
 | `--score-drop-abs` | none | Exclude positions with `|score| >=` this value from the loss (rejects extreme evaluations near mate) |
 | `--skip-in-check` | off | Exclude positions where the side-to-move king is in check from every training teacher (PSV or HCPE), including mixed pools and tree samples. Validation data is unchanged. |
+| `--in-check-mask <PATH>` / `--mix-in-check-mask <PATH\|none>` | none | Precomputed check results for `--skip-in-check`, so that rows are not decoded for check detection. See "Training position sampling". |
 | `--skip-mask <PATH>` | off | Exclude rows marked by an LSB-first bitmap from the primary training teacher. |
 | `--score-clamp-abs` | none | Saturate surviving positions' scores to `[-N, N]` (normalises teacher files whose encode variants clip at different ceilings) |
 | `--mix-data PATH` / `--mix-rate R` | none | Repeat in matching order to sample additional teachers; each finite rate is positive and their sum is less than 1. The remainder comes from the concatenated `--data` stream. All teachers must use the same format |
@@ -264,6 +265,24 @@ This preserves the logical resume cursor and sampling counts while results are b
 Each teacher buffers at most `1024 * threads` raw records and check results; decoded boards are not retained.
 Results are consumed in input order before mixing and shuffling, preserving batch order and resume cursors.
 The check pool is additional to the feature-extraction workers.
+
+To avoid this decoding, write the check results of each teacher once and pass them to training:
+
+```bash
+nnue-train --data <teacher.psv> --threads 16 in-check-mask --mask-output <teacher.check.bits>
+nnue-train --data <teacher.psv> --skip-in-check --in-check-mask <teacher.check.bits> ... layerstack
+```
+
+For several `--data` files, pass the same files in the same order to both commands.
+For additional teachers, write each mask with that file as `--data`, then repeat
+`--mix-in-check-mask PATH|none` once per `--mix-data` file in matching order.
+Teachers without a mask still use the check workers; when every teacher has one, no check workers are started.
+The batches, exclusion counts and resume positions are the same with and without masks, so masks can be added or removed when resuming.
+The mask depends only on the positions: teachers with the same rows and different scores can share it,
+and a mask written for `teacher.psv` also fits `teacher.psv.zst`.
+Startup checks the size of each mask and compares it with up to 65536 rows sampled across the teacher; a mismatch is an error.
+Writing a mask fails if an HCPE row cannot be decoded; with a mask, an HCPE row that sampling discards is not decoded during training.
+The masks used are recorded as `params.in_check_masks` (main teacher first).
 
 `--skip-mask <PATH>` excludes marked rows from the primary `--data` teacher (PSV or HCPE), including tree samples.
 Concatenate the physical rows of the `--data` files in command-line order. Bit `k` of byte `j` marks row `8*j+k` (zero-based, least significant bit first).

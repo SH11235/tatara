@@ -771,6 +771,7 @@ fn checked_mixed_window_resume_crosses_windows_without_losing_records() {
                 train_end_offset: 2000 * PSV_RECORD_BYTES,
                 monitor_active: false,
                 skip_mask: None,
+                in_check_mask: None,
                 labels: LabelOptions {
                     tree_sample_eval_only: true,
                     ..Default::default()
@@ -848,6 +849,7 @@ fn mixed_tree_samples_use_eval_only_labels_when_marked() {
                 train_end_offset: PSV_RECORD_BYTES,
                 monitor_active: false,
                 skip_mask: None,
+                in_check_mask: None,
                 labels: LabelOptions {
                     score_source: None,
                     tree_sample_eval_only: enabled,

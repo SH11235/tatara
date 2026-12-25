@@ -123,6 +123,8 @@ pub struct MixSource {
     pub keep_rate: Option<f64>,
     pub dual_label_psv: Option<DualLabelMode>,
     pub score_override: Option<PathBuf>,
+    /// この教師の [`in_check_mask`](crate::in_check_mask)。
+    pub in_check_mask: Option<PathBuf>,
 }
 
 impl MixSource {
@@ -135,6 +137,7 @@ impl MixSource {
             keep_rate: None,
             dual_label_psv: None,
             score_override: None,
+            in_check_mask: None,
         }
     }
 
@@ -257,7 +260,7 @@ impl TeacherRecord {
     }
 
     /// 手番側の玉に王手がかかっているか。HCPE は [`Self::decode`] と同じ検査をする。
-    fn is_in_check(&self) -> io::Result<bool> {
+    pub(crate) fn is_in_check(&self) -> io::Result<bool> {
         let board = match self {
             Self::Psv(psv) => psv.decode_without_hands(),
             Self::Hcpe(hcpe) => hcpe.decode()?,
@@ -2010,6 +2013,29 @@ impl CheckPool {
     }
 }
 
+/// 王手の bitmap を持たない教師が 1 つでもあるときだけ、判定の worker を作る。
+fn shared_check_pool(
+    skip_in_check: bool,
+    masks: &[Option<&Path>],
+    threads: usize,
+    stop: &Arc<AtomicBool>,
+) -> io::Result<Option<Arc<Mutex<CheckPool>>>> {
+    if !skip_in_check {
+        if masks.iter().any(Option::is_some) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "an in-check mask requires --skip-in-check",
+            ));
+        }
+        return Ok(None);
+    }
+    if masks.iter().all(Option::is_some) {
+        return Ok(None);
+    }
+    let pool = CheckPool::new(threads, Arc::clone(stop))?;
+    Ok(Some(Arc::new(Mutex::new(pool))))
+}
+
 /// 教師 file (PSV / HCPE) を逐次読み、EOF で同 file を開き直して次 epoch とする stream
 /// reader。`--score-drop-abs` の近似 skip (`|score| >= t` を捨てる) と空 file の
 /// 無限ループ防止 (`MAX_BARREN_PASSES`) を内包する。bucket 計算は **行わない**
@@ -2034,6 +2060,8 @@ struct PsvEpochReader {
     loader: TeacherFileLoader,
     score_override: Option<ScoreOverrideReader>,
     skip_mask: Option<BitmapReader>,
+    /// `--skip-in-check` の判定結果。無い教師は復号して判定する。
+    in_check_mask: Option<BitmapReader>,
     dual_label_psv: Option<DualLabelMode>,
     tree_sample_eval_only: bool,
     record_index: u64,
@@ -2096,6 +2124,7 @@ impl PsvEpochReader {
             loader,
             score_override,
             skip_mask: None,
+            in_check_mask: None,
             dual_label_psv,
             tree_sample_eval_only: options.tree_sample_eval_only,
             record_index: start_offset / record_bytes,
@@ -2126,11 +2155,27 @@ impl PsvEpochReader {
         Ok(())
     }
 
+    fn set_in_check_mask(&mut self, path: &Path) -> io::Result<()> {
+        let mask = BitmapReader::new(
+            path,
+            "in-check mask",
+            &teacher_data_label(&self.paths),
+            teacher_data_bytes(&self.paths)? / self.record_bytes,
+            self.record_index,
+        )?;
+        crate::in_check_mask::verify(&self.paths, path)?;
+        self.in_check_mask = Some(mask);
+        Ok(())
+    }
+
     fn seek_sidecars(&mut self) -> io::Result<()> {
         if let Some(scores) = &mut self.score_override {
             scores.seek_to(self.record_index)?;
         }
         if let Some(mask) = &mut self.skip_mask {
+            mask.seek_to(self.record_index)?;
+        }
+        if let Some(mask) = &mut self.in_check_mask {
             mask.seek_to(self.record_index)?;
         }
         Ok(())
@@ -2212,6 +2257,10 @@ impl PsvEpochReader {
                         Some(mask) => mask.bit(record_index)?,
                         None => false,
                     };
+                    let masked_check = match &mut self.in_check_mask {
+                        Some(mask) => Some(mask.bit(record_index)?),
+                        None => None,
+                    };
                     self.sampling_counts.read.fetch_add(1, Ordering::Relaxed);
                     #[cfg(test)]
                     if let Some(after_record) = &mut self.after_record {
@@ -2223,7 +2272,8 @@ impl PsvEpochReader {
                         .map(|result| {
                             result.map_err(|error| self.record_error(error, record_index))
                         })
-                        .transpose()?;
+                        .transpose()?
+                        .or(masked_check);
                     // Sidecar indices are based on the complete data file. Applying the
                     // replacement before filtering matches a materialized variant.
                     if let Some(score_override) = &mut self.score_override {
@@ -2598,7 +2648,9 @@ impl MixedTeacherReader {
                     tree_sample_eval_only: main.tree_sample_eval_only,
                 },
             )?;
-            reader.check_pool = main.check_pool.clone();
+            if let Some(path) = &mix.in_check_mask {
+                reader.set_in_check_mask(path)?;
+            }
             reader.stop = Arc::clone(&main.stop);
             reader.teacher = u16::try_from(sources.len())
                 .map_err(|_| io::Error::other("too many mixed teachers (maximum 65535)"))?;
@@ -3125,6 +3177,8 @@ pub struct BucketedLoaderOptions<'a> {
     pub monitor_active: bool,
     pub labels: LabelOptions<'a>,
     pub skip_mask: Option<&'a Path>,
+    /// 主教師の [`in_check_mask`](crate::in_check_mask)。
+    pub in_check_mask: Option<&'a Path>,
     pub teacher_shuffle_buffer_mib: usize,
     pub teacher_shuffle: bool,
     pub teacher_shuffle_seed: u64,
@@ -3224,6 +3278,7 @@ impl BucketedPrefetchedLoader {
                 monitor_active,
                 labels: options.into(),
                 skip_mask: None,
+                in_check_mask: None,
                 teacher_shuffle_buffer_mib,
                 teacher_shuffle,
                 teacher_shuffle_seed,
@@ -3315,6 +3370,7 @@ impl BucketedPrefetchedLoader {
             monitor_active,
             labels,
             skip_mask,
+            in_check_mask,
             teacher_shuffle_buffer_mib,
             teacher_shuffle,
             teacher_shuffle_seed,
@@ -3340,11 +3396,18 @@ impl BucketedPrefetchedLoader {
         if let Some(path) = skip_mask {
             source.set_skip_mask(path)?;
         }
-        if sampling.skip_in_check {
-            source.check_pool = Some(Arc::new(Mutex::new(CheckPool::new(
-                num_workers,
-                Arc::clone(&source.stop),
-            )?)));
+        let check_masks: Vec<_> = std::iter::once(in_check_mask)
+            .chain(mixes.iter().map(|mix| mix.in_check_mask.as_deref()))
+            .collect();
+        let check_pool = shared_check_pool(
+            sampling.skip_in_check,
+            &check_masks,
+            num_workers,
+            &source.stop,
+        )?;
+        match in_check_mask {
+            Some(path) => source.set_in_check_mask(path)?,
+            None => source.check_pool = check_pool.clone(),
         }
         source.configure_sampling(sampling, keep_bucket.map(Arc::new));
         if let Some(position) = resume {
@@ -3375,6 +3438,11 @@ impl BucketedPrefetchedLoader {
             }
         } else {
             let mut mixed = MixedTeacherReader::new(source, mixes, mix_seed)?;
+            for source in &mut mixed.sources {
+                if source.in_check_mask.is_none() {
+                    source.check_pool = check_pool.clone();
+                }
+            }
             if let Some(position) = resume {
                 mixed.ordinal = position.ordinal;
                 for (reader, cursor) in mixed.sources[1..].iter_mut().zip(&position.mixes) {

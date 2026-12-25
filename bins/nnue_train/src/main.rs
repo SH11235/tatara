@@ -31,6 +31,7 @@ mod ckpt;
 mod cli;
 #[cfg(feature = "gpu")]
 mod ft_factorize_host;
+mod in_check_mask;
 #[cfg(feature = "gpu")]
 mod kernel_module;
 #[cfg(feature = "oxide")]
@@ -107,6 +108,7 @@ fn dispatch(
             Ok(())
         }
         cli::ArchCommand::LoaderDigest(args) => loader_digest::run(cli, args),
+        cli::ArchCommand::InCheckMask(args) => in_check_mask::run(cli, args),
         cli::ArchCommand::BenchPos(args) => {
             #[cfg(feature = "gpu")]
             {

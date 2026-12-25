@@ -513,6 +513,8 @@ pub struct TrainingConfig {
     /// PSV の base score を差し替える sidecar または record 内 dual-label。
     pub score_source: Option<ScoreSource<PathBuf>>,
     pub skip_mask: Option<PathBuf>,
+    /// 主教師の [`in_check_mask`](crate::in_check_mask)。
+    pub in_check_mask: Option<PathBuf>,
     pub tree_sample_eval_only: bool,
     /// Independently cycling teachers sampled before window shuffle.
     pub mix_sources: Vec<crate::dataloader::MixSource>,
@@ -1161,6 +1163,7 @@ where
             train_end_offset,
             monitor_active: cfg.monitor_active_features,
             skip_mask: cfg.skip_mask.as_deref(),
+            in_check_mask: cfg.in_check_mask.as_deref(),
             labels: crate::dataloader::LabelOptions {
                 score_source: cfg.score_source.as_ref().map(ScoreSource::as_deref),
                 tree_sample_eval_only: cfg.tree_sample_eval_only,
@@ -1211,6 +1214,25 @@ where
         cfg.teacher_shuffle_seed,
         cfg.threads.max(1),
     );
+    if cfg.sampling.skip_in_check {
+        let masks = std::iter::once(cfg.in_check_mask.is_some()).chain(
+            cfg.mix_sources
+                .iter()
+                .map(|mix| mix.in_check_mask.is_some()),
+        );
+        let (teachers, masked) = (
+            masks.clone().count(),
+            masks.filter(|masked| *masked).count(),
+        );
+        println!(
+            "[train] skip-in-check: precomputed masks for {masked} of {teachers} teachers | {} check workers",
+            if masked == teachers {
+                0
+            } else {
+                cfg.threads.max(1)
+            },
+        );
+    }
 
     // held-out validation 集合を起動時に固定読み込みする
     // (`--test-data` または `--test-tail-positions` 指定時)。毎 superbatch 末に
@@ -2570,6 +2592,7 @@ pub(crate) mod tests {
             score_clamp_abs: None,
             score_source: None,
             skip_mask: None,
+            in_check_mask: None,
             mix_sources: Vec::new(),
             mix_seed: 0,
             tree_sample_eval_only: false,
@@ -2849,6 +2872,7 @@ pub(crate) mod tests {
             score_override: None,
             score_override_mask: None,
             skip_mask: None,
+            in_check_masks: None,
             dual_label_psv: None,
             init_from: None,
             init_seed: None,

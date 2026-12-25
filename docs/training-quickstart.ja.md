@@ -202,6 +202,7 @@ spec routing は対応する reader が必要。
 | `--transfer-radam-momentum` | off | `--optimizer sgd --resume <RAdam の .ckpt> --lr <SGD の初期学習率>` と併用する。量子化前の重みと勾配の一次モーメントを引き継ぎ、SGD の更新回数・学習率スケジュール・教師の読み位置を最初から始める。元の run が `--optimizer radam` だったことを確認し、新しい出力先または net ID を指定する。 |
 | `--score-drop-abs` | なし | `|score| >=` この値の局面を loss から除外する (詰み近傍の極端な評価値を弾く) |
 | `--skip-in-check` | off | 手番側の玉に王手がかかっている局面を、主教師・mix プール・tree-sample を含む全学習教師 (PSV・HCPE) から除く。検証用データには適用しない。 |
+| `--in-check-mask <PATH>` / `--mix-in-check-mask <PATH\|none>` | なし | `--skip-in-check` の判定を事前に計算した結果を渡し、判定のための復号を省く。「学習局面の間引き」を参照。 |
 | `--skip-mask <PATH>` | off | LSB-first の bitmap で指定した行を主教師の学習対象から除く。 |
 | `--score-clamp-abs` | なし | drop を生き残った局面の score を `[-N, N]` に飽和させる (教師の clip 上限違いを単一上限へ正規化する) |
 | `--mix-data PATH` / `--mix-rate R` | なし | 対応する順序で繰り返し、別の教師を指定比率で混ぜる。各 R は有限の正数で、合計は 1 未満。残りは `--data` を指定順につないだ主の教師から取る。全教師の形式は同一であること |
@@ -232,6 +233,23 @@ score のフィルタや keep-rate / ply の間引きで除外した行は含み
 教師ごとに最大 `1024 * threads` 件の生 record と判定結果を先読みし、decode した盤面は保持しません。
 結果は入力順に消費してから mix・shuffle するため、batch の順序と resume の位置を維持します。
 判定用の worker は特徴抽出用の worker とは別に起動します。
+
+この復号を省くには、教師ごとに判定の結果を一度書き出し、学習に渡します。
+
+```bash
+nnue-train --data <teacher.psv> --threads 16 in-check-mask --mask-output <teacher.check.bits>
+nnue-train --data <teacher.psv> --skip-in-check --in-check-mask <teacher.check.bits> ... layerstack
+```
+
+`--data` が複数のときは、両方のコマンドに同じファイルを同じ順序で渡します。
+追加教師の分は、そのファイルを `--data` に指定して書き出し、`--mix-in-check-mask PATH|none` を
+`--mix-data` と同じ順序でファイルごとに一つ指定します。
+結果を渡さない教師だけが判定用の worker を使い、全教師に渡せば worker を起動しません。
+batch・除外件数・再開位置は、渡しても渡さなくても同じです。再開時に追加しても外しても構いません。
+結果は局面だけで決まるので、同じ行に別の評価値を付けた教師と共有できます。`teacher.psv` で書き出したものは `teacher.psv.zst` にも使えます。
+起動時に大きさを確かめ、教師の全体から選んだ最大 65536 行と照合します。合わなければエラーです。
+復号できない HCPE の行があると書き出しは失敗します。結果を渡した学習では、間引きで捨てる HCPE の行を復号しません。
+使ったファイル名は `params.in_check_masks` に主教師、追加教師の順で記録します。
 
 `--skip-mask <PATH>` は、bit が立った行を主教師 `--data` (PSV・HCPE) の学習対象から除きます。tree-sample も対象です。
 `--data` のファイルを指定順に連結した物理行を 0 から数え、byte `j` の下位から `k` 番目の bit を行 `8*j+k` に対応させます。
