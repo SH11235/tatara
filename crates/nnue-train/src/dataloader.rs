@@ -1120,7 +1120,7 @@ impl Batch {
     /// 1 position を batch に追加。`Ok(true)` 成功、`Ok(false)` は batch 満杯、
     /// `Err` は active feature 数が `max_active` を超過 (下記参照)。`feature_set`
     /// の indexer が実 active index を行の先頭 `nnz[bi]` slot に書き、`nnz[bi]` を
-    /// 記録する (実長超の slot は書かない — 下流は `nnz` までしか読まない契約)。
+    /// 記録する。`nnz[bi]` 以降の slot の内容は不定で、読んではならない。
     ///
     /// 内部で `pos.decode()` を 1 回呼ぶ。同じ局面で別途 position bucket も
     /// 要る場合は [`Batch::push_decoded`] を使い、`PackedSfenValue::decode()` を

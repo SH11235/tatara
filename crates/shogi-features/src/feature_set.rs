@@ -949,6 +949,8 @@ impl FeatureSetSpec {
     /// `count > cap` を overflow として hard-error 検出できる。base 特徴 (board /
     /// king / hand) は合法局面で必ず `cap` 内なので超過は threat phase でのみ起こる。
     ///
+    /// 戻り値の番号以降の枠は、変わらないか意味のない値になる。
+    ///
     /// [`map_features_board`]: Self::map_features_board
     pub fn extract_active_features(
         &self,
@@ -1057,35 +1059,53 @@ impl FeatureSetSpec {
         // `total > max_active` を hard-error 検出するための signal。
         let mut total = count;
         let base = self.base_ft_in();
-        self.for_each_threat_index_pair(board, stm, nstm, |s, n| {
+        // 特徴でない組も書いてから数えずに上書きし、分岐を避ける。
+        self.for_each_threat_candidate(board, stm, nstm, |active, s, n| {
             if total < cap {
                 stm_out[total] = (base + s) as i32;
                 nstm_out[total] = (base + n) as i32;
             }
-            total += 1;
+            total += usize::from(active);
         });
 
         total
     }
 
-    #[inline]
     fn for_each_threat_index_pair(
         &self,
         board: &ShogiBoard,
         stm: Color,
         nstm: Color,
-        f: impl FnMut(usize, usize),
+        mut f: impl FnMut(usize, usize),
+    ) {
+        self.for_each_threat_candidate(board, stm, nstm, |active, s, n| {
+            if active {
+                f(s, n);
+            }
+        });
+    }
+
+    /// Threat の組を `f(特徴か, stm 視点 index, nstm 視点 index)` へ渡す。`false` の組の index に
+    /// 意味はない。
+    #[inline(always)]
+    fn for_each_threat_candidate(
+        &self,
+        board: &ShogiBoard,
+        stm: Color,
+        nstm: Color,
+        f: impl FnMut(bool, usize, usize),
     ) {
         if let Some(profile) = self.threat_profile {
             let indexer = ThreatIndexer::shared(profile);
             #[cfg(feature = "king-features")]
             if self.pinned_pieces {
-                return indexer.for_each_pinned_pair(board, stm, nstm, f);
+                let mut f = f;
+                return indexer.for_each_pinned_pair(board, stm, nstm, |s, n| f(true, s, n));
             }
             if self.threat_defended {
-                indexer.for_each_defended_index_pair(board, stm, nstm, f);
+                indexer.for_each_candidate_pair::<true, _>(board, stm, nstm, f);
             } else {
-                indexer.for_each_active_threat_index_pair(board, stm, nstm, f);
+                indexer.for_each_candidate_pair::<false, _>(board, stm, nstm, f);
             }
         }
     }
@@ -1464,7 +1484,7 @@ mod tests {
                     });
                     let on_board = board.occupied_squares().count_ones() as usize;
                     for cap in [
-                        expected.len() + 1,
+                        expected.len() + 2,
                         expected.len(),
                         on_board,
                         on_board - 1,
@@ -1480,7 +1500,8 @@ mod tests {
                             "{} {cap}",
                             fs.canonical_name()
                         );
-                        assert!(written[len..].iter().all(|&row| row == (-1, -1)));
+                        // 特徴でない組が、数えた分の直後の 1 枠だけに残ることがある。
+                        assert!(written.iter().skip(len + 1).all(|&row| row == (-1, -1)));
                         assert!(total >= len && (cap < expected.len() || total == len));
                     }
                 }
