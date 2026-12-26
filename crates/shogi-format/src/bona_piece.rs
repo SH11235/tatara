@@ -2,7 +2,7 @@
 //!
 //! オフセット定義は本 file の `pub const F_*` / `E_*` (本 file の値が正)。
 
-use super::types::{Color, Piece, PieceType, Square};
+use super::types::{Color, Hand, Piece, PieceType, Square};
 
 // =============================================================================
 // 定数定義
@@ -94,6 +94,17 @@ pub const PIECE_BASE: [[u16; 2]; 15] = [
     [E_DRAGON, F_DRAGON],
 ];
 
+/// 持ち駒 1 枚目の base offset。`[Hand::counts の番号][is_friend as usize]`。
+pub const HAND_BASE: [[u16; 2]; 7] = [
+    [E_HAND_PAWN, F_HAND_PAWN],
+    [E_HAND_LANCE, F_HAND_LANCE],
+    [E_HAND_KNIGHT, F_HAND_KNIGHT],
+    [E_HAND_SILVER, F_HAND_SILVER],
+    [E_HAND_GOLD, F_HAND_GOLD],
+    [E_HAND_BISHOP, F_HAND_BISHOP],
+    [E_HAND_ROOK, F_HAND_ROOK],
+];
+
 // =============================================================================
 // BonaPiece
 // =============================================================================
@@ -178,58 +189,10 @@ impl BonaPiece {
 
         let is_friend = owner == perspective;
 
-        let base = match pt {
-            PieceType::Pawn => {
-                if is_friend {
-                    F_HAND_PAWN
-                } else {
-                    E_HAND_PAWN
-                }
-            }
-            PieceType::Lance => {
-                if is_friend {
-                    F_HAND_LANCE
-                } else {
-                    E_HAND_LANCE
-                }
-            }
-            PieceType::Knight => {
-                if is_friend {
-                    F_HAND_KNIGHT
-                } else {
-                    E_HAND_KNIGHT
-                }
-            }
-            PieceType::Silver => {
-                if is_friend {
-                    F_HAND_SILVER
-                } else {
-                    E_HAND_SILVER
-                }
-            }
-            PieceType::Gold => {
-                if is_friend {
-                    F_HAND_GOLD
-                } else {
-                    E_HAND_GOLD
-                }
-            }
-            PieceType::Bishop => {
-                if is_friend {
-                    F_HAND_BISHOP
-                } else {
-                    E_HAND_BISHOP
-                }
-            }
-            PieceType::Rook => {
-                if is_friend {
-                    F_HAND_ROOK
-                } else {
-                    E_HAND_ROOK
-                }
-            }
-            _ => return BonaPiece::ZERO,
+        let Some(index) = Hand::piece_index(pt) else {
+            return BonaPiece::ZERO;
         };
+        let base = HAND_BASE[index][is_friend as usize];
 
         // count に応じてオフセット (count=1 のとき base)
         BonaPiece::new(base + count as u16 - 1)

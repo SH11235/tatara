@@ -16,7 +16,7 @@
 //! 公開 enum と内部 2 軸・次元・hash を結ぶ単一の真実源で、生成は
 //! [`FeatureSet::spec`] 経由のみ。
 
-use shogi_format::bona_piece::{E_KING, F_KING, FE_HAND_END, FE_OLD_END};
+use shogi_format::bona_piece::{E_KING, F_KING, FE_HAND_END, FE_OLD_END, HAND_BASE, PIECE_BASE};
 use shogi_format::types::{Color, HAND_PIECE_TYPES, Square};
 use shogi_format::{BonaPiece, PackedSfenValue, ShogiBoard};
 
@@ -938,8 +938,8 @@ impl FeatureSetSpec {
     }
 
     /// active 特徴 index を `stm_out` / `nstm_out` に直接書込んで件数を返す。
-    /// closure 経由 [`map_features_board`] と byte-identical な出力を SIMD store
-    /// と直接 fit する形で取り出す。
+    /// closure 経由 [`map_features_board`] と byte-identical な出力を、中間の
+    /// 列を作らずに書き込む。
     ///
     /// 玉位置が無効な局面 (片玉 / 詰将棋) は 0 を返して何も書込まない。
     ///
@@ -949,9 +949,7 @@ impl FeatureSetSpec {
     /// `count > cap` を overflow として hard-error 検出できる。base 特徴 (board /
     /// king / hand) は合法局面で必ず `cap` 内なので超過は threat phase でのみ起こる。
     ///
-    /// HalfKaHmMerged の board phase は [`crate::simd`] (runtime detect で
-    /// scalar / AVX-2 / AVX-512 のいずれか)、それ以外 / king / hand phase は
-    /// scalar。
+    /// 戻り値の番号以降の枠は、変わらないか意味のない値になる。
     ///
     /// [`map_features_board`]: Self::map_features_board
     pub fn extract_active_features(
@@ -989,51 +987,22 @@ impl FeatureSetSpec {
         let mut count = 0usize;
 
         // board phase
-        if crate::simd::spec_is_halfka_hm_merged(self) {
-            // (pt, color, sq) を i32 stack 配列に積む。`for_each_board_piece` は
-            // 81 マス上限、AVX-512 lane (16) 倍数で 96 確保。
-            const STACK_BUF: usize = 96;
-            let mut pt_buf = [0i32; STACK_BUF];
-            let mut color_buf = [0i32; STACK_BUF];
-            let mut sq_buf = [0i32; STACK_BUF];
-            let mut n_pieces = 0usize;
-            board.for_each_board_piece(|piece, sq| {
-                if n_pieces < STACK_BUF {
-                    pt_buf[n_pieces] = piece.piece_type as i32;
-                    color_buf[n_pieces] = piece.color as i32;
-                    sq_buf[n_pieces] = sq.0 as i32;
-                    n_pieces += 1;
-                }
-            });
-
-            let writable = n_pieces.min(cap.saturating_sub(count));
-            if writable > 0 {
-                let stm_pers = crate::simd::PerspectiveOffset {
-                    kb_offset: (stm_ctx.king_bucket * self.piece_inputs) as i32,
-                    mirror: stm_ctx.mirror_files,
-                    black_persp: if stm == Color::Black { 1 } else { 0 },
-                    color_code: stm as i32,
-                };
-                let nstm_pers = crate::simd::PerspectiveOffset {
-                    kb_offset: (nstm_ctx.king_bucket * self.piece_inputs) as i32,
-                    mirror: nstm_ctx.mirror_files,
-                    black_persp: if nstm == Color::Black { 1 } else { 0 },
-                    color_code: nstm as i32,
-                };
-                crate::simd::extract_halfka_hm_board_phase(crate::simd::BoardPhaseArgs {
-                    pt: &pt_buf,
-                    color: &color_buf,
-                    sq: &sq_buf,
-                    n: writable,
-                    stm: &stm_pers,
-                    nstm: &nstm_pers,
-                    stm_out: &mut stm_out[count..count + writable],
-                    nstm_out: &mut nstm_out[count..count + writable],
+        let rows = [(&stm_ctx, stm), (&nstm_ctx, nstm)].map(|(ctx, perspective)| {
+            let base = (ctx.king_bucket * self.piece_inputs) as i32;
+            let squares = &ORIENTED_SQUARES[perspective as usize][usize::from(ctx.mirror_files)];
+            (base, &BOARD_PLANES[perspective as usize], squares)
+        });
+        if board.occupied_squares().count_ones() as usize <= cap {
+            count = board.place_board_pieces(|at, piece, sq| {
+                let [stm_row, nstm_row] = rows.map(|(base, planes, squares)| {
+                    let plane = planes[piece.piece_type as usize][piece.color as usize];
+                    base + i32::from(plane) + i32::from(squares[sq.index()])
                 });
-                count += writable;
-            }
+                stm_out[at] = stm_row;
+                nstm_out[at] = nstm_row;
+            });
         } else {
-            // HalfKaHmMerged 以外は SIMD 化対象外、closure で 1 駒ずつ計算。
+            // 合法局面にない数の駒。`cap` 個で打ち切る。
             board.for_each_board_piece(|piece, sq| {
                 if count >= cap {
                     return;
@@ -1066,19 +1035,18 @@ impl FeatureSetSpec {
 
         // hand phase
         for owner in [Color::Black, Color::White] {
-            for &pt in &HAND_PIECE_TYPES {
-                let n_hand = board.hand(owner).count(pt);
-                for i in 1..=n_hand {
+            for (base, &n_hand) in HAND_BASE.iter().zip(&board.hand(owner).counts) {
+                let [stm_row, nstm_row] =
+                    [(&rows[0], stm), (&rows[1], nstm)].map(|(&(bucket, _, _), perspective)| {
+                        bucket + i32::from(base[usize::from(owner == perspective)])
+                    });
+                for i in 0..i32::from(n_hand) {
                     if count >= cap {
                         return count;
                     }
-                    let stm_bp = BonaPiece::from_hand_piece(stm, owner, pt, i);
-                    if stm_bp != BonaPiece::ZERO {
-                        let nstm_bp = BonaPiece::from_hand_piece(nstm, owner, pt, i);
-                        stm_out[count] = self.index(&stm_ctx, stm_bp) as i32;
-                        nstm_out[count] = self.index(&nstm_ctx, nstm_bp) as i32;
-                        count += 1;
-                    }
+                    stm_out[count] = stm_row + i;
+                    nstm_out[count] = nstm_row + i;
+                    count += 1;
                 }
             }
         }
@@ -1091,48 +1059,55 @@ impl FeatureSetSpec {
         // `total > max_active` を hard-error 検出するための signal。
         let mut total = count;
         let base = self.base_ft_in();
-        self.for_each_threat_index_pair(board, stm, nstm, |s, n| {
+        // 特徴でない組も書いてから数えずに上書きし、分岐を避ける。
+        self.for_each_threat_candidate(board, stm, nstm, |active, s, n| {
             if total < cap {
                 stm_out[total] = (base + s) as i32;
                 nstm_out[total] = (base + n) as i32;
             }
-            total += 1;
+            total += usize::from(active);
         });
 
         total
     }
 
-    #[inline]
     fn for_each_threat_index_pair(
         &self,
         board: &ShogiBoard,
         stm: Color,
         nstm: Color,
-        f: impl FnMut(usize, usize),
+        mut f: impl FnMut(usize, usize),
+    ) {
+        self.for_each_threat_candidate(board, stm, nstm, |active, s, n| {
+            if active {
+                f(s, n);
+            }
+        });
+    }
+
+    /// Threat の組を `f(特徴か, stm 視点 index, nstm 視点 index)` へ渡す。`false` の組の index に
+    /// 意味はない。
+    #[inline(always)]
+    fn for_each_threat_candidate(
+        &self,
+        board: &ShogiBoard,
+        stm: Color,
+        nstm: Color,
+        f: impl FnMut(bool, usize, usize),
     ) {
         if let Some(profile) = self.threat_profile {
             let indexer = ThreatIndexer::shared(profile);
             #[cfg(feature = "king-features")]
             if self.pinned_pieces {
-                return indexer.for_each_pinned_pair(board, stm, nstm, f);
+                let mut f = f;
+                return indexer.for_each_pinned_pair(board, stm, nstm, |s, n| f(true, s, n));
             }
             if self.threat_defended {
-                indexer.for_each_defended_index_pair(board, stm, nstm, f);
+                indexer.for_each_candidate_pair::<true, _>(board, stm, nstm, f);
             } else {
-                indexer.for_each_active_threat_index_pair(board, stm, nstm, f);
+                indexer.for_each_candidate_pair::<false, _>(board, stm, nstm, f);
             }
         }
-    }
-
-    /// `perspective_ctx` の crate 内 expose (parity test 用)。
-    #[cfg(test)]
-    pub(crate) fn perspective_ctx_for_test(
-        &self,
-        king_sq: Square,
-        perspective: Color,
-    ) -> (usize, bool) {
-        let ctx = self.perspective_ctx(king_sq, perspective);
-        (ctx.king_bucket, ctx.mirror_files)
     }
 
     /// 1 視点分の king bucket / 筋ミラー要否を確定する。
@@ -1320,6 +1295,39 @@ struct PerspectiveCtx {
     mirror_files: bool,
 }
 
+/// 視点ごとの、駒種と色に対する盤上の駒の base offset。
+static BOARD_PLANES: [[[u16; 2]; 15]; 2] = {
+    let mut table = [[[0; 2]; 15]; 2];
+    let mut perspective = 0;
+    while perspective < 2 {
+        let mut pt = 0;
+        while pt < 15 {
+            table[perspective][pt][perspective] = PIECE_BASE[pt][1];
+            table[perspective][pt][1 - perspective] = PIECE_BASE[pt][0];
+            pt += 1;
+        }
+        perspective += 1;
+    }
+    table
+};
+
+/// `[視点][筋を反転するか]` ごとの、マスの向きを揃えた番号。
+static ORIENTED_SQUARES: [[[u8; 81]; 2]; 2] = {
+    let mut table = [[[0; 81]; 2]; 2];
+    let mut sq = 0;
+    while sq < 81 {
+        let mut perspective = 0;
+        while perspective < 2 {
+            let oriented = if perspective == 0 { sq } else { 80 - sq };
+            table[perspective][0][sq] = oriented as u8;
+            table[perspective][1][sq] = ((8 - oriented / 9) * 9 + oriented % 9) as u8;
+            perspective += 1;
+        }
+        sq += 1;
+    }
+    table
+};
+
 /// 玉マスを視点変換したマスインデックス (後手視点は盤を 180 度回転)。
 #[inline]
 fn perspective_index(sq: Square, perspective: Color) -> usize {
@@ -1342,6 +1350,7 @@ fn king_bonapiece(king_sq: Square, perspective: Color, is_friend: bool) -> BonaP
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shogi_format::types::{Piece, PieceType};
 
     #[test]
     fn relative_rows_are_translation_invariant() {
@@ -1434,6 +1443,68 @@ mod tests {
                     fs.canonical_name(),
                     i
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn extract_matches_the_closure_for_every_king_square_and_a_short_row() {
+        let mut seed = 7_u64;
+        let mut random = |bound: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 33) % bound
+        };
+        for king in 0..81_u8 {
+            for pieces in [3, 38, 79] {
+                let mut board = ShogiBoard {
+                    side_to_move: [Color::Black, Color::White][random(2) as usize],
+                    black_king_sq: Square(king),
+                    white_king_sq: Square((king + 1 + random(80) as u8) % 81),
+                    ..Default::default()
+                };
+                for _ in 0..pieces {
+                    let kind = shogi_format::types::BOARD_PIECE_TYPES[random(13) as usize];
+                    let color = [Color::Black, Color::White][random(2) as usize];
+                    board.board[random(81) as usize] = Piece::new(color, kind);
+                }
+                for (sq, color) in [
+                    (board.black_king_sq, Color::Black),
+                    (board.white_king_sq, Color::White),
+                ] {
+                    board.board[sq.index()] = Piece::new(color, PieceType::King);
+                }
+                for hand in [&mut board.black_hand, &mut board.white_hand] {
+                    hand.counts = [18, 4, 4, 4, 4, 2, 2].map(|max| random(max + 1) as u8);
+                }
+                for fs in FeatureSet::ALL {
+                    let spec = fs.spec().with_threat_profile(ThreatProfile::Full);
+                    let mut expected = Vec::new();
+                    spec.map_features_board(&board, |stm, nstm| {
+                        expected.push((stm as i32, nstm as i32));
+                    });
+                    let on_board = board.occupied_squares().count_ones() as usize;
+                    for cap in [
+                        expected.len() + 2,
+                        expected.len(),
+                        on_board,
+                        on_board - 1,
+                        1,
+                    ] {
+                        let (mut stm, mut nstm) = (vec![-1; cap], vec![-1; cap]);
+                        let total = spec.extract_active_features(&board, &mut stm, &mut nstm);
+                        let written: Vec<_> = stm.into_iter().zip(nstm).collect();
+                        let len = cap.min(expected.len());
+                        assert_eq!(
+                            written[..len],
+                            expected[..len],
+                            "{} {cap}",
+                            fs.canonical_name()
+                        );
+                        // 特徴でない組が、数えた分の直後の 1 枠だけに残ることがある。
+                        assert!(written.iter().skip(len + 1).all(|&row| row == (-1, -1)));
+                        assert!(total >= len && (cap < expected.len() || total == len));
+                    }
+                }
             }
         }
     }
