@@ -38,25 +38,20 @@ fn matrix_rows(batch: usize, ratio: f32) -> usize {
     (expected + margin).min(batch).next_multiple_of(64)
 }
 
-/// Row counts of the matrix products are multiples of this: cuBLAS runs its fastest FP16 kernels
+/// The row count of the matrix product is a multiple of this: cuBLAS runs its fastest FP16 kernels
 /// only on whole tiles of 128.
 const PRODUCT_ROWS: usize = 128;
 
-/// About `count` features with the most references, in ascending order, and how many of them are
-/// below `base`. Both sides of `base` get a multiple of `PRODUCT_ROWS`, `count` in total.
+/// The `count` features with the most references, in ascending order, and how many of them are
+/// below `base`.
 fn most_frequent(references: &[u32], base: usize, count: usize) -> (Vec<u32>, usize) {
     let mut rows: Vec<u32> = (0..references.len() as u32).collect();
     let key = |&f: &u32| (std::cmp::Reverse(references[f as usize]), f);
     rows.sort_unstable_by_key(key);
-    let is_piece = |f: &u32| (*f as usize) < base;
-    let pieces = rows[..count].iter().filter(|f| is_piece(f)).count();
-    let rounded = (pieces + PRODUCT_ROWS / 2) / PRODUCT_ROWS * PRODUCT_ROWS;
-    let pieces = rounded.min(count);
-    let (mut chosen, others): (Vec<u32>, Vec<u32>) = rows.into_iter().partition(is_piece);
-    chosen.truncate(pieces);
-    chosen.extend(&others[..count - pieces]);
-    chosen.sort_unstable();
-    (chosen, pieces)
+    rows.truncate(count);
+    rows.sort_unstable();
+    let pieces = rows.partition_point(|&f| (f as usize) < base);
+    (rows, pieces)
 }
 
 fn warp_per_position(b: usize) -> LaunchConfig {
@@ -93,7 +88,7 @@ impl GpuTrainer {
                 self.dense_rows_supported(),
                 "--ft-dense-rows requires --ft-grad-keep below 1, --ft-fp16-out, and --ft-out and --threat-width divisible by 8, and conflicts with --freeze-ft, --psqt and --precision-steps",
             ),
-            // Either side of the split between piece and Threat rows can supply this many rows.
+            // Every feature set has at least this many rows.
             (
                 count <= 4096 && count.is_multiple_of(PRODUCT_ROWS),
                 &format!("--ft-dense-rows must be a multiple of {PRODUCT_ROWS} up to 4096"),
@@ -229,39 +224,25 @@ impl GpuTrainer {
         let rows = self.ws.ft_out;
         let width = self.feature_set.threat_width(rows);
         let (pieces, threats) = (chosen.pieces, dense.count - chosen.pieces);
-        let output = dense.result.cu_deviceptr() as *mut f32;
-        let threat = output.wrapping_add(pieces * rows);
-        // `(first chosen row, rows, first gradient column, columns, output, output stride)`
-        let mut parts = vec![(0, pieces, 0, rows, output, rows)];
-        if width == rows {
-            parts.push((pieces, threats, 0, width, threat, width));
-        } else {
-            let half = width / 2;
-            parts.push((pieces, threats, 0, half, threat, width));
-            let right = threat.wrapping_add(half);
-            parts.push((pieces, threats, rows / 2, half, right, width));
-        }
+        // cuBLAS is slow at products with few columns, so partial-width Threat rows also get the
+        // columns they do not use.
         for (side, (gradient, factors)) in dense.gradients.iter().zip(&dense.factors).enumerate() {
-            let x = factors.cu_deviceptr() as *const f16;
-            let y = gradient.cu_deviceptr() as *const f16;
-            for &(first, m, column, n, c, c_stride) in parts.iter().filter(|p| p.1 > 0) {
-                let gemm = HalfGemm {
-                    m,
-                    n,
-                    k: dense.capacity,
-                    x: x.wrapping_add(first),
-                    x_stride: dense.count,
-                    y: y.wrapping_add(column),
-                    y_stride: rows,
-                    c,
-                    c_stride,
-                    scale,
-                    add: side == 1,
-                };
-                // SAFETY: the factor matrix has `count` columns and the gradient `ft_out`, and
-                // `result` holds the piece rows followed by the Threat rows at their own widths.
-                unsafe { self.cublas.gemm_half_xt_y_rowmajor(&gemm) }?;
-            }
+            let gemm = HalfGemm {
+                m: dense.count,
+                n: rows,
+                k: dense.capacity,
+                x: factors.cu_deviceptr() as *const f16,
+                x_stride: dense.count,
+                y: gradient.cu_deviceptr() as *const f16,
+                y_stride: rows,
+                c: dense.result.cu_deviceptr() as *mut f32,
+                c_stride: rows,
+                scale,
+                add: side == 1,
+            };
+            // SAFETY: the factor matrix has `count` columns, the gradient `ft_out`, and `result`
+            // holds `count` rows of `ft_out` columns.
+            unsafe { self.cublas.gemm_half_xt_y_rowmajor(&gemm) }?;
         }
         let cells = pieces * rows + threats * width;
         // SAFETY: the chosen rows are distinct, so each thread updates its own gradient cell.
@@ -330,10 +311,14 @@ mod tests {
         Ok(t)
     }
 
-    /// Skewed features: some rows appear in most positions, and some twice in one position. A
-    /// batch with an odd `seed` is shorter, so that the slots after it keep older features.
-    fn batch(spec: shogi_features::FeatureSetSpec, seed: usize) -> BatchDataOwned {
-        let mut batch = BatchData::smoke_dummy(BATCH - seed % 2 * 16, spec);
+    /// Skewed features: some rows appear in most positions, and some twice in one position. After
+    /// a batch with fewer `positions`, the slots beyond it keep the features of an older batch.
+    fn batch(
+        spec: shogi_features::FeatureSetSpec,
+        seed: usize,
+        positions: usize,
+    ) -> BatchDataOwned {
+        let mut batch = BatchData::smoke_dummy(positions, spec);
         let (base, rows, stride) = (spec.base_ft_in(), spec.ft_in(), spec.max_active());
         for (side, list) in [&mut batch.stm_indices, &mut batch.nstm_indices]
             .into_iter()
@@ -504,8 +489,8 @@ mod tests {
                 ft_dense_rows: dense_rows,
                 ..Default::default()
             })?;
-            for seed in 0..2 {
-                let batch = batch(t.feature_set, seed);
+            for (seed, positions) in [(0, BATCH), (1, BATCH - 16)] {
+                let batch = batch(t.feature_set, seed, positions);
                 t.step(&batch.as_ref(), 1e-3, 0.0, LOSS)?;
                 check_index(&t, &batch)?;
                 let active = t.ws.ft_active_rows.to_host_vec(&t.stream)?;
@@ -536,6 +521,7 @@ mod tests {
         for (width, gather) in [
             (160, PartialGather::Tile),
             (160, PartialGather::Row),
+            (256, PartialGather::Interleaved),
             (FT_OUT, PartialGather::Interleaved),
             (160, PartialGather::InterleavedTile),
             (FT_OUT, PartialGather::InterleavedTile),
@@ -550,8 +536,8 @@ mod tests {
                 if let (Some(rows), Some(dense)) = (capacity, &mut t.dense_rows) {
                     dense.capacity = rows;
                 }
-                for seed in 0..2 {
-                    let batch = batch(t.feature_set, seed);
+                for (seed, positions) in [(0, BATCH), (1, BATCH), (2, 208)] {
+                    let batch = batch(t.feature_set, seed, positions);
                     t.step(&batch.as_ref(), 1e-3, 0.0, LOSS)?;
                     let active = t.ws.ft_active_rows.to_host_vec(&t.stream)?;
                     let actual = t.ft_w_grad.to_host_vec(&t.stream)?;
@@ -562,11 +548,19 @@ mod tests {
                     let chosen = dense.chosen.as_ref().unwrap();
                     let features = chosen.features.to_host_vec(&t.stream)?;
                     assert_eq!(features.len(), count);
-                    assert!(features.contains(&0) || features.contains(&(base + 11)));
+                    assert!(features.contains(&0));
                     let used = dense.used.to_host_vec(&t.stream)?[0] as usize;
                     assert_eq!(used > dense.capacity, capacity.is_some());
                     let moved = dense.factors[0].to_host_vec(&t.stream)?;
                     assert!(moved.iter().any(|&f| f != 0.0));
+                    let threat = features.iter().position(|&f| f == base + 11).unwrap();
+                    assert!(threat >= chosen.pieces);
+                    // The columns between the two halves of a partial-width row are computed too.
+                    if width < FT_OUT {
+                        let products = dense.result.to_host_vec(&t.stream)?;
+                        let row = &products[threat * FT_OUT..][..FT_OUT];
+                        assert!(row[width / 2..FT_OUT / 2].iter().any(|&v| v != 0.0));
+                    }
                 }
             }
         }
