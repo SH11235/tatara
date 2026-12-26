@@ -8,7 +8,7 @@
 
 tatara は、NVIDIA の GPU を使って将棋の NNUE (Efficiently Updatable Neural Network) 評価関数を学習します。学習器の本体、データの読み込み、GPU を呼び出す処理は Rust で書かれています。GPU の kernel は CUDA C++ で書かれており、複数の処理を手作業で 1 つにまとめたうえで、NVCC でコンパイルして実行ファイルに埋め込みます。
 
-初めて使う場合は、[セットアップ](docs/setup.ja.md)、[学習 Quickstart](docs/training-quickstart.ja.md) の順に進めてください。
+初めて使う場合は、[セットアップ](docs/setup.ja.md)、[学習クイックスタート](docs/training-quickstart.ja.md) の順に進めてください。
 
 *tatara (踏鞴) は、砂鉄から玉鋼を作る日本の伝統的な炉のことです。データという原料から net を鍛え上げる姿になぞらえています。*
 
@@ -35,9 +35,10 @@ GPU の kernel を手作業でまとめることで、学習を**大幅に高速
 ```sh
 # LayerStack (halfka-hm-merged, progress.bin が必要)
 cargo run --release --bin nnue-train -- \
-  --data /path/to/teacher.psv --progress-coeff /path/to/progress.bin \
+  --data /path/to/teacher.psv \
   --feature-set halfka-hm-merged --batch-size 65536 --superbatches 8 [--all-optim] \
-  layerstack --layerstack-head split-skip --ft-out {1536|768} --l1 {16|8} --l2 32
+  layerstack --layerstack-head split-skip --progress-coeff /path/to/progress.bin \
+  --ft-out {1536|768} --l1 {16|8} --l2 32
 
 # HalfKP (simple, progress.bin は不要。simple では --win-rate-model が必須)
 cargo run --release --bin nnue-train -- \
@@ -111,7 +112,7 @@ LayerStack の bucket に使う進行度の係数 `progress.bin` は、別の実
 - **CUDA Toolkit 12.x** (NVCC を含む。12.9 で動作確認済み)
 - **Rust nightly**: `rust-toolchain.toml` でバージョンが固定されており、rustup が自動でインストールします。
 
-OS ごとのインストール、ビルド、動作確認については[セットアップ](docs/setup.ja.md)を、学習の始め方については[学習 Quickstart](docs/training-quickstart.ja.md) を参照してください。
+OS ごとのインストール、ビルド、動作確認については[セットアップ](docs/setup.ja.md)を、学習の始め方については[学習クイックスタート](docs/training-quickstart.ja.md) を参照してください。
 
 ### GPU backend
 
@@ -121,14 +122,14 @@ OS ごとのインストール、ビルド、動作確認については[セッ�
 | `oxide` | Rust から PTX を生成する [cuda-oxide](https://github.com/NVlabs/cuda-oxide) の backend | 既定の backend の数値と速度を確認するための比較対象 |
 | `oxide-parity` | 両方 | 1 つの実行ファイルで両者を比較 |
 
-既定以外の backend を使う場合は、`--no-default-features --features <名前>` を指定します。なお、`oxide` と `oxide-parity` を使うには、LLVM 21 以上、Clang、`cargo-oxide` に加えて、`bash scripts/build-kernels.sh` でビルドした kernel も必要になります。詳しくは[cuda-oxide のセットアップ](docs/setup.ja.md#任意-cuda-oxide-backend)と[CUDA C++ backend のベンチマーク](docs/native-cuda-benchmark.ja.md)を参照してください。
+既定以外の backend を使う場合は、`--no-default-features --features <名前>` を指定します。なお、`oxide` と `oxide-parity` を使うには、LLVM 21 以上、Clang、`cargo-oxide` に加えて、`bash scripts/build-kernels.sh` でビルドした kernel も必要になります。詳しくは[cuda-oxide のセットアップ](docs/setup.ja.md#cuda-oxide-backend-任意)と[CUDA C++ backend のベンチマーク](docs/native-cuda-benchmark.ja.md)を参照してください。
 
 ## ドキュメント
 
 **はじめに**
 
 - [セットアップ](docs/setup.ja.md): OS ごとのインストールとビルド、対応 GPU、CUDA Toolkit の探し方
-- [学習 Quickstart](docs/training-quickstart.ja.md): アーキテクチャごとの学習例、主なオプション、学習の停止と再開
+- [学習クイックスタート](docs/training-quickstart.ja.md): アーキテクチャごとの学習例、主なオプション、学習の停止と再開
 
 **データの準備**
 

@@ -67,7 +67,7 @@ rescore は既定で厳密な FP32 計算を行います。この場合、実際
 
 raw checkpoint には dense QAT のモードは記録されますが、FT の重みの QAT をいつから使ったかは記録されません。学習時と同じ `--ft-weight-qat` を指定し、`--ft-weight-qat-start-sb` を使っていた場合はその値も合わせてください。
 
-結果は `<入力の名前>.scores.i16.qat-forward` に書き出されます。起動ログ、marker、`.meta.json` には、dense QAT と FT の重みの QAT の実際の状態が記録されます。rescore の option については、[学習 Quickstart](training-quickstart.ja.md#教師-pool-のリスコア-score-sidecar)を参照してください。
+結果は `<入力の名前>.scores.i16.qat-forward` に書き出されます。起動ログ、marker、`.meta.json` には、dense QAT と FT の重みの QAT の実際の状態が記録されます。rescore の option については、[学習クイックスタート](training-quickstart.ja.md#教師-pool-のリスコア-score-sidecar)を参照してください。
 
 ## 量子化する範囲
 

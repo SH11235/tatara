@@ -15,12 +15,12 @@ toolchain と CUDA / NVCC の準備については、[docs/setup.ja.md](setup.ja
 目次:
 
 - [必要な入力](#必要な入力)、[チェックポイントの保存先](#チェックポイントの保存先)
-- [例 1: HalfKP (simple)](#例-1-halfkp-nnue-を学習-simple-アーキ)、[例 2: LayerStack](#例-2-layerstack-nnue-を学習)
-- [GPU ごとの速度設定](#gpu-ごとの速度の設定)
-- [主な option](#主な-option): [学習量の目安](#学習量の目安)、[学習局面の間引き](#学習局面の間引き)、[別の教師を混ぜる](#別の教師を割合を決めて混ぜる)、[先読みと shuffle](#教師データの先読みとshuffle)、[教師データの条件](#教師データの条件)
+- [例 1: HalfKP (simple)](#例-1-halfkp-nnue-を学習-simple-アーキ)、[例 2: LayerStack](#例-2-layerstack-nnue-を学習する)
+- [GPU ごとの速度設定](#gpu-ごとの速度設定)
+- [主な option](#主な-option): [学習量の目安](#学習量の目安)、[学習局面の間引き](#学習局面の間引き)、[別の教師を混ぜる](#別の教師を割合を決めて混ぜる)、[先読みと shuffle](#教師データの先読みと-shuffle)、[教師データの条件](#教師データの条件)
 - [教師 pool のリスコア](#教師-pool-のリスコア-score-sidecar)、[held-out validation](#held-out-validation)
 - [学習の中断と再開](#学習中断再開)
-- [出力ファイル](#出力-artifact-の見方)、[動作確認](#動作確認-smoke)、[トラブルシューティング](#トラブルシューティング)
+- [出力ファイル](#出力ファイルの見方)、[動作確認](#動作確認)、[トラブルシューティング](#トラブルシューティング)
 
 ## 必要な入力
 
@@ -156,7 +156,7 @@ LayerStack で `--ft-qa 255` を指定すると、駒の FT 重み、FT bias、T
 
 bias が負の値から始まったユニットは、入力の重みの和が bias の絶対値を超えるまで出力が 0 のままとなり、勾配も受け取りません。そのため、`uniform:abs:0.1` のように 0 を中心に広く分布させると、多くのユニットが学習の最後まで働かないままになることがあります。
 
-丸めは学習の途中から始めることもできます。`--ft-weight-qat-start-sb N` を指定すると、`N` より前の superbatch では丸めない重みを使い、superbatch `N` の最初の step の直前に丸めを有効にします (`N` 以降から再開したときも丸めます)。なお、`--eval-only` では使えません。
+丸めは学習の途中から始めることもできます。`--ft-weight-qat` と一緒に `--ft-weight-qat-start-sb N` (`N` は 1 以上 `--superbatches` 以下) を指定すると、`N` より前の superbatch では丸めない重みを使い、superbatch `N` の最初の step の直前に丸めを有効にします (`N` 以降から再開したときも丸めます)。なお、`--eval-only` では使えません。
 
 ### FT 重みを i8 の範囲に収める
 
@@ -182,7 +182,7 @@ feature set と FT の幅は元の net に合わせてください。PSQT は bu
 
 通常は、速度に関する option を指定する必要はありません。LayerStack の学習では、FT の勾配の和を共有するかどうかが GPU と構成に応じて自動で決まります (`--ft-pair-rows`)。また、L1 の共有項の勾配は、既定で各 bucket の勾配を足し合わせて求めます (`--l1-shared-from-buckets`)。GPU ごとの推奨値や手動での指定方法、手元の GPU を使った簡単な比較手順については、[FT の勾配和の共有](training-speed.ja.md#ft-の勾配和の共有) を参照してください。
 
-`layerstack` の `--gpu-fast-paths` は、GPU 上の高速な計算経路のうち、その構成で利用できるものをまとめて有効にします。計算式と更新回数は変わりませんが、丸めの結果が変わることがあり、棋力への影響は確認していません。数値精度を下げる `--all-optim` (FP16 と TF32) とは別の option なので、両方を同時に指定することもできます。対象となる option と条件については、[計算式を変えない速い計算経路](training-speed.ja.md#計算式を変えない速い計算経路) を参照してください。
+`layerstack` の `--gpu-fast-paths` は、GPU 上の高速な計算経路のうち、その構成で利用できるものをまとめて有効にします。計算式と更新回数は変わりませんが、丸めの結果が変わることがあり、棋力への影響は確認していません。数値精度を下げる `--all-optim` (FP16 と TF32) とは別の option なので、両方を同時に指定することもできます。対象となる option と条件については、[計算式を変えない速い計算経路](training-speed.ja.md#計算式を変えない高速化-option) を参照してください。
 
 ## 主な option
 
@@ -212,10 +212,10 @@ feature set と FT の幅は元の net に合わせてください。PSQT は bu
 | `--threads` | 16 | **必ず設定してください。** GPU の処理が速いため、CPU 側の dataloader がボトルネックになりやすくなります。CPU の物理コア数を目安に始めて調整してください。1 のような小さい値では pos/s が大きく低下します。`NNUE_TRAIN_STEP_PROFILE=1` を付けて実行すると、h2d / fwd / bwd / optimizer の各所要時間を確認できます。 |
 | `--teacher-shuffle-buffer-mib` | 0 | 教師データを先読みして shuffle するためのバッファサイズ (バッファ 1 つあたりの MiB) です。既定の `0` ではバッファを使わず順番に読み込むため、教師データはあらかじめディスク上でシャッフルしておいてください。正の値を指定すると 2 つのバッファで先読みし、epoch ごとにバッファ内を shuffle します。`auto` を指定すると、総 RAM と cgroup の上限 (入れ子の cgroup v2 を含む) の小さい方の 1/16 が使われ、上限は 4096 MiB です。バッファを 2 つ使うため、増加するメモリは実際の設定値のおよそ 2 倍になります。 |
 | `--no-teacher-shuffle` | OFF | 2 つのバッファによる先読みは残したまま、バッファ内の shuffle だけを無効にします。先読みの効果とシャッフルの効果を切り分けて調べる際に使います。`--teacher-shuffle-buffer-mib` が 0 より大きい場合のみ有効です。 |
-| `--teacher-shuffle-seed` | 0 | バッファ内の shuffle に使う seed です。epoch とバッファ番号を組み合わせて使用します (`--teacher-shuffle-buffer-mib` が 0 より大きい場合のみ有効)。同じ値を指定すれば並び順も再現され、worker が複数あっても batch は入力順に学習へ渡されます。 |
+| `--teacher-shuffle-seed` | 0 | バッファ内の shuffle に使う seed です。epoch とバッファ番号を組み合わせて使用します。教師データの並び順に影響するのは、`--teacher-shuffle-buffer-mib` が 0 より大きい場合だけです。`--ft-grad-keep` を 1 未満にすると、バッファを使わない場合でも、勾配の計算に使う局面を選ぶ seed になります。同じ値を指定すれば並び順も再現され、worker が複数あっても batch は入力順に学習へ渡されます。 |
 | `--test-tail-positions` | なし | `--data` の末尾 N 局面を検証用に取り分け、学習には使いません ([held-out validation](#held-out-validation) を参照)。held-out validation にはこの方法を推奨します。 |
-| `--test-positions` | なし (全部) | `--test-tail-positions` または `--test-data` を使う場合に、1 回の検証で評価する局面数の上限を指定します。省略すると、検証に使える局面をすべて評価します。評価する局面数は、学習時の batch size にかかわらず 16 の倍数に切り下げられます。 |
-| `--bucket-mode` (`layerstack`) | progresskpabs | 局面を bucket に割り当てる方式です。`progresskpabs` / `progresskpabsq16` / `kingrank9` / `spec` から選びます。各方式の違いは [例 2](#例-2-layerstack-nnue-を学習) の表を参照してください。 |
+| `--test-positions` | なし (全部) | `--test-tail-positions` または `--test-data` を使う場合に、1 回の検証で評価する局面数の上限を 16 以上の値で指定します。省略すると、検証に使える局面をすべて評価します。評価する局面数は、学習時の batch size にかかわらず 16 の倍数に切り下げられます。 |
+| `--bucket-mode` (`layerstack`) | progresskpabs | 局面を bucket に割り当てる方式です。`progresskpabs` / `progresskpabsq16` / `kingrank9` / `spec` から選びます。各方式の違いは [例 2](#例-2-layerstack-nnue-を学習する) の表を参照してください。 |
 | `--num-buckets` (`layerstack`) | 8 (`kingrank9` は 9、`spec` は定義から決まる) | `progresskpabs` / `progresskpabsq16` では 1〜64 の整数を指定でき、各局面は `min(N-1, floor(progress * N))` 番の bucket に割り当てられます。`kingrank9` では 9 のみ指定できます。9 bucket の checkpoint や `.bin` を進行度ベースの mode で `--resume` / `--init-from` する場合は、`--num-buckets 9` を指定してください。 |
 
 `--batches-per-superbatch` (6104)、`--lr` (8.75e-4)、`--save-rate` (20) などは既定値のままで構いません。学習率や WDL のスケジュール、および学習時のみ WDL lambda に加える jitter については、[学習スケジュール](training-schedule.ja.md) を参照してください。
@@ -302,7 +302,7 @@ target/release/nnue-train --data teacher.psv \
   layerstack --layerstack-head split-skip --bucket-mode spec --bucket-spec 'ownking:4/7+oppking:4/7'
 ```
 
-spec に基づいて分けて間引くには、たとえば `--keep-bucket-spec 'handmajor3'` と 3 つの確率を指定します。bucket 数は spec から決まります。進行度を使う場合の bucket 数は既定で 8、指定できる範囲は 1〜64 です。これら 2 つの方法は併用できません。間引き専用の bucket は `simple` でも使えます。教師データの分布や、出力層を選ぶ bucket との重なりは、[bucket の分布を調べるツール](progress-bin.ja.md#bucket-の分布の確認) で確認できます。
+spec に基づいて分けて間引くには、たとえば `--keep-bucket-spec 'handmajor3'` と 3 つの確率を指定します。bucket 数は spec から決まります。進行度を使う場合の bucket 数は既定で 8、指定できる範囲は 1〜64 です。これら 2 つの方法は併用できません。間引き専用の bucket は `simple` でも使えます。教師データの分布や、出力層を選ぶ bucket との重なりは、[bucket の分布を調べるツール](progress-bin.ja.md#bucket-分布の確認) で確認できます。
 
 混ぜる教師データにも同じ設定が適用されます。ただし、`--mix-keep-rate` に数値を指定した教師データでは、その確率が使われます。dual-label PSV では、どちらの評価値を使っても、同じ局面は同じ bucket に入ります。
 
@@ -341,7 +341,7 @@ target/release/nnue-train --data main.psv \
 
 **読み込み方法:** 各教師データは、末尾まで到達すると先頭に戻ります。`--test-tail-positions` で末尾が検証用に取り分けられるのはメインの教師データのみで、混ぜる教師データはすべて読み込みます。混ぜる教師データからは、検証に使う局面をあらかじめ除いておいてください。空の教師データや、使える局面が 1 つもない教師データは、選択された時点でエラーになります。どの教師データから取得するかは、`--mix-seed` と混合後の局面の通し番号だけで決まります。shuffle 用のバッファを使う場合は、混合後の局面でバッファを埋めます。
 
-**評価値のみで学習する局面:** 勝敗の記録がない局面は、結果を 0 (引き分け) として記録したうえで `--wdl-ignore-draws` を付けると評価値のみで学習できます。ただし、この指定はメインの教師データを含むすべての教師データの実際の引き分け局面にも効きます (勝ちと負けの局面には影響しません)。なお、`--wdl 0` を指定すると、すべての局面を評価値のみで学習します。
+**評価値のみで学習する局面:** 勝敗の記録がない局面は、結果を 0 (引き分け) として記録したうえで `--wdl-ignore-draws` を付けると評価値のみで学習できます。ただし、この指定はメインの教師データを含むすべての教師データの実際の引き分け局面にも効きます (勝ちと負けの局面には影響しません)。なお、`--wdl 0` を指定すると、`--wdl-cycle-delta` や WDL の jitter を使う場合を除き、すべての局面を評価値のみで学習します。
 
 **ログと記録:** `[teacher-mix]` には、各 superbatch で実際に学習した局面数と割合が教師データごとに表示されます。先読みしただけの局面は含みません。source 0 がメインの教師データで、1 以降が `--mix-data` の順です。`experiment.json` には、ファイル名・割合・教師データごとの設定が `params.mix_data` に、seed が `params.mix_seed` に記録され、どちらも recipe fingerprint に含まれます。再開する際は、これらの設定に加えて sidecar が同じファイルかどうかも照合されます。
 
@@ -387,6 +387,8 @@ target/release/nnue-train ... \
 score sidecar、`--score-drop-abs`、`--score-clamp-abs` は、バッファに入れる前に適用されます。
 
 `--threads` は、局面の復号と特徴抽出を行う worker 数を指定します。これとは別に、教師データの行を読み込んで間引く補助 worker も同じ数だけ起動します。補助 worker はすべての教師データで共有され、バッファを使わない場合も動作します。教師データごとに、4096 行単位のまとまりを最大 64 個まで先読みします。バッファ内の並べ替えは、`--threads` の値にかかわらず別の 1 スレッドで行います。worker の数が変わっても、batch が学習へ渡される順序は変わりません。なお、bucket の間引きを強くするほど、学習に使う 1 局面あたりに復号する局面数は増えます。
+
+学習を終了するときは、実行中の読み込みが終わるのを待ちます。そのため、ストレージが遅い場合や応答しなくなった場合は、終了までに時間がかかることがあります。
 
 ### 教師データの条件
 
@@ -453,7 +455,7 @@ target/release/nnue-train \
 
 ### 電源断などで止まった後の再開
 
-電源断や OS の再起動、プロセスの強制終了で学習が止まっても、最後に保存した checkpoint から再開できます。失われるのはその checkpoint より後に進んだ学習分だけで、保存が完了していれば最大でも `--save-rate` (既定は 20) superbatch 分にとどまります。1 superbatch の処理に時間がかかる場合は、失っても許容できる時間から `--save-rate` を決めてください。
+電源断や OS の再起動、プロセスの強制終了で学習が止まっても、最後に保存した checkpoint から再開できます。失われるのはその checkpoint より後に進んだ学習分だけで、どの保存も完了していれば最大でも `--save-rate` (既定は 20) superbatch 分にとどまります。ただし LayerStack では、checkpoint の書き込み中に止まると、1 つ前の checkpoint より後の学習分も失われます。詳しくは[止まったときに失う量を減らす](#止まったときに失う量を減らす)を参照してください。1 superbatch の処理に時間がかかる場合は、失っても許容できる時間から `--save-rate` を決めてください。
 
 再開する前に、次の点を確認してください。
 
@@ -468,7 +470,7 @@ target/release/nnue-train \
 
 再開時は、学習時と同じ option とサブコマンドに `--resume <選んだ .ckpt>` を付け加えて実行します ([上の例](#学習中断再開) を参照)。元のコマンドに次の option が含まれている場合は外してください。
 
-- `--init-from` および併用する `--init-ft-only`・`--threat-ablate` (`--resume` とは併用できません)。`--init-from` を使うと FT factorizer が無効になるため、代わりに `--no-ft-factorize` を付けてください。付けないと checkpoint と次元が合わず、学習が始まりません。
+- `--init-from` および併用する `--init-ft-only`・`--threat-ablate` (`--resume` とは併用できません)。`--init-from` を使うと FT factorizer が無効になるため、代わりに `--no-ft-factorize` を付けてください。付けないと checkpoint と次元が合わず、学習が始まりません。また、bucket の spec を `--init-from` のファイルから引き継いでいた学習では、`--bucket-mode spec --bucket-spec '<spec>'` も付けてください。`--resume` は spec を読み取らないため、付けないと起動時にエラーで停止します。
 - `--transfer-radam-momentum` (RAdam から SGD へ移行した run の場合。`--optimizer sgd` は残します)。
 - `--lineage-kind` (残すとその値がそのまま記録されます。外せば trainer が checkpoint と設定から判定します)。
 - `--start-superbatch` (残すと読み位置を復元せず、教師データを先頭から読み込みます)。
@@ -493,7 +495,7 @@ LayerStack の trainer は、superbatch の終わりに状態をホストメモ�
 
 `--latest-checkpoint-rate` を使うと、`--output` 配下の `latest-checkpoints/` にも、`<net-id>-<sb>.ckpt` と対応する `.loader.json` の組が保存されます。新しい組を書き終えるたびに、そろっている組のうち番号の大きい 2 組を残し、それより古い組は自動で削除されます。次の組を書いている間は 3 組分の容量が必要です。残った 2 組は学習が終わっても消えないため、不要であれば削除してかまいません。一方、通常の保存では量子化した `.bin` も書き出され、既定ではすべて残ります。`--keep-checkpoints` はこの通常の保存にだけ効きます。
 
-`--latest-checkpoint-rate N` を使う場合、強制終了で失われる学習は最大 N superbatch 分になります。Unix では、`latest-checkpoints/` に保存するたびにディレクトリも同期されます。一方、通常の保存ではこの option の有無にかかわらず、`.loader.json` を書いた後のディレクトリ同期を行いません。そのため、通常の保存の直後に電源が落ちると、`latest-checkpoints/` にある 1 つ前の組まで戻ることになり、最大でおよそ 2N superbatch 分を失うことがあります。ディレクトリの同期が I/O エラーで失敗した場合は、警告を出したうえで古い組を残します。Windows では、OS がファイルの置き換えをディスクへ書き終えていた最新の組まで戻ります。
+`--latest-checkpoint-rate N` を使う場合、強制終了で失われる学習は、最大で N superbatch 分に、最後の checkpoint を書き込んでいる間に進んだ学習分を加えた量になります。たとえば N が 1 のとき、superbatch 10 の checkpoint を書き終える前に superbatch 11 の途中で止まると、superbatch 9 まで戻ります。Unix では、`latest-checkpoints/` に保存するたびにディレクトリも同期されます。一方、通常の保存ではこの option の有無にかかわらず、`.loader.json` を書いた後のディレクトリ同期を行いません。そのため、通常の保存の直後に電源が落ちると、`latest-checkpoints/` にある 1 つ前の組まで戻ることになり、最大でおよそ 2N superbatch 分を失うことがあります。書き込みが終わっていなかった場合は、その間に進んだ学習分も失われます。ディレクトリの同期が I/O エラーで失敗した場合は、警告を出したうえで古い組を残します。Windows では、OS がファイルの置き換えをディスクへ書き終えていた最新の組まで戻ります。
 
 - **電源断や強制終了に備える場合**は、`--save-rate 20 --latest-checkpoint-rate 1` を使います。保存によって増える時間の割合は、1 回の保存にかかる時間を 1 superbatch の時間で割って見積もれます。たとえば、約 3.6 GB の raw checkpoint の保存に 3 秒、1 superbatch に約 4 分かかるなら、増加分は約 1% です。
 - **途中で止まる心配が少ない場合**は、既定の `--save-rate 20` を使い、`--latest-checkpoint-rate` は付けません。通常の保存は学習途中の net の評価や停止時の再開に使うため、間隔を空けすぎないようにしてください。
@@ -574,7 +576,7 @@ Windows では、標準ライブラリの rename で置き換えます。なお�
 | `<net-id>-<sb>.loader.json` | 教師データの識別情報と読み込み位置 | `.ckpt` と一緒に保管します (`--keep-checkpoints` 指定時は `.ckpt` と同時に削除されます)。 |
 | `experiments/<id>.json` | JSON | 学習の設定、superbatch ごとの結果、再開元の記録 |
 
-`<net-id>-<最後の superbatch>.bin` が最終的な net になります。この `.bin` は [rshogi](https://github.com/SH11235/rshogi) エンジンで読み込みます。YaneuraOu など、ほかの将棋エンジンではそのままでは読み込めません (詳しくは [学習した net の使い方](../README.ja.md#学習した-net-の使い方) を参照してください)。棋力は、エンジンに組み込んで対局させて測ります。
+`<net-id>-<最後の superbatch>.bin` が最終的な net になります。この `.bin` は [rshogi](https://github.com/SH11235/rshogi) エンジンで読み込みます。YaneuraOu など、ほかの将棋エンジンではそのままでは読み込めません (詳しくは [学習した net の使い方](../README.ja.md#学習済み-net-の使い方) を参照してください)。棋力は、エンジンに組み込んで対局させて測ります。
 
 ## 動作確認
 
@@ -610,7 +612,7 @@ target/release/nnue-train --data <PSV> \
 | `kernel artifact nnue_train.{cubin,ptx,ll} not found` | `oxide` を選んでビルドした場合にのみ発生します。あらかじめ `bash scripts/build-kernels.sh` を実行して kernel を生成しておく必要があります。詳しくは [docs/setup.ja.md](setup.ja.md) を参照してください。 |
 | ビルド時に `libcublas.so` をリンクできない | `CUDA_TOOLKIT_PATH`、`CUDA_HOME`、`CUDA_PATH` や、`/usr/local/cuda` などの標準的な場所に CUDA Toolkit が見つからないことが原因です。`CUDA_TOOLKIT_PATH=/path/to/cuda-12.x` を指定してビルドし直してください。 |
 | 実行時に `libcublas.so` が見つからない | 動的リンカーの検索パスに CUDA Toolkit のライブラリが含まれていません。CUDA Toolkit の `lib64` ディレクトリを `LD_LIBRARY_PATH` に追加するか、`ldconfig` に登録してください。 |
-| `CUDA_ERROR_INVALID_PTX` (driver error 218) | バイナリに含まれる PTX が使用中の GPU に対応していません。既定のビルドでは `nvidia-smi` で GPU を検出しますが、GPU の変更は Cargo に検知されません。GPU を交換した場合は、`cargo clean -p cuda-native-runtime` を実行してからビルドし直してください。また、`oxide` のビルドで Ampere より前の GPU (sm_75) を使う場合は、`CUDA_OXIDE_TARGET=sm_75` を export してからビルドし直して実行してください。 |
+| `CUDA_ERROR_INVALID_PTX` (driver error 218) | バイナリに含まれる PTX が使用中の GPU に対応していません。既定のビルドでは `nvidia-smi` で GPU を検出しますが、GPU の変更は Cargo に検知されません。GPU を交換した場合は、`cargo clean -p cuda-native-runtime --release` を実行してからビルドし直してください。また、`oxide` のビルドで Ampere より前の GPU (sm_75) を使う場合は、`CUDA_OXIDE_TARGET=sm_75` を export してからビルドし直して実行してください。 |
 | pos/s が極端に低い (RTX 3080 Ti で 500K 未満) | `[train] superbatch` 行の末尾を見ると、学習スレッドがどの処理で待たされているかを確認できます。`loader_wait` が大きければ dataloader の供給が追いついておらず、`gpu_wait` が大きければ GPU の処理が上限に達しています。`late_steps` は、GPU が空いた後に step を送った回数です。dataloader が追いついていない場合は `--threads` を増やしてください (まずは CPU の物理コア数から試してください。詳しくは [主な option](#主な-option) を参照してください)。また、`NNUE_TRAIN_STEP_PROFILE=1` を指定すると、h2d / fwd / bwd / optimizer にかかった時間 (ms) が標準エラー出力に表示されます。 |
 | `--batch-size must be a multiple of 16` というエラー | GPU の行列積 kernel は、batch size が 16 の倍数であることを前提としています。16 の倍数を指定してください (既定値の 16384 はこの条件を満たしています)。 |
 

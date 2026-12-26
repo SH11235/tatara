@@ -42,7 +42,7 @@ target/release/nnue-train build-info
 後から確認する必要がある学習では、変更をすべて commit した状態でビルドしてください。未 commit の変更の後に情報を更新するには、学習器のビルド成果物を削除し、必要な feature を指定してビルドし直します。
 
 ```bash
-cargo clean -p nnue-trainer
+cargo clean -p nnue-trainer --release
 cargo build -p nnue-trainer --release
 ```
 

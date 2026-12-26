@@ -182,7 +182,7 @@ Features=HalfKaHmMerged(Friend)[73305->256x2],Network=AffineTransform[1<-32](Sqr
 
 LayerStack との違いは次のとおりです。
 
-- 活性化の項目は `--activation` の指定で決まり、`crelu` の場合は `ClippedReLU`、`screlu` の場合は `SqrClippedReLU` になります。LayerStack とは異なり、2 か所とも同じ項目を使います。`pairwise` の場合、全結合層は CReLU で活性化するため、Network の式は `ClippedReLU` のまま変わりません。`crelu` との違いは、[Features の項目](#features-の項目)の末尾に `-Pairwise` が付く点だけです。
+- 活性化の項目は `--activation` の指定で決まり、`crelu` の場合は `ClippedReLU`、`screlu` の場合は `SqrClippedReLU` になります。LayerStack とは異なり、2 か所とも同じ項目を使います。`pairwise` の場合、全結合層は CReLU で活性化するため、Network の式は `ClippedReLU` のまま変わりません。`crelu` との違いは、[Features の項目](#features)の末尾に `-Pairwise` が付く点だけです。
 - FT の直後の全結合層は `AffineTransformSparseInput` と表記します。LayerStack では、同じ層を `AffineTransform` と表記します。
 
 ## 読み込み時の照合

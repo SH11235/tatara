@@ -4,7 +4,7 @@
 
 `layerstack` アーキテクチャでは、各局面を N 個の bucket のいずれかに振り分けます。既定の方式（`progresskpabs`）や `progresskpabsq16` では、局面の進行度に応じて bucket を選びます。`progress.bin` は、ある局面が 1 局の中でどこまで進んでいるかを推定するための KP-abs 係数です。このページでは、`progress.bin` の学習方法と、作成した係数によって局面がどのように振り分けられるかを確認する方法を説明します。
 
-bucket を持たない `simple` アーキテクチャや、別の規則で bucket を選ぶ `kingrank9`・`spec` では、`progress.bin` は不要です。学習全体の流れについては、[学習 Quickstart](training-quickstart.ja.md) を参照してください。
+bucket を持たない `simple` アーキテクチャや、別の規則で bucket を選ぶ `kingrank9`・`spec` では、`progress.bin` は不要です。学習全体の流れについては、[学習クイックスタート](training-quickstart.ja.md) を参照してください。
 
 進行度を学習して出力の bucket に割り当てる考え方は、[nodchip 氏の記事](https://nodchip.hatenablog.com/entry/2026/02/04/000000)に基づいています。
 
@@ -16,7 +16,7 @@ bucket を持たない `simple` アーキテクチャや、別の規則で bucke
 
 入力できるのは非圧縮の PSV のみで、`.psv.zst` は読み込めません。複数のファイルを指定する場合はカンマで区切って渡します。
 
-次の例では、[学習 Quickstart](training-quickstart.ja.md#チェックポイントの保存先) と同じデータ配置を使っています。
+次の例では、[学習クイックスタート](training-quickstart.ja.md#チェックポイントの保存先) と同じデータ配置を使っています。
 
 ```bash
 cargo build --release -p progress-kpabs-train
@@ -74,4 +74,4 @@ bucket の分け方は、次のいずれかで指定します。
 
 割り当てが 1 局面だけのファイルでは、対象範囲の中央を読み込みます。TSV では、行・列・全体の合計を `all` で表します。また、`scope` 列はファイルごとの行が `pack`、全ファイルをまとめた行が `aggregate` になります。
 
-納得のいく `progress.bin` ができたら、`layerstack` の net を学習するときに `nnue-train` の `--progress-coeff` へ渡します（[学習 Quickstart](training-quickstart.ja.md) を参照）。
+納得のいく `progress.bin` ができたら、`layerstack` の net を学習するときに `nnue-train` の `--progress-coeff` へ渡します（[学習クイックスタート](training-quickstart.ja.md) を参照）。

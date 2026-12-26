@@ -2,7 +2,7 @@
 
 # 開発環境のセットアップ
 
-tatara は既定では、NVCC でコンパイルして実行ファイルに埋め込んだ CUDA C++ の kernel と、CUDA Driver API を使う Rust の host runtime で学習を行います。このページでは、まずこの既定 (`native`) のビルド手順を説明します。Rust から PTX を生成する cuda-oxide の backend は、既定の backend の数値と速度を確認するためのもので、学習には必要ありません。使用する場合は、[任意: cuda-oxide backend](#任意-cuda-oxide-backend) を参照してください。
+tatara は既定では、NVCC でコンパイルして実行ファイルに埋め込んだ CUDA C++ の kernel と、CUDA Driver API を使う Rust の host runtime で学習を行います。このページでは、まずこの既定 (`native`) のビルド手順を説明します。Rust から PTX を生成する cuda-oxide の backend は、既定の backend の数値と速度を確認するためのもので、学習には必要ありません。使用する場合は、[任意: cuda-oxide backend](#cuda-oxide-backend-任意) を参照してください。
 
 ## 対応 OS
 
@@ -10,7 +10,7 @@ tatara は既定では、NVCC でコンパイルして実行ファイルに埋�
 |---|---|---|
 | Linux | 正式に対応 (Ubuntu 22.04 / 24.04 で確認済み) | [Linux と WSL2 でのビルド](#linux-と-wsl2-でのビルド) |
 | Windows (WSL2) | 対応 | [Windows (WSL2) の準備](#windows-wsl2-の準備) のあと、Linux の手順に進みます |
-| Windows (native) | 実験的に対応。既定の backend のみ | [Windows native (実験的)](#windows-native-実験的) |
+| Windows (native) | 実験的に対応。既定の backend のみ | [Windows native (実験的)](#windows-ネイティブ-実験的) |
 | macOS | GPU を使うビルドには非対応 | NVIDIA GPU のあるリモート Linux で作業します (下記) |
 
 GPU を使う crate (`gpu-runtime`、`bins/nnue_train`、`bins/progress_kpabs_train`) のビルドには、**NVIDIA GPU と CUDA Toolkit** が必要です。Apple Silicon と Intel のどちらの Mac でもこの 2 つは利用できないため、macOS ではビルドできません。macOS から開発する場合は、NVIDIA GPU を搭載したリモートの Linux マシン (自前のサーバーやクラウドの GPU インスタンス) でビルドと学習を行い、Mac は SSH 接続と編集に使います。CPU だけで動作する crate (`shogi-format`、`shogi-features`、`nnue-format` など) は CUDA に依存しないため、macOS でも編集して `cargo test -p <crate>` を実行できます。ただし、workspace 全体を `cargo build` すると、CUDA に依存する crate で失敗します。
@@ -53,7 +53,7 @@ cargo build -p nnue-trainer --release
 cargo run -p nnue-trainer --release -- simple
 ```
 
-2 つ目のコマンドは、教師データを使わずに GPU の順伝播と逆伝播を確認します。最後の行が `[smoke/simple] PASSED` で始まっていれば成功です。続きは [学習 Quickstart](training-quickstart.ja.md) を参照してください。
+2 つ目のコマンドは、教師データを使わずに GPU の順伝播と逆伝播を確認します。最後の行が `[smoke/simple] PASSED` で始まっていれば成功です。続きは [学習クイックスタート](training-quickstart.ja.md) を参照してください。
 
 ## 既定のビルドが対象にする GPU
 
@@ -62,7 +62,7 @@ cargo run -p nnue-trainer --release -- simple
 - GPU がインストール済みの toolkit より新しい場合は、`nvcc --list-gpu-arch` に表示される最も新しいアーキテクチャまで対象を下げます。
 - GPU またはアーキテクチャの一覧を取得できない場合は、警告を出して compute capability 75 を対象にします。
 - `TATARA_CUDA_COMPUTE` (例: `75`、`120`) は、この選択を上書きしたいときだけ設定してください。
-- Cargo は GPU の交換を検知しません。GPU を交換したときや `target/` を別のマシンに移したときは、`cargo clean -p cuda-native-runtime` を実行してからビルドし直してください。
+- Cargo は GPU の交換を検知しません。GPU を交換したときや `target/` を別のマシンに移したときは、`cargo clean -p cuda-native-runtime --release` を実行してからビルドし直してください。
 
 ## CUDA Toolkit の場所
 
@@ -350,6 +350,6 @@ cargo build
 
 ## 関連リンク
 
-- [学習 Quickstart](training-quickstart.ja.md)
+- [学習クイックスタート](training-quickstart.ja.md)
 - [cuda-oxide のリポジトリ](https://github.com/NVlabs/cuda-oxide)
 - [cuda-oxide-book のインストール要件](https://nvlabs.github.io/cuda-oxide/getting-started/installation.html)

@@ -3,7 +3,7 @@
 # WRM loss のチューニング
 
 `--win-rate-model` を指定すると、WRM（win-rate-model）loss で学習します。この loss では、教師の score とネットワークの出力をどちらも勝率に変換し、その差の二乗を小さくします。
-ネットワークの出力が `cp / 600` に収束して量子化の形式に合うことなど、WRM を使う理由については、[学習 Quickstart](training-quickstart.ja.md) の `--win-rate-model` の説明を参照してください。
+ネットワークの出力が `cp / 600` に収束して量子化の形式に合うことなど、WRM を使う理由については、[学習クイックスタート](training-quickstart.ja.md) の `--win-rate-model` の説明を参照してください。
 
 このページでは、WRM の変換式と、それを調整するための option を説明します。option は、勝率への変換を決めるものが 5 つ、loss の形を変えるもの（nnue-pytorch にならったもの）が 4 つあります。
 これらの option が loss に影響するのは `--win-rate-model` を指定したときだけです。ただし、`--wrm-target-offset` と `--wrm-target-scaling` は、WRM を使わない場合でも `--wld-skip` の計算に使われます。
@@ -94,5 +94,5 @@ loss   = sum(loss_i) / sum(weight)                # 重みの合計で割る
 
 ## 関連
 
-- [学習 Quickstart](training-quickstart.ja.md): `--win-rate-model` を含む主な option の説明
+- [学習クイックスタート](training-quickstart.ja.md): `--win-rate-model` を含む主な option の説明
 - `experiment.json` の形式: `crates/nnue-train/src/experiment.rs` の型定義（rustdoc）で決まります

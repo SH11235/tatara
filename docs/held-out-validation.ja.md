@@ -4,7 +4,7 @@
 
 held-out validation は、重みの更新に一度も使わない局面で loss を測る機能です。SPRT の自己対局を待たずに、過学習や発散（NaN）に気付けます。
 
-既定では、superbatch が終わるたびに検証用の局面を forward だけで評価し、結果を学習ログに `test_loss` / `test_acc`、`experiment.json` に `test_loss` / `test_accuracy` として記録します。検証は、次のセクションのオプションで検証用の局面を指定した場合にのみ行われます。学習全体の流れは[学習 Quickstart](training-quickstart.ja.md)を参照してください。
+既定では、superbatch が終わるたびに検証用の局面を forward だけで評価し、結果を学習ログに `test_loss` / `test_acc`、`experiment.json` に `test_loss` / `test_accuracy` として記録します。検証は、次のセクションのオプションで検証用の局面を指定した場合にのみ行われます。学習全体の流れは[学習クイックスタート](training-quickstart.ja.md)を参照してください。
 
 ## 使用するオプション
 
@@ -34,7 +34,7 @@ held-out validation は、重みの更新に一度も使わない局面で loss 
 
 ## 使用例
 
-末尾の 100 万局面を取り分け、superbatch ごとにすべて評価する例です。`SHOGI_DATA` は、[学習 Quickstart](training-quickstart.ja.md#チェックポイントの保存先)の説明に従ってあらかじめ設定しておいてください。
+末尾の 100 万局面を取り分け、superbatch ごとにすべて評価する例です。`SHOGI_DATA` は、[学習クイックスタート](training-quickstart.ja.md#チェックポイントの保存先)の説明に従ってあらかじめ設定しておいてください。
 
 ```bash
 run_name=my-held-out-run

@@ -94,7 +94,7 @@ tatara の 5 種類の特徴は、YaneuraOu SFNN の特徴と同じ Apery-BonaPi
 | `HalfKaHmSplit` | `HalfKA_hm1(Friend)` | `halfkahm1` |
 | `HalfKaHmMerged` | `HalfKA_hm2(Friend)` | `halfkahm2` |
 
-層の大きさは、FT の出力（`ft_out`）が 32 の倍数で 8192 以下、L1 の出力（`l1_out`）と L2 の出力（`l2_out`）が 4096 以下に対応しています。YaneuraOu も同じ構成でビルドしてください。名前は `YANEURAOU_ENGINE_SFNN_<key>_<ft_out>_<l1_out-1>_<l2_out>_k3k3` で、進行度を使う場合は末尾を `_progress<N>` にします。
+層の大きさは、FT の出力（`ft_out`）が 32 の倍数で 8192 以下、L1 の出力（`l1_out`）が 2049 以下、L2 の出力（`l2_out`）が 4096 以下に対応しています。YaneuraOu も同じ構成でビルドしてください。名前は `YANEURAOU_ENGINE_SFNN_<key>_<ft_out>_<l1_out-1>_<l2_out>_k3k3` で、進行度を使う場合は末尾を `_progress<N>` にします。
 なお、KingRank9 で `HalfKaHmMerged` 1536-16-32 のネットワークだけは、YaneuraOu の既定の名前である `SFNN-1536` で書き出します。それ以外は、生成器と同じ名前を大文字で書き込みます。
 
 YaneuraOu をビルドする際は、`DISTINGUISH_GOLDS` を無効（既定）にしてください。有効にすると、成駒が別の種類の駒として扱われて特徴の次元が変わるため、番号が合わなくなります。

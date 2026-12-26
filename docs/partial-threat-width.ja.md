@@ -5,10 +5,11 @@
 LayerStack の学習では、駒の FT (feature transformer) の幅を保ったまま、Threat 側の列数だけを減らせます。
 
 ```text
-nnue-train --data /path/to/train.psv --output /path/to/run layerstack --layerstack-head split-skip --ft-out 1536 --threat-profile full --threat-width 512
+nnue-train --data /path/to/train.psv --output /path/to/run layerstack --layerstack-head split-skip --progress-coeff /path/to/progress.bin --ft-out 1536 --threat-profile full --threat-width 512
 ```
 
 学習データ、出力先、スケジュールなどの option は、通常の学習と同じように指定します。
+`--progress-coeff` を省略すると、既定の bucket mode ではすべての局面が中央の bucket に入ります。
 `--threat-width` は `layerstack` の option で、Threat profile をあわせて指定する必要があります。値には `--ft-out` 以下の正の偶数を指定できます。
 省略すると FT の出力と同じ幅 (全幅) になります。全幅を明示的に指定した場合でも、学習時の配置と出力ファイルは省略時と同じです。
 部分幅を指定した場合は `experiment.json` の `params.threat_width` に記録されます。全幅の場合、この項目は含まれません。
@@ -52,7 +53,7 @@ FT の出力幅を L、Threat の幅を T とします。部分幅を使う場�
 
 学習時の行列は、`[駒の実際の行 × L, Threat の実際の行 × T, 駒の仮想行 × L, Threat の仮想行 × T]` の順に詰めて配置します。
 仮想行が含まれるのは、FT factorizer を使う場合だけです。
-Threat の仮想行には駒の組ごとの行が入り、`--threat-square-factorize` を指定した場合はその後に升の行が続きます ([学習スケジュール](training-schedule.ja.md#threat-の升の因子--threat-square-factorize)を参照)。
+Threat の仮想行には駒の組ごとの行が入り、`--threat-square-factorize` を指定した場合はその後に升の行が続きます ([学習スケジュール](training-schedule.ja.md#threat-の升の因子分解--threat-square-factorize)を参照)。
 また、`--king-region-factorize` を指定した場合は、Threat の仮想行の後に、玉の位置ごとの駒の行が全幅で続きます。
 optimizer の moment や lookahead の重みも同じ配置になります。
 

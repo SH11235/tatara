@@ -14,7 +14,7 @@ LayerStack の学習時間を短くする `nnue-train` の option を、試す�
 3. **学習結果が変わる option**: `--ft-grad-keep` や `--ft-update-interval` などが該当します。学習時間をさらに短くできますが、採用する前に自分の学習で棋力への影響を確認してください。
 
 学習の log で `loader_wait` が大きい場合は、教師の読み込みが追いついていないため、これらの option を使ってもあまり速くなりません。
-先に[教師の読み込みが上限になっている場合](#教師の読み込みが上限になっている場合)を参照してください。
+先に[教師の読み込みが上限になっている場合](#教師データの読み込みがボトルネックになっている場合)を参照してください。
 
 次は 1 と 2 を組み合わせた実行例です。`layerstack` の後ろに書かれている option は `layerstack` 専用のため、前に書くとエラーになります。
 一方で、`--all-optim`、`--ft-grad-keep`、`--ft-qa`、`--ft-weight-qat`、`--ft-i8-clamp` は前後どちらにも書けます。
@@ -62,7 +62,7 @@ FT (feature transformer) は、先頭にある最も大きな層です。
 | option | 効果 | 必要な条件 | 速さの目安 |
 | --- | --- | --- | --- |
 | `--all-optim` | FT の重み・活性値・optimizer の状態を FP16 で保持し、行列積に TF32 を使う | TF32 の効果を得るには Ampere 以降の GPU が必要 | [README](../README.ja.md) を参照 |
-| `--gpu-fast-paths` | [計算式を変えない option の表](#計算式を変えない速い計算経路)の上から 6 つのうち、現在の構成で使えるものを有効にする | なし (使えない経路は外される) | [計測例](#計測例)を参照 |
+| `--gpu-fast-paths` | [計算式を変えない option の表](#計算式を変えない高速化-option)の上から 6 つのうち、現在の構成で使えるものを有効にする | なし (使えない経路は外される) | [計測例](#計測例)を参照 |
 | `--ft-dense-rows N` | 出現回数の多い FT の行について、勾配を行列積で合計する | `--ft-grad-keep` が 1 未満、`--ft-fp16-out` | 自分の GPU で比較 |
 | `--ft-lazy-moments` | 勾配がない FT の行について、moment を次に使うときまで更新しない | ほとんどの構成で条件なし | 単独では計測のばらつき (約 2%) と区別できない |
 | `--ft-pair-rows` | 特徴の組で勾配の和を共有する | 部分幅の Threat。`--ft-grad-keep` が 1 未満の場合は併用不可 | `auto` のままでよい ([FT の勾配和の共有](#ft-の勾配和の共有)) |
@@ -76,7 +76,7 @@ FT (feature transformer) は、先頭にある最も大きな層です。
 | option | 効果 | 主な条件 | 速さの目安 |
 | --- | --- | --- | --- |
 | `--ft-grad-keep R` | 無作為に選んだ一部の局面から FT の重みの勾配を求める | FT を固定しない学習 | [計測例](#計測例)を参照 |
-| `--ft-update-interval K` | FT の重みを K step に 1 回更新する | `--ft-grad-keep` が 1 未満、`--optimizer ranger`、FT の重みと活性値が FP16 | 計測例を参照 |
+| `--ft-update-interval K` | FT の重みを K step に 1 回更新する | `--ft-grad-keep` が 1 未満、`--optimizer ranger`、FT の重みと活性値が FP16。`--init-from` とは併用不可 | 計測例を参照 |
 | `--ft-i8-clamp` | FT の重みを ±127 に収め、int8 で読み込む | `--ft-weight-qat`、`--ft-qa 255`、FT の重みと活性値が FP16 | 計測例を参照 |
 | `--ft-u8-activation` | FT の活性値を 1 byte で保存する | `--qat dense`、`--ft-i8-clamp` | 単独では計測のばらつき (約 2%) と区別できない |
 | `--ft-grad-keep-from-l1` | `--ft-grad-keep` で使う局面を、FT の勾配を計算する前に選ぶ | `--ft-grad-keep` が 1 未満、`--ft-fp16-out`、L1 の出力が 64 以下 | RTX 5090 では、Threat 幅 512・全幅ともに約 +6% |
@@ -151,6 +151,7 @@ QAT や `--ft-grad-keep` が自動で有効になることもありません。
 
 `--ft-grad-keep R` (0.05 以上 1 以下) を指定すると、batch から無作為に選んだ一部の局面だけを使って FT の重みの勾配を計算します。
 使用される局面の割合はおよそ R です。勾配が大きい局面ほど高い確率で選ばれ、選ばれた局面の勾配はその確率で割られます。
+局面を選ぶ seed には、shuffle のバッファを使わない場合も `--teacher-shuffle-seed` の値を使います。同じ学習を再現するときは、同じ seed を指定してください。
 このため勾配の期待値は変わりませんが、ばらつきが大きくなります。
 FT の bias の勾配については、`--ft-grad-keep-from-l1` を指定しない限り、すべての局面から計算します。
 
@@ -166,9 +167,11 @@ FT の bias と FT より後ろの層は、毎 step 更新されます。既定�
 superbatch の長さが K の倍数でなくても、superbatch の最後には必ず更新が行われます。
 また、新規学習の最初の数 step では optimizer が分散の推定値をまだ使わないため、毎 step 更新されます。
 
-使用するには、`--optimizer ranger` (既定)、1 未満の `--ft-grad-keep`、`--ft-factorize` (既定で有効)、`--ft-fp16`、`--ft-fp16-out` が必要です。
+K を 2 以上にするには、`--optimizer ranger` (既定)、1 未満の `--ft-grad-keep`、`--ft-factorize` (既定で有効)、`--ft-fp16`、`--ft-fp16-out` が必要です。
 部分幅の `--threat-width` は 8 の倍数にする必要があります。
 `--freeze-ft`、`--psqt`、`--precision-steps`、正の値の `--ft-pair-rows`、0 より大きい `--ft-weight-clamp-i8-interval` とは併用できません。
+`--init-from` を使うと FT factorizer が無効になるため、こちらとも併用できません。
+環境変数 `TATARA_PARTIAL_FOLD` は、設定しないか `fused` にしてください。
 なお、この option には FT の重みの範囲を制限する働きはありません。
 
 ### 学習の途中で値を切り替える
@@ -193,7 +196,7 @@ FT の forward で、factorizer を畳み込んだ重みを ±127 に収めて i
 
 使用するには、`--ft-weight-qat`、`--ft-qa 255`、`--ft-fp16`、`--ft-fp16-out` が必要です。
 部分幅の `--threat-width` は 16 の倍数にする必要があります。また、1 局面で有効になる特徴は、視点ごとに 257 個以下でなければなりません。
-環境変数 `TATARA_PARTIAL_FORWARD` が設定されている場合は使えません。
+環境変数 `TATARA_PARTIAL_FORWARD` が設定されている場合は使えません。また、`--precision-steps` とは併用できません。
 
 `--ft-qa 255` を指定すると書き出されるファイルが変わります。エンジン側が FT の倍率 255 に対応している必要があり、`--output-format yaneuraou` は使えません。
 
@@ -223,8 +226,8 @@ FT の bias の勾配も、選んだ局面だけから計算します。どち�
 
 使用するには、1 未満の `--ft-grad-keep`、`--ft-fp16-out`、8192 以下の `--ft-out`、および両視点をまとめて読み込む gather が必要です。
 部分幅の `--threat-width` は 8 の倍数にする必要があります。
-L2 が 80 MiB 以上の GPU では、ほとんどの幅で対応する gather が自動で選ばれます。
-それ以外の GPU では、`TATARA_PARTIAL_GATHER` に `interleaved` または `interleaved-tile` を指定してください。
+L2 が 80 MiB 以上の GPU では、幅が大きいために tile gather が選ばれる場合を除き、対応する gather が自動で選ばれます ([gather の選び方](#gather-の選び方)を参照)。
+それ以外の場合は、`TATARA_PARTIAL_GATHER` に `interleaved` または `interleaved-tile` を指定してください。
 `--freeze-ft`、`--psqt`、`--precision-steps` とは併用できませんが、この節のほかの option とは併用できます。
 
 FT の幅が広く、勾配が L2 cache に収まらない構成向けの option です。効果は GPU や幅によって異なるため、有効・無効を比較して判断してください。
@@ -311,7 +314,8 @@ LayerStack の学習では、L1 の共有重みの勾配も、既定で各 bucke
 ### gather の選び方
 
 gather は、FT の勾配を特徴の行ごとに合計する GPU の kernel です。L2 cache の容量、batch size、幅をもとに自動で選ばれます。
-Threat が全幅の場合や Threat 特徴がない場合は、L2 の大きい GPU で、勾配計算に使う局面の FT 勾配全体は L2 に収まらないものの、そのうち 256 列分なら収まるときに interleaved tile gather を使います。
+`--ft-out` と Threat の幅の合計が 5120 以上の場合は、どの GPU でも tile gather を使います (Threat 特徴がなければ、Threat の幅は 0 として数えます)。
+合計が 5120 未満で、Threat が全幅の場合や Threat 特徴がない場合は、L2 が 80 MiB 以上の GPU で、勾配計算に使う局面の FT 勾配全体は L2 に収まらないものの、そのうち 256 列分なら収まるときに interleaved tile gather を使います。
 
 gather を比べるには、`TATARA_PARTIAL_GATHER` に `row`、`interleaved`、`tile`、`interleaved-tile` のいずれかを指定します。既定値は `auto` です。
 `tile` と `interleaved-tile` では、`interleaved-tile:512x4` のように、GPU の 1 block あたりのスレッド数と特徴の行数も指定できます。
@@ -331,7 +335,7 @@ FT の optimizer では、GPU の 1 スレッドが担当する行数を、L2 �
 
 ## 関連ページ
 
-- [学習 Quickstart](training-quickstart.ja.md): 学習の手順と主な option
+- [学習クイックスタート](training-quickstart.ja.md): 学習の手順と主な option
 - [Threat の部分幅](partial-threat-width.ja.md): Threat の行を狭くして FT を小さくする設定
 - [Dense QAT](dense-qat.ja.md): `--qat dense` と warmup
 - [`bench-pos`](bench-pos.ja.md): 実データを使った再現可能な速度計測
