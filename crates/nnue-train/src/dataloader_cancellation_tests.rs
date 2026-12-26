@@ -138,45 +138,45 @@ fn partial_consumption_drop_joins_direct_and_windowed_workers() {
 }
 
 #[test]
-fn drop_during_parallel_read_ahead_joins_workers_without_extra_reads() {
+fn drop_during_parallel_filtering_joins_workers_without_further_checks() {
     for windowed in [false, true] {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("filtered.psv");
-        std::fs::write(&path, sample_record(30000).as_bytes().repeat(4096)).unwrap();
+        let path = dir.path().join("teacher.psv");
+        std::fs::write(&path, sample_record(0).as_bytes().repeat(9000)).unwrap();
         let mut source =
-            PsvEpochReader::new_range(&[&path], 0, 4096 * PSV_RECORD_BYTES, Some(1000), None, None)
+            PsvEpochReader::new_range(&[&path], 0, 9000 * PSV_RECORD_BYTES, None, None, None)
                 .unwrap();
-        let source_stop = Arc::clone(&source.stop);
-        let scanned = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let observed_scans = Arc::clone(&scanned);
+        source.filter_mut().sampling.skip_in_check = true;
+        let checked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed = Arc::clone(&checked);
         let (ready_tx, ready_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
-        source.sampling.skip_in_check = true;
-        source.check_pool = Some(Arc::new(Mutex::new(
-            CheckPool::new(4, Arc::clone(&source.stop)).unwrap(),
-        )));
-        source.loader.after_physical_record = Some(Box::new(move || {
-            if observed_scans.fetch_add(1, Ordering::Relaxed) == 1024 {
+        let release_rx = Mutex::new(release_rx);
+        let pool = FilterPool::with_checker(1, Arc::clone(&source.stop), move |_| {
+            if observed.fetch_add(1, Ordering::Relaxed) == 0 {
                 ready_tx.send(()).unwrap();
                 release_rx
+                    .lock()
+                    .unwrap()
                     .recv_timeout(Duration::from_secs(10))
-                    .expect("test releases the scan after Drop sets stop");
-                assert!(source_stop.load(Ordering::Relaxed));
+                    .expect("test releases the check after Drop sets stop");
             }
-        }));
+            Ok(false)
+        })
+        .unwrap();
+        source.filter_pool = Some(Arc::new(pool));
         let reader = if windowed {
             TrainingPsvReader::Windowed(WindowedPsvReader::spawn(source, 2, false, 0))
         } else {
             TrainingPsvReader::Direct(Box::new(source))
         };
         let mut loader = spawn_controlled_reader(reader);
-        let stop = Arc::clone(&loader.stop);
         let result_rx = loader.result_rx.take().unwrap();
         let (stopped_tx, stopped_rx) = mpsc::channel();
         loader.after_stop = Some(Box::new(move || stopped_tx.send(()).unwrap()));
         ready_rx
             .recv_timeout(Duration::from_secs(10))
-            .expect("reader must enter the filtered scan before Drop");
+            .expect("a worker must reach the check before Drop");
         let (completed_tx, completed_rx) = mpsc::channel();
         let task = thread::spawn(move || {
             drop(loader);
@@ -185,16 +185,16 @@ fn drop_during_parallel_read_ahead_joins_workers_without_extra_reads() {
         stopped_rx
             .recv_timeout(Duration::from_secs(10))
             .expect("Drop must set the shared stop flag without the reader lock");
-        assert!(stop.load(Ordering::Relaxed));
+        assert!(completed_rx.try_recv().is_err());
         release_tx.send(()).unwrap();
         completed_rx
             .recv_timeout(Duration::from_secs(10))
-            .expect("Drop must join the reader and workers after releasing the scan");
+            .expect("Drop must join every worker after releasing the check");
         task.join().unwrap();
-        assert_eq!(scanned.load(Ordering::Relaxed), 1025);
+        assert_eq!(checked.load(Ordering::Relaxed), 1);
         assert!(
             result_rx.try_iter().all(|result| result.is_ok()),
-            "worker must not record a cancelled filtered scan as an input failure"
+            "a cancelled read is not an input failure"
         );
     }
 }

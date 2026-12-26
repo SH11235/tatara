@@ -227,12 +227,11 @@ loader sidecar のない古い checkpoint は警告のみとします。除外�
 件数は先読み・epoch の再読み込みを含み、起動ごとにゼロから数えます。
 score のフィルタや keep-rate / ply の間引きで除外した行は含みません。
 
-王手判定は全教師で共有する `--threads` 本の worker で並列に行い、window なしでも同じ経路を使います。
-判定自体は間引き前の全行に対して行い、score や keep-rate / ply で捨てる行も decode します。
-結果の先読みと論理的な再開位置・件数の更新を分離しているため、keep-rate を下げても王手判定の decode 数は減りません。
-教師ごとに最大 `1024 * threads` 件の生 record と判定結果を先読みし、decode した盤面は保持しません。
-結果は入力順に消費してから mix・shuffle するため、batch の順序と resume の位置を維持します。
-判定用の worker は特徴抽出用の worker とは別に起動します。
+教師の行の読み出しと、bucket 以外の間引きは、全教師で共有する `--threads` 本の補助 worker が 4096 行の塊ごとに並列に行います。
+`--skip-in-check` や shuffle の窓の有無によらず同じ経路を使い、補助 worker は特徴抽出用の worker とは別に起動します。
+教師ごとに最大 64 個の塊を先読みし、教師ごとに元の順で受け取ってから mix・shuffle するため、batch の順序と resume の位置を維持します。
+王手の判定もこの worker が行います。PSV では他の間引きを通った行だけを復号します。
+HCPE は壊れた行を必ず報告するため、判定の結果を渡さない教師では全行を復号します。
 
 この復号を省くには、教師ごとに判定の結果を一度書き出し、学習に渡します。
 
@@ -244,7 +243,7 @@ nnue-train --data <teacher.psv> --skip-in-check --in-check-mask <teacher.check.b
 `--data` が複数のときは、両方のコマンドに同じファイルを同じ順序で渡します。
 追加教師の分は、そのファイルを `--data` に指定して書き出し、`--mix-in-check-mask PATH|none` を
 `--mix-data` と同じ順序でファイルごとに一つ指定します。
-結果を渡さない教師だけが判定用の worker を使い、全教師に渡せば worker を起動しません。
+省けるのは判定のための復号だけです。行の読み出しと間引きに使うので、全教師に渡しても補助 worker は起動します。
 batch・除外件数・再開位置は、渡しても渡さなくても同じです。再開時に追加しても外しても構いません。
 結果は局面だけで決まるので、同じ行に別の評価値を付けた教師と共有できます。`teacher.psv` で書き出したものは `teacher.psv.zst` にも使えます。
 起動時に大きさを確かめ、教師の全体から選んだ最大 65536 行と照合します。合わなければエラーです。
@@ -425,7 +424,7 @@ epoch番号を含む別のseedを使う。元のPSVが事前shuffle済みでも�
 大きな窓はHDDの長いstallを
 吸収しやすい一方、初回batchまでの読込時間、窓shuffleのCPU時間、random memory
 trafficも増やす。窓を使う場合、256などの小さい明示値は初回読込・メモリ・shuffleコストを抑える。
-`--threads`はdecode worker数であり、producerの窓shuffle自体は並列化しない。
+`--threads`はdecode workerと、教師の行を読んで間引く補助workerのそれぞれの数であり、producerの窓shuffle自体は並列化しない。
 
 ```bash
 # 1 GiB/窓 (窓のメモリは最大約2 GiB追加)、base seedを固定

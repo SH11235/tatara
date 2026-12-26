@@ -713,11 +713,11 @@ pub(crate) struct Cli {
     #[arg(long, global = true)]
     pub(crate) score_drop_abs: Option<i32>,
 
-    /// Exclude positions where the side-to-move king is in check from all training teachers, including tree samples. Check detection uses --threads parallel workers with bounded read-ahead over all rows before sampling. Exclusion counts follow score and keep-rate/ply filters and include prefetched epochs. Validation data is unchanged. Normal input restore rejects changes; --resume-input restart and explicit --start-superbatch allow changes. Old checkpoints without a loader sidecar only warn.
+    /// Exclude positions where the side-to-move king is in check from all training teachers, including tree samples. Exclusion counts follow score and keep-rate/ply filters and include prefetched epochs. Validation data is unchanged. Normal input restore rejects changes; --resume-input restart and explicit --start-superbatch allow changes. Old checkpoints without a loader sidecar only warn.
     #[arg(long, global = true)]
     pub(crate) skip_in_check: bool,
 
-    /// Precomputed check results for --data, written by the in-check-mask subcommand from the same files in the same order. With --skip-in-check, the marked rows are excluded without decoding every row for check detection; the training stream and the exclusion counts stay the same. The mask depends only on the positions, so it also fits a teacher with the same rows and different scores. Startup checks its size and compares it with rows sampled across the teacher. When every teacher has a mask (see --mix-in-check-mask), no check workers are started. Requires --skip-in-check.
+    /// Precomputed check results for --data, written by the in-check-mask subcommand from the same files in the same order. With --skip-in-check, the marked rows are excluded without decoding every row for check detection; the training stream and the exclusion counts stay the same. The mask depends only on the positions, so it also fits a teacher with the same rows and different scores. Startup checks its size and compares it with rows sampled across the teacher. Requires --skip-in-check.
     #[arg(long, global = true, value_name = "PATH")]
     pub(crate) in_check_mask: Option<PathBuf>,
 
@@ -1156,6 +1156,8 @@ pub(crate) struct Cli {
     /// of worker completion order. With bucket sampling, workers read numbered raw
     /// chunks under the input lock, then decode and filter outside the lock.
     /// Accepted positions are assembled in chunk order into full batches.
+    /// The same number of helper threads reads teacher rows ahead and applies the filters
+    /// that do not depend on the bucket.
     /// Held-out validation also decodes with up to this many threads.
     #[arg(long, default_value_t = 16, global = true)]
     pub(crate) threads: usize,
