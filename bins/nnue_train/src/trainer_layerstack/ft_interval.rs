@@ -63,7 +63,7 @@ impl GpuTrainer {
         let Some(interval) = schedule.and_then(|s| s.values().max()).filter(|&k| k > 1) else {
             return Ok(None);
         };
-        let packed_output = self.partial_threat()
+        let packed_output = self.packed_rows()
             && self.partial_fold == PartialFold::Fused
             && self.partial_ft_w_h.is_some()
             && self.partial_ft_virtual_rows.is_some();
@@ -344,7 +344,7 @@ pub(super) mod tests {
             .spec()
             .with_threat_profile(ThreatProfile::StepAttacker)
             .with_threat_width(threat_width)
-            .with_packed_threat()
+            .with_packed_rows()
             .with_ft_factorize()
             .with_threat_square_factorize();
         let mut t = GpuTrainer::new(

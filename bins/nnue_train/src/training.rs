@@ -959,7 +959,7 @@ pub(crate) fn run_training(
     let feature_set = if feature_set.threat_profile().is_some()
         && (cli.ft_i8_clamp || cli.threat_square_factorize)
     {
-        feature_set.with_packed_threat()
+        feature_set.with_packed_rows()
     } else {
         feature_set
     };
@@ -2357,7 +2357,7 @@ pub(crate) fn validate_threat_square_trainer(
         return Err("--threat-square-factorize cannot be combined with effect buckets".into());
     }
     let width = feature_set.threat_width(ft_out);
-    if !feature_set.packed_threat(ft_out) || !width.is_multiple_of(8) || !ft_out.is_multiple_of(4) {
+    if !feature_set.packed_rows(ft_out) || !width.is_multiple_of(8) || !ft_out.is_multiple_of(4) {
         return Err(
             "--threat-square-factorize requires packed Threat rows, a Threat width \
                     (--threat-width, or --ft-out without it) that is a multiple of 8, \
@@ -2391,7 +2391,7 @@ pub(crate) fn validate_king_region_trainer(
         || spec.feature_set() != shogi_features::FeatureSet::HalfKaHmMerged
         || !spec.ft_factorize()
         || spec.effect_bucket_config().is_some()
-        || !spec.packed_threat(ft_out)
+        || !spec.packed_rows(ft_out)
         || !ft_out.is_multiple_of(4)
         || psqt
     {

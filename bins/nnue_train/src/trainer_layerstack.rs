@@ -575,7 +575,7 @@ impl GpuTrainer {
         let width = self.feature_set.threat_width(self.ws.ft_out);
         !self.freeze_ft
             && !diagnostic_step
-            && (!self.partial_threat()
+            && (!self.packed_rows()
                 || (width.is_multiple_of(8) && self.ws.ft_out.is_multiple_of(4)))
             && self.psqt.is_none()
             && !self.ft_fused_optimizer_disabled
@@ -703,7 +703,7 @@ impl GpuTrainer {
                     args: [slice(self.ft_norm_sums), slice_mut(self.ft_norms), ft_out as u32]
                 }
             }?;
-        } else if self.partial_threat() {
+        } else if self.packed_rows() {
             self.launch_partial_ft_norms(&self.ft_norms)?;
         } else {
             let rows = self.feature_set.train_ft_in();
@@ -868,7 +868,7 @@ impl GpuTrainer {
     /// FT forward for both perspectives in the king-grouped order of `ws.ft_order`, writing the
     /// same activations as `sparse_ft_forward*` would.
     fn launch_ft_forward_ordered(&mut self, b: usize) -> Result<(), Box<dyn std::error::Error>> {
-        if self.partial_threat() {
+        if self.packed_rows() {
             return self.launch_partial_ft_forward(b);
         }
         self.build_ft_forward_order(b)?;
@@ -1757,7 +1757,7 @@ impl GpuTrainer {
             memset_zero(&self.stream, stm)?;
             memset_zero(&self.stream, nstm)?;
         }
-        if self.partial_threat() {
+        if self.packed_rows() {
             self.launch_partial_ft_forward(b)?;
         } else {
             self.launch_ft_forward_ordered(b)?;
@@ -1970,7 +1970,7 @@ impl GpuTrainer {
         let pair_end = self.threat_square_base();
         let square_end = self.king_region_base();
         // Each launch uses a uniform packed row width; virtual rows precede the real updates.
-        let ranges = if self.partial_threat() {
+        let ranges = if self.packed_rows() {
             [
                 (real_n, virtual_piece_end, 0, ft_out, step.lr),
                 (virtual_piece_end, pair_end, 0, width, pair_lr),
@@ -2188,7 +2188,7 @@ impl GpuTrainer {
         count: usize,
         seed: u64,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        if self.partial_threat() {
+        if self.packed_rows() {
             return Err("FT precision diagnostics require full Threat width".into());
         }
         self.precision_diagnostic = Some(crate::precision_diagnostics::Diagnostic::new(
@@ -3141,7 +3141,7 @@ impl GpuWorkspace {
         } else {
             batch * max_active
         };
-        let nnz_len = if compact_indices && feature_set.packed_threat(ft_out) {
+        let nnz_len = if compact_indices && feature_set.packed_rows(ft_out) {
             3 * batch
         } else {
             batch
@@ -3511,7 +3511,7 @@ impl GpuTrainer {
             return Err("Threat width must be positive, even and <= FT output width".into());
         }
         #[cfg(feature = "native")]
-        let packed = feature_set.packed_threat(ft_out);
+        let packed = feature_set.packed_rows(ft_out);
         if feature_set.threat_square_factorize() {
             crate::training::validate_threat_square_trainer(
                 feature_set,
@@ -3855,7 +3855,7 @@ impl GpuTrainer {
             // factorizer 有効時の `ft_w_h` / `ft_w_fold32` は forward 用 comb
             // (base 形状)、無効時の `ft_w_h` は master の cast mirror (train 形状
             // = base と同値)。いずれも `sync_ft_forward_weights` が初期同期する。
-            ft_w_h: if precision.ft_fp16 && !feature_set.packed_threat(ft_out) {
+            ft_w_h: if precision.ft_fp16 && !feature_set.packed_rows(ft_out) {
                 let n = if feature_set.ft_factorize() {
                     feature_set.ft_weight_len(ft_out)
                 } else {
@@ -3867,7 +3867,7 @@ impl GpuTrainer {
             },
             ft_b_qat: None,
             ft_w_fold32: if (feature_set.ft_factorize() && !precision.ft_fp16)
-                || (feature_set.packed_threat(ft_out)
+                || (feature_set.packed_rows(ft_out)
                     && !cfg!(feature = "native")
                     && precision.ft_fp16)
             {
@@ -3879,7 +3879,7 @@ impl GpuTrainer {
                 None
             },
             #[cfg(feature = "native")]
-            partial_ft_w_h: if precision.ft_fp16 && feature_set.packed_threat(ft_out) {
+            partial_ft_w_h: if precision.ft_fp16 && feature_set.packed_rows(ft_out) {
                 Some(DeviceBuffer::<f16>::zeroed(
                     &stream,
                     feature_set.ft_weight_len(ft_out),
@@ -3969,7 +3969,7 @@ impl GpuTrainer {
             )?,
             partial_norm_sums: DeviceBuffer::<f64>::zeroed(
                 &stream,
-                if feature_set.packed_threat(ft_out) {
+                if feature_set.packed_rows(ft_out) {
                     ft_out * 256
                 } else {
                     1
@@ -5186,8 +5186,8 @@ impl GpuTrainer {
     /// factorizer 有効時の comb は毎 step 末の
     /// [`launch_ft_fold`](Self::launch_ft_fold) が維持する。どちらにも該当しない
     /// 構成 (FP32 + factorizer 無効) は forward が master を直接読むため no-op。
-    fn partial_threat(&self) -> bool {
-        self.feature_set.packed_threat(self.ws.ft_out)
+    fn packed_rows(&self) -> bool {
+        self.feature_set.packed_rows(self.ws.ft_out)
     }
 
     /// Flag of `batch_order` telling the packed FT forward that the counts carry piece limits.
@@ -5601,7 +5601,7 @@ impl GpuTrainer {
         #[cfg(feature = "native")]
         {
             let ft_out = self.ws.ft_out;
-            let piece_rows = self.feature_set.ft_in() - self.feature_set.threat_dims();
+            let piece_rows = self.feature_set.piece_rows();
             let piece_elements = piece_rows * ft_out;
             let real_end = self.feature_set.ft_weight_len(ft_out);
             // Slow weights that share the master's buffer are clamped with it.
@@ -5964,7 +5964,7 @@ impl GpuTrainer {
     }
 
     fn ft_threat_start(&self) -> usize {
-        (self.feature_set.ft_in() - self.feature_set.threat_dims()) * self.ws.ft_out
+        self.feature_set.piece_rows() * self.ws.ft_out
     }
 
     fn ft_post_scale(&self) -> f32 {
@@ -6024,7 +6024,7 @@ impl GpuTrainer {
     }
 
     fn sync_ft_forward_weight_copy(&mut self) -> Result<(), Box<dyn std::error::Error>> {
-        if self.partial_threat() {
+        if self.packed_rows() {
             return self.launch_partial_ft_fold();
         }
         if self.feature_set.ft_factorize() {
@@ -6065,7 +6065,7 @@ impl GpuTrainer {
     /// (constructor が「factorize ⇒ comb buffer がちょうど 1 つ」を確立済みで、
     /// buffer 欠落は配線バグなので silent skip せず fail-fast にする)。
     fn launch_ft_fold(&mut self) -> Result<(), Box<dyn std::error::Error>> {
-        if self.partial_threat() {
+        if self.packed_rows() {
             return self.launch_partial_ft_fold();
         }
         // release でも検査する: 非 factorize で誤呼び出しされると ft_fp16 構成
@@ -6684,7 +6684,7 @@ impl GpuTrainer {
             &self.ws.wdl_dev,
             batch.wdl,
             batch.packed,
-            self.feature_set.packed_threat(ft_out),
+            self.feature_set.packed_rows(ft_out),
         )?;
         #[cfg(feature = "native")]
         if let Some([(packed_stm, packed_nstm), _]) = &self.ws.compact_inputs {
@@ -6698,7 +6698,7 @@ impl GpuTrainer {
                     args: [slice(packed_stm), slice(packed_nstm), slice_mut(self.ws.nnz_dev),
                            slice_mut(self.ws.stm_idx_dev), slice_mut(self.ws.nstm_idx_dev),
                            b_u32, self.ws.max_active as u32,
-                           if self.partial_threat() { self.feature_set.base_ft_in() as u32 } else { 0 }]
+                           if self.packed_rows() { self.feature_set.base_ft_in() as u32 } else { 0 }]
                 }
             }?;
         }
@@ -6728,7 +6728,7 @@ impl GpuTrainer {
         #[cfg(feature = "native")]
         self.launch_ft_forward_ordered(b)?;
         #[cfg(not(feature = "native"))]
-        if self.partial_threat() {
+        if self.packed_rows() {
             self.launch_partial_ft_forward(b)?;
         } else if self.ft_fp16_out {
             let ft_w_h = self
@@ -8972,7 +8972,7 @@ impl GpuTrainer {
             let d_config = ft_gather_launch_config(ft_in, ft_out, self.ft_fp16_out);
             // iter 0 = stm (dft_stm_out / overwrite)、iter 1 = nstm (dft_nstm_out / add)。
             // `ft_fp16_out` 時は dft が f16 なので f16 入力版の gather kernel を使う。
-            if self.partial_threat() {
+            if self.packed_rows() {
                 self.launch_partial_ft_gather(iter_idx, dft_inv_scale, active_rows_only)?;
                 #[cfg(feature = "native")]
                 if let Some(plan) = paired {
@@ -9092,7 +9092,7 @@ impl GpuTrainer {
     ) -> Result<(), Box<dyn std::error::Error>> {
         let ft_out = self.ws.ft_out;
         if self.feature_set.ft_factorize() {
-            if self.partial_threat() {
+            if self.packed_rows() {
                 let n = self.feature_set.train_ft_weight_len(ft_out)
                     - self.feature_set.ft_weight_len(ft_out);
                 #[cfg(feature = "native")]
@@ -9296,7 +9296,7 @@ impl GpuTrainer {
             // 仮想行も同じ正則化 group に含める (king 非依存成分が仮想行へ寄る
             // prior と整合する方向の intended 仕様)。
             if !self.freeze_ft && !ft_fused {
-                if self.partial_threat() {
+                if self.packed_rows() {
                     self.launch_partial_ft_norms(&self.norm_scratch)?;
                     // SAFETY: each thread updates one parameter using its mapped FT-column norm.
                     unsafe {
@@ -9811,7 +9811,7 @@ impl GpuTrainer {
         if self.ft_clamp_due() {
             self.clamp_ft_weights_i8()?;
         } else if !self.freeze_ft {
-            if self.partial_threat() {
+            if self.packed_rows() {
                 #[cfg(feature = "native")]
                 let fold_written = ft_fused && self.partial_fused_output() != 0;
                 #[cfg(not(feature = "native"))]
@@ -10547,7 +10547,7 @@ mod tests {
             .spec()
             .with_threat_profile(shogi_features::ThreatProfile::StepAttacker)
             .with_threat_width(128)
-            .with_packed_threat()
+            .with_packed_rows()
             .with_ft_factorize()
             .with_threat_square_factorize();
         let create = || -> Result<GpuTrainer, Box<dyn std::error::Error>> {
@@ -10674,7 +10674,7 @@ mod tests {
             .spec()
             .with_threat_profile(ThreatProfile::CrossSide)
             .with_threat_width(32)
-            .with_packed_threat()
+            .with_packed_rows()
             .with_ft_factorize()
             .with_threat_square_factorize();
         let width = 128;
@@ -10793,7 +10793,7 @@ mod tests {
             .with_threat_width(32)
             .with_ft_factorize();
         let squares = base.with_threat_square_factorize();
-        let full = squares.with_threat_width(128).with_packed_threat();
+        let full = squares.with_threat_width(128).with_packed_rows();
         let width = 128;
         for spec in [
             base.with_king_region_factorize(),
@@ -11026,7 +11026,7 @@ mod tests {
                 lookahead: true,
             };
             trainer.launch_ft_fused_optimizer(width, 0.03, step)?;
-            if trainer.partial_threat() && trainer.partial_fused_output() == 0 {
+            if trainer.packed_rows() && trainer.partial_fused_output() == 0 {
                 trainer.launch_partial_ft_fold()?;
             }
             check_copy(&trainer)?;
@@ -11104,7 +11104,7 @@ mod tests {
                 None,
                 &LayerStackInit::default_uniform(),
             )?;
-            let piece_elements = (spec.ft_in() - spec.threat_dims()) * width;
+            let piece_elements = spec.piece_rows() * width;
             let virtual_base = spec.ft_weight_len(width);
             let mut master = vec![0.0; spec.train_ft_weight_len(width)];
             master[..6].copy_from_slice(&[1.25, -1.25, 0.25, -0.0, 0.9, -0.9]);

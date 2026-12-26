@@ -816,7 +816,7 @@ pub(super) mod tests {
             spec = spec
                 .with_threat_profile(ThreatProfile::StepAttacker)
                 .with_threat_width(width)
-                .with_packed_threat()
+                .with_packed_rows()
                 .with_ft_factorize();
             if width.is_multiple_of(8) {
                 spec = spec.with_threat_square_factorize();

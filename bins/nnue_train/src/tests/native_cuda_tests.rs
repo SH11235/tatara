@@ -3260,7 +3260,7 @@ fn packed_full_width_threat_matches_unpacked_training() -> Result<(), Box<dyn st
         ..LayerStackTestOptions::standard()
     };
     let packed_options = LayerStackTestOptions {
-        feature_set: options.feature_set.with_packed_threat(),
+        feature_set: options.feature_set.with_packed_rows(),
         ..options
     };
     let mut unpacked = create_layerstack_trainer_with_options(&context, true, options)?;

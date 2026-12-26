@@ -163,7 +163,7 @@ impl GpuTrainer {
     /// Chooses the most frequent rows of `batch` if this superbatch has not chosen any yet.
     pub(super) fn choose_dense_rows(&mut self, batch: &BatchData) -> Result<()> {
         let rows = self.ws.ft_in;
-        let base = if self.partial_threat() {
+        let base = if self.packed_rows() {
             self.feature_set.base_ft_in()
         } else {
             rows
@@ -332,7 +332,7 @@ pub(super) mod tests {
             .spec()
             .with_threat_profile(ThreatProfile::StepAttacker)
             .with_threat_width(threat_width)
-            .with_packed_threat()
+            .with_packed_rows()
             .with_ft_factorize()
             .with_threat_square_factorize();
         let mut t = GpuTrainer::new(
