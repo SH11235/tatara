@@ -540,7 +540,9 @@ fn only_options_that_need_packed_rows_select_them() {
             &["--ft-dense-rows", "1024", "--ft-lazy-moments"],
             false,
         ),
+        (training, &["--ft-grad-gather-i8"], true),
         (&["--eval-only"], &["--ft-update-interval", "3"], false),
+        (&["--eval-only"], &["--ft-grad-gather-i8"], false),
         (&["--data", "train.psv", "--ft-i8-clamp"], &[], true),
         (&["--eval-only", "--ft-i8-clamp"], &[], true),
     ];

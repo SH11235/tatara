@@ -2207,7 +2207,7 @@ impl GpuTrainer {
         seed: u64,
     ) -> Result<(), Box<dyn std::error::Error>> {
         if self.packed_rows() {
-            return Err("--precision-steps conflicts with a partial --threat-width and with the options that use the packed row layout (--ft-update-interval, --ft-i8-clamp and --threat-square-factorize)".into());
+            return Err("--precision-steps conflicts with a partial --threat-width and with the options that use the packed row layout (--ft-update-interval, --ft-i8-clamp, --ft-grad-gather-i8 and --threat-square-factorize)".into());
         }
         self.precision_diagnostic = Some(crate::precision_diagnostics::Diagnostic::new(
             &self.stream,

@@ -2382,10 +2382,11 @@ pub(crate) fn needs_packed_rows(
     let speed = &layerstack.speed;
     cfg!(feature = "native")
         && !is_forward_only(cli)
-        && speed
-            .ft_update_interval
-            .values()
-            .any(|interval| interval > 1)
+        && (speed.ft_grad_gather_i8
+            || speed
+                .ft_update_interval
+                .values()
+                .any(|interval| interval > 1))
 }
 
 #[cfg(feature = "gpu")]

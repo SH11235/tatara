@@ -70,6 +70,8 @@ fn column_slab_gather_keeps_the_bits_of_a_whole_run() -> Result<()> {
         (FULL_THREAT, Some(128), true),
         (PIECES, None, false),
         (PIECES, Some(128), false),
+        (PIECES, None, true),
+        (PIECES, Some(128), true),
     ] {
         let mut states = Vec::new();
         for gather in [PartialGather::Interleaved, PartialGather::InterleavedTile] {
@@ -107,6 +109,8 @@ fn schedules_keep_the_bits_of_fixed_superbatches() -> Result<()> {
         (FULL_THREAT, true, true),
         (PIECES, false, false),
         (PIECES, true, false),
+        (PIECES, false, true),
+        (PIECES, true, true),
     ] {
         let options = SpeedOptions {
             ft_grad_keep_from_l1,
@@ -165,10 +169,15 @@ fn schedules_keep_the_bits_of_fixed_superbatches() -> Result<()> {
 #[test]
 fn int8_gather_stays_close_to_fp16_over_a_window() -> Result<()> {
     let ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(6)?;
-    for gather in [PartialGather::Interleaved, PartialGather::InterleavedTile] {
+    for (shape, gather) in [
+        (FULL_THREAT, PartialGather::Interleaved),
+        (FULL_THREAT, PartialGather::InterleavedTile),
+        (PIECES, PartialGather::Interleaved),
+        (PIECES, PartialGather::InterleavedTile),
+    ] {
         let mut gradients = Vec::new();
         for ft_grad_gather_i8 in [false, true] {
-            let mut t = trainer(&ctx, FULL_THREAT, gather)?;
+            let mut t = trainer(&ctx, shape, gather)?;
             t.configure_speed(together())?;
             for i in 0..9 {
                 step(&mut t, i % 4, BATCH)?;

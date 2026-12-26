@@ -315,6 +315,7 @@ impl GpuTrainer {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use crate::trainer_layerstack::ft_interval::tests::second_block;
     use nnue_train::experiment::SpeedOptions;
     use nnue_train::superbatch_schedule::SuperbatchSchedule;
     use shogi_features::{FeatureSet, ThreatProfile};
@@ -323,18 +324,23 @@ pub(super) mod tests {
     pub(in super::super) const FT_OUT: usize = 512;
     pub(in super::super) const LOSS: LossKind = LossKind::Sigmoid { scale: 1.0 / 600.0 };
 
+    /// Without a Threat width the trainer has no Threat rows.
     pub(in super::super) fn trainer(
         ctx: &std::sync::Arc<CudaContext>,
-        threat_width: usize,
+        threat_width: impl Into<Option<usize>>,
         gather: PartialGather,
     ) -> Result<GpuTrainer> {
-        let spec = FeatureSet::HalfKaHmMerged
+        let pieces = FeatureSet::HalfKaHmMerged
             .spec()
-            .with_threat_profile(ThreatProfile::StepAttacker)
-            .with_threat_width(threat_width)
             .with_packed_rows()
-            .with_ft_factorize()
-            .with_threat_square_factorize();
+            .with_ft_factorize();
+        let spec = match threat_width.into() {
+            Some(width) => pieces
+                .with_threat_profile(ThreatProfile::StepAttacker)
+                .with_threat_width(width)
+                .with_threat_square_factorize(),
+            None => pieces,
+        };
         let mut t = GpuTrainer::new(
             ctx,
             BATCH,
@@ -373,7 +379,8 @@ pub(super) mod tests {
         positions: usize,
     ) -> BatchDataOwned {
         let mut batch = BatchData::smoke_dummy(positions, spec);
-        let (base, rows, stride) = (spec.base_ft_in(), spec.ft_in(), spec.max_active());
+        let base = second_block(spec) as usize;
+        let (rows, stride) = (spec.ft_in(), spec.max_active());
         for (side, list) in [&mut batch.stm_indices, &mut batch.nstm_indices]
             .into_iter()
             .enumerate()
@@ -583,9 +590,17 @@ pub(super) mod tests {
             (FT_OUT, PartialGather::Interleaved),
             (160, PartialGather::InterleavedTile),
             (FT_OUT, PartialGather::InterleavedTile),
-        ] {
+        ]
+        .map(|(width, gather)| (Some(width), gather))
+        .into_iter()
+        .chain([
+            (None, PartialGather::Tile),
+            (None, PartialGather::Row),
+            (None, PartialGather::Interleaved),
+            (None, PartialGather::InterleavedTile),
+        ]) {
             let mut t = trainer(&ctx, width, gather)?;
-            let base = t.feature_set.base_ft_in() as u32;
+            let base = second_block(t.feature_set) as u32;
             for (count, capacity) in [(128, None), (256, Some(64))] {
                 t.configure_speed(SpeedOptions {
                     ft_dense_rows: Some(count),
@@ -617,9 +632,9 @@ pub(super) mod tests {
                     let moved = dense.factors[0].to_host_vec(&t.stream)?;
                     assert!(moved.iter().any(|&f| f != 0.0));
                     let threat = features.iter().position(|&f| f == base + 11).unwrap();
-                    assert!(threat >= chosen.pieces);
+                    assert_eq!(threat >= chosen.pieces, width.is_some());
                     // The columns between the two halves of a partial-width row are computed too.
-                    if width < FT_OUT {
+                    if let Some(width) = width.filter(|&width| width < FT_OUT) {
                         let products = dense.result.to_host_vec(&t.stream)?;
                         let row = &products[threat * FT_OUT..][..FT_OUT];
                         assert!(row[width / 2..FT_OUT / 2].iter().any(|&v| v != 0.0));

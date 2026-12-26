@@ -2179,14 +2179,14 @@ pub(crate) struct SpeedArgs {
     #[arg(long, default_value_t = 0, value_name = "N")]
     pub(crate) ft_dense_rows: usize,
 
-    /// Round the FT output gradient of each position kept by --ft-grad-keep to int8, with one
-    /// scale per position, before the sparse index sums it. Rows summed by --ft-dense-rows keep
-    /// FP16. Meant for a wide Threat part, where the FP16 gradients do not fit in the L2 cache of
-    /// a large GPU. Changes the training result. Requires --ft-grad-keep below 1, --ft-fp16-out,
-    /// --ft-out up to 8192, --ft-out and --threat-width divisible by 8, and a gather that reads
-    /// both perspectives together: chosen automatically for most widths on GPUs with at least
-    /// 80 MiB of L2, or by the environment variable TATARA_PARTIAL_GATHER=interleaved or
-    /// interleaved-tile. Conflicts with --freeze-ft, --psqt and --precision-steps.
+    /// Round the FT output gradient of each position kept by --ft-grad-keep to int8, with one scale
+    /// per position, before the sparse index sums it. Rows summed by --ft-dense-rows keep FP16.
+    /// Meant for wide rows (a wide Threat part or a wide FT), where the FP16 gradients do not fit
+    /// in the L2 cache of a large GPU. Changes the training result. Requires --ft-grad-keep below
+    /// 1, --ft-fp16-out, --ft-out up to 8192, --ft-out and --threat-width divisible by 8, and a
+    /// gather that reads both perspectives together: chosen automatically for most widths on GPUs
+    /// with at least 80 MiB of L2, or by the environment variable TATARA_PARTIAL_GATHER=interleaved
+    /// or interleaved-tile. Conflicts with --freeze-ft, --psqt and --precision-steps.
     #[arg(long)]
     pub(crate) ft_grad_gather_i8: bool,
 
