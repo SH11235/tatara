@@ -152,6 +152,12 @@ gather without `--ft-grad-keep`; otherwise row gather runs. The startup log name
 the gather chosen before feature pairing is set up, or says that the variable has
 no effect.
 
+The FT optimizer lets each GPU thread update eight rows when L2 is at least
+80 MiB and four otherwise. To compare, set `TATARA_FT_OPTIMIZER_ROWS` to `2`,
+`4`, `8` or `16`; the default is `auto`, and the startup log gives the number.
+It does not change an update, but with `--norm-loss` the column norms that the
+next update reads can round differently.
+
 To check your GPU, run four short training jobs with the same data and settings
 and separate output directories. Run `--ft-pair-rows 0` then
 `--ft-pair-rows 1000`, then repeat in reverse order. Compare pos/s from

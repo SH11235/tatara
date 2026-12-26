@@ -2205,7 +2205,7 @@ fn assert_ft_bits(actual: &[f32], expected: &[f32]) {
 fn fused_ft_norm_and_radam_match_separate_launches() -> Result<(), Box<dyn std::error::Error>> {
     use crate::kernel_module::load_kernel_module_with_fallback;
     use crate::trainer_common::cfg_1d;
-    use crate::trainer_layerstack::{FT_FUSED_NORM_LOSS, ft_fused_launch_config};
+    use crate::trainer_layerstack::{FT_FUSED_NORM_LOSS, OptimizerRows, ft_fused_launch_config};
     use gpu_runtime::{DeviceBuffer, cuda_launch};
 
     let ctx = test_cuda_context()?;
@@ -2238,7 +2238,7 @@ fn fused_ft_norm_and_radam_match_separate_launches() -> Result<(), Box<dyn std::
         unsafe {
             cuda_launch! {
                 kernel: ft_fused_optimizer_step, stream: stream, module: module,
-                config: ft_fused_launch_config(n, width)?,
+                config: ft_fused_launch_config(n, width, OptimizerRows::SHORT)?,
                 args: [slice(w), slice(m), slice(v), slice(grad), slice(unused),
                        slice(w), slice(norms), slice(sums), slice(unused), 0_u32, slice(unused),
                        slice(unused), slice(unused), 0_u64, 0_u64, width as u32, width as u32, 0_u32, 0_u32,

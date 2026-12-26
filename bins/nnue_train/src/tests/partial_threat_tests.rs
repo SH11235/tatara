@@ -974,8 +974,8 @@ where
 {
     use crate::trainer_layerstack::{
         FT_FUSED_ACCUMULATE_NORMS, FT_FUSED_ACTIVE_ROWS, FT_FUSED_KEEP_SLOW, FT_FUSED_LOOKAHEAD,
-        FT_FUSED_NORM_LOSS, FT_FUSED_OUT_COMB_F16, FT_FUSED_OUT_PACKED, ft_fused_launch_config,
-        partial_ft_virtual_rows,
+        FT_FUSED_NORM_LOSS, FT_FUSED_OUT_COMB_F16, FT_FUSED_OUT_PACKED, OptimizerRows,
+        ft_fused_launch_config, partial_ft_virtual_rows,
     };
     use gpu_runtime::LaunchConfig;
 
@@ -1118,7 +1118,7 @@ where
                 unsafe {
                     cuda_launch! {
                         kernel: ft_fused_optimizer_step, stream: stream, module: module,
-                        config: ft_fused_launch_config(end - begin, row_width)?,
+                        config: ft_fused_launch_config(end - begin, row_width, OptimizerRows::SHORT)?,
                         args: [slice(*w), slice_mut(*m), slice_mut(*v), slice_mut(*grad),
                                slice(slow_input), slice(output), slice(*norms), slice_mut(*sums), slice(active_rows),
                                row_base, slice_mut(*comb), slice(virtual_rows),

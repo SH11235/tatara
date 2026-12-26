@@ -287,20 +287,20 @@ impl GpuTrainer {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use nnue_train::experiment::SpeedOptions;
     use shogi_features::{FeatureSet, ThreatProfile};
 
-    const BATCH: usize = 64;
-    const FT_OUT: usize = 128;
+    pub(crate) const BATCH: usize = 64;
+    pub(crate) const FT_OUT: usize = 128;
     const LR: f32 = 1e-3;
     /// Rate of the checked window. With its decay and norm-loss factors it is large enough for
     /// every part of the update to show in the weights.
     const WINDOW_LR: f32 = 0.3;
     const LOSS: LossKind = LossKind::Sigmoid { scale: 1.0 / 600.0 };
 
-    fn trainer(
+    pub(crate) fn trainer(
         ctx: &std::sync::Arc<CudaContext>,
         interval: Option<u64>,
         gather: PartialGather,
@@ -682,7 +682,7 @@ mod tests {
 
     /// Positions that are all equal, so that no sum depends on the order of atomic updates. The
     /// features change with `variant`.
-    fn uniform_batch(
+    pub(crate) fn uniform_batch(
         spec: shogi_features::FeatureSetSpec,
         variant: i32,
         positions: usize,
@@ -708,9 +708,9 @@ mod tests {
     }
 
     /// Checkpoint state and forward copy.
-    type FullState = (LayerStackRawCheckpointState, Vec<u16>);
+    pub(crate) type FullState = (LayerStackRawCheckpointState, Vec<u16>);
 
-    fn full_state(t: &GpuTrainer) -> Result<FullState, Box<dyn std::error::Error>> {
+    pub(crate) fn full_state(t: &GpuTrainer) -> Result<FullState, Box<dyn std::error::Error>> {
         let forward = t.partial_ft_w_h.as_ref().expect("packed forward weights");
         Ok((
             t.raw_checkpoint_state_to_host()?,

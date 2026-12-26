@@ -107,9 +107,6 @@ const FT_FUSED_QA_255: u32 = 1 << 10;
 const FT_FUSED_I8_CLAMP: u32 = 1 << 11;
 #[cfg(feature = "native")]
 pub(super) const FT_FUSED_KEEP_SLOW: u32 = 1 << 12;
-/// A few row visits per column keep enough blocks in flight for memory parallelism.
-#[cfg(feature = "native")]
-const FT_FUSED_ELEMENTS_PER_THREAD: usize = 4;
 // Must match FT_FUSED_BLOCK_THREADS in the CUDA source to respect its launch bound.
 #[cfg(feature = "native")]
 const FT_FUSED_BLOCK_THREADS: u32 = BLOCK_DIM / 4;
@@ -120,6 +117,7 @@ const FT_FUSED_BLOCK_THREADS: u32 = BLOCK_DIM / 4;
 pub(super) fn ft_fused_launch_config(
     n: usize,
     ft_out: usize,
+    rows: OptimizerRows,
 ) -> Result<LaunchConfig, Box<dyn std::error::Error>> {
     if ft_out == 0 || !ft_out.is_multiple_of(4) || !n.is_multiple_of(4) {
         return Err(
@@ -132,10 +130,7 @@ pub(super) fn ft_fused_launch_config(
         (a, b) = (b, a % b);
     }
     let unit = ft_out / a;
-    let blocks = n
-        .div_ceil(block * FT_FUSED_ELEMENTS_PER_THREAD)
-        .div_ceil(unit)
-        * unit;
+    let blocks = n.div_ceil(block * rows.get()).div_ceil(unit) * unit;
     Ok(LaunchConfig {
         grid_dim: (blocks as u32, 1, 1),
         block_dim: (FT_FUSED_BLOCK_THREADS, 1, 1),
@@ -2029,6 +2024,7 @@ impl GpuTrainer {
             } else {
                 &self.ft_w
             };
+            let config = ft_fused_launch_config(end - begin, row_width, self.optimizer_rows)?;
             // Unused pointer slots (`slow` without lookahead, the norm buffers without norm-loss,
             // the active-row mask without `FT_FUSED_ACTIVE_ROWS`, the forward output when
             // `out == 0`) receive a live buffer the kernel never touches.
@@ -2054,7 +2050,7 @@ impl GpuTrainer {
                             cuda_launch! {
                                 kernel: ft_window_optimizer_step,
                                 stream: self.stream, module: self.module,
-                                config: ft_fused_launch_config(end - begin, row_width)?,
+                                config: config,
                                 args: [slice(self.ft_w), slice_mut($m), slice_mut($v),
                                        slice(self.ft_w_grad), slice(slow), slice(output),
                                        slice(interval.norm_products), slice_mut(self.ft_norm_sums),
@@ -2072,7 +2068,7 @@ impl GpuTrainer {
                             cuda_launch! {
                                 kernel: ft_fused_optimizer_step,
                                 stream: self.stream, module: self.module,
-                                config: ft_fused_launch_config(end - begin, row_width)?,
+                                config: config,
                                 args: [slice(self.ft_w), slice_mut($m), slice_mut($v),
                                        slice(self.ft_w_grad), slice(slow), slice(output),
                                        slice(self.ft_norms), slice_mut(self.ft_norm_sums),
@@ -2592,6 +2588,8 @@ pub(crate) struct GpuTrainer {
     /// L2 size of the GPU if it made the automatic choice an interleaved gather.
     #[cfg(feature = "native")]
     auto_interleaved_l2_bytes: Option<usize>,
+    #[cfg(feature = "native")]
+    optimizer_rows: OptimizerRows,
     #[cfg(feature = "native")]
     cache_tile: bool,
     #[cfg(feature = "native")]
@@ -3477,6 +3475,8 @@ impl GpuTrainer {
         #[cfg(feature = "native")]
         let l2_bytes = ctx.l2_cache_bytes().unwrap_or_default();
         #[cfg(feature = "native")]
+        let optimizer_rows = OptimizerRows::at_start(l2_bytes, !forward_only)?;
+        #[cfg(feature = "native")]
         let (partial_gather, gather_block, cache_tile, auto_interleaved_l2_bytes) = if !forward_only
             && precision.ft_fp16_out
             && packed
@@ -3835,6 +3835,8 @@ impl GpuTrainer {
             gather_block,
             #[cfg(feature = "native")]
             auto_interleaved_l2_bytes,
+            #[cfg(feature = "native")]
+            optimizer_rows,
             #[cfg(feature = "native")]
             sampling: None,
             #[cfg(feature = "native")]
@@ -11310,6 +11312,10 @@ mod tests {
 mod dense_rows;
 #[cfg(feature = "native")]
 mod ft_interval;
+#[cfg(feature = "native")]
+mod optimizer_rows;
+#[cfg(feature = "native")]
+pub(crate) use optimizer_rows::OptimizerRows;
 #[cfg(all(test, feature = "native"))]
 mod packed_input_tests;
 #[cfg(feature = "native")]
