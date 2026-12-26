@@ -29,6 +29,8 @@ mod build_identity;
 #[cfg(any(feature = "gpu", test))]
 mod ckpt;
 mod cli;
+#[cfg(any(feature = "native", test))]
+mod fast_paths;
 #[cfg(feature = "gpu")]
 mod ft_factorize_host;
 mod in_check_mask;
