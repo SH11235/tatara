@@ -1,9 +1,8 @@
 [English](compressed-teacher.md) | **日本語**
 
-# 圧縮した PSV 教師 (`.psv.zst`)
+# 圧縮した PSV 教師データ (`.psv.zst`)
 
-`nnue-train` は、Zstandard で圧縮した PSV 教師を、ディスクに展開せずにそのまま読める。ディスクの使用量は減るが、
-学習中に展開のための CPU 時間がかかる。dataloader の速さが学習の速さを決めている場合は、非圧縮の PSV を使う。
+`nnue-train` は、Zstandard で圧縮した PSV 教師データを、ディスクに展開せずそのまま読み込めます。ディスク使用量を抑えられる一方、学習中に展開のための CPU 時間がかかります。dataloader の処理速度が学習速度のボトルネックになっている場合は、非圧縮の PSV を使用してください。
 
 ## PSV の変換
 
@@ -13,85 +12,68 @@ target/release/psv-zstd compress /path/to/teacher.psv            # /path/to/teac
 target/release/psv-zstd compress /path/to/teacher.psv -o /other/dir/teacher.psv.zst --threads 8
 ```
 
-| オプション | 既定値 | 意味 |
+| オプション | 既定値 | 説明 |
 |---|---|---|
-| `-o, --output` | 入力のパス + `.zst` | 出力ファイル。名前は `.zst` で終わる必要がある。既にあるファイルは指定できない |
+| `-o, --output` | 入力パス + `.zst` | 出力ファイル。ファイル名は `.zst` で終わる必要があり、既存ファイルは指定不可 |
 | `--level` | 1 | Zstandard の圧縮レベル (-7〜22) |
-| `--records-per-frame` | 65536 | 独立して圧縮する 1 frame に入れる局面数 (65536 局面は PSV で 2.5 MiB) |
-| `--threads` | 4 | 圧縮と検証に使うスレッド数 (1〜256) |
+| `--records-per-frame` | 65536 | 独立して圧縮する 1 frame あたりの局面数 (65536 局面は PSV で 2.5 MiB) |
+| `--threads` | 4 | 圧縮および検証に使うスレッド数 (1〜256) |
 
-入力は非圧縮の PSV に限る。HCPE はエラーになる。入力のファイルは変更も削除もしない。
+入力に指定できるのは非圧縮の PSV のみで、HCPE を渡すとエラーになります。入力ファイルが変更・削除されることはありません。
 
-変換では、できたファイルを検証してから出力先に置く。
+変換では、生成したファイルを検証してから出力先に配置します。
 
-1. 出力先と同じ場所に一時ファイルを書き、ディスクに同期する。
-2. 一時ファイルを展開し直し、局面数、frame ごとのチェックサム、内容全体の XXH64 を入力と照合する。
-3. すべて一致したときだけ、出力の名前に変える。既にあるファイルを置き換えることはない。
+1. 出力先と同じディレクトリに一時ファイルを書き出し、ディスクに同期します。
+2. 一時ファイルを再展開し、局面数、frame ごとのチェックサム、内容全体の XXH64 を入力ファイルと照合します。
+3. すべて一致した場合にのみ、出力ファイル名にリネームします。既存ファイルを上書きすることはありません。
 
-変換に失敗したときは、一時ファイルを消す。途中で強制終了すると、`.<出力の名前>.<乱数>.partial` (その名前が
-長すぎるときは `.psv-zstd-<乱数>.partial`) が残ることがある。名前を見ても検証が済んだかどうかは分からないので、
-消してから変換し直す。
+変換に失敗した場合、一時ファイルは削除されます。処理の途中で強制終了すると、`.<出力の名前>.<乱数>.partial` (ファイル名が長すぎる場合は `.psv-zstd-<乱数>.partial`) が残ることがあります。ファイル名からは検証が済んでいるか判断できないため、残ったファイルは削除してから変換をやり直してください。
 
-最後に、`file`、`records`、`frames`、`psv_bytes`、`compressed_bytes`、`compressed_ratio`、`content_xxh64` と、
-圧縮と検証にかかった時間を `key=value` の形で表示する。
+完了後、`file`、`records`、`frames`、`psv_bytes`、`compressed_bytes`、`compressed_ratio`、`content_xxh64` の各項目と、圧縮・検証にかかった時間が `key=value` 形式で出力されます。
 
-既にあるファイルは、次のコマンドで検証し直せる。元の PSV との照合 (`--against`) は省略できる。
+既存のファイルは、次のコマンドで再検証できます。元の PSV との照合 (`--against`) は省略可能です。
 
 ```bash
 target/release/psv-zstd verify /path/to/teacher.psv.zst --against /path/to/teacher.psv
 ```
 
-## 圧縮した教師での学習
+## 圧縮した教師データでの学習
 
-`nnue-train` に、PSV の代わりに `.psv.zst` を渡す。拡張子が `.zst` なら圧縮されたファイルとして読む。次の
-オプションとサブコマンドで使える。
+`nnue-train` に PSV の代わりに `.psv.zst` を渡します。拡張子が `.zst` であれば、圧縮ファイルとして読み込まれます。次のオプションとサブコマンドで使用できます。
 
-- `--data`。複数のファイルを順につなげて使うときも含む。圧縮した PSV と非圧縮の PSV を混ぜてもよい
+- `--data` (複数ファイルを順番に連結して使う場合を含む。圧縮した PSV と非圧縮の PSV の混在も可能)
 - `--mix-data`、`--test-data`、`--test-tail-positions`、サブコマンド `loader-digest`
-- `--score-override` (mask も)、`--dual-label-psv` / `--mix-dual-label-psv`、`--tree-sample-eval-only`
+- `--score-override` (mask を含む)、`--dual-label-psv` / `--mix-dual-label-psv`、`--tree-sample-eval-only`
 
-次のものには非圧縮の PSV が必要になる。
+次のオプションとコマンドには非圧縮の PSV が必要です。
 
 - `--rescore-input`
-- `progress-kpabs-train` と `progress-bucket-survey`
+- `progress-kpabs-train`、`progress-bucket-survey`
 
-圧縮した HCPE には対応していない。
+圧縮した HCPE には対応していません。
 
-局面の番号、サイズ、byte offset は、常に非圧縮の PSV で数える。そのため、`teacher.psv` 用に作った score sidecar は
-`teacher.psv.zst` でもそのまま使える。局面の順序、間引き、教師の混合、shuffle の窓も、非圧縮のときと変わらない。
+局面番号、サイズ、byte offset は常に非圧縮の PSV を基準に計算されます。そのため、`teacher.psv` 用に作成した score sidecar は `teacher.psv.zst` でもそのまま使用できます。局面の順序、間引き、教師データの混合、shuffle ウィンドウの挙動も、非圧縮のときと変わりません。
 
-起動時に読むのは seek table だけである。学習中は、frame ごとに展開後の長さを確かめるが、チェックサムは計算し直さない。
-変換後に壊れた疑いがあるファイルは、`psv-zstd verify` で検証する。
+起動時に読み込むのは seek table のみです。学習中は frame ごとに展開後の長さを確認しますが、チェックサムの再計算は行いません。変換後に破損した疑いがあるファイルは、`psv-zstd verify` で検証してください。
 
 ### 学習の再開
 
-`--resume` では、保存した位置を含む frame から読み直す。それより前の frame は展開しない。
+`--resume` では、保存した位置を含む frame から読み込みを再開します。それより前の frame は展開しません。
 
-再開するときは、checkpoint を保存した学習と同じ教師ファイルを使う。`teacher.psv` と `teacher.psv.zst` を入れ替えると
-別の教師とみなされ、エラーになる。それでも入れ替えたいときは、`--resume-input restart` を付けて教師を先頭から
-読み直す。
+再開する際は、checkpoint を保存した学習と同じ教師ファイルを使用してください。`teacher.psv` と `teacher.psv.zst` を入れ替えると別の教師ファイルとみなされ、エラーになります。それでも入れ替えたい場合は、`--resume-input restart` を指定して教師データを先頭から読み込み直してください。
 
-## 速さ
+## パフォーマンス
 
-圧縮したファイル 1 つにつき、`--zstd-decode-threads` 本 (既定 2、1〜64) のスレッドが、先読みの worker とは別に、
-dataloader より先に展開を進める。1 スレッドが持つ展開済みの frame は最大 4 個で、既定の frame の大きさでは
-約 10 MiB になる。
+圧縮ファイル 1 つにつき、`--zstd-decode-threads` 本 (既定 2、1〜64) のスレッドが、先読み worker とは別に dataloader より先行して展開処理を行います。1 スレッドが保持する展開済みの frame は最大 4 個で、既定の frame サイズでは約 10 MiB になります。
 
-圧縮した教師のせいで学習が遅くなっているときは、この値を上げる。毎秒 1,000 万局面を超えて学習する小さな
-ネットワークがその例である。値を決める前に、同じ学習設定で非圧縮の PSV と速さを比べる。
+圧縮した教師データの影響で学習が遅くなっている場合は、この値を増やしてください。毎秒 1,000 万局面を超えて学習するような小規模ネットワークがその例です。値を決める前に、同じ学習設定で非圧縮の PSV と速度を比較してください。
 
 ## ファイル形式
 
-Zstandard の
-[seekable format](https://github.com/facebook/zstd/blob/dev/contrib/seekable_format/zstd_seekable_compression_format.md)
-を使う。それぞれ独立した zstd の frame が並び、その後に、skippable frame に入れた seek table が続く。1 つの frame には、
-40 bytes の PSV の record が端数なしで入る。seek table には、frame ごとの圧縮後のサイズ、展開後のサイズ、チェックサムが
-入っている。これを使うと、データを読まなくても、ある局面がどの frame にあるかが分かる。どの zstd decoder でも元の PSV に
-戻せる。
+ファイル形式には Zstandard の [seekable format](https://github.com/facebook/zstd/blob/dev/contrib/seekable_format/zstd_seekable_compression_format.md) を使用します。独立した zstd frame が連続して並び、その後ろに skippable frame 内に格納した seek table が続きます。1 つの frame には 40 bytes の PSV record が端数なく収められます。seek table には frame ごとの圧縮後サイズ、展開後サイズ、チェックサムが記録されており、本体データを読まなくても任意の局面がどの frame にあるかを特定できます。また、どの zstd decoder を使っても元の PSV に復元できます。
 
 ```bash
 zstd -d teacher.psv.zst -o teacher.psv
 ```
 
-`zstd teacher.psv` で作ったような普通の `zstd` のファイルには seek table が無いので、読めない。非圧縮の PSV から
-`psv-zstd compress` で変換する。
+`zstd teacher.psv` などで作成した通常の `zstd` ファイルには seek table が含まれないため読み込めません。非圧縮の PSV から `psv-zstd compress` で変換してください。
