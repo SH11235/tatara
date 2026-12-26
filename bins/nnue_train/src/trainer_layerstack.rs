@@ -9229,12 +9229,6 @@ impl GpuTrainer {
         let ft_fused = self.ft_fused_optimizer_applies(self.step_count + 1);
         #[cfg(not(feature = "native"))]
         let ft_fused = false;
-        // Only the unfused updates write the mirror, and they cap the FT at a 32-bit length.
-        let mirror_qat = if self.freeze_ft || ft_fused {
-            0
-        } else {
-            self.ft_mirror_qat()
-        };
         // The batched update applies norm-loss, RAdam and lookahead of the nine groups that every
         // network has at once below. PSQT and the shared L2 / L3 parts keep their own launches.
         #[cfg(feature = "native")]
@@ -9257,6 +9251,12 @@ impl GpuTrainer {
             self.restore_ft_slow()?;
             self.ft_norm_sums_current = false;
         }
+        // Only the unfused updates write the mirror, and they cap the FT at a 32-bit length.
+        let mirror_qat = if self.freeze_ft || ft_fused {
+            0
+        } else {
+            self.ft_mirror_qat()
+        };
         self.step_count += 1;
         #[cfg(feature = "native")]
         if self.ft_grad_active_rows_only && !ft_fused {
