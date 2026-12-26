@@ -88,7 +88,9 @@ jobs:
   # 数値の検査は GPU のある機械の `scripts/local-ci.sh` が担う。
   cuda:
     name: CUDA compile / clippy
-    runs-on: ubuntu-latest
+    # nvcc 12.9 が対応する host compiler は gcc 14 までなので、既定の gcc がそれより新しい
+    # image に切り替わらないよう版を固定する。
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
