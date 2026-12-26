@@ -462,12 +462,8 @@ impl FeatureSetSpec {
         self.packed_full_width || self.threat_width(ft_out) != ft_out
     }
 
-    /// Use the packed row layout at full width too.
+    /// Use the packed row layout at full width too, with or without Threat rows.
     pub const fn with_packed_rows(self) -> Self {
-        assert!(
-            self.threat_profile.is_some(),
-            "packed Threat rows require a Threat profile"
-        );
         Self {
             packed_full_width: true,
             ..self

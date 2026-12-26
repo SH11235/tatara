@@ -121,7 +121,7 @@ impl GpuTrainer {
         let block = self.int8_gather_block();
         let columns = self.int8_gather_columns();
         let tile = self.partial_gather == PartialGather::InterleavedTile;
-        let base = self.feature_set.base_ft_in();
+        let base = self.feature_set.piece_rows();
         for (first, count, width) in [
             (0, base, rows),
             (

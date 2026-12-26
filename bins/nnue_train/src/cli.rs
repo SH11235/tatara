@@ -2204,10 +2204,9 @@ pub(crate) struct SpeedArgs {
     /// layers after the FT keep their per-step updates. The first few steps of a new run, before
     /// the optimizer uses its variance estimate, and the last step of a superbatch always update.
     /// Changes the training result. Requires --optimizer ranger, --ft-grad-keep below 1,
-    /// --ft-fp16, --ft-fp16-out, --ft-factorize, and a Threat profile with a partial
-    /// --threat-width, --ft-i8-clamp or --threat-square-factorize. The Threat width must be
-    /// divisible by 8. Conflicts with --freeze-ft, --psqt, --precision-steps, --ft-pair-rows and
-    /// an --ft-weight-clamp-i8-interval above 0. A list such as 6,3@120 starts with 6 and uses 3
+    /// --ft-fp16, --ft-fp16-out and --ft-factorize. A partial --threat-width must be divisible
+    /// by 8. Conflicts with --freeze-ft, --psqt, --precision-steps, --ft-pair-rows and an
+    /// --ft-weight-clamp-i8-interval above 0. A list such as 6,3@120 starts with 6 and uses 3
     /// from superbatch 120 on.
     #[arg(long, default_value = "1", value_name = "K[,K@SB...]", value_parser = parse_update_interval)]
     pub(crate) ft_update_interval: SuperbatchSchedule<u64>,

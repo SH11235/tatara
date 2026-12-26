@@ -955,10 +955,7 @@ pub(crate) fn run_training(
     } else {
         feature_set
     };
-    // Only the packed Threat path implements these two options.
-    let feature_set = if feature_set.threat_profile().is_some()
-        && (cli.ft_i8_clamp || cli.threat_square_factorize)
-    {
+    let feature_set = if needs_packed_rows(cli, layerstack, feature_set) {
         feature_set.with_packed_rows()
     } else {
         feature_set
@@ -2371,6 +2368,26 @@ pub(crate) fn validate_threat_square_trainer(
     Ok(())
 }
 
+/// Whether an option is implemented only for the packed row layout.
+#[cfg(feature = "gpu")]
+pub(crate) fn needs_packed_rows(
+    cli: &Cli,
+    layerstack: &LayerstackArgs,
+    feature_set: FeatureSetSpec,
+) -> bool {
+    let threat = feature_set.threat_profile().is_some();
+    if threat && (cli.ft_i8_clamp || cli.threat_square_factorize) {
+        return true;
+    }
+    let speed = &layerstack.speed;
+    cfg!(feature = "native")
+        && !is_forward_only(cli)
+        && speed
+            .ft_update_interval
+            .values()
+            .any(|interval| interval > 1)
+}
+
 #[cfg(feature = "gpu")]
 fn king_factor_flag(relative: bool) -> &'static str {
     if relative {
@@ -2391,6 +2408,7 @@ pub(crate) fn validate_king_region_trainer(
         || spec.feature_set() != shogi_features::FeatureSet::HalfKaHmMerged
         || !spec.ft_factorize()
         || spec.effect_bucket_config().is_some()
+        || spec.threat_profile().is_none()
         || !spec.packed_rows(ft_out)
         || !ft_out.is_multiple_of(4)
         || psqt

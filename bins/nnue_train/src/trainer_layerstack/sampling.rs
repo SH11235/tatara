@@ -176,7 +176,7 @@ impl Sampling {
         let window_rows = window_rows.unwrap_or(&ws.ft_active_rows);
         let rows = ws.ft_out;
         let base = if trainer.packed_rows() {
-            trainer.feature_set.base_ft_in()
+            trainer.feature_set.piece_rows()
         } else {
             ws.ft_in
         };

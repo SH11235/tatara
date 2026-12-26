@@ -423,9 +423,10 @@ impl PartialGather {
         l2_bytes: usize,
         batch: usize,
         rows: usize,
-        width: usize,
+        threat_width: Option<usize>,
     ) -> Result<(Self, GatherBlock, bool), &'static str> {
         const TILE_MIN_COMBINED_WIDTH: usize = 5120;
+        let width = threat_width.unwrap_or(rows);
         let (name, shape) = match request.split_once(':') {
             Some((name, shape)) => (name, Some(shape)),
             None => (request, None),
@@ -436,7 +437,9 @@ impl PartialGather {
             "tile" => (Self::Tile, false),
             "interleaved-tile" => (Self::InterleavedTile, false),
             "auto" if Self::cache_limited(l2_bytes, batch) => (Self::Tile, true),
-            "auto" if rows + width >= TILE_MIN_COMBINED_WIDTH => (Self::Tile, false),
+            "auto" if rows + threat_width.unwrap_or(0) >= TILE_MIN_COMBINED_WIDTH => {
+                (Self::Tile, false)
+            }
             "auto" if l2_bytes >= LARGE_L2_BYTES => {
                 (Self::interleaved_for(l2_bytes, batch, rows, width), false)
             }
@@ -459,6 +462,16 @@ impl PartialGather {
             }
         };
         Ok((layout, block, cache_limited))
+    }
+}
+
+/// Head of the log line about `part` of the packed row layout.
+#[cfg(feature = "native")]
+fn packed_log_label(feature_set: FeatureSetSpec, part: &str) -> String {
+    if feature_set.threat_profile().is_some() {
+        format!("[threat] partial-width {part}")
+    } else {
+        format!("[ft] packed rows {part}")
     }
 }
 
@@ -490,13 +503,13 @@ impl PartialFold {
 
 #[cfg(feature = "native")]
 pub(super) fn partial_ft_virtual_rows(
-    base_rows: usize,
-    piece_inputs: usize,
+    piece_rows: usize,
+    piece_virtual_row: impl Fn(usize) -> usize,
     pair_starts: &[u32],
 ) -> Vec<u32> {
     // A row lookup avoids repeating the fold's pair search for each optimizer column tile.
-    (0..base_rows)
-        .map(|row| (row % piece_inputs) as u32)
+    (0..piece_rows)
+        .map(|row| piece_virtual_row(row) as u32)
         .chain(
             pair_starts
                 .windows(2)
@@ -598,7 +611,10 @@ impl GpuTrainer {
         let width = self.feature_set.threat_width(rows);
         let layout = PartialGather::interleaved_for(l2_bytes, kept, rows, width);
         if layout != self.partial_gather {
-            println!("[threat] partial-width gather: {layout:?} (about {kept} kept positions)");
+            println!(
+                "{}: {layout:?} (about {kept} kept positions)",
+                packed_log_label(self.feature_set, "gather")
+            );
             self.partial_gather = layout;
             self.gather_block = layout.default_block();
         }
@@ -622,7 +638,7 @@ impl GpuTrainer {
             .map_or(&self.ft_w_grad, |s| self.gradient_row_factors(s));
         let window = self.ft_window_rows();
         let window_rows = window.unwrap_or(&ws.ft_active_rows);
-        let base = self.feature_set.base_ft_in();
+        let base = self.feature_set.piece_rows();
         let threats = self.feature_set.threat_dims();
         for (first, count, width) in [
             (0, base, rows),
@@ -1959,7 +1975,9 @@ impl GpuTrainer {
         let real_piece_end = self.ft_threat_start();
         let piece_rows = real_piece_end / ft_out;
         let virtual_piece_end = if ft_factorize {
-            real_n + self.feature_set.piece_inputs() * ft_out
+            let piece_virtual_rows = self.feature_set.ft_factorize_virtual_rows()
+                - self.feature_set.threat_factorize_pair_count();
+            real_n + piece_virtual_rows * ft_out
         } else {
             real_n
         };
@@ -2189,7 +2207,7 @@ impl GpuTrainer {
         seed: u64,
     ) -> Result<(), Box<dyn std::error::Error>> {
         if self.packed_rows() {
-            return Err("FT precision diagnostics require full Threat width".into());
+            return Err("--precision-steps conflicts with a partial --threat-width and with the options that use the packed row layout (--ft-update-interval, --ft-i8-clamp and --threat-square-factorize)".into());
         }
         self.precision_diagnostic = Some(crate::precision_diagnostics::Diagnostic::new(
             &self.stream,
@@ -3512,6 +3530,8 @@ impl GpuTrainer {
         }
         #[cfg(feature = "native")]
         let packed = feature_set.packed_rows(ft_out);
+        #[cfg(feature = "native")]
+        let threat_width = feature_set.threat_profile().map(|_| width);
         if feature_set.threat_square_factorize() {
             crate::training::validate_threat_square_trainer(
                 feature_set,
@@ -3550,7 +3570,7 @@ impl GpuTrainer {
                 std::env::var_os("TATARA_PARTIAL_GATHER").unwrap_or_else(|| "auto".into());
             let request = request.to_str().unwrap_or_default();
             let (mode, block, cache_tile) =
-                PartialGather::select(request, l2_bytes, batch_size, ft_out, width)?;
+                PartialGather::select(request, l2_bytes, batch_size, ft_out, threat_width)?;
             let mode = mode.or_row_without_fused_optimizer(width, psqt_init.is_some());
             let shape = match mode {
                 PartialGather::Tile | PartialGather::InterleavedTile => {
@@ -3559,9 +3579,10 @@ impl GpuTrainer {
                 PartialGather::Row | PartialGather::Interleaved => String::new(),
             };
             println!(
-                "[threat] partial-width gather: {mode:?} (request={request}, l2_bytes={l2_bytes}, tile_bytes={}, combined_width={}{shape})",
+                "{}: {mode:?} (request={request}, l2_bytes={l2_bytes}, tile_bytes={}, combined_width={}{shape})",
+                packed_log_label(feature_set, "gather"),
                 PartialGather::tile_bytes(batch_size),
-                ft_out + width
+                ft_out + threat_width.unwrap_or(0)
             );
             let automatic = request == "auto" && mode.is_interleaved();
             (mode, block, cache_tile, automatic.then_some(l2_bytes))
@@ -3584,7 +3605,7 @@ impl GpuTrainer {
                     PartialFold::Fused => "fused",
                     PartialFold::Separate => "separate",
                 };
-                println!("[threat] partial-width fold: {name}");
+                println!("{}: {name}", packed_log_label(feature_set, "fold"));
                 mode
             } else {
                 PartialFold::Separate
@@ -3765,8 +3786,8 @@ impl GpuTrainer {
         let partial_ft_virtual_rows =
             if partial_fold == PartialFold::Fused && feature_set.ft_factorize() {
                 let rows = partial_ft_virtual_rows(
-                    feature_set.base_ft_in(),
-                    feature_set.piece_inputs(),
+                    feature_set.piece_rows(),
+                    |row| ft_factorize_host::piece_virtual_row(&feature_set, row),
                     &threat_pair_starts_host,
                 );
                 assert_eq!(rows.len(), feature_set.ft_in());
@@ -3952,7 +3973,7 @@ impl GpuTrainer {
                 &stream,
                 &[
                     ft_out as u32,
-                    feature_set.base_ft_in() as u32,
+                    feature_set.piece_rows() as u32,
                     feature_set.threat_dims() as u32,
                     feature_set.threat_width(ft_out) as u32,
                     feature_set.max_active() as u32,
@@ -3965,6 +3986,7 @@ impl GpuTrainer {
                         0
                     },
                     feature_set.king_region_factor_rows() as u32,
+                    ft_factorize_host::piece_fold_mode(&feature_set),
                 ],
             )?,
             partial_norm_sums: DeviceBuffer::<f64>::zeroed(
@@ -5347,7 +5369,7 @@ impl GpuTrainer {
                 fold_regions!(comb, 0_u32);
             }
         }
-        Ok(())
+        self.launch_psqt_fold()
     }
 
     fn launch_partial_ft_base_fold(&self) -> Result<(), Box<dyn std::error::Error>> {
@@ -5504,7 +5526,7 @@ impl GpuTrainer {
             .expect("FP16 gradients allocated");
             #[cfg(feature = "native")]
             if rows.is_multiple_of(4) && spec.threat_width(rows).is_multiple_of(4) {
-                let base = spec.base_ft_in();
+                let base = spec.piece_rows();
                 let threats = spec.threat_dims();
                 let width = spec.threat_width(rows);
                 if active_rows_only && self.partial_gather == PartialGather::Tile {
@@ -5927,7 +5949,8 @@ impl GpuTrainer {
         let clamp_copy = false;
         ExportBounds {
             clamp_piece: self.ft_weight_clamp_i8 || clamp_copy,
-            clamp_threat: self.threat_weight_clamp_i8 || clamp_copy,
+            clamp_threat: self.threat_weight_clamp_i8
+                || (clamp_copy && self.feature_set.threat_dims() != 0),
             round_ft: self.ft_b_qat.is_some(),
         }
     }
@@ -6098,33 +6121,39 @@ impl GpuTrainer {
             &self.threat_pair_starts,
             qat_mode,
         )?;
-        // PSQT shortcut も factorizer 有効時は同じpiece-input 仮想行を持つ。FT と同じ
-        // `ft_fold_virtual` を「列 = num_buckets」で psqt_w (train) → w_fold (base) に
-        // 適用する (kernel は列数 runtime 引数なので再利用)。PSQT は threat / effect
-        // bucket と排他なので psqt_w に threat 行は無く、fold 範囲 = 仮想 offset = base_ft_in。
-        if let Some(psqt) = self.psqt.as_mut() {
-            let base_ft_in = self.feature_set.base_ft_in();
-            let pi = self.feature_set.piece_inputs();
-            let mut comb = psqt
-                .w_fold
-                .as_mut()
-                .expect("psqt.w_fold is Some when ft_factorize and psqt are enabled");
-            let psqt_bounds = ft_factorize_host::ft_bounds(base_ft_in, base_ft_in);
-            let psqt_n = base_ft_in * self.num_buckets;
-            unsafe {
-                // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
-                // stream の完了を待つ同期点まで生存する device allocation。
-                cuda_launch! {
-                    kernel: ft_fold_virtual,
-                    stream: self.stream,
-                    module: self.module,
-                    config: cfg_1d(psqt_n),
-                    args: [slice(psqt.w), slice_mut(comb), slice(self.empty_threat_pair_starts),
-                           psqt_bounds, self.num_buckets as u32,
-                           pi as u32, ft_factorize_host::kernel_pack(1, FT_FACTORIZE_BASE)]
-                }
-            }?;
-        }
+        self.launch_psqt_fold()
+    }
+
+    /// PSQT shortcut も factorizer 有効時は同じ piece-input 仮想行を持つ。FT と同じ
+    /// `ft_fold_virtual` を「列 = num_buckets」で psqt_w (train) → w_fold (base) に適用する。
+    /// PSQT は threat / effect bucket と排他なので、fold 範囲と仮想行の先頭は base_ft_in に等しい。
+    fn launch_psqt_fold(&self) -> Result<(), Box<dyn std::error::Error>> {
+        let Some(psqt) = self
+            .psqt
+            .as_ref()
+            .filter(|_| self.feature_set.ft_factorize())
+        else {
+            return Ok(());
+        };
+        let base_ft_in = self.feature_set.base_ft_in();
+        let comb = psqt
+            .w_fold
+            .as_ref()
+            .expect("psqt.w_fold is Some when ft_factorize and psqt are enabled");
+        // SAFETY: the comb has `base_ft_in` rows, and the virtual rows they fold follow them in
+        // the master.
+        unsafe {
+            cuda_launch! {
+                kernel: ft_fold_virtual,
+                stream: self.stream,
+                module: self.module,
+                config: cfg_1d(base_ft_in * self.num_buckets),
+                args: [slice(psqt.w), slice(comb), slice(self.empty_threat_pair_starts),
+                       ft_factorize_host::ft_bounds(base_ft_in, base_ft_in),
+                       self.num_buckets as u32, self.feature_set.piece_inputs() as u32,
+                       ft_factorize_host::kernel_pack(1, FT_FACTORIZE_BASE)]
+            }
+        }?;
         Ok(())
     }
 
@@ -8892,7 +8921,7 @@ impl GpuTrainer {
                     prof_tick!("phD_interleaved");
                 } else if iter_idx == 1 {
                     let config = partial_ft_gather_row_config(
-                        self.feature_set.base_ft_in(),
+                        self.feature_set.piece_rows(),
                         self.feature_set.threat_dims(),
                         ft_out,
                         self.feature_set.threat_width(ft_out),
@@ -9092,7 +9121,7 @@ impl GpuTrainer {
     ) -> Result<(), Box<dyn std::error::Error>> {
         let ft_out = self.ws.ft_out;
         if self.feature_set.ft_factorize() {
-            if self.packed_rows() {
+            if self.packed_rows() && self.feature_set.threat_dims() != 0 {
                 let n = self.feature_set.train_ft_weight_len(ft_out)
                     - self.feature_set.ft_weight_len(ft_out);
                 #[cfg(feature = "native")]
@@ -9956,12 +9985,17 @@ mod tests {
     fn gather_selection_follows_l2_and_width() -> Result<(), &'static str> {
         const BATCH: usize = 65536;
         const LARGE: usize = 96 << 20;
-        let auto = |l2, width| PartialGather::select("auto", l2, BATCH, 1536, width);
+        let auto = |l2, width| PartialGather::select("auto", l2, BATCH, 1536, Some(width));
         let block = |threads, rows| GatherBlock { threads, rows };
         let (tile, slabs) = (PartialGather::Tile, PartialGather::InterleavedTile);
         assert_eq!(auto(6 << 20, 1536)?, (tile, block(128, 2), true));
         assert_eq!(auto(LARGE, 1536)?, (slabs, block(128, 1), false));
         assert_eq!(auto(LARGE, 512)?.0, PartialGather::Interleaved);
+        // Without Threat rows only the piece width counts.
+        for (rows, expected) in [(3072, slabs), (5120, tile)] {
+            let chosen = PartialGather::select("auto", LARGE, BATCH, rows, None)?;
+            assert_eq!(chosen.0, expected, "{rows}");
+        }
         // Without L2 pressure from the kept gradients, or when not even a slab fits, the slabs
         // cannot save memory traffic.
         for (kept, expected) in [
@@ -9972,7 +10006,7 @@ mod tests {
             let layout = PartialGather::interleaved_for(LARGE, kept, 1536, 1536);
             assert_eq!(layout, expected, "{kept}");
         }
-        let select = |request| PartialGather::select(request, LARGE, BATCH, 1536, 512);
+        let select = |request| PartialGather::select(request, LARGE, BATCH, 1536, Some(512));
         assert_eq!(select("interleaved")?.0, PartialGather::Interleaved);
         assert_eq!(select("interleaved-tile")?, (slabs, block(128, 1), false));
         assert_eq!(select("interleaved-tile:512x4")?.1, block(512, 4));
@@ -9981,7 +10015,7 @@ mod tests {
             for (width, psqt, falls_back) in
                 [(512, false, false), (500, false, true), (512, true, true)]
             {
-                let chosen = PartialGather::select(request, LARGE, BATCH, 1536, width)?.0;
+                let chosen = PartialGather::select(request, LARGE, BATCH, 1536, Some(width))?.0;
                 assert!(chosen.is_interleaved());
                 let expected = if falls_back {
                     PartialGather::Row

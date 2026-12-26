@@ -164,7 +164,7 @@ impl GpuTrainer {
     pub(super) fn choose_dense_rows(&mut self, batch: &BatchData) -> Result<()> {
         let rows = self.ws.ft_in;
         let base = if self.packed_rows() {
-            self.feature_set.base_ft_in()
+            self.feature_set.piece_rows()
         } else {
             rows
         };
@@ -305,7 +305,7 @@ impl GpuTrainer {
                 config: cfg_1d(cells),
                 args: [slice(dense.result), slice(chosen.features), slice(self.ft_w_grad),
                        slice(self.ws.ft_active_rows), pieces as u32,
-                       self.feature_set.base_ft_in() as u32, rows as u32, width as u32, cells as u64]
+                       self.feature_set.piece_rows() as u32, rows as u32, width as u32, cells as u64]
             }
         }?;
         Ok(())
@@ -395,7 +395,7 @@ pub(super) mod tests {
             *nnz = match i {
                 9 => 0,
                 11 => stride as i32,
-                _ if i % 16 == 3 => 30 + (i / 16) as i32,
+                _ if i % 16 == 3 => (30 + i / 16).min(stride) as i32,
                 _ => (4 + i % 21) as i32,
             };
         }

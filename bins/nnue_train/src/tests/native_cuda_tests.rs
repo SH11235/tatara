@@ -3281,6 +3281,135 @@ fn packed_full_width_threat_matches_unpacked_training() -> Result<(), Box<dyn st
     Ok(())
 }
 
+/// Without Threat rows the packed layout trains the same weights as the default one and writes the
+/// same files, which either layout resumes.
+#[cfg(feature = "native")]
+#[test]
+fn packed_rows_without_threat_match_default_training() -> Result<(), Box<dyn std::error::Error>> {
+    let context = test_cuda_context_reserving_gib(5)?;
+    let path = std::env::temp_dir().join(format!("tatara-packed-rows-{}.ckpt", std::process::id()));
+    let standard = LayerStackTestOptions {
+        feature_set: FeatureSet::HalfKaHmMerged.spec(),
+        precision: PrecisionFlags {
+            ft_fp16: true,
+            ft_fp16_out: true,
+            fp16_opt_state: true,
+            ..PrecisionFlags::default()
+        },
+        norm_loss_factor: Some(1.0e-4),
+        ..LayerStackTestOptions::standard()
+    };
+    let factorized = standard.feature_set.with_ft_factorize();
+    let buckets = |mode| {
+        FeatureSet::HalfKaHmMerged
+            .spec()
+            .with_effect_bucket_config(EffectBucketConfig::KINGFIXED_2X2)
+            .with_ft_factorize_mode(mode)
+    };
+    let with = |feature_set, ft_out| LayerStackTestOptions {
+        feature_set,
+        ft_out,
+        ..standard
+    };
+    for (options, resumes) in [
+        (with(factorized, 128), true),
+        (
+            LayerStackTestOptions {
+                precision: PrecisionFlags::default(),
+                ..with(factorized, 128)
+            },
+            false,
+        ),
+        (
+            LayerStackTestOptions {
+                psqt: true,
+                ..with(factorized, 128)
+            },
+            false,
+        ),
+        (standard, false),
+        (
+            with(buckets(FtFactorizeMode::PoolEffectBuckets), 128),
+            false,
+        ),
+        (with(buckets(FtFactorizeMode::PerEffectBucket), 128), true),
+        (with(factorized, 1536), false),
+        (with(factorized, 2304), false),
+    ] {
+        // Trains with one layout, then resumes the checkpoint with another.
+        let run =
+            |first_packed: bool, then_packed: bool| -> Result<_, Box<dyn std::error::Error>> {
+                let create = |packed: bool| {
+                    let feature_set = if packed {
+                        options.feature_set.with_packed_rows()
+                    } else {
+                        options.feature_set
+                    };
+                    let options = LayerStackTestOptions {
+                        feature_set,
+                        ..options
+                    };
+                    create_layerstack_trainer_with_options(&context, true, options)
+                };
+                let mut batch = BatchData::smoke_dummy(SMOKE_BATCH, options.feature_set);
+                for (i, score) in batch.score.iter_mut().enumerate() {
+                    *score = i as f32 * 31.0 - 400.0;
+                }
+                let mut losses = Vec::new();
+                let mut trainer = create(first_packed)?;
+                for _ in 0..7 {
+                    losses.push(trainer.step(&batch.as_ref(), 1.0e-3, 0.0, SMOKE_LOSS_WRM)?);
+                }
+                trainer.save_raw_checkpoint(
+                    &path,
+                    1,
+                    &nnue_train::trainer::CheckpointProducer::run_id_only("packed-rows"),
+                    None,
+                )?;
+                drop(trainer);
+                let bytes = std::fs::metadata(&path)?.len();
+                let mut trainer = create(then_packed)?;
+                let loaded = trainer.load_raw_checkpoint(&path, false);
+                std::fs::remove_file(&path)?;
+                loaded?;
+                trainer.sync_ft_forward_weights()?;
+                for _ in 0..3 {
+                    losses.push(trainer.step(&batch.as_ref(), 1.0e-3, 0.0, SMOKE_LOSS_WRM)?);
+                }
+                let mut net = Vec::new();
+                trainer
+                    .to_layerstack_weights()?
+                    .save_quantised(&mut net, None)?;
+                Ok((
+                    bytes,
+                    net.len(),
+                    losses,
+                    trainer.raw_checkpoint_state_to_host()?,
+                ))
+            };
+        let (bytes, net_bytes, losses, (steps, state)) = run(false, false)?;
+        let layouts: &[_] = if resumes {
+            &[(true, true), (true, false), (false, true)]
+        } else {
+            &[(true, true)]
+        };
+        for &(first, then) in layouts {
+            let (b, n, l, (s, other)) = run(first, then)?;
+            assert_eq!(
+                (b, n, s, other.len()),
+                (bytes, net_bytes, steps, state.len())
+            );
+            for (a, b) in losses.iter().zip(&l) {
+                assert!((a - b).abs() <= 1.0e-5 * a.abs(), "{a} vs {b}");
+            }
+            for ((name, expected), (_, actual)) in state.iter().zip(&other) {
+                assert_states_close(name, &actual.0, &expected.0, 1.0e-4);
+            }
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn freeze_ft_keeps_weights_through_norm_decay_and_lookahead()
 -> Result<(), Box<dyn std::error::Error>> {

@@ -6,7 +6,7 @@ LayerStack training can keep the piece feature transformer at its full output wi
 nnue-train --data /path/to/train.psv --output /path/to/run layerstack --layerstack-head split-skip --ft-out 1536 --threat-profile full --threat-width 512
 ```
 
-Use the normal training data, output and schedule options for your run. `--threat-width` is a LayerStack option, requires a Threat profile and accepts a positive even number no larger than `--ft-out`. Omitting it uses the full FT output width. An explicit full width has the same training and artifact layout as omission. `--threat-square-factorize` and `--ft-i8-clamp` use the packed layout below at full width too; files are unchanged. `experiment.json` records a partial width as `params.threat_width`; the field is omitted for full width.
+Use the normal training data, output and schedule options for your run. `--threat-width` is a LayerStack option, requires a Threat profile and accepts a positive even number no larger than `--ft-out`. Omitting it uses the full FT output width. An explicit full width has the same training and artifact layout as omission. `--threat-square-factorize`, `--ft-i8-clamp` and `--ft-update-interval` above 1 use the packed layout below at full width too; files are unchanged. `experiment.json` records a partial width as `params.threat_width`; the field is omitted for full width.
 
 ## Dropping mutual attacks
 
@@ -44,7 +44,9 @@ loading weights for training or evaluation, choose the same setting as the file.
 
 For FT output width L and Threat width T, compact Threat column j maps to FT column j for j < T/2, and to L/2 + j - T/2 otherwise. Thus each pairwise half receives its first T/2 Threat columns. Piece rows and FT bias retain width L. Feature indexing, Threat profile, quantization scale and PSQT behavior are unchanged.
 
-The training matrix is packed as `[piece real × L, Threat real × T, piece virtual × L, Threat virtual × T]`. Virtual rows exist only with the FT factorizer; the Threat virtual block holds the threat-pair rows followed, with `--threat-square-factorize`, by the Threat square rows (see [Training schedules](training-schedule.md#threat-square-factors---threat-square-factorize)). With `--king-region-factorize`, the full-width king-region piece rows follow the Threat virtual block. Optimizer moments and lookahead weights use the same packed layout. Forward reads a packed cache with factorizer contributions folded once after each optimizer step and after checkpoint loading. FP16 weight mode rounds the folded weight to FP16 before caching; the compact cache stores those rounded values as FP32. FP16 outputs and optimizer states are supported. Native forward groups positions by king bucket and loads four columns together when both widths are divisible by eight. The native fused optimizer updates the packed piece and Threat blocks with their respective row widths when the Threat width is divisible by eight and the FT width is divisible by four. Other widths and the cuda-oxide backend use separate optimizer kernels. FT norm reduction partitions rows across the GPU; fused updates accumulate the norms for the following step. Gradient gathering keeps the packed layout. FT precision sampling with `--precision-steps` requires full width.
+The training matrix is packed as `[piece real × L, Threat real × T, piece virtual × L, Threat virtual × T]`. Virtual rows exist only with the FT factorizer; the Threat virtual block holds the threat-pair rows followed, with `--threat-square-factorize`, by the Threat square rows (see [Training schedules](training-schedule.md#threat-square-factors---threat-square-factorize)). With `--king-region-factorize`, the full-width king-region piece rows follow the Threat virtual block. Optimizer moments and lookahead weights use the same packed layout. Forward reads a packed cache with factorizer contributions folded once after each optimizer step and after checkpoint loading. FP16 weight mode rounds the folded weight to FP16 before caching; the compact cache stores those rounded values as FP32. FP16 outputs and optimizer states are supported. Native forward groups positions by king bucket and loads four columns together when both widths are divisible by eight. The native fused optimizer updates the packed piece and Threat blocks with their respective row widths when the Threat width is divisible by eight and the FT width is divisible by four. Other widths and the cuda-oxide backend use separate optimizer kernels. FT norm reduction partitions rows across the GPU; fused updates accumulate the norms for the following step. Gradient gathering keeps the packed layout. `--precision-steps` requires full width and none of the options that select this layout.
+
+Without Threat features, `--ft-update-interval` above 1 selects the same layout with only the piece blocks, all of width L. That is also the order of a run without the option, so checkpoints and exported files are the same and either kind of run can resume the other.
 
 ## Faster training with changed updates
 
@@ -78,11 +80,11 @@ are off by default. Compare playing strength before adopting them for a recipe.
   new run, before the optimizer uses its variance estimate, also update every
   time. It requires native
   LayerStack training, `--optimizer ranger`, `--ft-grad-keep` below 1,
-  `--ft-factorize`, `--ft-fp16`, `--ft-fp16-out` and `--threat-profile` with a
-  partial `--threat-width`, `--ft-i8-clamp` or `--threat-square-factorize`. The
-  Threat width must be divisible by 8. It cannot be combined with `--freeze-ft`, `--psqt`, `--precision-steps`,
-  `--ft-pair-rows` or an `--ft-weight-clamp-i8-interval` above 0. The default of
-  1 updates on every step.
+  `--ft-factorize`, `--ft-fp16` and `--ft-fp16-out`. Threat features are not
+  needed; a partial `--threat-width` must be divisible by 8. It cannot be
+  combined with `--freeze-ft`, `--psqt`, `--precision-steps`, `--ft-pair-rows`
+  or an `--ft-weight-clamp-i8-interval` above 0. It does not bound the FT
+  weights. The default of 1 updates on every step.
 - `--ft-u8-activation` stores the clamped FT activations as bytes in units of
   1/255 instead of FP16, which halves the memory traffic of the FT outputs. The
   L1 inputs stay the same. The FT gradient changes slightly: it is zero for
@@ -188,8 +190,9 @@ To compare gathers, set `TATARA_PARTIAL_GATHER` to `row`, `interleaved`, `tile`
 or `interleaved-tile`; the default is `auto`. The last two accept the threads
 and feature rows of a GPU block, for example `interleaved-tile:512x4`. A block
 covers `2 * threads / rows` columns. The variable applies to native CUDA training
-with FP16 FT output and a partial `--threat-width`, `--ft-i8-clamp` or
-`--threat-square-factorize`, when both widths are divisible by four. The
+with FP16 FT output and a partial `--threat-width`, `--ft-i8-clamp`,
+`--threat-square-factorize` or `--ft-update-interval` above 1, when both widths
+are divisible by four. The
 interleaved gathers also need a Threat width divisible by eight, and so does tile
 gather without `--ft-grad-keep`; otherwise row gather runs. The startup log names
 the gather chosen before feature pairing is set up, or says that the variable has
