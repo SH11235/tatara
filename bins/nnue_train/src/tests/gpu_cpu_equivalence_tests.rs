@@ -3,8 +3,8 @@
 //! 本 module は **GPU 必須**。crate 内の `#[cfg(test)] mod` として置くことで crate
 //! root (`main.rs`) の `#[kernel]` 群へ `crate::*` 経由で path 解決できる (package
 //! root の `tests/*.rs` integration test crate からは bin の `#[kernel]` に届かない)。
-//! `nnue-trainer` は workspace `--exclude` で CI から外しているので CI には影響
-//! しないが、typecheck は通す必要あり (`cargo test -p nnue-trainer --release --no-run`)。
+//! `oxide` feature のときだけ compile される。CI は cuda-oxide 構成を build しないため、
+//! typecheck と実行は GPU のある機械の `scripts/local-ci.sh` が担う。
 //!
 //! 走らせる:
 //!
