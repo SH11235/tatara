@@ -224,7 +224,7 @@ superbatch ごとに、重みを掛ける前の平均二乗誤差を 3 つの目
 
 `--king-aux-stats`（既定では無効）は、`--king-aux-weight` が正の値のときに使用できます。各 superbatch の最初の batch で、重みを掛けた補助 loss の勾配の L2 ノルムを、本来の勾配の L2 ノルムで割った値を出力します。この値は、先頭 3 列の重みと bias について別々に求めます。補助 loss の勾配は、本来の勾配に加える前、かつ FP16 に丸める前のものを計測します。本来の勾配のノルムが 0 のときは、ログに `n/a`、JSON に `null` を出力します。なお、測定時には GPU の処理完了を待ちます。
 
-この機能は、`--data` を指定した学習で、native CUDA の LayerStack、effect bucket なしの HalfKA_hm-merged、3 以上の FT 幅を使い、FT を固定していない場合に使用できます。`--all-optim`、`--ft-fp16-out` と併用できますが、`--ft-u8-activation`、`--ft-grad-keep-from-l1` とは併用できません。また、cargo feature の `king-features`（既定では無効）を有効にした build では、`--king-features pins` とも併用できます。学習を再開するときは、同じ重みを指定してください。
+この機能は、`--data` を指定した学習で、native CUDA の LayerStack、effect bucket なしの HalfKA_hm-merged、3 以上の FT 幅を使い、FT を固定していない場合に使用できます。`--all-optim` および `--ft-fp16-out` とは併用できますが、`--ft-u8-activation` および `--ft-grad-keep-from-l1` とは併用できません。また、cargo feature の `king-features`（既定では無効）を有効にした build では、`--king-features pins` とも併用できます。学習を再開するときは、同じ重みを指定してください。
 
 ## WDL lambda スケジュール
 

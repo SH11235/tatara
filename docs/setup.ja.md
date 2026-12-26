@@ -13,7 +13,7 @@ tatara は既定では、NVCC でコンパイルして実行ファイルに埋�
 | Windows (native) | 実験的に対応。既定の backend のみ | [Windows native (実験的)](#windows-ネイティブ-実験的) |
 | macOS | GPU を使うビルドには非対応 | NVIDIA GPU のあるリモート Linux で作業します (下記) |
 
-GPU を使う crate (`gpu-runtime`、`bins/nnue_train`、`bins/progress_kpabs_train`) のビルドには、**NVIDIA GPU と CUDA Toolkit** が必要です。Apple Silicon と Intel のどちらの Mac でもこの 2 つは利用できないため、macOS ではビルドできません。macOS から開発する場合は、NVIDIA GPU を搭載したリモートの Linux マシン (自前のサーバーやクラウドの GPU インスタンス) でビルドと学習を行い、Mac は SSH 接続と編集に使います。CPU だけで動作する crate (`shogi-format`、`shogi-features`、`nnue-format` など) は CUDA に依存しないため、macOS でも編集して `cargo test -p <crate>` を実行できます。ただし、workspace 全体を `cargo build` すると、CUDA に依存する crate で失敗します。
+GPU を使う crate (`gpu-runtime`、`bins/nnue_train`、`bins/progress_kpabs_train`) のビルドと実行には、**NVIDIA GPU と CUDA Toolkit** が必要です。Apple Silicon と Intel のどちらの Mac でもこの 2 つは利用できないため、macOS ではビルドできません。macOS から開発する場合は、NVIDIA GPU を搭載したリモートの Linux マシン (自前のサーバーやクラウドの GPU インスタンス) でビルドと学習を行い、Mac は SSH 接続と編集に使います。CPU だけで動作する crate (`shogi-format`、`shogi-features`、`nnue-format` など) は CUDA に依存しないため、macOS でも編集して `cargo test -p <crate>` を実行できます。ただし、workspace 全体を `cargo build` すると、CUDA に依存する crate で失敗します。
 
 ## システム要件
 

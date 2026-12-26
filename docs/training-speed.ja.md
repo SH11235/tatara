@@ -143,7 +143,7 @@ QAT や `--ft-grad-keep` が自動で有効になることもありません。
 指定した option のうち、学習の最後まで効果がないものと、QAT が始まってから効果が出るものは、起動時の log に出力されます。
 
 `--eval-only` や `--rescore-input` を指定した場合、上の表の option、`--gpu-fast-paths`、`--blocking-gpu-wait`、`--ft-update-interval`、`--ft-u8-activation`、`--ft-grad-keep-from-l1`、`--ft-grad-gather-i8` は効果がなく、その旨が log に出力されます。
-また、`--ft-grad-keep` に 1 未満の値を指定するとエラーになります。
+`--eval-only` や `--rescore-input` と一緒に `--ft-grad-keep` へ 1 未満の値を指定すると、エラーになります。
 
 ## 学習結果が変わる option の詳細
 
@@ -151,8 +151,8 @@ QAT や `--ft-grad-keep` が自動で有効になることもありません。
 
 `--ft-grad-keep R` (0.05 以上 1 以下) を指定すると、batch から無作為に選んだ一部の局面だけを使って FT の重みの勾配を計算します。
 使用される局面の割合はおよそ R です。勾配が大きい局面ほど高い確率で選ばれ、選ばれた局面の勾配はその確率で割られます。
-局面を選ぶ seed には、shuffle のバッファを使わない場合も `--teacher-shuffle-seed` の値を使います。同じ学習を再現するときは、同じ seed を指定してください。
 このため勾配の期待値は変わりませんが、ばらつきが大きくなります。
+局面を選ぶ seed には、shuffle のバッファを使わない場合でも `--teacher-shuffle-seed` の値を使います。同じ学習を再現するときは、同じ seed を指定してください。
 FT の bias の勾配については、`--ft-grad-keep-from-l1` を指定しない限り、すべての局面から計算します。
 
 最初は 0.5 を試してみてください。値を小さくすると、ばらつきが大きく増えます。既定値の 1 では、すべての局面を使います。
@@ -170,8 +170,8 @@ superbatch の長さが K の倍数でなくても、superbatch の最後には�
 K を 2 以上にするには、`--optimizer ranger` (既定)、1 未満の `--ft-grad-keep`、`--ft-factorize` (既定で有効)、`--ft-fp16`、`--ft-fp16-out` が必要です。
 部分幅の `--threat-width` は 8 の倍数にする必要があります。
 `--freeze-ft`、`--psqt`、`--precision-steps`、正の値の `--ft-pair-rows`、0 より大きい `--ft-weight-clamp-i8-interval` とは併用できません。
-`--init-from` を使うと FT factorizer が無効になるため、こちらとも併用できません。
-環境変数 `TATARA_PARTIAL_FOLD` は、設定しないか `fused` にしてください。
+`--init-from` も、使うと FT factorizer が無効になるため併用できません。
+環境変数 `TATARA_PARTIAL_FOLD` は未設定にするか、`fused` を設定してください。
 なお、この option には FT の重みの範囲を制限する働きはありません。
 
 ### 学習の途中で値を切り替える
@@ -226,7 +226,7 @@ FT の bias の勾配も、選んだ局面だけから計算します。どち�
 
 使用するには、1 未満の `--ft-grad-keep`、`--ft-fp16-out`、8192 以下の `--ft-out`、および両視点をまとめて読み込む gather が必要です。
 部分幅の `--threat-width` は 8 の倍数にする必要があります。
-L2 が 80 MiB 以上の GPU では、幅が大きいために tile gather が選ばれる場合を除き、対応する gather が自動で選ばれます ([gather の選び方](#gather-の選び方)を参照)。
+L2 が 80 MiB 以上の GPU では、幅が大きく tile gather が使われる場合を除き、対応する gather が自動で選ばれます ([gather の選び方](#gather-の選び方)を参照)。
 それ以外の場合は、`TATARA_PARTIAL_GATHER` に `interleaved` または `interleaved-tile` を指定してください。
 `--freeze-ft`、`--psqt`、`--precision-steps` とは併用できませんが、この節のほかの option とは併用できます。
 
@@ -314,8 +314,8 @@ LayerStack の学習では、L1 の共有重みの勾配も、既定で各 bucke
 ### gather の選び方
 
 gather は、FT の勾配を特徴の行ごとに合計する GPU の kernel です。L2 cache の容量、batch size、幅をもとに自動で選ばれます。
-`--ft-out` と Threat の幅の合計が 5120 以上の場合は、どの GPU でも tile gather を使います (Threat 特徴がなければ、Threat の幅は 0 として数えます)。
-合計が 5120 未満で、Threat が全幅の場合や Threat 特徴がない場合は、L2 が 80 MiB 以上の GPU で、勾配計算に使う局面の FT 勾配全体は L2 に収まらないものの、そのうち 256 列分なら収まるときに interleaved tile gather を使います。
+`--ft-out` と Threat の幅の合計が 5120 以上の場合は、どの GPU でも tile gather を使います (Threat 特徴がなければ、Threat の幅は 0 とみなします)。
+合計が 5120 未満で、Threat が全幅か、Threat 特徴がない場合は、L2 が 80 MiB 以上の GPU で、勾配計算に使う局面の FT 勾配全体は L2 に収まらないものの、そのうち 256 列分なら収まるときに interleaved tile gather を使います。
 
 gather を比べるには、`TATARA_PARTIAL_GATHER` に `row`、`interleaved`、`tile`、`interleaved-tile` のいずれかを指定します。既定値は `auto` です。
 `tile` と `interleaved-tile` では、`interleaved-tile:512x4` のように、GPU の 1 block あたりのスレッド数と特徴の行数も指定できます。

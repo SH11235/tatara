@@ -143,7 +143,7 @@ OS ごとのインストール、ビルド、動作確認については[セッ�
 - [WRM loss のチューニング](docs/wrm-loss-tuning.ja.md): `--win-rate-model` で用いる勝率変換と関連オプション
 - [held-out validation](docs/held-out-validation.ja.md): `test_loss` / `test_acc` の有効化、検証用局面の選び方、指標の読み方
 - [Threat の部分幅](docs/partial-threat-width.ja.md): 駒の FT 幅を保ったまま Threat の重みだけを狭くする設定と出力形式
-- [Dense QAT](docs/dense-qat.ja.md): LayerStack の全結合層を、推論時と同じ整数演算で学習する方法 (`--qat dense`)
+- [Dense QAT](docs/dense-qat.ja.md): LayerStack の全結合層を、推論時と同じ整数演算を通して学習する方法 (`--qat dense`)
 - [FT の精度診断](docs/precision-diagnostics.ja.md): 指定した step において、optimizer の moment を FP16 で保存した際の誤差と FT の重みの変化を測定する方法
 
 **net の利用と変換**

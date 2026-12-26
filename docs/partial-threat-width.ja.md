@@ -54,7 +54,7 @@ FT の出力幅を L、Threat の幅を T とします。部分幅を使う場�
 学習時の行列は、`[駒の実際の行 × L, Threat の実際の行 × T, 駒の仮想行 × L, Threat の仮想行 × T]` の順に詰めて配置します。
 仮想行が含まれるのは、FT factorizer を使う場合だけです。
 Threat の仮想行には駒の組ごとの行が入り、`--threat-square-factorize` を指定した場合はその後に升の行が続きます ([学習スケジュール](training-schedule.ja.md#threat-の升の因子分解--threat-square-factorize)を参照)。
-また、`--king-region-factorize` を指定した場合は、Threat の仮想行の後に、玉の位置ごとの駒の行が全幅で続きます。
+また、`--king-region-factorize` を指定した場合は、Threat の仮想行の後に、玉の段の区分 (敵陣・中段) ごとの駒の共有行が全幅で続きます。
 optimizer の moment や lookahead の重みも同じ配置になります。
 
 forward 時は、factorizer の仮想行を足し込んだ重みを、同じく詰めた配置のキャッシュから読み込みます。仮想行の足し込みは、optimizer の更新後と checkpoint の読み込み後にそれぞれ 1 回行います。
