@@ -1,28 +1,36 @@
-# tatara ↔ YaneuraOu LayerStack net 変換
+**English** | [日本語](net-to-yaneuraou.ja.md)
 
-LayerStack net を tatara と YaneuraOu SFNN の間で相互変換する 2 つのツール:
-`net_to_yo` (tatara → YaneuraOu) と `net_from_yo` (YaneuraOu → tatara)。どちらも
-feature set と FT 出力 / 隠れ層の次元を入力の `arch_str` から自動検出するため、
-追加の指定は要らない。対応 feature set / 次元とファイル形式は両ツール共通で、以下の
-各節にまとめる。
+# Converting LayerStack networks between tatara and YaneuraOu
 
-## `net_to_yo` — tatara → YaneuraOu
+Two tools convert LayerStack networks between tatara and YaneuraOu SFNN:
 
-tatara の LayerStack `.bin` を YaneuraOu の SFNN 評価ファイルへ変換する。routing の
-flag は下の「bucket routing」節を参照。
+- `net_to_yo`: tatara → YaneuraOu
+- `net_from_yo`: YaneuraOu → tatara
+
+Both read the feature set and the FT and hidden-layer dimensions from the
+architecture string of the input, so you do not pass them. You do have to state how
+the network selects its bucket; see [Bucket routing](#bucket-routing). This page
+covers what the two tools have in common. For the reasons `net_from_yo` rejects an
+input, see [Converting YaneuraOu SFNN networks to tatara](net-from-yaneuraou.md).
+
+## `net_to_yo`: tatara → YaneuraOu
+
+This converts a tatara LayerStack `.bin` to a YaneuraOu SFNN evaluation file. The
+output path must differ from the input path.
 
 ```bash
 cargo run --release -p net-to-yo -- \
   --input /path/to/tatara.bin \
   --output /path/to/eval/nn.bin \
-  --assume-kingrank9   # progresskpabs で学習した net は --assume-progresskpabs
+  --assume-kingrank9   # use --assume-progresskpabs for a net trained with progresskpabs
 ```
 
-## `nnue-train` から直接出力
+## Writing YaneuraOu files directly from `nnue-train`
 
-LayerStack を KingRank9 で学習する場合は、推論用 checkpoint を最初から YaneuraOu
-SFNN 形式で出力できる。この出力は、同じ weights を tatara `.bin` に export してから
-`net_to_yo` で変換した出力と byte 一致する。
+When you train a LayerStack network with KingRank9, `nnue-train` can write its
+inference checkpoints in the YaneuraOu SFNN format from the start. The files are
+byte-identical to exporting the same weights as a tatara `.bin` and converting
+them with `net_to_yo`.
 
 ```bash
 cargo run --release -p nnue-trainer -- \
@@ -33,74 +41,93 @@ cargo run --release -p nnue-trainer -- \
   --bucket-mode kingrank9
 ```
 
-`--output-format` の既定値は `tatara`。`yaneuraou` は plain LayerStack と KingRank9 の
-組合せだけを受理し、`progresskpabs`、`progresskpabsq16`、Simple、PSQT、Threat、EffectBucket は明示的に
-エラーにする。学習 config から bucket routing mode を判定できるため、この経路では
-`--assume-kingrank9` は不要。`progresskpabs` で学習した net は tatara `.bin` で出力し、
-`net_to_yo --assume-progresskpabs` で変換する。YaneuraOu 形式への変換は KingRank9
-の 9 bucket または `progresskpabs` の 1〜9 bucket に対応し、10 bucket 以上の net は拒否する。
+`--output-format` defaults to `tatara`. `yaneuraou` accepts only plain LayerStack
+networks with the SplitSkip head, KingRank9 and FT scale 127. Other bucket modes,
+simple, DenseConcat, PSQT, Threat, EffectBucket and `--ft-qa 255` are errors. The
+training configuration already states the bucket mode, so `--assume-kingrank9` is
+not needed here.
 
-## `net_from_yo` — YaneuraOu → tatara
+For a network trained with `progresskpabs`, write a tatara `.bin` and convert it
+with `net_to_yo --assume-progresskpabs`.
 
-`net_to_yo` の逆変換。YaneuraOu 形式で export された SFNN 評価ファイルを tatara の
-quantised LayerStack `.bin` へ変換する。他の学習器が YaneuraOu 形式で出力した SFNN net
-を tatara / rshogi でロードして評価・対局するのに使う。
+## `net_from_yo`: YaneuraOu → tatara
+
+This is the inverse of `net_to_yo`: it converts a YaneuraOu SFNN evaluation file
+to a quantized tatara LayerStack `.bin`. Use it to load an SFNN network that
+another trainer wrote in the YaneuraOu format into tatara or rshogi, for
+evaluation or games.
 
 ```bash
 cargo run --release -p net-from-yo -- \
   --input /path/to/eval/nn.bin \
   --output /path/to/tatara.bin \
-  --assume-kingrank9   # progress kp abs の net は --assume-progresskpabs
+  --assume-kingrank9   # use --assume-progresskpabs for a progress KP-abs net
 ```
 
-feature set と次元は入力の `arch_str` (`ModelType=SFNNWithoutPsqt;Features=<name>…`)
-から検出し、既定の `SFNN-1536-V2` と生成名の両綴りを受理する。`SFNNWithoutPsqt` で
-ない (PSQT 付き)・未知 `Features`・`LayerStack` 数が Network 名の layer stack token と
-食い違う入力は reject する。routing の flag は下の「bucket routing」節を参照。FT block の先頭が `_` 始まり (`_COMPRESSED_LEB128`) の入力も
-受理する (先頭の `_` を 1 byte 読み飛ばし、共通の `COMPRESSED_LEB128` magic から読む)。
-dense weight の 32 境界 padding 列は復元時に除去する。`net_to_yo` と同一の量子化・
-レイアウト規則を用いるため、現行 format かつ `fv_scale=28` の `.bin` については
-`tatara → net_to_yo → net_from_yo` の round-trip が元と byte 一致する。`fv_scale` を
-省略した入力や 28 以外にした入力は、YaneuraOu SFNN 形式に値を保持する場所がないため、
-`net_from_yo` が `fv_scale=28` を付けて書き戻す。legacy version header の `.bin` も
-現行 header で書き直すため一致しない。
+The feature set and dimensions come from the architecture string
+(`ModelType=SFNNWithoutPsqt;Features=<name>…`). Both the default name
+`SFNN-1536-V2` and generated names are accepted. An input is rejected when it is
+not `SFNNWithoutPsqt` (it has PSQT), when `Features` is unknown, or when the
+`LayerStack` count disagrees with the suffix of the network name. FT blocks that
+start with an extra `_` (`_COMPRESSED_LEB128`) are accepted. The columns that pad
+dense weights to a multiple of 32 are removed.
 
-## bucket routing
+Both tools use the same quantization and layout rules. For a `.bin` in the current
+format with `fv_scale=28`, `net_to_yo` followed by `net_from_yo` therefore returns
+the same bytes. Two kinds of input do not:
 
-量子化 `.bin` も YaneuraOu SFNN ファイルも bucket の選択規則を完全には自己記述しないため、
-変換時は学習時の `--bucket-mode` に合わせて次のどちらか一方を必ず指定する。
+- a `.bin` with no `fv_scale` or a value other than 28, because the YaneuraOu SFNN
+  format has no place for the value and `net_from_yo` writes `fv_scale=28`;
+- a `.bin` with the older version header, because the current header is written.
 
-| 学習時の `--bucket-mode` | flag | YaneuraOu の Network 名 | LayerStack 数 |
+## Bucket routing
+
+A tatara `.bin` does not record how it selects a bucket, and the name of a YaneuraOu
+SFNN file does not settle it either. Pass exactly one of these flags, matching the
+`--bucket-mode` used in training:
+
+| `--bucket-mode` in training | Flag | YaneuraOu network name | Number of LayerStacks |
 |---|---|---|---|
 | `kingrank9` | `--assume-kingrank9` | `SFNN-1536` / `SFNN_<key>_<ft>_<h1>_<h2>_K3K3` | 9 |
-| `progresskpabs` | `--assume-progresskpabs` | `SFNN_<key>_<ft>_<h1>_<h2>_PROGRESS<N>` (N=1 は suffix なし) | N (1〜9) |
+| `progresskpabs` | `--assume-progresskpabs` | `SFNN_<key>_<ft>_<h1>_<h2>_PROGRESS<N>` (no suffix for N = 1) | N (1–9) |
 
-progress kp abs の評価ファイルを YaneuraOu で使うときは、学習に使った進行度係数
-(`progress.bin`、[進行度係数の用意](progress-bin.md)) を `nn.bin` と同じ directory に置き、
-`YANEURAOU_ENGINE_SFNN_<key>_<ft>_<h1>_<h2>_progress<N>` で build する。YaneuraOu の
-アーキ生成器が受理する progress bucket 数は 2 / 3 / 4 / 8 / 16 / 32。tatara は
-1〜64 bucket で学習でき、`net_to_yo` が対応する 1〜9 bucket の範囲でアーキ生成器と
-共通する progress build は 2 / 3 / 4 / 8。N=1 は suffix なしの
-`YANEURAOU_ENGINE_SFNN_<key>_<ft>_<h1>_<h2>` (単一 LayerStack) で使え、`progress.bin` は要らない。
-進行度の計算方法 (f32 か、係数と閾値を 65536 倍した整数か) は YaneuraOu の build によって
-異なり、整数で計算する build では bucket 境界ちょうど付近の局面で tatara の f32 計算と
-選ぶ bucket が異なり得る。
+### Using a progress KP-abs network in YaneuraOu
 
-`_progress<N>` build は N stack だけを読み、残りがあるファイルはロードに失敗する。一方、
-YaneuraOu の派生実装には、9 stack の `_K3K3` 名の評価ファイルを読み、先頭 N 枠を進行度で
-選ぶ build もある。`net_from_yo --assume-progresskpabs` はこの形式も受理し、9 bucket の
-`.bin` として書き出す。このとき元の progress bucket 数 N はどちらのファイルにも記録されない。
-tatara の評価・学習ツールは保存された bucket 数 (9) で進行度を等分するため、N < 9 の net では
-選ぶ bucket が元の build と変わり、元の評価を再現できない。rshogi では `LS_PROGRESS_BUCKETS=<N>`
-で保存数より少ない bucket 数を指定でき、`LS_BUCKET_MODE=progresskpabsq16` で整数の進行度
-計算を選べる。
+Put the progress coefficients used in training (`progress.bin`, see
+[Preparing progress coefficients](progress-bin.md)) in the same directory as
+`nn.bin`, and build `YANEURAOU_ENGINE_SFNN_<key>_<ft>_<h1>_<h2>_progress<N>`.
 
-## 対応する feature set と次元
+YaneuraOu's architecture generator accepts 2, 3, 4, 8, 16 or 32 progress buckets.
+tatara can train 1 to 64 buckets and `net_to_yo` converts 1 to 9, so the bucket
+counts that work with a generated progress build are 2, 3, 4 and 8. A network with
+N = 1 uses `YANEURAOU_ENGINE_SFNN_<key>_<ft>_<h1>_<h2>` without a suffix (a single
+LayerStack) and needs no `progress.bin`.
 
-tatara の 5 feature set はいずれも YaneuraOu SFNN feature と同一の
-Apery-BonaPiece index 規約で恒等一致するため、重みを並べ替えずそのまま移送できる。
+YaneuraOu builds differ in how they compute progress: in f32, or in integers with
+the coefficients and thresholds multiplied by 65536. A build that uses integers can
+select a different bucket than tatara's f32 calculation for positions very close
+to a bucket boundary.
 
-| tatara feature set | YaneuraOu feature | `nnue_arch_gen.py` キー |
+### Nine-stack files that use progress
+
+A `_progress<N>` build reads exactly N stacks and fails to load a file with more.
+Some derivatives of YaneuraOu, however, read a nine-stack file named `_K3K3` and
+select among its first N stacks by progress. `net_from_yo --assume-progresskpabs`
+accepts these files and writes a `.bin` with 9 buckets.
+
+Neither file records the original number of progress buckets N. The evaluation and
+training tools of tatara divide progress evenly by the stored bucket count (9). For
+a network with N < 9 they select different buckets than the original build and
+cannot reproduce its evaluation. In rshogi, `LS_PROGRESS_BUCKETS=<N>` sets a bucket
+count below the stored one, and `LS_BUCKET_MODE=progresskpabsq16` selects the
+integer progress calculation.
+
+## Feature sets and dimensions
+
+tatara's five feature sets use the same Apery-BonaPiece index rules as the
+YaneuraOu SFNN features, so weights are copied without reordering.
+
+| tatara feature set | YaneuraOu feature | Key in `nnue_arch_gen.py` |
 |---|---|---|
 | `HalfKp` | `HalfKP(Friend)` | `halfkp` |
 | `HalfKaSplit` | `HalfKA1(Friend)` | `halfka1` |
@@ -108,48 +135,62 @@ Apery-BonaPiece index 規約で恒等一致するため、重みを並べ替え�
 | `HalfKaHmSplit` | `HalfKA_hm1(Friend)` | `halfkahm1` |
 | `HalfKaHmMerged` | `HalfKA_hm2(Friend)` | `halfkahm2` |
 
-FT 出力次元 (`ft_out`)・L1 出力 (`l1_out`)・L2 出力 (`l2_out`) は任意で、YaneuraOu 側
-は対応するアーキで build する (`YANEURAOU_ENGINE_SFNN_<key>_<ft_out>_<l1_out-1>_<l2_out>_k3k3`、
-progress kp abs は末尾が `_progress<N>`)。KingRank9 の `HalfKaHmMerged` 1536-16-32 だけは
-YaneuraOu の既定 `SFNN-1536` 構造名を出力し、それ以外は生成器と同じ名前を大文字で出力する。
+The FT output (`ft_out`) must be a multiple of 32 and at most 8192. The L1 output
+(`l1_out`) can be at most 2049, and the L2 output (`l2_out`) at most 4096. Build
+YaneuraOu for the same architecture: `YANEURAOU_ENGINE_SFNN_<key>_<ft_out>_<l1_out-1>_<l2_out>_k3k3`,
+or the suffix `_progress<N>` for progress KP-abs. Only `HalfKaHmMerged` 1536-16-32
+with KingRank9 is written with YaneuraOu's default name `SFNN-1536`; every other
+network gets the generator's name in upper case.
 
-## 変換できない入力
+YaneuraOu must be built with `DISTINGUISH_GOLDS` disabled (the default). Enabling it
+puts promoted pieces on separate planes, which changes the feature dimensions, so
+the indices no longer match.
 
-YaneuraOu SFNN に受け皿が無いため、次を含む `.bin` は明示的にエラーにする。
+## Networks that cannot be converted to YaneuraOu
 
-- PSQT / Threat / EffectBucket block を持つ net (`arch_str` に該当トークンがある)
-- routing と合わない bucket 数 (`--assume-kingrank9` は 9、`--assume-progresskpabs` は 1〜9)
+`net_to_yo` reports an error for a `.bin` that YaneuraOu SFNN cannot represent:
 
-前提として、YaneuraOu 側は `DISTINGUISH_GOLDS` 無効 (既定) で build する。有効
-build は成駒を別 plane に置き feature 次元が変わるため index が一致しない。
+- networks with PSQT, Threat or EffectBucket;
+- the DenseConcat head;
+- FT scale 255 (`qa=255`);
+- networks trained with `--bucket-mode spec` (`ls_bucket=...`);
+- a bucket count that does not fit the routing: 9 for `--assume-kingrank9`, 1 to 9
+  for `--assume-progresskpabs`.
 
-## ファイル形式
+## File format
 
-YaneuraOu SFNNwoPSQT loader が要求する 4 つのハッシュ (version / top-level /
-feature-transformer / network) は feature set・次元に依らず固定定数で、この値を
-書き出す。version 以外の不一致は YaneuraOu 側で警告扱いになるが、ここでは生成済み
-YaneuraOu ビルドと byte 一致する値を出力する。
+The YaneuraOu SFNNwoPSQT loader expects four hashes (version, top level, feature
+transformer, network). They are constants that do not depend on the feature set or
+the dimensions, and `net_to_yo` writes these values. YaneuraOu only warns about a
+mismatch in the hashes other than the version; the tool still writes the values that
+match existing YaneuraOu files byte for byte.
 
-FT の bias と weight はそれぞれ signed LEB128 block、dense 層は bias の i32 LE、
-続いて canonical row-major (32 境界へ 0 padding) の i8 weight を読む。dense weight
-と FT weight は YaneuraOu がロード時に実行用 SIMD layout へ並べ替えるため、変換
-ファイルには並べ替え前の順序で格納する。
+FT biases and weights are each one signed LEB128 block. Dense layers store biases as
+little-endian i32, followed by i8 weights in row-major order with each row padded
+with zeros to a multiple of 32. YaneuraOu rearranges dense and FT weights for SIMD
+when it loads them, so the file holds them in the order before that.
 
 ## FV_SCALE
 
-量子化 scale は両形式とも FT が QA=127、dense weight が QB=64、dense bias が
-QA×QB=8128 であり、変換時の scale 変更は行わない。YaneuraOu SFNN の architecture
-string には `fv_scale` を保持する場所がないため、`net_to_yo` は値を移送しない。
+Both formats use a scale of 127 (QA) for the FT, 64 (QB) for dense weights and
+8128 (QA×QB) for dense biases, so conversion does not change any scale. The
+architecture string of YaneuraOu SFNN has no place for `fv_scale`, and `net_to_yo`
+does not carry the value over.
 
-tatara の LayerStack export は、`--fv-scale N` 指定時は `fv_scale=N` を書く。未指定の
-plain sigmoid-MSE 学習では `round(QA×QB / --scale)` を書き、既定の `--scale 290`
-なら 28 になる。WRM 学習では、評価値の換算係数が loss だけから一意に決まらないため
-`fv_scale` token を省略する。値の確定後は `net-fv-scale` で tatara `.bin` の arch
-string に直接書き込める。
+When tatara exports a LayerStack network:
 
-`nnue-train --output-format yaneuraou` でも YaneuraOu SFNN ファイル内に `fv_scale` は
-保存されないため、`--fv-scale` の有無は出力 byte に影響しない。評価時は YaneuraOu の
-`FV_SCALE` option を目的の値に設定する。
+- with `--fv-scale N`, it writes `fv_scale=N`;
+- without it, sigmoid-MSE training writes `round(QA×QB / --scale)`, which is 28 for
+  the default `--scale 290`;
+- without it, WRM training writes no `fv_scale`, because the loss alone does not
+  determine the factor.
+
+`nnue-train --output-format yaneuraou` does not store `fv_scale` either, so
+`--fv-scale` does not change the output. Set YaneuraOu's `FV_SCALE` option to the
+value you want.
+
+Once you know the value, `net-fv-scale` writes it into the architecture string of
+a tatara `.bin`:
 
 ```bash
 cargo run --release -p net-fv-scale -- \
@@ -158,9 +199,12 @@ cargo run --release -p net-fv-scale -- \
   --fv-scale N
 ```
 
-token を削除する場合は `--fv-scale N` の代わりに `--remove` を指定する。`.bin` を
-書き換えない場合は、読み込み前に YaneuraOu または rshogi へ
-`setoption name FV_SCALE value N` を指定する必要がある。rshogi は token がなくても
-エラーにせず `FV_SCALE_HALFKA=16` へ fallback するため、値を指定し忘れると評価値が
-意図せず raw score ÷ 16 になる。`net_from_yo` は YaneuraOu SFNN から値を復元できない
-ため、生成する tatara net には従来値の `fv_scale=28` を書く。
+N is 1 to 128. The output must be a different file from the input and must not be a
+symlink. `--remove` instead of `--fv-scale N` deletes the token; it works for
+LayerStack only, because the loaders of Simple networks require the token.
+
+If you leave the `.bin` unchanged, send `setoption name FV_SCALE value N` to
+YaneuraOu or rshogi before the network is loaded. rshogi does not report an error
+when the token is missing. It falls back to `FV_SCALE_HALFKA=16`, so if you forget
+the option, evaluations are the raw score divided by 16. `net_from_yo` cannot
+recover the value from a YaneuraOu file and writes `fv_scale=28`.

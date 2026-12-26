@@ -2,38 +2,42 @@
 
 # Game-progress buckets: preparing `progress.bin`
 
-The `layerstack` architecture routes each position to one of N game-progress
-buckets, and the bucket assignment is decided by `progress.bin` — a set of
-KP-abs coefficients that estimate how far a position has advanced within its
-game. This page covers how to train `progress.bin` and how to check the bucket
-split it produces. The `simple` architecture has no buckets and does not need
-it; for the overall training flow see
-[docs/training-quickstart.md](training-quickstart.md).
+The `layerstack` architecture routes each position to one of N buckets. In the
+default bucket mode (`progresskpabs`) and in `progresskpabsq16`, the bucket is
+chosen by game progress: `progress.bin` holds the KP-abs coefficients that
+estimate how far a position has advanced within its game. This page covers how to
+train `progress.bin` and how to check the bucket split it produces.
+
+You do not need `progress.bin` for the `simple` architecture, which has no
+buckets, or for the `kingrank9` and `spec` bucket modes, which use other rules.
+For the overall training flow see
+[Training quickstart](training-quickstart.md).
 
 The idea of learning game progress and assigning it to output buckets is based
 on [a post by nodchip](https://nodchip.hatenablog.com/entry/2026/02/04/000000).
 
 ## Generating progress.bin
 
-Train the progress coefficients with `progress-kpabs-train`.
+Train the progress coefficients with `progress-kpabs-train`. It runs on the GPU
+and needs the same setup as the trainer ([Setup guide](setup.md)).
 
-> **Do not shuffle the data.** Pass `progress-kpabs-train`'s `--data` a PSV of
-> **consecutive games** (positions in game order, with games following one
-> after another). The progress coefficients learn "how far a position has
-> advanced within a single game", and `progress-kpabs-train` reads the data one
-> game at a time (detecting game boundaries by `game_ply`) and labels each
-> position with its relative position within that game. With a shuffled PSV the
-> game boundaries break, the labels become meaningless, and correct coefficients
-> cannot be learned. As a general rule the main NNUE training (`nnue-train`)
-> benefits from a *shuffled* PSV; progress training is the opposite, so do not
-> reuse the same file for both.
+> **Do not shuffle the data.** Pass `--data` a PSV of **consecutive games**:
+> positions in game order, one game after another. `progress-kpabs-train` reads
+> one game at a time, starting a new game where `game_ply` stops increasing, and
+> labels each position with its relative position within that game. In a shuffled
+> PSV the game boundaries are lost, the labels are meaningless, and the
+> coefficients come out wrong. NNUE training (`nnue-train`) is the opposite and
+> generally benefits from a *shuffled* PSV, so do not use the same file for both.
 
-Specify the total number of epochs with `--epochs`. Each epoch writes a
-`progress.e<N>.bin` checkpoint, and the final epoch is also written to the
-`--output` path. This example uses the shared data layout from the
+The input must be an uncompressed PSV; a `.psv.zst` file is not supported.
+Separate several files with commas.
+
+This example uses the shared data layout from the
 [training quickstart](training-quickstart.md#choosing-a-checkpoint-directory).
 
 ```bash
+cargo build --release -p progress-kpabs-train
+
 progress_dir="${SHOGI_DATA:?Set SHOGI_DATA to your data root}/runs/tatara/my-progress-run"
 mkdir -p -- "$progress_dir"
 
@@ -43,30 +47,38 @@ target/release/progress-kpabs-train \
   --games-per-step 1024 --epochs 5
 ```
 
-Which epoch's output (`progress.e<N>.bin`) to use takes some trial and error
-(progress.bin is a coefficient that decides bucket assignment and is independent
-of NNUE training convergence, so how many epochs you need is data-dependent).
+`--epochs` is the total number of epochs (default 1). Each epoch writes a
+`progress.e<N>.bin` checkpoint next to `--output`, and the last epoch is also
+written to `--output` itself.
 
-To help decide which epoch to use, add `--val-fraction <f>` (e.g. `0.05`): it
-holds out roughly that fraction of games — every Nth game in input order, since
-the data must stay in consecutive-game order — and reports a held-out `val_loss`
-at the end of each epoch. This adds one extra pass over the data per epoch.
+### Choosing an epoch
 
-Treat `val_loss` as a sanity check and an epoch-selection hint, not a precise
-quality score. The progress model is simple — per-feature weights summed and
-passed through a sigmoid — so it overfits little: a small `train_loss`/`val_loss`
-gap is normal, and a clearly widening gap is what to watch for. Because the real
-goal is a good bucket split, which a plain MSE only approximates, prefer an
-epoch where `val_loss` levels off over chasing its exact minimum, and judge the
-final `progress.bin` by the strength of the LayerStack NNUE trained with it.
+Which epoch's output to use takes some trial and error. `progress.bin` only
+decides the bucket assignment and is independent of how NNUE training converges,
+so the number of epochs you need depends on the data.
+
+To help decide, add `--val-fraction <f>` (0 to 0.5, e.g. `0.05`). It holds out
+roughly that fraction of the games and reports their loss (`val_loss`) at the end
+of each epoch. Because the data must stay in game order, it holds out every Nth
+game in input order instead of shuffling. This adds one extra pass over the data
+per epoch.
+
+Treat `val_loss` as a sanity check and a hint for choosing an epoch, not as a
+precise quality score:
+
+- The progress model only sums per-feature weights and passes the sum through a
+  sigmoid, so it overfits little. A small gap between `train_loss` and `val_loss`
+  is normal; watch for a gap that clearly widens.
+- What you want is a good bucket split, which the mean squared error only
+  approximates. Prefer an epoch where `val_loss` has levelled off over chasing its
+  exact minimum.
+- Judge the final `progress.bin` by the strength of the LayerStack NNUE trained
+  with it.
 
 ## Checking the bucket distribution
 
-Use `progress-bucket-survey` to measure the share of PSV records assigned to
-each bucket. Give `--progress` and optionally `--num-buckets` (default 8), or
-give `--bucket-spec`. To cross-tabulate two definitions, add
-`--compare-bucket-spec` or `--compare-progress` with optional
-`--compare-num-buckets`.
+`progress-bucket-survey` measures the share of PSV positions assigned to each
+bucket. It runs on the CPU and also needs an uncompressed PSV.
 
 ```bash
 cargo build --release -p progress-bucket-survey
@@ -75,15 +87,29 @@ target/release/progress-bucket-survey \
   --compare-bucket-spec 'ownking:4/7+oppking:4/7' --samples 200000
 ```
 
-The default samples up to 32 evenly spaced windows per file. A quota of one
-position selects the middle of the eligible range. Use `--chunks 1` to read
-from the specified offset. Repeat `--data` for multiple teachers and add
-`--per-pack` for separate tables. The combined sample
-is allocated by file size. Cross-tab cells are percentages of all sampled
-positions. Add `--tsv` for counts and fractions, with `all` marking marginal
-and grand totals. The `scope` column identifies per-pack rows as `pack`
-and combined rows as `aggregate`.
+Choose the bucket definition in one of two ways:
 
-Once you have a `progress.bin` you are happy with, pass it to `nnue-train` via
+- `--progress <progress.bin>`, with `--num-buckets` if the count is not 8
+- `--bucket-spec <spec>`
+
+To cross-tabulate it with a second definition, add `--compare-bucket-spec`, or
+`--compare-progress` with `--compare-num-buckets` if the count is not 8. Each cell
+is a percentage of all sampled positions.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--data` | required | PSV file. Repeat it, or separate files with commas |
+| `--samples` | 50000 | Total positions to sample, split between the files by size |
+| `--chunks` | 32 | Evenly spaced windows to read per file. `1` reads one block starting at `--offset` |
+| `--stride` | 1 | Read every Nth position within a window |
+| `--offset` | 0 | Positions to skip at the start of each file |
+| `--per-pack` | off | Also print a table for each file |
+| `--tsv` | off | Write counts and fractions as tab-separated rows |
+
+A file whose share is a single position is read at the middle of its eligible
+range. In the TSV output, `all` marks row, column and grand totals, and the
+`scope` column is `pack` for per-file rows and `aggregate` for combined rows.
+
+Once you have a `progress.bin` you are happy with, pass it to `nnue-train` with
 `--progress-coeff` when training a `layerstack` net (see
-[docs/training-quickstart.md](training-quickstart.md)).
+[Training quickstart](training-quickstart.md)).

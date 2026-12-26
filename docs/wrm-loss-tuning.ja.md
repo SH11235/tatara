@@ -2,121 +2,97 @@
 
 # WRM loss のチューニング
 
-`--win-rate-model` を有効にすると、教師 score と net 出力の双方を勝率 (win-rate) に
-変換し、その二乗誤差を最小化する WRM (win-rate-model) loss を使う。net 出力が
-`cp / 600` スケールで収束し量子化フォーマットと整合する点など「なぜ WRM を使うか」は
-[学習 Quickstart](training-quickstart.ja.md) の `--win-rate-model` を参照。
+`--win-rate-model` を指定すると、WRM（win-rate-model）loss で学習します。この loss では、教師の score とネットワークの出力をどちらも勝率に変換し、その差の二乗を小さくします。
+ネットワークの出力が `cp / 600` に収束して量子化の形式に合うことなど、WRM を使う理由については、[学習クイックスタート](training-quickstart.ja.md) の `--win-rate-model` の説明を参照してください。
 
-本ページは WRM の変換式と、それを調整する CLI 引数を説明する: 勝率変換の geometry
-(5 引数) と、loss の一般化 (4 引数、nnue-pytorch の loss に倣う)。いずれも
-`--win-rate-model` 指定時のみ効く。既定値はそのまま使える標準設定なので、score
-分布に合わせたいときだけ調整すればよい。
+このページでは、WRM の変換式と、それを調整するための option を説明します。option は、勝率への変換を決めるものが 5 つ、loss の形を変えるもの（nnue-pytorch にならったもの）が 4 つあります。
+これらの option が loss に影響するのは `--win-rate-model` を指定したときだけです。ただし、`--wrm-target-offset` と `--wrm-target-scaling` は、WRM を使わない場合でも `--wld-skip` の計算に使われます。
+既定値のままでも学習できるため、手元の score の分布に合わせたいときだけ変更してください。
 
-## WRM 変換
+## WRM の変換
 
-`sigmoid(x) = 1 / (1 + e^(-x))` とする。1 局面ごとに、prediction (net 出力) と
-target (教師 score、単位は centipawn) を別々に勝率へ変換する:
+`sigmoid(x) = 1 / (1 + e^(-x))` とします。局面ごとに、予測側（ネットワークの出力）と目標側（教師の score、単位は centipawn）を別々に勝率へ変換します。
 
 ```text
-# prediction 側 (net 出力)
+# 予測側（ネットワークの出力）
 scorenet = net_output * nnue2score
 q   = sigmoid((scorenet  - in_offset) / in_scaling)
 qm  = sigmoid((-scorenet - in_offset) / in_scaling)
 qf  = 0.5 * (1 + q - qm)
 
-# target 側 (教師 score)
+# 目標側（教師の score）
 pt         = (score  - target_offset) / target_scaling
 pmt        = (-score - target_offset) / target_scaling
 target_wrm = 0.5 * (1 + sigmoid(pt) - sigmoid(pmt))
-target     = lambda * wdl + (1 - lambda) * target_wrm   # lambda は --wdl (既定 0)
+target     = lambda * wdl + (1 - lambda) * target_wrm   # lambda は --wdl（既定 0）
 
-loss = mean((qf - target)^2)   # 既定。下の引数で一般化する
+loss = mean((qf - target)^2)   # 既定の形。後述の option で変えられる
 ```
 
-`q` / `qm` は「勝ち」「負け」をそれぞれ片側 sigmoid でモデル化し、その対称差が最終
-勝率 `qf` になる。`offset` はこの片側 sigmoid の中心 (score がこの値のとき片側勝率が
-0.5)、`scaling` は入力スケール (傾きの逆数で、小さいほど勝率が score に鋭敏) を表す。
-prediction 側と target 側で offset / scaling を独立に指定できる。
+`q` は勝ちの確率、`qm` は負けの確率を、それぞれ片側の sigmoid で表したものです。この 2 つの差から最終的な勝率 `qf` を求めます。
 
-## 5 つの引数
+`offset` は片側の sigmoid の中心であり、score がこの値のときに片側の勝率が 0.5 になります。`scaling` は傾きの逆数にあたり、値が小さいほど score の変化に対して勝率が大きく変わります。
+`offset` と `scaling` は、予測側と目標側で別々に指定できます。`offset` には有限の数、`scaling` と `--wrm-nnue2score` には正の有限の数を指定してください。
 
-| flag | 既定 | 適用側 | 役割 |
+## 勝率の変換を決める 5 つの option
+
+| option | 既定値 | 対象 | 役割 |
 |---|---:|---|---|
-| `--wrm-nnue2score` | 600 | 共通 | net 出力を centipawn スケールに戻す係数 (`scorenet = net_output * この値`)。net 出力は `cp / nnue2score` で収束する |
-| `--wrm-in-scaling` | 340 | prediction | prediction 片側勝率 sigmoid の入力スケール (傾きの逆数) |
-| `--wrm-in-offset` | 270 | prediction | prediction 片側勝率 sigmoid の中心 offset (`scorenet` がこの値で片側勝率 0.5) |
-| `--wrm-target-offset` | 270 | target | target 片側勝率 sigmoid の中心 offset |
-| `--wrm-target-scaling` | 380 | target | target 片側勝率 sigmoid の入力スケール |
+| `--wrm-nnue2score` | 600 | 共通 | ネットワークの出力を centipawn に戻す係数（`scorenet = net_output * この値`）。ネットワークの出力は `cp / nnue2score` に収束します |
+| `--wrm-in-scaling` | 340 | 予測側 | 片側の sigmoid の傾きの逆数 |
+| `--wrm-in-offset` | 270 | 予測側 | 片側の sigmoid の中心。`scorenet` がこの値のとき、片側の勝率が 0.5 になります |
+| `--wrm-target-offset` | 270 | 目標側 | 片側の sigmoid の中心 |
+| `--wrm-target-scaling` | 380 | 目標側 | 片側の sigmoid の傾きの逆数 |
 
-`simple` トレーナで `simple --fv-scale` を省略する場合は、weight 読み込みの有無に
-かかわらず `--scale = --wrm-nnue2score` が必須。`--wrm-nnue2score` を `--scale` と
-独立に調整するには、実測した export scale を `simple --fv-scale <N>` で指定する。
-v9 以降の raw checkpoint はこの値を保存するため再指定不要。v8 以前から resume する
-場合は再指定しないと `--scale` からの導出値へ戻る。
+`simple` の学習で `simple --fv-scale` を省略する場合は、重みを読み込むかどうかに関係なく、`--scale` と `--wrm-nnue2score` を同じ値にする必要があります。
+`--wrm-nnue2score` を `--scale` とは別に調整したいときは、実測して求めた書き出し用の係数を `simple --fv-scale <N>` で指定してください。この値は version 9 以降の raw checkpoint に保存されるため、学習を再開するときに指定し直す必要はありません。一方、version 8 以前の checkpoint から再開するときは、もう一度指定しないと `--scale` から計算した値に戻ります。
 
-`--wdl` (上式の `lambda`) は target を WRM 勝率と WDL ラベル ({0, 0.5, 1}) で混ぜる
-係数。既定 0 では target = `target_wrm` のみ、1 で純 WDL になる。
-`--wdl-ignore-draws` を指定すると、WDL ラベルが `0.5` の局面は教師 score の target を使う。
+`layerstack` の WRM 学習では、`--fv-scale <N>` を指定しない限り、書き出すネットワークに `fv_scale` は記録されません。後から設定する方法は [FV_SCALE](net-to-yaneuraou.ja.md#fv_scale) を参照してください。
 
-WRM loss でも [学習時の WDL lambda jitter](training-schedule.ja.md#学習時の-jitter) を使える。
+`--wdl`（上の式の `lambda`）は、WRM の勝率と WDL ラベル（{0, 0.5, 1}）を混ぜる割合です。既定値の 0 では `target_wrm` だけを目標にし、1 では WDL だけを目標にします。
+`--wdl-ignore-draws` を指定すると、WDL ラベルが `0.5` の局面では教師の score だけを目標にします。
 
-`--tree-sample-eval-only` は PSV の padding byte（byte 39）の bit 1 が立つ局面を、
-WDL スケジュールによらず score 項のみ（WDL 重み 0）で学習する。PSV 形式の
-`--data` が必要。bit 0 の dual-label gate は独立して働く。マーク付き局面は
-外部の `--test-data` と `--test-tail-positions` のどちらでも拒否する。padding の
-bit 0・bit 1 以外が立つ record もエラーにする。
-`--tree-sample-accept F` はこのフラグと併用し、全教師のマーク付き局面を
-確率 F（0 以上 1 以下、既定値 1）で採用する。マーク付き局面には
-`--keep-rate`、`--min-ply`、`--ply-keep-curve`、`--bucket-keep-rates`、
-`--mix-keep-rate` を適用しない。
+WRM loss でも、[学習時の WDL lambda の jitter](training-schedule.ja.md#学習時の-jitter) を使えます。
+印の付いた局面を score だけで学習する `--tree-sample-eval-only` と、検証で使う lambda については、[引き分けと validation](training-schedule.ja.md#引き分けと-validation) で説明しています。
 
-## loss の一般化 (pow_exp / asymmetry / weight boost)
+## loss の形を変える 4 つの option
 
-既定の WRM loss は素の二乗誤差 `mean((qf - target)^2)`。さらに 4 つの引数で誤差項を
-一般化できる (nnue-pytorch の loss に倣う)。これらが既定値のときは上の二乗誤差と
-bit-identical なので、指定しなければ挙動は変わらない。
+既定の WRM loss は、二乗誤差の平均 `mean((qf - target)^2)` です。次の 4 つの option を使うと、nnue-pytorch の loss と同じように誤差の計算を変更できます。すべて既定値のままにした場合、結果は二乗誤差と bit 単位で一致します。
 
-1 局面ごとに、`pf = target_wrm` (WDL blend 前の score 由来勝率) として:
+score から求めた勝率（WDL を混ぜる前の値）を `pf = target_wrm` とすると、局面ごとの計算は次のようになります。
 
 ```text
 err    = qf - target
 weight = 1 + (2^w1 - 1) * ((pf - 0.5)^2 * pf * (1 - pf))^w2
-asym   = (qf > target) ? 1 + qp_asymmetry : 1     # 過大評価のときだけペナルティ
+asym   = (qf > target) ? 1 + qp_asymmetry : 1     # 予測が目標より高いときだけ loss を増やす
 loss_i = asym * |err|^pow_exp * weight
-loss   = sum(loss_i) / sum(weight)                # weight 和で正規化
+loss   = sum(loss_i) / sum(weight)                # 重みの合計で割る
 ```
 
-| flag | 既定 | 役割 |
+| option | 既定値 | 役割 |
 |---|---:|---|
-| `--loss-pow-exp` | 2.0 | 誤差項 `\|qf - target\|^pow_exp` の冪。2.0 で二乗誤差、nnue-pytorch は 2.5。1 以上 |
-| `--loss-qp-asymmetry` | 0.0 | prediction が target を超える (`qf > target`、過大評価) 局面の loss を `1 + この値` 倍する追加ペナルティ。0 で対称。0 以上 (負値は当該局面の勾配符号を反転させる) |
-| `--loss-weight-boost-w1` | 0.0 | per-position 重み増幅の強さ。`0` で重み一律 1 (boost 無し)、大きいほど決着寄り (`pf` が 0/1 付近) を強調。0 以上 |
-| `--loss-weight-boost-w2` | 0.5 | 重み式の冪 (カーブ形状)。`w1` が 0 のとき無効。0 以上 |
+| `--loss-pow-exp` | 2.0 | 誤差 `\|qf - target\|` を何乗するか。2.0 なら二乗誤差になります（nnue-pytorch では 2.5 を使用）。1 以上 |
+| `--loss-qp-asymmetry` | 0.0 | 予測が目標より高い（`qf > target`）局面の loss を `1 + この値` 倍にします。0 なら高い場合も低い場合も同じに扱います。0 以上（-1 より小さい値では、これらの局面の勾配の符号が逆になります） |
+| `--loss-weight-boost-w1` | 0.0 | 局面ごとの重みの強さ。`0` ならすべての局面の重みが 1 になります。値が大きいほど、勝敗がはっきりした局面（`pf` が 0 や 1 に近い局面）を重視します。0 以上 |
+| `--loss-weight-boost-w2` | 0.5 | 重みの式の指数で、重みの曲線の形を決めます。`w1` が 0 のときは影響しません。0 以上 |
 
-`pow_exp` / `qp_asymmetry` / `w1` のいずれかが非既定のとき、全体 loss は per-position
-重みの総和 (`Σ weight`) で正規化される (nnue-pytorch と同じ)。`w1` / `w2` は 0 以上に
-制約され、これにより各 weight が 1 以上となって正規化が well-defined になる。引数名
-`w1` / `w2` は nnue-pytorch に揃えてあり、その推奨値をそのまま流用できる。
+`pow_exp`、`qp_asymmetry`、`w1` のいずれかが既定値でないとき、loss は局面ごとの重みの合計（`Σ weight`）で割ります。これは nnue-pytorch と同じ仕様です。`w1` と `w2` は 0 以上に制限しているため、重みは必ず 1 以上になり、0 で割られることはありません。
+`w1` と `w2` という名前は nnue-pytorch に合わせてあるため、nnue-pytorch の推奨値をそのまま使えます。
 
-## 既定値と再チューニング
+## 既定値と再調整
 
-既定値 (offset 270 / target scaling 380 / in scaling 340 / nnue2score 600) は chess の
-評価値分布向けに調整された値。将棋の score 分布がこれと異なる場合は、勝率変換が score を
-過剰に飽和させる / させなさすぎる可能性があるため再 tune を検討する。prediction 側
-(`in_*`) と target 側 (`target_*`) は独立なので、教師の勝率カーブ (target) と net が
-学習すべき勝率カーブ (prediction) を別々に合わせられる。
+既定値（offset 270、target scaling 380、in scaling 340、nnue2score 600）は、チェスの評価値の分布に合わせた値です。
+将棋の score の分布がこれと異なると、勝率がすぐに 0 や 1 に近づきすぎたり、逆になかなか近づかなかったりするため、調整を検討してください。
+予測側（`in_*`）と目標側（`target_*`）は独立しているため、教師の勝率の曲線と、ネットワークに学習させる勝率の曲線を別々に調整できます。
 
-再 tune の良し悪しは loss 値だけでは判断できない。SPRT 自己対局で棋力を比較して検証する。
+調整によって改善したかどうかは、loss の値だけでは判断できません。SPRT の自己対局で棋力を比べて確かめてください。loss の形を変える option も、表示される loss の値だけでなく勾配も変えるため、同じように SPRT で確かめる必要があります。
 
-実際に使われた WRM 値は `experiment.json` に記録される (`loss_kind` が `"wrm"` の
-ときのみ): 変換パラメータ `wrm_in_scaling` / `wrm_in_offset` / `wrm_nnue2score` /
-`wrm_target_offset` / `wrm_target_scaling` と、一般化 loss パラメータ `wrm_pow_exp` /
-`wrm_qp_asymmetry` / `wrm_weight_boost_w1` / `wrm_weight_boost_w2`。
+実際に使った値は、`loss_kind` が `"wrm"` のときに `experiment.json` へ記録されます。
 
-loss の一般化を有効にすると、報告される loss 値だけでなく勾配自体が変わるので、
-棋力への影響は再チューニングと同様 SPRT で検証する必要がある。
+- 勝率の変換: `wrm_in_scaling`、`wrm_in_offset`、`wrm_nnue2score`、`wrm_target_offset`、`wrm_target_scaling`
+- loss の形: `wrm_pow_exp`、`wrm_qp_asymmetry`、`wrm_weight_boost_w1`、`wrm_weight_boost_w2`
 
 ## 関連
 
-- [学習 Quickstart](training-quickstart.ja.md) — `--win-rate-model` を含む主な option
-- experiment.json の形式は `crates/nnue-train/src/experiment.rs` の型定義 (rustdoc) — WRM パラメータの記録形式
+- [学習クイックスタート](training-quickstart.ja.md): `--win-rate-model` を含む主な option の説明
+- `experiment.json` の形式: `crates/nnue-train/src/experiment.rs` の型定義（rustdoc）で決まります

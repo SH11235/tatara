@@ -1,34 +1,26 @@
 [English](progress-bin.md) | **日本語**
 
-# 局面進行度 bucket: `progress.bin` の用意
+# 局面の進行度による bucket 分け: `progress.bin` の用意
 
-`layerstack` アーキは各局面を N 個の局面進行度 bucket のいずれかに振り分け、
-その割当を `progress.bin`——局面が 1 局の中でどこまで進んだかを推定する KP-abs
-係数——で決める。本ページは `progress.bin` の学習方法と、生成された bucket 分布の
-確認方法を扱う。`simple` アーキは bucket を持たず不要。学習全体の流れは
-[docs/training-quickstart.ja.md](training-quickstart.ja.md) を参照。
+`layerstack` アーキテクチャでは、各局面を N 個の bucket のいずれかに振り分けます。既定の方式（`progresskpabs`）や `progresskpabsq16` では、局面の進行度に応じて bucket を選びます。`progress.bin` は、ある局面が 1 局の中でどこまで進んでいるかを推定するための KP-abs 係数です。このページでは、`progress.bin` の学習方法と、作成した係数によって局面がどのように振り分けられるかを確認する方法を説明します。
 
-進行度を学習して出力 bucket に割り当てる発想は
-[nodchip 氏の記事](https://nodchip.hatenablog.com/entry/2026/02/04/000000) に基づく。
+bucket を持たない `simple` アーキテクチャや、別の規則で bucket を選ぶ `kingrank9`・`spec` では、`progress.bin` は不要です。学習全体の流れについては、[学習クイックスタート](training-quickstart.ja.md) を参照してください。
 
-## progress.bin を生成
+進行度を学習して出力の bucket に割り当てる考え方は、[nodchip 氏の記事](https://nodchip.hatenablog.com/entry/2026/02/04/000000)に基づいています。
 
-`progress-kpabs-train` で進行度係数を学習する。
+## progress.bin の生成
 
-> **データはシャッフルしないこと。** `progress-kpabs-train` の `--data` には
-> **連続した対局**の PSV(局面が対局順に並び、対局が次々と続くもの)を渡す。
-> 進行度係数は「1 局の中で局面がどこまで進んだか」を学習するもので、
-> `progress-kpabs-train` はデータを 1 局単位で読み(`game_ply` で対局境界を検出)、
-> 各局面にその局内での相対位置をラベル付けする。シャッフル済み PSV だと対局境界が
-> 壊れてラベルが無意味になり、正しい係数が学習できない。一般に本体の NNUE 学習
-> (`nnue-train`) はシャッフル済み PSV が望ましいが、進行度学習は逆で、シャッフル
-> すると正しく学習できない。同じファイルを両方に使い回さないこと。
+進行度の係数は `progress-kpabs-train` で学習します。GPU を使用するため、学習器と同じ環境が必要です（[セットアップ](setup.ja.md)）。
 
-`--epochs` で総 epoch 数を指定する。epoch ごとに `progress.e<N>.bin` の
-checkpoint が出力され、最終 epoch は `--output` の path にも書き出される。
-この例では [学習 Quickstart](training-quickstart.ja.md#チェックポイントの保存先) の共有データの構成を使う。
+> **データはシャッフルしないでください。** `--data` には**対局が連続した** PSV を渡します。これは、局面が対局順に並び、1 局のすぐ後ろに次の対局が続くファイルです。`progress-kpabs-train` は `game_ply` が増加しなくなった地点を次の対局の開始とみなして 1 局ずつ読み込み、各局面にその対局内での相対的な位置をラベルとして付けます。シャッフルした PSV では対局の境界が判別できず、ラベルが意味をなさなくなるため、正しい係数を学習できません。一方、NNUE の学習（`nnue-train`）では一般にシャッフルした PSV を使う方がよいため、同じファイルを両方に使わないでください。
+
+入力できるのは非圧縮の PSV のみで、`.psv.zst` は読み込めません。複数のファイルを指定する場合はカンマで区切って渡します。
+
+次の例では、[学習クイックスタート](training-quickstart.ja.md#チェックポイントの保存先) と同じデータ配置を使っています。
 
 ```bash
+cargo build --release -p progress-kpabs-train
+
 progress_dir="${SHOGI_DATA:?Set SHOGI_DATA to your data root}/runs/tatara/my-progress-run"
 mkdir -p -- "$progress_dir"
 
@@ -38,29 +30,23 @@ target/release/progress-kpabs-train \
   --games-per-step 1024 --epochs 5
 ```
 
-どの epoch の出力 (`progress.e<N>.bin`) を使うかは試行錯誤になる
-(progress.bin は bucket 割当を決める係数で、NNUE 学習の収束とは独立なため
-何 epoch 必要かはデータ依存)。
+`--epochs` には epoch の総数を指定します（既定値は 1）。各 epoch が終わるたびに、`--output` と同じ場所に checkpoint `progress.e<N>.bin` を書き出します。最後の epoch の結果は、`--output` にも書き出します。
 
-どの epoch を使うか決める助けに `--val-fraction <f>`(例 `0.05`)を渡せる。
-おおよそ指定割合の対局を入力順の N 局ごとに検証用へ取り分け(データは連続
-対局順を保つ必要があるためシャッフルはしない)、各 epoch 末に held-out な
-`val_loss` を出力する。有効にすると epoch ごとにデータ走査が 1 回増える。
+### epoch の選び方
 
-`val_loss` は健全性チェックと epoch 選びの目安であって、品質の精密な指標では
-ない。進行度モデルは単純(特徴ごとの重みを総和して sigmoid に通すだけ)なので
-過学習しにくく、`train_loss` と `val_loss` の差は小さいのが正常で、明確に広がる
-差が注意すべきサイン。また真の目的は良い bucket 分割で、素の MSE はその近似に
-すぎないので、`val_loss` の厳密な最小値を追うより頭打ちになった epoch を選び、
-最終的な `progress.bin` の良し悪しはそれで学習した LayerStack NNUE の棋力で
-判断する。
+どの epoch の出力を使うかは、試しながら決めることになります。`progress.bin` は bucket の割り当てを決めるためのものであり、NNUE の学習の収束とは関係がないため、必要な epoch 数はデータによって異なります。
+
+判断の目安が欲しい場合は、`--val-fraction <f>`（0〜0.5、例: `0.05`）を指定します。指定した割合に近い数の対局を検証用に取り分け、各 epoch の終了時にその loss（`val_loss`）を表示します。データは対局順に並んでいる必要があるためシャッフルは行わず、入力の順で N 局ごとに 1 局を検証用に回します。なお、このオプションを指定すると、epoch ごとにデータを読み込む回数が 1 回増えます。
+
+`val_loss` は異常がないかを確認し、epoch を選ぶための目安であり、品質を正確に表す指標ではありません。
+
+- 進行度のモデルは、特徴ごとの重みを足し合わせて sigmoid に通すだけの単純な構造のため、過学習しにくくなっています。通常、`train_loss` と `val_loss` の差は小さく保たれるため、差がはっきり開いていく場合に注意してください。
+- 本来の目的は局面を適切に bucket へ分けることであり、平均二乗誤差はその近似にすぎません。`val_loss` が最小になる epoch にこだわらず、下がり方が落ち着いた epoch を選んでください。
+- 最終的な `progress.bin` の良し悪しは、それを使って学習した LayerStack NNUE の棋力で判断します。
 
 ## bucket 分布の確認
 
-`progress-bucket-survey` は、PSV の局面が各 bucket に入る割合を集計する。
-第 1 の定義は `--progress` と任意の `--num-buckets`（既定 8）、または
-`--bucket-spec` で指定する。クロス集計には `--compare-bucket-spec`、
-または `--compare-progress` と任意の `--compare-num-buckets` を追加する。
+`progress-bucket-survey` を使うと、PSV の局面が各 bucket に振り分けられる割合を調べられます。CPU のみで動作します。こちらも入力は非圧縮の PSV に限られます。
 
 ```bash
 cargo build --release -p progress-bucket-survey
@@ -69,14 +55,23 @@ target/release/progress-bucket-survey \
   --compare-bucket-spec 'ownking:4/7+oppking:4/7' --samples 200000
 ```
 
-既定では各ファイルに等間隔で配置した最大 32 個の窓から局面を読む。
-割り当てが 1 局面なら、抽出対象範囲の中央から読む。
-指定したオフセットから読み始めるには `--chunks 1` を使う。
-複数の教師は `--data` を繰り返し、教師ごとの表が必要なら `--per-pack` を指定する。
-全体のサンプル数はファイルサイズに比例して配分する。クロス集計の各セルは、
-サンプル全体に対する割合を表す。`--tsv` を指定すると件数と割合を出力し、
-行・列の合計および全体の合計は `all` で示す。`scope` 列はファイル別の行に
-`pack`、全ファイルの集計行に `aggregate` を出力する。
+bucket の分け方は、次のいずれかで指定します。
 
-満足のいく `progress.bin` が得られたら、`layerstack` net の学習時に `nnue-train`
-へ `--progress-coeff` で渡す([docs/training-quickstart.ja.md](training-quickstart.ja.md) 参照)。
+- `--progress <progress.bin>`（bucket 数が 8 でない場合は `--num-buckets` も指定）
+- `--bucket-spec <spec>`
+
+別の分け方とクロス集計したい場合は、`--compare-bucket-spec` または `--compare-progress` を追加します。`--compare-progress` を指定した場合で bucket 数が 8 でないときは、`--compare-num-buckets` も指定します。表の各セルは、調査した全局面に対する割合（%）を表します。
+
+| オプション | 既定値 | 意味 |
+|---|---|---|
+| `--data` | 必須 | PSV ファイル。複数ある場合は繰り返し指定するか、カンマで区切る |
+| `--samples` | 50000 | 調べる局面の総数。ファイルサイズに応じて割り振る |
+| `--chunks` | 32 | 1 ファイル内で等間隔に読み込む箇所の数。`1` にすると `--offset` の位置から連続して読み込む |
+| `--stride` | 1 | 各箇所の中で N 局面ごとに 1 局面を読み込む |
+| `--offset` | 0 | 各ファイルの先頭で読み飛ばす局面数 |
+| `--per-pack` | off | ファイルごとの表も出力 |
+| `--tsv` | off | 件数と割合をタブ区切りで出力 |
+
+割り当てが 1 局面だけのファイルでは、対象範囲の中央を読み込みます。TSV では、行・列・全体の合計を `all` で表します。また、`scope` 列はファイルごとの行が `pack`、全ファイルをまとめた行が `aggregate` になります。
+
+納得のいく `progress.bin` ができたら、`layerstack` の net を学習するときに `nnue-train` の `--progress-coeff` へ渡します（[学習クイックスタート](training-quickstart.ja.md) を参照）。

@@ -1,223 +1,267 @@
-# アーキテクチャ記述文字列 (arch string)
+**English** | [日本語](arch-string.ja.md)
 
-量子化 NNUE binary (`*.bin`) の header に埋め込まれる、ネットワーク構造を人間可読
-かつ機械照合可能に表す文字列。本ドキュメントは arch string の組み立てロジックと
-構成別の実例をまとめる。
+# Architecture string
 
-## 役割
+The header of a quantized NNUE binary (`*.bin`) contains a string that describes
+the network. People can read it, and programs use it to check that a file is the
+network they expect. This document explains how the string is built and shows
+examples.
 
-- 量子化 binary が「どのアーキ・どの feature set・どの層次元・どの活性化」で学習
-  されたかを self-describing に記録する。
-- load 時に、要求するネットワーク spec から同じ手順で arch string を組み立て直し、
-  ファイル内の文字列と照合する。不一致なら別物の weight を取り違えて読み込む前に
-  reject する (`load` / `load_quantised` の reject 契約)。
+## Purpose
 
-組み立ては `crates/nnue-format` の 2 箇所:
+- It records the feature set, the layer dimensions and the activations inside the
+  file itself.
+- A loader compares it with the requested network and rejects a mismatch before
+  any weights of a different network are used.
 
-- `layerstack_weights::build_arch_str` — N-bucket (`--num-buckets`、既定 8) LayerStack アーキ
-- `simple_weights::build_arch_str` — bucket 無し Simple 4 層アーキ
+Two functions in `crates/nnue-format` build it:
 
-## 全体構造
+- `layerstack_weights::build_arch_str` for LayerStack networks (several buckets,
+  `--num-buckets`, 8 by default). `save_quantised` in the same file appends the
+  tokens that follow `fv_scale`.
+- `simple_weights::build_arch_str` for the four-layer Simple networks, which have
+  no buckets.
 
-arch string は 3 部をカンマで連結した 1 行:
+## Overall structure
+
+The string is one line of comma-separated parts:
 
 ```
 Features=<...>,Network=<...>,fv_scale=<N>
 ```
 
-LayerStack で `--psqt` を有効にした場合のみ、Features と Network の間に
-`PSQT=<num_buckets>,` トークンが挿入される (`.bin` 内の PSQT block の存在と
-bucket 数を自己記述する):
+LayerStack networks add tokens for the options they use. All of them except
+`fv_scale` are omitted when the option is not used.
+
+Between `Features` and `Network`, in this order:
+
+| Token | Written when |
+|---|---|
+| `PSQT=<num_buckets>` | `--psqt` is on. The file then contains a PSQT block for that many buckets |
+| `Threat=<dims>` | A Threat profile is used. The value is the number of Threat inputs |
+| `ThreatProfile=<id>` | The Threat profile is not `full` (ID 0). See [Partial Threat width](partial-threat-width.md) for the profiles |
+| `EffectBucket=<config>` | The feature set uses effect buckets: `2x2fixed`, `2x2bucketed`, `3x3fixed` or `3x3bucketed`. The value gives the number of buckets and whether king features are bucketed |
+| `Head=DenseConcat` | The head is DenseConcat |
+
+After `Network` and `fv_scale`, in this order:
+
+| Token | Written when |
+|---|---|
+| `ThreatDefended=1` | `--threat-defended` is on |
+| `PinnedPieces=1` | `--king-features pins` is on (only in builds with the `king-features` cargo feature) |
+| `ThreatWidth=<width>` | The Threat rows are narrower than the FT |
+| `ls_bucket=<spec>` | `--bucket-mode spec` is used, e.g. `ls_bucket=handmajor3+ownking:2/3` |
+| `qa=255` | The FT scale is 255 (`--ft-qa 255`). Without the token the scale is 127 |
+
+`fv_scale` is therefore not always the last token.
+
+Examples:
 
 ```
 Features=<...>,PSQT=<N>,Network=<...>,fv_scale=<N>
-```
-
-EffectBucket feature set では、Features と Network の間に `EffectBucket=<config>,`
-トークンが挿入される。`<config>` は `2x2fixed` / `2x2bucketed` /
-`3x3fixed` / `3x3bucketed` のいずれかで、bucket 数と玉 feature の bucket 化有無を
-表す:
-
-```
 Features=<...>,EffectBucket=2x2fixed,Network=<...>,fv_scale=<N>
+Features=<...>,Threat=<dims>,ThreatProfile=<id>,Network=<...>,fv_scale=<N>,ThreatWidth=<width>,qa=255
 ```
 
-### Features トークン
+### Features token
 
-特徴変換器 (FT) の入出力を表す:
+It describes the input and output of the feature transformer (FT):
 
 ```
 Features=<feature_name>(Friend)[<input_size>-><ft_out>x2]
 ```
 
-- `<feature_name>`: feature set のアーキ名 (`HalfKaHmMerged` / `HalfKP` など)。
-- `(Friend)`: FT を視点ごとに適用することを示す marker。
-- `[<input_size>-><ft_out>x2]`: FT 入力次元 → FT 出力次元。`x2` は手番側 (stm) と
-  相手側 (nstm) の 2 視点ぶんの FT 出力を concat することを表す。
+- `<feature_name>`: the feature set (`HalfKaHmMerged`, `HalfKP`, and so on).
+- `(Friend)`: marks that the FT is applied once per perspective.
+- `[<input_size>-><ft_out>x2]`: the FT input and output dimensions. `x2` means
+  that the outputs for the side to move (stm) and the other side (nstm) are
+  concatenated.
 
-Simple の `--activation pairwise` のみ FT ブロックが別形式になる:
+Only Simple with `--activation pairwise` uses another form:
 
 ```
 Features=<feature_name>(Friend)[<input_size>-><ft_out>/2x2]-Pairwise
 ```
 
-pairwise 乗算で FT 出力が半減することを `/2` と `-Pairwise` suffix で表し、
-推論エンジンはこの suffix で pairwise を識別する
-(`simple_weights::arch_identity`)。
+`/2` and the `-Pairwise` suffix show that pairwise multiplication halves the FT
+output. Inference engines recognize pairwise networks by this suffix
+(`simple_weights::arch_identity`).
 
-### Network 式
+### Network expression
 
-層スタックを **入れ子の関数適用**として、最内 (FT 出力) から最外 (スカラ出力) へ
-向けて書く。最内が `InputSlice`、それを `AffineTransform` と活性化トークンが順に
-包み、最外の `AffineTransform[1<-...]` が 1 次元のネットワーク出力を作る。
+The layers are written as **nested function calls**, from the FT output in the
+innermost position to the scalar output in the outermost one. `InputSlice` is
+innermost, `AffineTransform` and activation tokens wrap it in turn, and the
+outermost `AffineTransform[1<-...]` produces the single network output.
 
-| トークン | 意味 |
+| Token | Meaning |
 |---|---|
-| `InputSlice[<d>(0:<d>)]` | FT 出力 (`<d>` = `ft_out × 2`) をネットワーク入力として切り出す |
-| `AffineTransform[<out><-<in>](...)` | dense (affine) 層: `<in>` 入力 → `<out>` 出力 |
-| `AffineTransformSparseInput[<out><-<in>](...)` | sparse 入力版の dense 層 (FT 出力を直接受ける第 1 dense 層) |
-| `ClippedReLU[<d>](...)` | clipped ReLU 活性化 (`<d>` 要素) |
-| `SqrClippedReLU[<d>](...)` | squared clipped ReLU 活性化 (`<d>` 要素) |
+| `InputSlice[<d>(0:<d>)]` | Takes the FT output (`<d>` = `ft_out × 2`) as the input |
+| `AffineTransform[<out><-<in>](...)` | Dense (affine) layer from `<in>` inputs to `<out>` outputs |
+| `AffineTransformSparseInput[<out><-<in>](...)` | Dense layer for sparse input: the first dense layer, which reads the FT output directly |
+| `ClippedReLU[<d>](...)` | Clipped ReLU on `<d>` elements |
+| `SqrClippedReLU[<d>](...)` | Squared clipped ReLU on `<d>` elements |
 
 ### fv_scale
 
-`fv_scale=<N>` は推論時に評価値スケールへ戻す係数。Simple では明示した
-`--fv-scale <N>` が常に最優先で `N` を書き出す。省略時は v9 以降の `--resume`
-checkpoint に保存された値、`--init-from` の入力 net の値、
-`round(127 × QB / --scale)` (活性化出力が常に 127-scale のため活性化非依存) の順に
-解決する。topology と独立に値が変わるため、**identity 照合には含めない** (後述)。
+`fv_scale=<N>` is the factor that converts the network output back to an
+evaluation at inference.
 
-## LayerStack の例
+- **Simple** always writes it. The value is taken from an explicit
+  `--fv-scale <N>`, then the value saved in a `--resume` checkpoint of version 9
+  or later, then the value in the `--init-from` network, and finally
+  `round(127 × QB / --scale)`. The last formula does not depend on the activation,
+  because activation outputs always use scale 127.
+- **LayerStack** writes the value of `--fv-scale <N>` when it is given. Otherwise
+  sigmoid-MSE training writes `round(127 × QB / --scale)`, and WRM training
+  (`--win-rate-model`) leaves the token out. See
+  [FV_SCALE](net-to-yaneuraou.md#fv_scale) for how to set it later.
 
-`HalfKaHmMerged` feature set・FT 出力 1536・`fv_scale=28` の場合:
+QB is 64. Because the value can change without a change of the architecture, it is
+**not part of the identity check** described below.
+
+## LayerStack example
+
+The `HalfKaHmMerged` feature set with FT output 1536 and `fv_scale=28`:
 
 ```
 Features=HalfKaHmMerged(Friend)[73305->1536x2],Network=AffineTransform[1<-32](ClippedReLU[32](AffineTransform[32<-30](SqrClippedReLU[30](AffineTransform[16<-3072](InputSlice[3072(0:3072)]))))),fv_scale=28
 ```
 
-最内から読むと:
+From the inside out:
 
-| トークン | 内容 |
+| Token | Content |
 |---|---|
-| `InputSlice[3072(0:3072)]` | FT 出力 3072 = 1536 × 2 視点 |
-| `AffineTransform[16<-3072]` | 第 1 dense 層、3072 → 16 |
-| `SqrClippedReLU[30]` | 30 要素の squared clipped ReLU |
+| `InputSlice[3072(0:3072)]` | FT output 3072 = 1536 × 2 perspectives |
+| `AffineTransform[16<-3072]` | First dense layer, 3072 → 16 |
+| `SqrClippedReLU[30]` | Squared and linear activations of 15 outputs, 30 elements in total |
 | `AffineTransform[32<-30]` | 30 → 32 |
-| `ClippedReLU[32]` | 32 要素の clipped ReLU |
-| `AffineTransform[1<-32]` | 出力層、32 → 1 |
+| `ClippedReLU[32]` | Clipped ReLU on 32 elements |
+| `AffineTransform[1<-32]` | Output layer, 32 → 1 |
 
-SplitSkip は `fc_0` の最後の出力を近道専用に取り分け、残りを活性化する。
-arch string は dense 層チェーンの要約で、L1 shared skip 接続や
-pairwise・per-bucket 構造は文字列に現れない (bucket 数は `--psqt` 有効時の
-`PSQT=<N>` トークンにのみ現れる)。EffectBucket feature set の config は
-`EffectBucket=<config>` トークンに現れる。LayerStack の完全なアーキ記述は
-`crates/nnue-format/src/layerstack_weights.rs` の module doc を参照。
+This is the SplitSkip head: it reserves the last output of `fc_0` for a shortcut to
+the output and activates the others.
 
-### LayerStack DenseConcat
+The string is a summary of the dense layers. It does not show the shared L1
+weights, the shortcut, the pairwise multiplication or the separate weights per
+bucket. The number of buckets is stored in its own header field
+(`num_buckets`, u32) after the string. Files with the older version number
+`0x7AF32F20` have no such field and always hold 9 buckets; the current version is
+`0x7AF32F21`. The module documentation of
+`crates/nnue-format/src/layerstack_weights.rs` describes the complete
+architecture and file layout.
+
+### DenseConcat
 
 `nnue-train layerstack --layerstack-head dense-concat --ft-out 2304 --l1 16 --l2 64`
-で DenseConcat を選ぶ。L1 は 16 の正の倍数、L2 は 32 または 64 を指定する。
-新規学習では `--layerstack-head split-skip` または `--layerstack-head dense-concat`
-を指定する。`--resume` と `--eval-only` は保存済みの head を使う。明示する場合は
-保存済みの head と一致させる。head の記録がない checkpoint は SplitSkip として読む。
-寸法は保存済みのネットワークと一致させる。
+selects DenseConcat. L1 must be a positive multiple of 16 and L2 must be 32 or
+64.
 
-ヘッダは `Network=` の直前に `Head=DenseConcat,` を含む。
-`Head=` がないファイルは SplitSkip として読み、未知の値はエラーになる。
-FT 幅 2304、L1 幅 16、L2 幅 64 の例を示す。
+New training requires `--layerstack-head split-skip` or
+`--layerstack-head dense-concat`. `--resume` and `--eval-only` use the saved head;
+if you pass the option, it must match. A checkpoint without a recorded head is
+read as SplitSkip. The dimensions must match the saved network.
+
+The header contains `Head=DenseConcat,` immediately before `Network=`. A file
+without `Head=` is read as SplitSkip, and an unknown value is an error. Example
+with FT 2304, L1 16 and L2 64:
 
 ```text
 Features=HalfKaHmMerged(Friend)[73305->2304x2],Head=DenseConcat,Network=AffineTransform[1<-160](DenseConcat[160](AffineTransform[64<-32](SqrClippedReLU[32](AffineTransform[16<-4608](InputSlice[4608(0:4608)])))))
 ```
 
-`fc_1` の入力幅は `2*L1`、`fc_2` の入力幅 `C` は `2*L1 + 2*L2`。
-arch 文字列は FT の両視点を `FT*2` と表記する。直列化する `fc_0` の入力幅は
-両視点に pairwise 積を適用したあとの幅 `FT` になる。
+The input width of `fc_1` is `2*L1`, and that of `fc_2` is `C = 2*L1 + 2*L2`. The
+string writes both FT perspectives as `FT*2`; the serialized input width of `fc_0`
+is `FT`, the width after pairwise multiplication of both perspectives.
 
-ファイルの外側の並びは SplitSkip と同じ。各 bucket は little-endian の
-`fc_hash` に続き、次の順に格納する。
+The outer file layout is the same as for SplitSkip. Each bucket starts with the
+little-endian `fc_hash`, followed by:
 
-| 層 | バイアス（i32） | 重み（i8） |
+| Layer | Biases (i32) | Weights (i8) |
 |---|---|---|
 | `fc_0` | `L1` | `L1 × pad32(FT)` |
 | `fc_1` | `L2` | `L2 × pad32(2*L1)` |
 | `fc_2` | 1 | `1 × pad32(C)` |
 
-重みは出力行を先に並べ、各行の入力末尾を 32 の倍数までゼロ埋めする。
-`fc_hash` とヘッダの network hash はそれぞれ SplitSkip の計算結果と
-`0x44434E43` の排他的論理和。
+Weights are stored output row by output row, with the inputs of each row padded
+with zeros to a multiple of 32. `fc_hash` and the network hash in the header are
+the SplitSkip values XOR `0x44434E43`.
 
-バイアスは `127*64` 倍、重みは 64 倍して最も近い整数に丸め、ちょうど中間の
-値はゼロから離れる側に丸める。バイアスは i32 の範囲、重みは i8 の範囲に収める。
-`fc_0` の共有パラメータは bucket ごとのパラメータに足してから量子化する。
-`fc_0` と `fc_1` の各出力 `o` に対して次の活性化を計算する。
+Biases are multiplied by `127*64` and weights by 64, then rounded to the nearest
+integer, with halves rounded away from zero. Biases are limited to the i32 range
+and weights to the i8 range. The shared parameters of `fc_0` are added to those of
+each bucket before quantization. Each output `o` of `fc_0` and `fc_1` has two
+activations:
 
-- 二乗側は `clamp((o*o) >> 19, 0, 127)`。
-- 線形側は `clamp(o >> 6, 0, 127)`。
+- squared: `clamp((o*o) >> 19, 0, 127)`
+- linear: `clamp(o >> 6, 0, 127)`
 
-`fc_1` に `[fc_0 の二乗側, fc_0 の線形側]` を入力する。`fc_2` にはその後ろに
-`[fc_1 の二乗側, fc_1 の線形側]` をつないで入力する。`fc_2` の出力に
-`fc_0[L1-2] - fc_0[L1-1]` を加えた値に SplitSkip と同じ評価値のスケールを適用する。
-FT、PSQT、Threat、EffectBucket、bucket 選択の規則も SplitSkip と共通。
-YaneuraOu SFNN への変換はエラーになる。
+`fc_1` reads `[squared fc_0, linear fc_0]`. `fc_2` reads the same values followed
+by `[squared fc_1, linear fc_1]`. `fc_0[L1-2] - fc_0[L1-1]` is added to the output
+of `fc_2`, and the sum is scaled to an evaluation as in SplitSkip. FT, PSQT,
+Threat, EffectBucket and bucket selection follow the same rules as SplitSkip.
+Conversion to YaneuraOu SFNN is an error.
 
-## Simple の例
+## Simple examples
 
-Simple は bucket 無しの 4 層アーキ (FT + dense 3 層) で、層次元が文字列上の dense 層チェーンと
-そのまま対応する。`HalfKaHmMerged` feature set・FT 出力 256・隠れ層 32/32 の場合。
+Simple has four layers (the FT and three dense layers) and no buckets, and the
+dense layers match the string one to one. The examples use `HalfKaHmMerged` with
+FT output 256 and hidden layers of 32 and 32.
 
-活性化 `crelu` (`fv_scale=28`):
+Activation `crelu` (`fv_scale=28`):
 
 ```
 Features=HalfKaHmMerged(Friend)[73305->256x2],Network=AffineTransform[1<-32](ClippedReLU[32](AffineTransform[32<-32](ClippedReLU[32](AffineTransformSparseInput[32<-512](InputSlice[512(0:512)]))))),fv_scale=28
 ```
 
-活性化 `screlu` (`fv_scale=28`):
+Activation `screlu` (`fv_scale=28`):
 
 ```
 Features=HalfKaHmMerged(Friend)[73305->256x2],Network=AffineTransform[1<-32](SqrClippedReLU[32](AffineTransform[32<-32](SqrClippedReLU[32](AffineTransformSparseInput[32<-512](InputSlice[512(0:512)]))))),fv_scale=28
 ```
 
-最内から読むと (crelu の例):
+The crelu example from the inside out:
 
-| トークン | 内容 |
+| Token | Content |
 |---|---|
-| `InputSlice[512(0:512)]` | FT 出力 512 = 256 × 2 視点 |
-| `AffineTransformSparseInput[32<-512]` | L1 dense、512 → 32 |
-| `ClippedReLU[32]` | L1 出力の活性化 |
-| `AffineTransform[32<-32]` | L2 dense、32 → 32 |
-| `ClippedReLU[32]` | L2 出力の活性化 |
-| `AffineTransform[1<-32]` | L3 出力層、32 → 1 |
+| `InputSlice[512(0:512)]` | FT output 512 = 256 × 2 perspectives |
+| `AffineTransformSparseInput[32<-512]` | L1 dense layer, 512 → 32 |
+| `ClippedReLU[32]` | Activation of the L1 output |
+| `AffineTransform[32<-32]` | L2 dense layer, 32 → 32 |
+| `ClippedReLU[32]` | Activation of the L2 output |
+| `AffineTransform[1<-32]` | L3 output layer, 32 → 1 |
 
-Simple 固有の点:
+Specific to Simple:
 
-- 活性化トークンは `--activation` で決まる。`crelu` → `ClippedReLU`、`screlu` →
-  `SqrClippedReLU`。LayerStack と違い 2 つの活性化位置とも同じトークンになる。
-  `pairwise` は dense 層を CReLU で活性化するため Network 式のトークンは
-  `ClippedReLU` のままで、Features トークンの `-Pairwise` suffix だけが弁別点
-  (上記「Features トークン」参照)。
-- FT 直後の第 1 dense 層を `AffineTransformSparseInput` と書く (LayerStack は同位置を
-  `AffineTransform` と書く)。
+- `--activation` selects the activation token: `ClippedReLU` for `crelu` and
+  `SqrClippedReLU` for `screlu`, the same in both positions, unlike LayerStack.
+  `pairwise` activates the dense layers with CReLU, so its Network expression also
+  uses `ClippedReLU`; only the `-Pairwise` suffix of the
+  [Features token](#features-token) tells the two apart.
+- The first dense layer is written as `AffineTransformSparseInput`, where
+  LayerStack writes `AffineTransform`.
 
-## load 時の identity 照合
+## Identity check on load
 
-`,fv_scale=` の手前までが **identity 部**で、feature set 名・FT 入出力次元・dense
-各層の次元・活性化を含む。load は要求する spec から同じ手順で identity 部を組み立て、
-ファイル内の文字列と照合する:
+- **Simple** builds the part before `,fv_scale=` from the requested network
+  (feature set, FT dimensions, dense dimensions, activation) and requires an exact
+  match.
+- **LayerStack** checks the start of the string (the `Features=...` token), the
+  L1 width in the string, the network hash and the bucket count. It also requires
+  the PSQT, Threat (dimensions, profile, width, defended) and EffectBucket settings
+  to match the requested network. `Head=` selects the head as described above; an
+  unknown or repeated value is an error. DenseConcat additionally requires the
+  `Network=` expression to match the FT, L1 and L2 dimensions exactly. `ls_bucket`
+  must agree with the bucket count, and `qa` must be 127 or 255. A string that
+  contains `HandCount` is rejected as unsupported.
 
-- LayerStack は `Features=...` トークンの前方一致と network hash を照合する。
-  `Head=` がなければ SplitSkip として読み、`Head=DenseConcat` があれば DenseConcat として読む。
-  未知の値や重複した `Head=` はエラーになる。DenseConcat は FT、L1、L2 の次元から組み立てた
-  `Network=` 式がファイル内の式に完全一致することも確認する。
-- Simple: identity 部全体の一致で照合する。
+`fv_scale` depends on the training scale, an explicit override, or a value taken
+over from a checkpoint or an input network, so it can differ for the same
+architecture. It is stored in the file but ignored in this check.
 
-`fv_scale` は学習 scale からの導出、明示 override、checkpoint や入力 net からの
-継承で同一アーキでも変動するため、identity 照合の対象にしない (ファイルには
-記録するが照合では無視する)。
+## Related
 
-## 関連
-
-- `crates/nnue-format/src/layerstack_weights.rs` — LayerStack の `build_arch_str` と
-  load reject 契約
-- `crates/nnue-format/src/simple_weights.rs` — Simple の `build_arch_str` と
-  load reject 契約
+- `crates/nnue-format/src/layerstack_weights.rs`: building and checking the
+  string for LayerStack
+- `crates/nnue-format/src/simple_weights.rs`: building and checking the string
+  for Simple
