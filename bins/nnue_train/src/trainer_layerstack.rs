@@ -3550,7 +3550,7 @@ impl GpuTrainer {
         #[cfg(feature = "native")]
         let partial_forward = if precision.ft_fp16_out && packed {
             let mode = PartialForward::at_start(ft_out, width)?;
-            println!("[threat] partial-width forward: {mode:?}");
+            println!("{}: {mode:?}", packed_log_label(feature_set, "forward"));
             mode
         } else {
             PartialForward::Narrow
@@ -5894,7 +5894,7 @@ impl GpuTrainer {
                 || self.ft_qa != FtQa::Qa255
                 || self.feature_set.max_active() > 257
             {
-                return Err("--ft-i8-clamp requires scale 255, Threat with FP16 weights and output, column tiles and at most 257 active features".into());
+                return Err("--ft-i8-clamp requires scale 255, --ft-fp16, --ft-fp16-out, column tiles and at most 257 active features".into());
             }
             self.ft_i8_clamp = true;
         }
@@ -10577,16 +10577,27 @@ mod tests {
     #[test]
     fn ft_i8_dense_qat_resume() -> Result<(), Box<dyn std::error::Error>> {
         let ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(4)?;
-        let spec = shogi_features::FeatureSet::HalfKaHmMerged
+        let pieces = shogi_features::FeatureSet::HalfKaHmMerged
             .spec()
+            .with_packed_rows()
+            .with_ft_factorize();
+        let threat = pieces
             .with_threat_profile(shogi_features::ThreatProfile::StepAttacker)
             .with_threat_width(128)
-            .with_packed_rows()
-            .with_ft_factorize()
             .with_threat_square_factorize();
+        for spec in [threat, pieces] {
+            check_ft_i8_resume(&ctx, spec)?;
+        }
+        Ok(())
+    }
+
+    fn check_ft_i8_resume(
+        ctx: &std::sync::Arc<CudaContext>,
+        spec: FeatureSetSpec,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let create = || -> Result<GpuTrainer, Box<dyn std::error::Error>> {
             let mut t = GpuTrainer::new(
-                &ctx,
+                ctx,
                 64,
                 128,
                 16,
@@ -10613,7 +10624,7 @@ mod tests {
             t.ft_weight_clamp_i8_interval = Some(100);
             t.configure_qat(Some(crate::qat::QatMode::Dense))?;
             t.ft_weight_clamp_i8 = true;
-            t.threat_weight_clamp_i8 = true;
+            t.threat_weight_clamp_i8 = spec.threat_dims() != 0;
             t.configure_ft_i8(true)?;
             t.ft_weight_qat_start_sb = Some(2);
             Ok(t)
@@ -10621,7 +10632,7 @@ mod tests {
         let mut batch = BatchData::smoke_dummy(64, spec);
         batch.score.fill(500.0);
         batch.nnz.fill(4);
-        let base = spec.base_ft_in() as i32;
+        let base = ft_interval::tests::second_block(spec);
         for side in [&mut batch.stm_indices, &mut batch.nstm_indices] {
             side.fill(-1);
             for row in side.chunks_exact_mut(spec.max_active()) {
@@ -10704,16 +10715,27 @@ mod tests {
         use shogi_features::{FeatureSet, ThreatProfile};
 
         let ctx = crate::tests::gpu_test_context::test_cuda_context()?;
-        let spec = FeatureSet::HalfKaHmMerged
+        let pieces = FeatureSet::HalfKaHmMerged
             .spec()
+            .with_packed_rows()
+            .with_ft_factorize();
+        let threat = pieces
             .with_threat_profile(ThreatProfile::CrossSide)
             .with_threat_width(32)
-            .with_packed_rows()
-            .with_ft_factorize()
             .with_threat_square_factorize();
+        for spec in [threat, pieces] {
+            check_ft_i8_export(&ctx, spec)?;
+        }
+        Ok(())
+    }
+
+    fn check_ft_i8_export(
+        ctx: &std::sync::Arc<CudaContext>,
+        spec: FeatureSetSpec,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let width = 128;
         let mut trainer = GpuTrainer::new(
-            &ctx,
+            ctx,
             1,
             width,
             16,
@@ -10742,7 +10764,11 @@ mod tests {
         trainer.configure_ft_i8(true)?;
         trainer.ft_weight_qat_start_sb = Some(10);
         let mut data = vec![0.0_f32; spec.train_ft_weight_len(width)];
-        let boundary = trainer.ft_threat_start();
+        // Another piece row without Threat rows.
+        let boundary = match spec.threat_dims() {
+            0 => 2 * width,
+            _ => trainer.ft_threat_start(),
+        };
         data[0] = 1.0;
         data[1] = -0.5;
         data[2] = 0.5 / 255.0;
@@ -10809,16 +10835,74 @@ mod tests {
         trainer.sync_ft_forward_weights()?;
         assert_eq!(fused, read(&trainer)?);
         trainer.ft_weight_clamp_i8 = true;
-        trainer.threat_weight_clamp_i8 = true;
+        trainer.threat_weight_clamp_i8 = spec.threat_dims() != 0;
         memset_zero(&trainer.stream, trainer.partial_ft_w_h.as_ref().unwrap())?;
         trainer.clamp_ft_weights_i8()?;
         assert_eq!(fused, read(&trainer)?);
         Ok(())
     }
 
+    /// The packed layout folds the PSQT factorizer rows after every update.
+    #[test]
+    fn ft_i8_trains_with_psqt() -> Result<(), Box<dyn std::error::Error>> {
+        const BATCH: usize = 64;
+        let loss = LossKind::Sigmoid { scale: 1.0 / 600.0 };
+        let ctx = crate::tests::gpu_test_context::test_cuda_context()?;
+        let spec = shogi_features::FeatureSet::HalfKaHmMerged
+            .spec()
+            .with_packed_rows()
+            .with_ft_factorize();
+        let psqt: Vec<f32> = (0..spec.ft_in() * 4)
+            .map(|i| (i % 13) as f32 * 0.01)
+            .collect();
+        let mut t = GpuTrainer::new(
+            &ctx,
+            BATCH,
+            128,
+            16,
+            64,
+            LayerStackHead::DenseConcat,
+            4,
+            BucketMode::ProgressKpAbs,
+            PrecisionFlags {
+                tf32: true,
+                ft_fp16: true,
+                ft_fp16_out: true,
+                fp16_opt_state: true,
+                ft_state_host: false,
+            },
+            spec,
+            OptimizerKind::Ranger,
+            OptimGroupConfig::resolve(0.0, None, None, None, None, None, None),
+            None,
+            Some(&psqt),
+            &LayerStackInit::default_uniform(),
+        )?;
+        t.ft_qa = FtQa::Qa255;
+        t.configure_ft_i8(true)?;
+        t.enable_ft_weight_qat()?;
+        t.sync_ft_forward_weights()?;
+        let mut batch = BatchData::smoke_dummy(BATCH, spec);
+        batch.score.fill(500.0);
+        for _ in 0..7 {
+            assert!(t.step(&batch.as_ref(), 1e-3, 0.0, loss)?.is_finite());
+        }
+        assert_eq!(t.partial_forward, PartialForward::ColumnTileI8);
+        let state = t.psqt.as_ref().ok_or("a PSQT")?;
+        let master = state.w.to_host_vec(&t.stream)?;
+        let fold = state.w_fold.as_ref().ok_or("a folded PSQT")?;
+        let fold = fold.to_host_vec(&t.stream)?;
+        let (real, shared) = master.split_at(psqt.len());
+        assert!(real != psqt && shared.iter().any(|&w| w != 0.0));
+        for (i, (&got, &w)) in fold.iter().zip(real).enumerate() {
+            assert_eq!(got.to_bits(), (w + shared[i % shared.len()]).to_bits());
+        }
+        Ok(())
+    }
+
     #[test]
     fn partial_multi_factor_optimizer_fold_bitwise() -> Result<(), Box<dyn std::error::Error>> {
-        use shogi_features::{FeatureSet, ThreatProfile};
+        use shogi_features::{EffectBucketConfig, FeatureSet, FtFactorizeMode, ThreatProfile};
 
         let ctx = crate::tests::gpu_test_context::test_cuda_context()?;
         let base = FeatureSet::HalfKaHmMerged
@@ -10828,11 +10912,17 @@ mod tests {
             .with_ft_factorize();
         let squares = base.with_threat_square_factorize();
         let full = squares.with_threat_width(128).with_packed_rows();
+        let pieces = FeatureSet::HalfKaHmMerged.spec().with_packed_rows();
+        let buckets = pieces
+            .with_effect_bucket_config(EffectBucketConfig::KINGFIXED_2X2)
+            .with_ft_factorize_mode(FtFactorizeMode::PerEffectBucket);
         let width = 128;
         for spec in [
             base.with_king_region_factorize(),
             squares.with_king_relative_factorize(),
             full,
+            pieces.with_ft_factorize(),
+            buckets,
         ] {
             for half in [false, true] {
                 let mut trainer = GpuTrainer::new(
@@ -11115,6 +11205,22 @@ mod tests {
             ),
             (threat.with_ft_factorize(), false, false, true),
             (compact.with_ft_factorize(), true, true, true),
+            (
+                effect
+                    .with_packed_rows()
+                    .with_ft_factorize_mode(FtFactorizeMode::PoolEffectBuckets),
+                false,
+                false,
+                false,
+            ),
+            (
+                effect
+                    .with_packed_rows()
+                    .with_ft_factorize_mode(FtFactorizeMode::PerEffectBucket),
+                true,
+                false,
+                false,
+            ),
         ] {
             let width = 128;
             let mut trainer = GpuTrainer::new(

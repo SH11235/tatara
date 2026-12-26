@@ -1046,7 +1046,7 @@ pub(crate) struct Cli {
     pub(crate) ft_weight_qat: bool,
     /// Clamp merged forward weights to ±127 and sum as integers with --ft-weight-qat at scale 255.
     /// Clips the export copy too. Leaves the FP32 master intact. Requires native LayerStack,
-    /// --threat-profile, --ft-fp16 and --ft-fp16-out.
+    /// --ft-fp16 and --ft-fp16-out.
     #[arg(long, global = true)]
     pub(crate) ft_i8_clamp: bool,
     /// First superbatch (1-indexed) trained with --ft-weight-qat; earlier superbatches use unquantized FT weights.

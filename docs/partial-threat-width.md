@@ -46,7 +46,7 @@ For FT output width L and Threat width T, compact Threat column j maps to FT col
 
 The training matrix is packed as `[piece real × L, Threat real × T, piece virtual × L, Threat virtual × T]`. Virtual rows exist only with the FT factorizer; the Threat virtual block holds the threat-pair rows followed, with `--threat-square-factorize`, by the Threat square rows (see [Training schedules](training-schedule.md#threat-square-factors---threat-square-factorize)). With `--king-region-factorize`, the full-width king-region piece rows follow the Threat virtual block. Optimizer moments and lookahead weights use the same packed layout. Forward reads a packed cache with factorizer contributions folded once after each optimizer step and after checkpoint loading. FP16 weight mode rounds the folded weight to FP16 before caching; the compact cache stores those rounded values as FP32. FP16 outputs and optimizer states are supported. Native forward groups positions by king bucket and loads four columns together when both widths are divisible by eight. The native fused optimizer updates the packed piece and Threat blocks with their respective row widths when the Threat width is divisible by eight and the FT width is divisible by four. Other widths and the cuda-oxide backend use separate optimizer kernels. FT norm reduction partitions rows across the GPU; fused updates accumulate the norms for the following step. Gradient gathering keeps the packed layout. `--precision-steps` requires full width and none of the options that select this layout.
 
-Without Threat features, `--ft-update-interval` above 1 selects the same layout with only the piece blocks, all of width L. That is also the order of a run without the option, so checkpoints and exported files are the same and either kind of run can resume the other.
+Without Threat features, `--ft-i8-clamp` and `--ft-update-interval` above 1 select the same layout with only the piece blocks, all of width L. That is also the order of a run without these options, so the checkpoint and network formats are the same and either kind of run can resume the other.
 
 ## Faster training with changed updates
 
@@ -67,10 +67,10 @@ are off by default. Compare playing strength before adopting them for a recipe.
   weights, clipped to ±127. The exported weights are clipped the same way. Both
   start together with FT weight QAT, so nothing changes before
   `--ft-weight-qat-start-sb`. It requires native LayerStack training,
-  `--ft-weight-qat`, `--ft-qa 255`, `--threat-profile`, `--ft-fp16` and
-  `--ft-fp16-out` (the last two are included in `--all-optim`). Both widths
-  must be divisible by 16, with at most 257 active features per perspective
-  and automatic forward selection.
+  `--ft-weight-qat`, `--ft-qa 255`, `--ft-fp16` and `--ft-fp16-out` (the last
+  two are included in `--all-optim`). Threat features are not needed. `--ft-out`
+  and a partial `--threat-width` must be divisible by 16, with at most 257
+  active features per perspective and automatic forward selection.
 - `--ft-update-interval K` (1, 2, 3 or 6) updates the FT weights once per K steps
   from the sum of the K gradients. The learning rates, weight decay and
   norm-loss of those steps are applied together, and the optimizer's second
@@ -177,7 +177,7 @@ These recommendations are for FT 1536, Threat 512, 16 buckets and batch size 655
 | RTX 5090 (about 96 MiB L2) | Interleaved | `auto` (resolves to 0) |
 | Other GPUs | Depends on L2 size | `auto`, then compare 0 and 1000 with the steps below |
 
-With full-width Threat and `--ft-i8-clamp` or `--threat-square-factorize`, a GPU with a large L2 uses interleaved tile gather when
+In the packed layout with full-width Threat or without Threat features, a GPU with a large L2 uses interleaved tile gather when
 the kept FT gradients exceed L2 but 256 columns of them fit.
 
 Leave pairing off when the automatic gather is interleaved or interleaved tile,

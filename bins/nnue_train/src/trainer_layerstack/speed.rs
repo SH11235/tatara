@@ -782,6 +782,7 @@ pub(super) mod tests {
         l1_out: usize,
         /// `None` for a feature set without Threat.
         threat_width: Option<usize>,
+        packed: bool,
     }
 
     pub(in crate::trainer_layerstack) const fn shape(
@@ -793,6 +794,17 @@ pub(super) mod tests {
             ft_out,
             l1_out,
             threat_width: Some(threat_width),
+            packed: true,
+        }
+    }
+
+    /// The packed row layout without Threat rows.
+    pub(in crate::trainer_layerstack) const fn piece_shape(ft_out: usize, l1_out: usize) -> Shape {
+        Shape {
+            ft_out,
+            l1_out,
+            threat_width: None,
+            packed: true,
         }
     }
 
@@ -812,12 +824,13 @@ pub(super) mod tests {
         init: &LayerStackInit,
     ) -> Result<GpuTrainer, Box<dyn std::error::Error>> {
         let mut spec = FeatureSet::HalfKaHmMerged.spec();
+        if shape.packed {
+            spec = spec.with_packed_rows().with_ft_factorize();
+        }
         if let Some(width) = shape.threat_width {
             spec = spec
                 .with_threat_profile(ThreatProfile::StepAttacker)
-                .with_threat_width(width)
-                .with_packed_rows()
-                .with_ft_factorize();
+                .with_threat_width(width);
             if width.is_multiple_of(8) {
                 spec = spec.with_threat_square_factorize();
             }
@@ -880,7 +893,7 @@ pub(super) mod tests {
     ) -> Result<GpuTrainer, Box<dyn std::error::Error>> {
         let mut t = dense_qat_trainer(ctx, shape, FtQa::Qa255)?;
         t.ft_weight_clamp_i8 = true;
-        t.threat_weight_clamp_i8 = true;
+        t.threat_weight_clamp_i8 = shape.threat_width.is_some();
         t.configure_ft_i8(true)?;
         t.enable_ft_weight_qat()?;
         t.sync_ft_forward_weights()?;
@@ -1007,6 +1020,8 @@ pub(super) mod tests {
             shape(640, 48, 64),
             shape(512, 64, 64),
             shape(512, 80, 64),
+            piece_shape(1536, 16),
+            piece_shape(2304, 32),
         ] {
             let mut t = integer_trainer(&ctx, shape)?;
             for positions in [BATCH, 48] {
@@ -1211,6 +1226,8 @@ pub(super) mod tests {
             (shape(1536, 16, 512), false),
             (shape(640, 8, 64), false),
             (shape(512, 32, 64), true),
+            (piece_shape(1536, 16), false),
+            (piece_shape(2304, 32), false),
         ] {
             let mut t = integer_trainer(&ctx, shape)?;
             t.set_freeze_ft(freeze_ft);
@@ -1256,12 +1273,22 @@ pub(super) mod tests {
     #[test]
     fn speed_options_resume_across_qat_start() -> Result<(), Box<dyn std::error::Error>> {
         let ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(4)?;
+        for shape in [shape(FT_OUT, 16, 64), piece_shape(FT_OUT, 16)] {
+            check_resume_across_qat_start(&ctx, shape)?;
+        }
+        Ok(())
+    }
+
+    fn check_resume_across_qat_start(
+        ctx: &std::sync::Arc<CudaContext>,
+        shape: Shape,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let create = || -> Result<GpuTrainer, Box<dyn std::error::Error>> {
-            let mut t = trainer(&ctx)?;
+            let mut t = trainer_with(ctx, shape, &LayerStackInit::default_uniform())?;
             t.set_skip_optimizer_for_test(false);
             t.ft_qa = FtQa::Qa255;
             t.ft_weight_clamp_i8 = true;
-            t.threat_weight_clamp_i8 = true;
+            t.threat_weight_clamp_i8 = shape.threat_width.is_some();
             t.ft_weight_clamp_i8_interval = Some(1);
             t.configure_qat(Some(crate::qat::QatMode::Dense))?;
             t.qat_warmup_steps = Some(1);
@@ -1286,7 +1313,7 @@ pub(super) mod tests {
         let mut batch = BatchData::smoke_dummy(BATCH, t.feature_set);
         batch.score.fill(500.0);
         batch.nnz.fill(4);
-        let base = t.feature_set.base_ft_in() as i32;
+        let base = ft_interval::tests::second_block(t.feature_set);
         for side in [&mut batch.stm_indices, &mut batch.nstm_indices] {
             side.fill(-1);
             for row in side.chunks_exact_mut(t.feature_set.max_active()) {
@@ -1345,6 +1372,7 @@ pub(super) mod tests {
             ft_out: 640,
             l1_out: 32,
             threat_width: None,
+            packed: false,
         };
         check_l1_grad_from_levels(dense_qat_trainer(&ctx, without_threat, FtQa::Qa127)?)
     }
@@ -1515,6 +1543,7 @@ pub(super) mod tests {
                 ft_out: 640,
                 l1_out: 64,
                 threat_width: None,
+                packed: false,
             },
         ] {
             check_ft_post_grad_variants(&ctx, shape).map_err(|e| format!("{shape:?}: {e}"))?;
@@ -1793,6 +1822,9 @@ pub(super) mod tests {
             ("piece ft_w gradient", pieces, ft_out, &active[..base]),
             ("Threat ft_w gradient", threats, width, &active[base..]),
         ] {
+            if active.is_empty() {
+                continue;
+            }
             let mut read = vec![0.0; active.len() * width];
             for row in (0..active.len()).filter(|&row| active[row] != 0) {
                 let cells = row * width..(row + 1) * width;
@@ -1810,7 +1842,8 @@ pub(super) mod tests {
     fn speed_options_together_match_the_default_run() -> Result<(), Box<dyn std::error::Error>> {
         let ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(6)?;
         check_speed_options_together(&ctx, shape(512, 16, 64))?;
-        check_speed_options_together(&ctx, shape(640, 32, 64))
+        check_speed_options_together(&ctx, shape(640, 32, 64))?;
+        check_speed_options_together(&ctx, piece_shape(512, 16))
     }
 
     fn check_speed_options_together(

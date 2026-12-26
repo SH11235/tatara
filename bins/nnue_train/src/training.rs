@@ -2376,7 +2376,7 @@ pub(crate) fn needs_packed_rows(
     feature_set: FeatureSetSpec,
 ) -> bool {
     let threat = feature_set.threat_profile().is_some();
-    if threat && (cli.ft_i8_clamp || cli.threat_square_factorize) {
+    if cli.ft_i8_clamp || (threat && cli.threat_square_factorize) {
         return true;
     }
     let speed = &layerstack.speed;

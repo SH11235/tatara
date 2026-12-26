@@ -397,7 +397,7 @@ pub(super) mod tests {
     }
 
     /// The first Threat row, or a piece row far from row 0 without Threat rows.
-    fn second_block(spec: shogi_features::FeatureSetSpec) -> i32 {
+    pub(crate) fn second_block(spec: shogi_features::FeatureSetSpec) -> i32 {
         let row = match spec.threat_dims() {
             0 => spec.piece_rows() / 2,
             _ => spec.piece_rows(),

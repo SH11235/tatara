@@ -541,6 +541,8 @@ fn only_options_that_need_packed_rows_select_them() {
             false,
         ),
         (&["--eval-only"], &["--ft-update-interval", "3"], false),
+        (&["--data", "train.psv", "--ft-i8-clamp"], &[], true),
+        (&["--eval-only", "--ft-i8-clamp"], &[], true),
     ];
     for &(global, layerstack, packed) in cases {
         let argv = [&["nnue-train"], global, &["layerstack"], layerstack].concat();

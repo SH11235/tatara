@@ -368,6 +368,9 @@ mod tests {
             (shape(512, 32, 64), PartialGather::Tile),
             (shape(1152, 48, 64), PartialGather::Interleaved),
             (shape(512, 64, 64), PartialGather::Row),
+            (piece_shape(512, 16), PartialGather::Row),
+            (piece_shape(1536, 16), PartialGather::Tile),
+            (piece_shape(2304, 16), PartialGather::InterleavedTile),
         ] {
             let mut t = integer_trainer(&ctx, shape)?;
             t.force_gather_for_test(gather)?;

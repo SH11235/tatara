@@ -1,6 +1,8 @@
 //! Speed options that promise the same bits must keep them when they run together.
-use super::ft_interval::tests::{FullState, full_state, uniform_batch};
-use super::speed::tests::{BATCH, FT_OUT, LOSS, integer_trainer, shape, shortened, uneven_batch};
+use super::ft_interval::tests::{FullState, full_state, second_block, uniform_batch};
+use super::speed::tests::{
+    BATCH, FT_OUT, LOSS, Shape, integer_trainer, piece_shape, shape, shortened, uneven_batch,
+};
 use super::*;
 use nnue_train::experiment::SpeedOptions;
 use nnue_train::superbatch_schedule::SuperbatchSchedule;
@@ -9,9 +11,16 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 const LR: f32 = 1e-3;
 
-/// Full-width Threat with the integer FT forward, trained for real.
-fn trainer(ctx: &std::sync::Arc<CudaContext>, gather: PartialGather) -> Result<GpuTrainer> {
-    let mut t = integer_trainer(ctx, shape(FT_OUT, 16, FT_OUT))?;
+const FULL_THREAT: Shape = shape(FT_OUT, 16, FT_OUT);
+const PIECES: Shape = piece_shape(FT_OUT, 16);
+
+/// Rows of one width with the integer FT forward, trained for real.
+fn trainer(
+    ctx: &std::sync::Arc<CudaContext>,
+    shape: Shape,
+    gather: PartialGather,
+) -> Result<GpuTrainer> {
+    let mut t = integer_trainer(ctx, shape)?;
     t.force_gather_for_test(gather)?;
     t.set_skip_optimizer_for_test(false);
     let weights = t.ft_w.to_host_vec(&t.stream)?;
@@ -29,6 +38,9 @@ fn together() -> SpeedOptions {
         ft_u8_activation: true,
         ft_grad_keep_from_l1: true,
         ft_lazy_moments: true,
+        batch_dense_optimizer: true,
+        fuse_layerstack_tail: true,
+        ft_grad_keep_norm_in_post: true,
         ..Default::default()
     }
 }
@@ -51,15 +63,17 @@ fn assert_same_state(a: &FullState, b: &FullState, name: &str) {
 #[test]
 fn column_slab_gather_keeps_the_bits_of_a_whole_run() -> Result<()> {
     let ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(6)?;
-    for (ft_dense_rows, ft_grad_gather_i8) in [
-        (None, false),
-        (Some(128), false),
-        (None, true),
-        (Some(128), true),
+    for (shape, ft_dense_rows, ft_grad_gather_i8) in [
+        (FULL_THREAT, None, false),
+        (FULL_THREAT, Some(128), false),
+        (FULL_THREAT, None, true),
+        (FULL_THREAT, Some(128), true),
+        (PIECES, None, false),
+        (PIECES, Some(128), false),
     ] {
         let mut states = Vec::new();
         for gather in [PartialGather::Interleaved, PartialGather::InterleavedTile] {
-            let mut t = trainer(&ctx, gather)?;
+            let mut t = trainer(&ctx, shape, gather)?;
             t.configure_speed(SpeedOptions {
                 ft_dense_rows,
                 ft_grad_gather_i8,
@@ -86,15 +100,20 @@ fn schedules_keep_the_bits_of_fixed_superbatches() -> Result<()> {
     let ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(6)?;
     const INTERVALS: [u64; 4] = [3, 6, 1, 3];
     const RATIOS: [f32; 4] = [0.5, 0.2, 0.2, 0.7];
-    for (ft_grad_keep_from_l1, ft_grad_gather_i8) in
-        [(false, false), (true, false), (false, true), (true, true)]
-    {
+    for (shape, ft_grad_keep_from_l1, ft_grad_gather_i8) in [
+        (FULL_THREAT, false, false),
+        (FULL_THREAT, true, false),
+        (FULL_THREAT, false, true),
+        (FULL_THREAT, true, true),
+        (PIECES, false, false),
+        (PIECES, true, false),
+    ] {
         let options = SpeedOptions {
             ft_grad_keep_from_l1,
             ft_grad_gather_i8,
             ..together()
         };
-        let mut scheduled = trainer(&ctx, PartialGather::Interleaved)?;
+        let mut scheduled = trainer(&ctx, shape, PartialGather::Interleaved)?;
         // An L2 that holds the gradients of a fifth of the batch, and a slab of seven tenths.
         scheduled.auto_interleaved_l2_bytes = Some(BATCH * FT_OUT * 3 / 2);
         scheduled
@@ -103,7 +122,7 @@ fn schedules_keep_the_bits_of_fixed_superbatches() -> Result<()> {
             ft_update_interval: Some("3,6@2,1@3,3@4".parse()?),
             ..options.clone()
         })?;
-        let mut fixed = trainer(&ctx, PartialGather::Interleaved)?;
+        let mut fixed = trainer(&ctx, shape, PartialGather::Interleaved)?;
         for (i, (interval, ratio)) in INTERVALS.into_iter().zip(RATIOS).enumerate() {
             fixed.configure_ft_sampling(ratio, 7)?;
             fixed.configure_speed(SpeedOptions {
@@ -149,7 +168,7 @@ fn int8_gather_stays_close_to_fp16_over_a_window() -> Result<()> {
     for gather in [PartialGather::Interleaved, PartialGather::InterleavedTile] {
         let mut gradients = Vec::new();
         for ft_grad_gather_i8 in [false, true] {
-            let mut t = trainer(&ctx, gather)?;
+            let mut t = trainer(&ctx, FULL_THREAT, gather)?;
             t.configure_speed(together())?;
             for i in 0..9 {
                 step(&mut t, i % 4, BATCH)?;
@@ -192,9 +211,16 @@ fn int8_gather_stays_close_to_fp16_over_a_window() -> Result<()> {
 #[test]
 fn idle_moments_change_only_the_rounding_of_idle_rows() -> Result<()> {
     let ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(6)?;
+    for shape in [FULL_THREAT, PIECES] {
+        check_idle_moments(&ctx, shape)?;
+    }
+    Ok(())
+}
+
+fn check_idle_moments(ctx: &std::sync::Arc<CudaContext>, shape: Shape) -> Result<()> {
     let mut runs = Vec::new();
     for ft_lazy_moments in [false, true] {
-        let mut t = trainer(&ctx, PartialGather::InterleavedTile)?;
+        let mut t = trainer(ctx, shape, PartialGather::InterleavedTile)?;
         t.configure_speed(SpeedOptions {
             ft_lazy_moments,
             ..together()
@@ -212,8 +238,7 @@ fn idle_moments_change_only_the_rounding_of_idle_rows() -> Result<()> {
         unreachable!("two runs")
     };
     let spec = t.feature_set;
-    let base = spec.base_ft_in();
-    let idle: Vec<_> = [1, base + 1]
+    let idle: Vec<_> = [1, second_block(spec) as usize + 1]
         .into_iter()
         .map(|row| {
             let (begin, width) = spec.ft_row_layout(row, FT_OUT);
