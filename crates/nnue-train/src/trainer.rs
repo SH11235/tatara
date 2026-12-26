@@ -519,6 +519,8 @@ pub struct TrainingConfig {
     pub loss: LossKind,
     /// validation に使う WDL lambda。未指定時は各 superbatch の training lambda。
     pub validation_wdl: Option<f32>,
+    /// held-out validation を行う superbatch の間隔。run の最後の superbatch では常に行う。
+    pub validation_rate: usize,
     pub wdl_jitter: WdlJitter,
     /// `Some(t)` のとき `|score| >= t` の position を skip する (`--score-drop-abs`)。
     pub score_drop_abs: Option<i32>,
@@ -630,6 +632,9 @@ impl TrainingConfig {
         }
         if self.save_rate == 0 {
             return Err(io::Error::other("save_rate must be >= 1"));
+        }
+        if self.validation_rate == 0 {
+            return Err(io::Error::other("--validation-rate must be >= 1"));
         }
         if let Some(rate) = self.latest_checkpoint_rate
             && (rate == 0 || rate >= self.save_rate)
@@ -1611,13 +1616,14 @@ where
         let wdl_now = wdl_scheduler.blend(0, sb, cfg.end_superbatch);
         let validation_wdl = cfg.validation_wdl.unwrap_or(wdl_now);
 
-        // held-out validation: superbatch 末に forward-only 検証を 1 回走らせる
-        // (`--test-data` 指定時のみ)。training step と同じ loss kind と、当 superbatch
+        // held-out validation: `validation_rate` ごとと最後の superbatch の末尾で forward-only
+        // 検証を 1 回走らせる (`--test-data` 指定時のみ)。training step と同じ loss kind と、当 superbatch
         // jitter を除いた代表の wdl_lambda (`wdl_now` = batch_idx 0 の blend) で
         // 測り、test_loss を同 superbatch の training loss と比較可能にする。
         // `validation_wdl` が指定された場合は全 validation でその固定値を使う。
+        let validates = sb.is_multiple_of(cfg.validation_rate) || sb == effective_target;
         let validation = match &heldout {
-            Some(set) => {
+            Some(set) if validates => {
                 let report = set.evaluate(backend, validation_wdl, cfg.loss)?;
                 if !report.mean_loss.is_finite() {
                     eprintln!(
@@ -1628,7 +1634,7 @@ where
                 }
                 Some(report)
             }
-            None => None,
+            _ => None,
         };
         let val_str = match &validation {
             Some(r) => format!(
@@ -2823,6 +2829,7 @@ pub(crate) mod tests {
             keep_raw_checkpoints: None,
             loss: LossKind::Sigmoid { scale: 1.0 / 290.0 },
             validation_wdl: None,
+            validation_rate: 1,
             wdl_jitter: Default::default(),
             score_drop_abs: None,
             sampling: Default::default(),
@@ -3055,6 +3062,7 @@ pub(crate) mod tests {
             wdl_cycle_warmup_pct: None,
             wdl_schedule_superbatch: None,
             validation_wdl: None,
+            validation_rate: None,
             wdl_jitter: Default::default(),
             wdl_ignore_draws: false,
             scale: 290.0,
@@ -3445,6 +3453,56 @@ pub(crate) mod tests {
                 std::fs::remove_dir_all(dir).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn validation_rate_validates_every_nth_and_the_last_superbatch() {
+        let run_with = |rate, pause: bool| {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg = TrainingConfig {
+                output_dir: dir.path().into(),
+                batches_per_superbatch: 1,
+                end_superbatch: 5,
+                batch_size: TILED_BATCH_ALIGNMENT,
+                validation_rate: rate,
+                test_data: Some(sample_psv_path()),
+                test_positions: Some(TILED_BATCH_ALIGNMENT),
+                threads: 1,
+                ..base_cfg()
+            };
+            let mut backend = MockBackend::new();
+            if pause {
+                let control = dir.path().join("control.json");
+                backend.control_updates = vec![(3, control, r#"{"pause": true}"#.into())];
+            }
+            let log_path = dir.path().join("experiment.json");
+            let mut log = experiment_logger(log_path.clone(), "validation-rate");
+            let result = run(
+                &mut backend,
+                &[sample_psv_path()],
+                &ShogiProgressKPAbs,
+                &ConstantLR { value: 1e-3 },
+                &ConstantWDL { value: 0.0 },
+                &cfg,
+                Some(&mut log),
+            );
+            assert_eq!(result.is_err(), pause, "{result:?}");
+            let json: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(log_path).unwrap()).unwrap();
+            let validated: Vec<u64> = json["history"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|entry| entry.get("test_loss").is_some())
+                .map(|entry| entry["superbatch"].as_u64().unwrap())
+                .collect();
+            (validated, backend.seen_scores)
+        };
+        let (validated, trained) = run_with(1, false);
+        assert_eq!(validated, [1, 2, 3, 4, 5]);
+        assert_eq!(run_with(2, false), (vec![2, 4, 5], trained));
+        assert_eq!(run_with(10, false).0, [5]);
+        assert_eq!(run_with(2, true).0, [2, 3]);
     }
 
     /// Runs 2 batches per superbatch with a save every 2, and returns the result, the number of

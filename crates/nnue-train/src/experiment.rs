@@ -109,6 +109,7 @@ const NON_RECIPE_PARAMS: &[&str] = &[
     "test_data",
     "test_positions",
     "validation_wdl",
+    "validation_rate",
 ];
 
 /// 学習のレシピ (params から `NON_RECIPE_PARAMS` を除いたものと教師データ名) の指紋。
@@ -349,6 +350,9 @@ pub struct Params {
     pub wdl_schedule_superbatch: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub validation_wdl: Option<f32>,
+    /// held-out validation の間隔 (superbatch 数)。毎 superbatch なら省略する。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub validation_rate: Option<usize>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub wdl_ignore_draws: bool,
     #[serde(skip_serializing_if = "crate::wdl_jitter::WdlJitter::is_disabled")]
@@ -1016,6 +1020,7 @@ mod tests {
         extended.threads += 8;
         extended.trainer_backend = Some("native".to_string());
         extended.validation_wdl = Some(0.25);
+        extended.validation_rate = Some(5);
         extended.teacher_shuffle_buffer_mib += 256;
         extended.lr_gamma = 0.5;
         extended.lr_step += 3;
@@ -1123,6 +1128,7 @@ mod tests {
             wdl_cycle_warmup_pct: None,
             wdl_schedule_superbatch: None,
             validation_wdl: None,
+            validation_rate: None,
             wdl_ignore_draws: false,
             wdl_jitter: Default::default(),
             scale: 290.0,
