@@ -1519,7 +1519,8 @@ mod tests {
     }
 
     /// All speed options except --ft-dense-rows and --ft-update-interval together against the
-    /// same run without them. A third run adds --ft-dense-rows.
+    /// same run without them. A third run adds --ft-dense-rows. The options replace products that
+    /// may round their inputs to TF32, so the reference takes the FP32 ones.
     #[test]
     fn speed_options_together_match_the_default_run() -> Result<(), Box<dyn std::error::Error>> {
         let ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(6)?;
@@ -1562,6 +1563,7 @@ mod tests {
                 weights.copy_from_host(&t.stream, &values)?;
             }
             t.initialize_lookahead_from_master()?;
+            t.tf32 = !trainers.is_empty();
             t.configure_speed(options)?;
             trainers.push(t);
         }

@@ -2202,7 +2202,7 @@ fn assert_ft_bits(actual: &[f32], expected: &[f32]) {
 
 #[cfg(feature = "native")]
 #[test]
-fn fused_ft_norm_and_radam_match_separate_bits() -> Result<(), Box<dyn std::error::Error>> {
+fn fused_ft_norm_and_radam_match_separate_launches() -> Result<(), Box<dyn std::error::Error>> {
     use crate::kernel_module::load_kernel_module_with_fallback;
     use crate::trainer_common::cfg_1d;
     use crate::trainer_layerstack::{FT_FUSED_NORM_LOSS, ft_fused_launch_config};
@@ -2260,11 +2260,16 @@ fn fused_ft_norm_and_radam_match_separate_bits() -> Result<(), Box<dyn std::erro
                        1.0e-8_f32, -f32::MAX, f32::MAX, n as u32]
             }?;
         }
+        // Which product of a sum the compiler fuses depends on the kernel and the GPU
+        // architecture. Subtracting the update can cancel, so the bound includes the initial value.
         for (actual, expected) in [(&w, &reference), (&m, &rm), (&v, &rv)] {
-            assert_eq!(
-                bits(actual.to_host_vec(&stream)?),
-                bits(expected.to_host_vec(&stream)?)
-            );
+            let actual = actual.to_host_vec(&stream)?;
+            let expected = expected.to_host_vec(&stream)?;
+            for (i, ((a, b), start)) in actual.iter().zip(&expected).zip(&initial).enumerate() {
+                let bound = 4.0 * f32::EPSILON * (b.abs() + start.abs());
+                assert!((a - b).abs() <= bound, "flags {flags} cell {i}: {a} {b}");
+            }
+            assert_ne!(expected, initial);
         }
         assert_eq!(bits(grad.to_host_vec(&stream)?), bits(gradient.clone()));
     }
