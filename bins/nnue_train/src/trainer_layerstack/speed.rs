@@ -642,9 +642,14 @@ impl GpuTrainer {
             &mut unmet,
             self.new_ft_interval(options.ft_update_interval.as_ref()),
         )?;
+        self.lazy_moments = collect_unmet(
+            &mut unmet,
+            self.new_ft_lazy_moments(options.ft_lazy_moments),
+        )?;
         if !unmet.is_empty() {
             return Err(UnmetConditions(unmet).into());
         }
+        self.mark_ft_moment_rows(true)?;
         if self.input_ring.waits_block() != options.blocking_gpu_wait {
             let ctx = self.stream.context();
             self.input_ring

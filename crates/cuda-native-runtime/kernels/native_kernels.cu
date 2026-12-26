@@ -2739,6 +2739,21 @@ struct FtUpdateWindow {
 };
 static_assert(sizeof(FtUpdateWindow) == 28);
 
+// The stored moments of real row `r` are those after step `row_steps[r]`. Up to `step`, the last
+// step before this update, the row had no gradient, so they only decayed.
+struct FtIdleMoments {
+    const unsigned int* row_steps;
+    unsigned int step;
+    float log2_beta1;
+    float log2_beta2;
+    unsigned int padding;
+};
+static_assert(sizeof(FtIdleMoments) == 24);
+
+__device__ __forceinline__ float ft_idle_decay(unsigned int steps, float log2_beta) {
+    return steps == 0U ? 1.0F : exp2f(static_cast<float>(steps) * log2_beta);
+}
+
 // One pass over FT master weights in `[element_begin, element_end)`: optional norm-loss
 // scaling, the RAdam step, optional Ranger lookahead and an optional forward copy. Each element
 // repeats the arithmetic of `norm_loss_apply`, `radam_step` / `native_radam_step_fp16`,
@@ -2772,7 +2787,10 @@ static_assert(sizeof(FtUpdateWindow) == 28);
 // `kWindowed` treats `gradient` as the sum over a window of steps and applies `window` in
 // place of the single-step norm-loss, decay and moment factors; `norms` then holds the
 // per-column products of the window's norm-loss factors.
-template <bool kWindowed>
+// `kIdleMoments` takes only real rows with the active-row mask. It leaves the stored moments of
+// rows without a gradient as they are and decays them by the elapsed steps when it reads them.
+// Below a decay of 2^-30 such a row's momentum no longer moves a weight and is not read either.
+template <bool kWindowed, bool kIdleMoments = false>
 __device__ __forceinline__ void ft_fused_optimizer_body(
     float* weights,
     void* momentum_storage,
@@ -2813,7 +2831,8 @@ __device__ __forceinline__ void ft_fused_optimizer_body(
     float velocity_scale,
     float lookahead_alpha,
     unsigned int flags,
-    const FtUpdateWindow& window = {}
+    const FtUpdateWindow& window = {},
+    const FtIdleMoments& idle_moments = {}
 ) {
     const bool half_state = (flags & 1U) != 0;
     const unsigned int output_mode = (flags >> 4) & 3U;
@@ -2847,17 +2866,38 @@ __device__ __forceinline__ void ft_fused_optimizer_body(
     for (unsigned long long i = first; i < element_end; i += stride, row += row_stride) {
         const bool gradient_live = (flags & 8U) == 0 || row >= active_row_count
             || active_rows[row] != 0U;
+        float idle_keep1 = 1.0F;
+        float idle_keep2 = 1.0F;
+        bool moments_live = true;
+        if constexpr (kIdleMoments) {
+            const unsigned int idle = idle_moments.step - idle_moments.row_steps[row];
+            idle_keep1 = ft_idle_decay(idle, idle_moments.log2_beta1);
+            idle_keep2 = ft_idle_decay(idle, idle_moments.log2_beta2);
+            moments_live = gradient_live || idle_keep1 >= 0x1p-30F;
+        }
         float w4[4], g4[4] = {}, m4[4], v4[4], slow4[4];
         ft_forward_load4(weights + i, w4);
         if (gradient_live) {
             ft_forward_load4(gradient + i, g4);
         }
-        if (half_state) {
+        if (!moments_live) {
+            #pragma unroll
+            for (unsigned int lane = 0; lane < 4; ++lane) {
+                m4[lane] = v4[lane] = 0.0F;
+            }
+        } else if (half_state) {
             ft_forward_load4(static_cast<const __half*>(momentum_storage) + i, m4);
             ft_forward_load4(static_cast<const __half*>(velocity_storage) + i, v4);
         } else {
             ft_forward_load4(static_cast<const float*>(momentum_storage) + i, m4);
             ft_forward_load4(static_cast<const float*>(velocity_storage) + i, v4);
+        }
+        if constexpr (kIdleMoments) {
+            #pragma unroll
+            for (unsigned int lane = 0; lane < 4; ++lane) {
+                m4[lane] *= idle_keep1;
+                v4[lane] *= idle_keep2;
+            }
         }
         if ((flags & 4U) != 0) {
             ft_forward_load4(slow_weights + i, slow4);
@@ -2917,7 +2957,9 @@ __device__ __forceinline__ void ft_fused_optimizer_body(
             thread_sum_squared[lane] += p * p;
         }
         ft_optimizer_store4(output_weights + i, w4);
-        if (half_state) {
+        if (kIdleMoments && !gradient_live) {
+            // The stored moments stay valid for the step in `row_steps`.
+        } else if (half_state) {
             ft_optimizer_store4(static_cast<__half*>(momentum_storage) + i, m4);
             ft_optimizer_store4(static_cast<__half*>(velocity_storage) + i, v4);
         } else {
@@ -2988,128 +3030,121 @@ __device__ __forceinline__ void ft_fused_optimizer_body(
     }
 }
 
+// Parameters of the FT optimizer entry points up to `flags`; bare lengths belong to the pointer
+// before them.
+#define FT_FUSED_STEP_PARAMETERS \
+    float* weights, unsigned long long, void* momentum_storage, unsigned long long, \
+    void* velocity_storage, unsigned long long, const float* gradient, unsigned long long, \
+    float* slow_weights, unsigned long long, float* output_weights, unsigned long long, \
+    const float* norms, unsigned long long, double* column_sum_squared, unsigned long long, \
+    const unsigned int* active_rows, unsigned long long active_row_count, \
+    unsigned int active_row_base, void* forward_output, unsigned long long, \
+    const unsigned int* fold_rows, unsigned long long fold_rows_len, \
+    const unsigned int* extra_partners, unsigned long long, unsigned long long extra_base, \
+    unsigned long long ft_bounds, unsigned int ft_out, unsigned int norm_width, \
+    unsigned int piece_inputs, unsigned int effect_bucket_factorize, \
+    unsigned long long element_begin, unsigned long long element_end, float norm_learning_rate, \
+    float norm_factor, float norm_epsilon, float learning_rate, float step_size, \
+    int use_variance_denom, float decay, float beta1, float beta2, float epsilon, \
+    float min_weight, float max_weight, float momentum_scale, float velocity_scale, \
+    float lookahead_alpha, unsigned int flags
+#define FT_FUSED_STEP_ARGUMENTS \
+    weights, momentum_storage, velocity_storage, gradient, slow_weights, output_weights, norms, \
+    column_sum_squared, active_rows, active_row_count, active_row_base, forward_output, \
+    fold_rows, fold_rows_len, extra_partners, extra_base, ft_bounds, ft_out, norm_width, \
+    piece_inputs, effect_bucket_factorize, element_begin, element_end, norm_learning_rate, \
+    norm_factor, norm_epsilon, learning_rate, step_size, use_variance_denom, decay, beta1, \
+    beta2, epsilon, min_weight, max_weight, momentum_scale, velocity_scale, lookahead_alpha, \
+    flags
+
 extern "C" __global__ __launch_bounds__(FT_FUSED_BLOCK_THREADS, 16) void ft_fused_optimizer_step(
-    float* weights,
-    unsigned long long,
-    void* momentum_storage,
-    unsigned long long,
-    void* velocity_storage,
-    unsigned long long,
-    const float* gradient,
-    unsigned long long,
-    float* slow_weights,
-    unsigned long long,
-    float* output_weights,
-    unsigned long long,
-    const float* norms,
-    unsigned long long,
-    double* column_sum_squared,
-    unsigned long long,
-    const unsigned int* active_rows,
-    unsigned long long active_row_count,
-    unsigned int active_row_base,
-    void* forward_output,
-    unsigned long long,
-    const unsigned int* fold_rows,
-    unsigned long long fold_rows_len,
-    const unsigned int* extra_partners,
-    unsigned long long,
-    unsigned long long extra_base,
-    unsigned long long ft_bounds,
-    unsigned int ft_out,
-    unsigned int norm_width,
-    unsigned int piece_inputs,
-    unsigned int effect_bucket_factorize,
-    unsigned long long element_begin,
-    unsigned long long element_end,
-    float norm_learning_rate,
-    float norm_factor,
-    float norm_epsilon,
-    float learning_rate,
-    float step_size,
-    int use_variance_denom,
-    float decay,
-    float beta1,
-    float beta2,
-    float epsilon,
-    float min_weight,
-    float max_weight,
-    float momentum_scale,
-    float velocity_scale,
-    float lookahead_alpha,
-    unsigned int flags
+    FT_FUSED_STEP_PARAMETERS
 ) {
-    ft_fused_optimizer_body<false>(
-        weights, momentum_storage, velocity_storage, gradient, slow_weights, output_weights,
-        norms, column_sum_squared, active_rows, active_row_count, active_row_base, forward_output,
-        fold_rows, fold_rows_len, extra_partners, extra_base, ft_bounds, ft_out, norm_width,
-        piece_inputs, effect_bucket_factorize, element_begin, element_end,
-        norm_learning_rate, norm_factor, norm_epsilon, learning_rate, step_size,
-        use_variance_denom, decay, beta1, beta2, epsilon, min_weight, max_weight,
-        momentum_scale, velocity_scale, lookahead_alpha, flags);
+    ft_fused_optimizer_body<false>(FT_FUSED_STEP_ARGUMENTS);
 }
 
 // Applies the gradients accumulated over a window of steps.
 extern "C" __global__ __launch_bounds__(FT_FUSED_BLOCK_THREADS, 16) void ft_window_optimizer_step(
-    float* weights,
-    unsigned long long,
-    void* momentum_storage,
-    unsigned long long,
-    void* velocity_storage,
-    unsigned long long,
-    const float* gradient,
-    unsigned long long,
-    float* slow_weights,
-    unsigned long long,
-    float* output_weights,
-    unsigned long long,
-    const float* norms,
-    unsigned long long,
-    double* column_sum_squared,
-    unsigned long long,
-    const unsigned int* active_rows,
-    unsigned long long active_row_count,
-    unsigned int active_row_base,
-    void* forward_output,
-    unsigned long long,
-    const unsigned int* fold_rows,
-    unsigned long long fold_rows_len,
-    const unsigned int* extra_partners,
-    unsigned long long,
-    unsigned long long extra_base,
-    unsigned long long ft_bounds,
-    unsigned int ft_out,
-    unsigned int norm_width,
-    unsigned int piece_inputs,
-    unsigned int effect_bucket_factorize,
-    unsigned long long element_begin,
-    unsigned long long element_end,
-    float norm_learning_rate,
-    float norm_factor,
-    float norm_epsilon,
-    float learning_rate,
-    float step_size,
-    int use_variance_denom,
-    float decay,
-    float beta1,
-    float beta2,
-    float epsilon,
-    float min_weight,
-    float max_weight,
-    float momentum_scale,
-    float velocity_scale,
-    float lookahead_alpha,
-    unsigned int flags,
+    FT_FUSED_STEP_PARAMETERS,
     FtUpdateWindow window
 ) {
-    ft_fused_optimizer_body<true>(
-        weights, momentum_storage, velocity_storage, gradient, slow_weights, output_weights,
-        norms, column_sum_squared, active_rows, active_row_count, active_row_base, forward_output,
-        fold_rows, fold_rows_len, extra_partners, extra_base, ft_bounds, ft_out, norm_width,
-        piece_inputs, effect_bucket_factorize, element_begin, element_end,
-        norm_learning_rate, norm_factor, norm_epsilon, learning_rate, step_size,
-        use_variance_denom, decay, beta1, beta2, epsilon, min_weight, max_weight,
-        momentum_scale, velocity_scale, lookahead_alpha, flags, window);
+    ft_fused_optimizer_body<true>(FT_FUSED_STEP_ARGUMENTS, window);
+}
+
+extern "C" __global__ __launch_bounds__(FT_FUSED_BLOCK_THREADS, 16) void ft_fused_optimizer_step_idle_moments(
+    FT_FUSED_STEP_PARAMETERS,
+    FtIdleMoments idle_moments
+) {
+    ft_fused_optimizer_body<false, true>(FT_FUSED_STEP_ARGUMENTS, {}, idle_moments);
+}
+
+extern "C" __global__ __launch_bounds__(FT_FUSED_BLOCK_THREADS, 16) void ft_window_optimizer_step_idle_moments(
+    FT_FUSED_STEP_PARAMETERS,
+    FtUpdateWindow window,
+    FtIdleMoments idle_moments
+) {
+    ft_fused_optimizer_body<true, true>(FT_FUSED_STEP_ARGUMENTS, window, idle_moments);
+}
+
+// Sets `row_steps` to `step` for the rows whose moments an update stored, or for all rows. It must
+// follow every launch that reads the previous steps.
+extern "C" __global__ void ft_idle_moments_mark_rows(
+    unsigned int* row_steps, unsigned long long rows,
+    const unsigned int* active_rows, unsigned long long,
+    unsigned int step, unsigned int all_rows
+) {
+    const unsigned int row = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row < rows && (all_rows != 0U || active_rows[row] != 0U)) {
+        row_steps[row] = step;
+    }
+}
+
+// Stores the decayed moments of `elements` cells from `element_begin`, in rows of `width` cells
+// that start with row `row_base`.
+template <typename T>
+__device__ __forceinline__ void ft_idle_moments_store_impl(
+    T* momentum, T* velocity, const FtIdleMoments& idle_moments,
+    unsigned long long element_begin, unsigned long long elements,
+    unsigned int width, unsigned int row_base
+) {
+    const unsigned long long i =
+        static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= elements) {
+        return;
+    }
+    const unsigned int idle = idle_moments.step - idle_moments.row_steps[row_base + i / width];
+    if (idle == 0U) {
+        return;
+    }
+    T* m = momentum + element_begin + i;
+    T* v = velocity + element_begin + i;
+    const float keep1 = ft_idle_decay(idle, idle_moments.log2_beta1);
+    const float keep2 = ft_idle_decay(idle, idle_moments.log2_beta2);
+    if constexpr (sizeof(T) == 2) {
+        *m = __float2half_rn(keep1 * __half2float(*m));
+        *v = __float2half_rn(keep2 * __half2float(*v));
+    } else {
+        *m *= keep1;
+        *v *= keep2;
+    }
+}
+
+extern "C" __global__ void ft_idle_moments_store(
+    float* momentum, unsigned long long, float* velocity, unsigned long long,
+    unsigned long long element_begin, unsigned long long elements,
+    unsigned int width, unsigned int row_base, FtIdleMoments idle_moments
+) {
+    ft_idle_moments_store_impl(
+        momentum, velocity, idle_moments, element_begin, elements, width, row_base);
+}
+
+extern "C" __global__ void ft_idle_moments_store_fp16(
+    __half* momentum, unsigned long long, __half* velocity, unsigned long long,
+    unsigned long long element_begin, unsigned long long elements,
+    unsigned int width, unsigned int row_base, FtIdleMoments idle_moments
+) {
+    ft_idle_moments_store_impl(
+        momentum, velocity, idle_moments, element_begin, elements, width, row_base);
 }
 
 // Multiplies this step's norm-loss factor into the per-column window product.

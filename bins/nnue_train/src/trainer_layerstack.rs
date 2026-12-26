@@ -1966,6 +1966,7 @@ impl GpuTrainer {
         let packed_output = self.partial_fused_output();
         let [_, pair_lr, square_lr, king_lr, piece_lr, threat_lr] = self.ft_range_rates(step.lr);
         let windows = self.ft_windows(step.beta1);
+        let idle_moments = self.ft_idle_moments(step.beta1)?;
         let pair_end = self.threat_square_base();
         let square_end = self.king_region_base();
         // Each launch uses a uniform packed row width; virtual rows precede the real updates.
@@ -2068,7 +2069,36 @@ impl GpuTrainer {
             } else {
                 &self.ft_w
             };
+            let norms = self
+                .ft_interval
+                .as_ref()
+                .map_or(&self.ft_norms, |window| &window.norm_products);
+            let window = windows.map(|windows| windows[range]);
+            // Virtual rows always have a gradient.
+            let idle = idle_moments.filter(|_| begin < real_n);
             let config = ft_fused_launch_config(end - begin, row_width, self.optimizer_rows)?;
+            macro_rules! launch_update {
+                ([$($args:tt)*]) => {
+                    match (window, idle) {
+                        (Some(window), Some(idle)) => cuda_launch! {
+                            kernel: ft_window_optimizer_step_idle_moments, stream: self.stream,
+                            module: self.module, config: config, args: [$($args)*, window, idle]
+                        },
+                        (Some(window), None) => cuda_launch! {
+                            kernel: ft_window_optimizer_step, stream: self.stream,
+                            module: self.module, config: config, args: [$($args)*, window]
+                        },
+                        (None, Some(idle)) => cuda_launch! {
+                            kernel: ft_fused_optimizer_step_idle_moments, stream: self.stream,
+                            module: self.module, config: config, args: [$($args)*, idle]
+                        },
+                        (None, None) => cuda_launch! {
+                            kernel: ft_fused_optimizer_step, stream: self.stream,
+                            module: self.module, config: config, args: [$($args)*]
+                        },
+                    }
+                };
+            }
             // Unused pointer slots (`slow` without lookahead, the norm buffers without norm-loss,
             // the active-row mask without `FT_FUSED_ACTIVE_ROWS`, the forward output when
             // `out == 0`) receive a live buffer the kernel never touches.
@@ -2090,43 +2120,20 @@ impl GpuTrainer {
                         // `out != 0` のとき `end` 要素分の容量を持つ (comb は real 行、mirror は train 行)。
                         // norm 系 buffer は `ft_out` 要素。cudaMalloc base pointers と 4 要素境界で
                         // float4 / 4 x f16 が整列し、ft_out % 4 == 0 で vector は行を跨がない。
-                        if let (Some(windows), Some(interval)) = (windows, &self.ft_interval) {
-                            cuda_launch! {
-                                kernel: ft_window_optimizer_step,
-                                stream: self.stream, module: self.module,
-                                config: config,
-                                args: [slice(self.ft_w), slice_mut($m), slice_mut($v),
-                                       slice(self.ft_w_grad), slice(slow), slice(output),
-                                       slice(interval.norm_products), slice_mut(self.ft_norm_sums),
-                                       slice(self.ws.ft_active_rows), active_row_base,
-                                       slice_mut($forward),
-                                       slice(fold_rows), slice(extra_partners), extra_base,
-                                       fold_bounds, row_width as u32, ft_out as u32,
-                                       piece_inputs, fold_mode, begin as u64, end as u64,
-                                       norm_lr, norm_factor, EPS, row_lr, step.step_size, step.denom,
-                                       step.weight_decay, step.beta1, self.optimizer.kernel_beta2(BETA2), step.eps,
-                                       W_CLAMP_NONE_MIN, W_CLAMP_NONE_MAX, FT_OPT_M_SCALE,
-                                       FT_OPT_V_SCALE, RANGER_ALPHA, launch_flags, windows[range]]
-                            }
-                        } else {
-                            cuda_launch! {
-                                kernel: ft_fused_optimizer_step,
-                                stream: self.stream, module: self.module,
-                                config: config,
-                                args: [slice(self.ft_w), slice_mut($m), slice_mut($v),
-                                       slice(self.ft_w_grad), slice(slow), slice(output),
-                                       slice(self.ft_norms), slice_mut(self.ft_norm_sums),
-                                       slice(self.ws.ft_active_rows), active_row_base,
-                                       slice_mut($forward),
-                                       slice(fold_rows), slice(extra_partners), extra_base,
-                                       fold_bounds, row_width as u32, ft_out as u32,
-                                       piece_inputs, fold_mode, begin as u64, end as u64,
-                                       norm_lr, norm_factor, EPS, row_lr, step.step_size, step.denom,
-                                       step.weight_decay, step.beta1, self.optimizer.kernel_beta2(BETA2), step.eps,
-                                       W_CLAMP_NONE_MIN, W_CLAMP_NONE_MAX, FT_OPT_M_SCALE,
-                                       FT_OPT_V_SCALE, RANGER_ALPHA, launch_flags]
-                            }
-                        }
+                        launch_update!([
+                            slice(self.ft_w), slice_mut($m), slice_mut($v),
+                            slice(self.ft_w_grad), slice(slow), slice(output),
+                            slice(norms), slice_mut(self.ft_norm_sums),
+                            slice(self.ws.ft_active_rows), active_row_base,
+                            slice_mut($forward),
+                            slice(fold_rows), slice(extra_partners), extra_base,
+                            fold_bounds, row_width as u32, ft_out as u32,
+                            piece_inputs, fold_mode, begin as u64, end as u64,
+                            norm_lr, norm_factor, EPS, row_lr, step.step_size, step.denom,
+                            step.weight_decay, step.beta1, self.optimizer.kernel_beta2(BETA2), step.eps,
+                            W_CLAMP_NONE_MIN, W_CLAMP_NONE_MAX, FT_OPT_M_SCALE,
+                            FT_OPT_V_SCALE, RANGER_ALPHA, launch_flags
+                        ])
                     }?
                 }};
             }
@@ -2157,6 +2164,7 @@ impl GpuTrainer {
             std::mem::swap(&mut self.ft_w, &mut self.ft_w_slow);
         }
         self.ft_slow_in_master = keep_slow;
+        self.mark_ft_moment_rows(false)?;
         if self.norm_loss_factor.is_some() {
             self.ft_norm_sums_current = true;
         }
@@ -2571,6 +2579,9 @@ pub(crate) struct GpuTrainer {
     #[cfg(feature = "native")]
     /// `--ft-update-interval` の状態。1 なら `None`。
     ft_interval: Option<ft_interval::FtInterval>,
+    #[cfg(feature = "native")]
+    /// `--ft-lazy-moments` の作業領域。無効なら `None`。
+    lazy_moments: Option<lazy_moments::FtLazyMoments>,
     #[cfg(feature = "native")]
     /// `--ft-update-interval` が 1 の superbatch の間、次に使う `ft_interval` を置く場所。
     idle_ft_interval: Option<ft_interval::FtInterval>,
@@ -3899,6 +3910,8 @@ impl GpuTrainer {
             #[cfg(feature = "native")]
             ft_interval: None,
             #[cfg(feature = "native")]
+            lazy_moments: None,
+            #[cfg(feature = "native")]
             idle_ft_interval: None,
             #[cfg(feature = "native")]
             ft_norm_parts: None,
@@ -4488,6 +4501,8 @@ impl GpuTrainer {
             self.l3_b_grad = zeros_f32(l3_b_n)?;
         }
         self.step_count = 0;
+        #[cfg(feature = "native")]
+        self.mark_ft_moment_rows(true)?;
         self.sync_stack_forward_weights()?;
         Ok(())
     }
@@ -4676,7 +4691,8 @@ impl GpuTrainer {
 
     /// raw checkpoint format の全 weight group を format の group 順 (= ft_w, ft_b,
     /// l1_w, l1_b, l1_shared_weight, l1_shared_bias, l2_w, l2_b, l3_w, l3_b, PSQT 有効時は末尾に psqt_w)
-    /// で返す (save / load / roundtrip 比較で iterate する immutable view)。`grad` は
+    /// で返す (save / load / roundtrip 比較で iterate する immutable view)。device から読むときは
+    /// 先に `store_ft_idle_moments` で FT の moment を現在の step の値にする。`grad` は
     /// resume に不要なので含めない。
     ///
     /// `ft_w` は `m` / `v` が `--fp16-opt-state` で `f16` ([`MomentBuf`]) になり buffer
@@ -4807,6 +4823,8 @@ impl GpuTrainer {
     pub(crate) fn raw_checkpoint_state_to_host(
         &self,
     ) -> Result<LayerStackRawCheckpointState, Box<dyn std::error::Error>> {
+        #[cfg(feature = "native")]
+        self.store_ft_idle_moments()?;
         let groups = self
             .raw_ckpt_group_sources()
             .iter()
@@ -4902,6 +4920,8 @@ impl GpuTrainer {
         }
         #[cfg(feature = "native")]
         self.check_ft_window_closed()?;
+        #[cfg(feature = "native")]
+        self.store_ft_idle_moments()?;
         let ft_out = self.ws.ft_out;
         // PSQT 有り ckpt は `[..., num_buckets, num_buckets]` (5 dims) で PSQT 無し
         // (4 dims) と弁別する。PSQT 無し ckpt を PSQT 有り設定で `--resume` すると
@@ -5095,6 +5115,8 @@ impl GpuTrainer {
         }
 
         self.step_count = header.step_count;
+        #[cfg(feature = "native")]
+        self.mark_ft_moment_rows(true)?;
         self.qat_warmup_steps = header.qat_warmup_steps;
         self.lr_total_steps = header.lr_total_steps;
         self.sync_stack_forward_weights()?;
@@ -11539,7 +11561,11 @@ mod ft_interval;
 #[cfg(feature = "native")]
 mod kept_rows;
 #[cfg(feature = "native")]
+mod lazy_moments;
+#[cfg(feature = "native")]
 mod optimizer_rows;
+#[cfg(all(test, feature = "native"))]
+mod option_combination_tests;
 #[cfg(feature = "native")]
 pub(crate) use optimizer_rows::OptimizerRows;
 #[cfg(all(test, feature = "native"))]

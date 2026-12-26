@@ -2174,6 +2174,14 @@ pub(crate) struct SpeedArgs {
     #[arg(long, default_value_t = 0, value_name = "N")]
     pub(crate) ft_dense_rows: usize,
 
+    /// Do not write the optimizer moments of FT rows without a gradient; decay them by the
+    /// elapsed steps when they are read next. Only rounding changes: with --fp16-opt-state the
+    /// moments of an idle row are rounded once instead of on every step. Saving a checkpoint
+    /// writes the decayed moments. Conflicts with --freeze-ft, --psqt and --precision-steps; a
+    /// partial --threat-width must be divisible by 8.
+    #[arg(long)]
+    pub(crate) ft_lazy_moments: bool,
+
     /// Update the FT weights only once per K steps (1, 2, 3 or 6; 1 disables), from the sum of
     /// the K gradients. Learning rates, weight decay and norm-loss of the skipped steps are
     /// applied together, and the second moment uses the square of the sum. The FT bias and the
@@ -2225,6 +2233,7 @@ impl SpeedArgs {
             fuse_ft_forward_post: self.fuse_ft_forward_post,
             fuse_layerstack_tail: self.fuse_layerstack_tail,
             ft_dense_rows: (self.ft_dense_rows > 0).then_some(self.ft_dense_rows),
+            ft_lazy_moments: self.ft_lazy_moments,
             ft_update_interval: (self.ft_update_interval.constant() != Some(1))
                 .then(|| self.ft_update_interval.clone()),
             ft_u8_activation: self.ft_u8_activation,

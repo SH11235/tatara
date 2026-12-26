@@ -1,3 +1,4 @@
+use nnue_train::experiment::SpeedOptions;
 use nnue_train::trainer::{OutputFormat, TrainerBackend};
 use shogi_features::{FeatureSet, FeatureSetSpec, ThreatProfile};
 
@@ -12,7 +13,11 @@ fn train(t: &mut GpuTrainer, steps: usize) -> Result<(), Box<dyn std::error::Err
     for (i, score) in batch.score.iter_mut().enumerate() {
         *score = i as f32 * 31.0 - 900.0;
     }
+    let rows = t.feature_set.ft_in() as i32;
     for _ in 0..steps {
+        for index in batch.stm_indices.iter_mut().chain(&mut batch.nstm_indices) {
+            *index = (*index + 57).rem_euclid(rows);
+        }
         assert!(t.step(&batch.as_ref(), 1e-2, 0.0, LOSS)?.is_finite());
     }
     TrainerBackend::flush_pending_loss(t)?;
@@ -30,10 +35,11 @@ fn snapshot_files_equal_direct_files() -> Result<(), Box<dyn std::error::Error>>
             .with_threat_profile(ThreatProfile::StepAttacker)
             .with_threat_width(width)
     };
-    for (spec, fp16, bounded) in [
-        (threat(64).with_ft_factorize(), true, true),
-        (threat(FT_OUT).with_ft_factorize(), true, false),
-        (threat(FT_OUT), false, true),
+    for (spec, fp16, bounded, steps, lazy) in [
+        (threat(64).with_ft_factorize(), true, true, 7, false),
+        (threat(64).with_ft_factorize(), true, true, 6, true),
+        (threat(FT_OUT).with_ft_factorize(), true, false, 7, true),
+        (threat(FT_OUT), false, true, 7, false),
     ] {
         let mut t = GpuTrainer::new(
             &ctx,
@@ -64,7 +70,13 @@ fn snapshot_files_equal_direct_files() -> Result<(), Box<dyn std::error::Error>>
             t.enable_ft_weight_qat()?;
         }
         t.sync_ft_forward_weights()?;
-        train(&mut t, 7)?;
+        t.configure_speed(SpeedOptions {
+            ft_lazy_moments: lazy,
+            ..Default::default()
+        })?;
+        train(&mut t, steps)?;
+        // A step that is a lookahead leaves the slow weights in the master's buffer.
+        assert_eq!(t.ft_slow_in_master, steps == 6);
 
         let dir = std::env::temp_dir().join(format!("tatara-snapshot-{}", std::process::id()));
         std::fs::create_dir_all(&dir)?;
@@ -74,11 +86,11 @@ fn snapshot_files_equal_direct_files() -> Result<(), Box<dyn std::error::Error>>
             net_id: "net",
             recipe_fingerprint: Some(5),
         };
-        t.save_checkpoint(&path("direct.bin"), Some(16), OutputFormat::Tatara)?;
-        t.save_resume_checkpoint(&path("direct.ckpt"), 3, &producer, Some(9))?;
         let mut snapshot = t
             .snapshot_checkpoint(3, &producer, Some(9))?
             .ok_or("the trainer has no snapshot")?;
+        t.save_checkpoint(&path("direct.bin"), Some(16), OutputFormat::Tatara)?;
+        t.save_resume_checkpoint(&path("direct.ckpt"), 3, &producer, Some(9))?;
         train(&mut t, 6)?;
         t.save_resume_checkpoint(&path("later.ckpt"), 3, &producer, Some(9))?;
         std::thread::spawn({
@@ -97,7 +109,7 @@ fn snapshot_files_equal_direct_files() -> Result<(), Box<dyn std::error::Error>>
         assert!(read("snapshot.ckpt")? == read("direct.ckpt")?);
         assert!(read("later.ckpt")? != read("direct.ckpt")?);
         t.load_raw_checkpoint(&path("snapshot.ckpt"), false)?;
-        assert_eq!(t.step_count, 7);
+        assert_eq!(t.step_count, steps as u64);
         std::fs::remove_dir_all(&dir)?;
     }
     Ok(())

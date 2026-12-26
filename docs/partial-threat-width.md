@@ -126,6 +126,7 @@ backend and can be combined when the requirements of each are met.
 | `--fuse-ft-forward-post` | Computes the FT sums and the L1 inputs in one pass | `--qat dense`, `--ft-i8-clamp` |
 | `--fuse-layerstack-tail` | Computes L2, L3, the loss and their gradients in one kernel | `--qat dense`, `--layerstack-head dense-concat`, 16, 32, 48, 64 or 80 L1 outputs, at most 64 L2 outputs |
 | `--ft-dense-rows N` | Sums the FT gradient of about the N most frequent rows with a matrix product; N is a multiple of 128 up to 4096 | `--ft-grad-keep` below 1, `--ft-fp16-out`, `--ft-out` and `--threat-width` divisible by 8; conflicts with `--freeze-ft`, `--psqt` and `--precision-steps` |
+| `--ft-lazy-moments` | Leaves the stored optimizer moments of FT rows without a gradient as they are and decays them by the elapsed steps at their next use | A partial `--threat-width` must be divisible by 8; conflicts with `--freeze-ft`, `--psqt` and `--precision-steps` |
 
 `--blocking-gpu-wait` changes no computation. The threads that wait for the loss
 of a step or for an input transfer sleep instead of polling, which frees up to

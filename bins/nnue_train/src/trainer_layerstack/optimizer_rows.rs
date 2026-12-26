@@ -51,6 +51,7 @@ mod tests {
     };
     use super::super::*;
     use super::*;
+    use nnue_train::experiment::SpeedOptions;
 
     const LR: f32 = 1e-3;
     const LOSS: LossKind = LossKind::Sigmoid { scale: 1.0 / 600.0 };
@@ -79,15 +80,22 @@ mod tests {
         }
     }
 
-    /// Both optimizer kernels give the same bits for every row count. Only the column norm
+    /// All four optimizer kernels give the same bits for every row count. Only the column norm
     /// sums, which add `f32` parts, may round differently.
     #[test]
     fn row_counts_give_the_same_bits() -> std::result::Result<(), Box<dyn std::error::Error>> {
         let ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(3)?;
-        for (interval, threat_width) in
-            [(None, 64), (None, FT_OUT), (Some(3), 64), (Some(3), FT_OUT)]
-        {
-            let case = format!("{interval:?} {threat_width}");
+        for (interval, ft_lazy_moments, threat_width) in [
+            (None, false, 64),
+            (None, false, FT_OUT),
+            (Some(3), false, 64),
+            (Some(3), false, FT_OUT),
+            (None, true, 64),
+            (None, true, FT_OUT),
+            (Some(3), true, 64),
+            (Some(3), true, FT_OUT),
+        ] {
+            let case = format!("{interval:?} {ft_lazy_moments} {threat_width}");
             let updates = |updates: u64| updates * interval.unwrap_or(1);
             let mut expected: Option<((FullState, _, _), Vec<f64>)> = None;
             let mut blocks = Vec::new();
@@ -100,7 +108,12 @@ mod tests {
                 let gather = PartialGather::Interleaved;
                 let mut t = trainer(&ctx, interval, gather, None, threat_width)?;
                 t.optimizer_rows = rows;
+                t.configure_speed(SpeedOptions {
+                    ft_lazy_moments,
+                    ..t.speed.clone()
+                })?;
                 assert_eq!(t.ft_interval.is_some(), interval.is_some());
+                assert_eq!(t.lazy_moments.is_some(), ft_lazy_moments);
                 assert!(t.ft_fused_optimizer_applies(1));
                 let n = t.feature_set.ft_weight_len(FT_OUT) - t.ft_threat_start();
                 blocks.push(ft_fused_launch_config(n, threat_width, rows)?.grid_dim.0);
