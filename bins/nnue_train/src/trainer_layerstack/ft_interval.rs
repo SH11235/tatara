@@ -287,20 +287,20 @@ impl GpuTrainer {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use nnue_train::experiment::SpeedOptions;
     use shogi_features::{FeatureSet, ThreatProfile};
 
-    const BATCH: usize = 64;
-    const FT_OUT: usize = 128;
+    pub(crate) const BATCH: usize = 64;
+    pub(crate) const FT_OUT: usize = 128;
     const LR: f32 = 1e-3;
     /// Rate of the checked window. With its decay and norm-loss factors it is large enough for
     /// every part of the update to show in the weights.
     const WINDOW_LR: f32 = 0.3;
     const LOSS: LossKind = LossKind::Sigmoid { scale: 1.0 / 600.0 };
 
-    fn trainer(
+    pub(crate) fn trainer(
         ctx: &std::sync::Arc<CudaContext>,
         interval: Option<u64>,
         gather: PartialGather,
@@ -513,7 +513,7 @@ mod tests {
                 weights: t.ft_w.to_host_vec(&t.stream)?,
                 momentum: t.ft_w_m.to_host_f32(&t.stream, FT_OPT_M_SCALE)?,
                 velocity: t.ft_w_v.to_host_f32(&t.stream, FT_OPT_V_SCALE)?,
-                slow: t.ft_w_slow.to_host_vec(&t.stream)?,
+                slow: t.ft_slow().to_host_vec(&t.stream)?,
             })
         }
     }
@@ -676,6 +676,142 @@ mod tests {
                     .is_finite()
             );
             assert_eq!(t.ft_window_is_open(), !t.step_count.is_multiple_of(6));
+        }
+        Ok(())
+    }
+
+    /// Positions that are all equal, so that no sum depends on the order of atomic updates. The
+    /// features change with `variant`.
+    pub(crate) fn uniform_batch(
+        spec: shogi_features::FeatureSetSpec,
+        variant: i32,
+        positions: usize,
+    ) -> BatchDataOwned {
+        let mut batch = BatchData::smoke_dummy(BATCH, spec);
+        batch.score.fill(500.0);
+        batch.nnz.fill(4);
+        batch.bucket_idx.fill(1);
+        let base = spec.base_ft_in() as i32;
+        for side in [&mut batch.stm_indices, &mut batch.nstm_indices] {
+            side.fill(-1);
+            for row in side.chunks_exact_mut(spec.max_active()) {
+                row[..4].copy_from_slice(&[0, 1 + variant, base, base + 1 + variant]);
+            }
+            side.truncate(positions * spec.max_active());
+        }
+        batch.n_pos = positions;
+        batch.nnz.truncate(positions);
+        batch.bucket_idx.truncate(positions);
+        batch.score.truncate(positions);
+        batch.wdl.truncate(positions);
+        batch
+    }
+
+    /// Checkpoint state and forward copy.
+    pub(crate) type FullState = (LayerStackRawCheckpointState, Vec<u16>);
+
+    pub(crate) fn full_state(t: &GpuTrainer) -> Result<FullState, Box<dyn std::error::Error>> {
+        let forward = t.partial_ft_w_h.as_ref().expect("packed forward weights");
+        Ok((
+            t.raw_checkpoint_state_to_host()?,
+            forward
+                .to_host_vec(&t.stream)?
+                .into_iter()
+                .map(f16::to_bits)
+                .collect(),
+        ))
+    }
+
+    /// A run that writes only the master on lookahead steps gives the same bits as one that
+    /// also copies it to the slow weights after each step, across superbatch ends with weight
+    /// clamping and a resume, for full and short batches.
+    #[test]
+    fn lookahead_writes_one_buffer() -> Result<(), Box<dyn std::error::Error>> {
+        let ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(4)?;
+        for (interval, threat_width) in [
+            (None, 64),
+            (Some(3), 64),
+            (Some(3), FT_OUT),
+            (Some(6), FT_OUT),
+        ] {
+            let create = || -> Result<GpuTrainer, Box<dyn std::error::Error>> {
+                let mut t = trainer(
+                    &ctx,
+                    interval,
+                    PartialGather::Interleaved,
+                    None,
+                    threat_width,
+                )?;
+                t.ft_weight_clamp_i8 = true;
+                t.threat_weight_clamp_i8 = true;
+                t.ft_weight_clamp_i8_interval = Some(0);
+                // The FP64 norm sums can round differently from run to run.
+                t.norm_loss_factor = None;
+                let mut weights = t.ft_w.to_host_vec(&t.stream)?;
+                let threat = t.ft_threat_start();
+                for start in [0, threat] {
+                    weights[start..start + 8].fill(1.4);
+                }
+                t.ft_w.copy_from_host(&t.stream, &weights)?;
+                t.ft_w_slow.copy_from_host(&t.stream, &weights)?;
+                t.sync_ft_forward_weights()?;
+                Ok(t)
+            };
+            let mut t = create()?;
+            let mut copying = create()?;
+            let spec = t.feature_set;
+            let initial = t.ft_w.cu_deviceptr();
+            for step in 1..=12_u64 {
+                let positions = if step % 5 == 0 { 48 } else { BATCH };
+                let batch = uniform_batch(spec, (step % 3) as i32, positions);
+                t.step(&batch.as_ref(), LR, 0.0, LOSS)?;
+                copying.step(&batch.as_ref(), LR, 0.0, LOSS)?;
+                copying.restore_ft_slow()?;
+                if matches!(step, 6 | 8 | 12) {
+                    t.finish_clamp_superbatch()?;
+                    copying.finish_clamp_superbatch()?;
+                }
+                match step {
+                    ..=6 => assert_eq!(t.ft_w.cu_deviceptr(), initial),
+                    7 => {}
+                    _ => assert_ne!(t.ft_w.cu_deviceptr(), initial),
+                }
+                if step != 7 {
+                    assert_eq!(t.ft_slow_in_master, matches!(step, 6 | 12), "step {step}");
+                }
+                assert!(!copying.ft_slow_in_master);
+                if !t.ft_window_is_open() {
+                    assert!(full_state(&t)? == full_state(&copying)?, "step {step}");
+                }
+            }
+
+            let path = std::env::temp_dir().join(format!(
+                "tatara-lookahead-{}-{interval:?}-{threat_width}.ckpt",
+                std::process::id()
+            ));
+            assert!(t.ft_slow_in_master);
+            t.save_raw_checkpoint(
+                &path,
+                1,
+                &CheckpointProducer::run_id_only("lookahead"),
+                None,
+            )?;
+            // The resumed trainer is itself just past a lookahead when it loads the file.
+            copying.ft_slow_in_master = true;
+            copying.load_raw_checkpoint(&path, false)?;
+            std::fs::remove_file(path)?;
+            assert!(!copying.ft_slow_in_master);
+            copying.sync_ft_forward_weights()?;
+            for step in 0..3 {
+                for trainer in [&mut t, &mut copying] {
+                    trainer.step(&uniform_batch(spec, step, BATCH).as_ref(), LR, 0.0, LOSS)?;
+                }
+            }
+            for trainer in [&mut t, &mut copying] {
+                trainer.finish_clamp_superbatch()?;
+                assert!(!trainer.ft_slow_in_master);
+            }
+            assert!(full_state(&t)?.0 == full_state(&copying)?.0);
         }
         Ok(())
     }

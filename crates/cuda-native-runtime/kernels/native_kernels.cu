@@ -2701,7 +2701,7 @@ static_assert(sizeof(FtUpdateWindow) == 28);
 // repeats the arithmetic of `norm_loss_apply`, `radam_step` / `native_radam_step_fp16`,
 // `ranger_lookahead_lerp` and `ft_fold_virtual*` in that order, so the result matches running
 // those kernels back to back. `norms` holds the per-column L2 norms of the weights before this
-// step. A factorizer comb reads virtual rows from `weights`, so the caller must finish the
+// step. A factorizer comb reads virtual rows from `output_weights`, so the caller must finish the
 // virtual-row range before launching the real-row range with a comb output.
 //
 // Each thread updates four adjacent columns of a row with vector accesses. The grid stride
@@ -2717,10 +2717,14 @@ static_assert(sizeof(FtUpdateWindow) == 28);
 // masked backward gather skips them, so they hold stale values. Rows at or above
 // `active_row_count` (factorizer virtual rows) always read the gradient.
 //
+// The updated weights go to `output_weights`, which is `weights` or a separate buffer. Factorizer
+// partners are read from it too, so that they are the updated virtual rows.
+//
 // flags: bit 0 = FP16 moment storage, bit 1 = norm-loss, bit 2 = lookahead,
 // bit 3 = active-row mask, bits 4..5 = forward output (0 none, 1 FP16 mirror, 2 FP16 comb,
 // 3 FP32 comb), bit 6 = norm accumulation, bit 7 = packed fold,
-// bit 8 = FT QAT, bit 9 = Threat rows for QAT.
+// bit 8 = FT QAT, bit 9 = Threat rows for QAT, bit 10 = scale 255, bit 11 = clamped int8 output,
+// bit 12 = do not store the slow weights, which a lookahead makes equal to the new weights.
 // A 16-block residency target caps register pressure to avoid local-memory spills.
 // `kWindowed` treats `gradient` as the sum over a window of steps and applies `window` in
 // place of the single-step norm-loss, decay and moment factors; `norms` then holds the
@@ -2732,6 +2736,7 @@ __device__ __forceinline__ void ft_fused_optimizer_body(
     void* velocity_storage,
     const float* gradient,
     float* slow_weights,
+    float* output_weights,
     const float* norms,
     double* column_sum_squared,
     const unsigned int* active_rows,
@@ -2868,7 +2873,7 @@ __device__ __forceinline__ void ft_fused_optimizer_body(
             w4[lane] = p;
             thread_sum_squared[lane] += p * p;
         }
-        ft_optimizer_store4(weights + i, w4);
+        ft_optimizer_store4(output_weights + i, w4);
         if (half_state) {
             ft_optimizer_store4(static_cast<__half*>(momentum_storage) + i, m4);
             ft_optimizer_store4(static_cast<__half*>(velocity_storage) + i, v4);
@@ -2876,7 +2881,7 @@ __device__ __forceinline__ void ft_fused_optimizer_body(
             ft_optimizer_store4(static_cast<float*>(momentum_storage) + i, m4);
             ft_optimizer_store4(static_cast<float*>(velocity_storage) + i, v4);
         }
-        if ((flags & 4U) != 0) {
+        if ((flags & 4U) != 0 && (flags & 4096U) == 0) {
             ft_optimizer_store4(slow_weights + i, slow4);
         }
         // Packed launches pass a row-to-partner map and a virtual block offset.
@@ -2889,7 +2894,7 @@ __device__ __forceinline__ void ft_fused_optimizer_body(
             : ~0ULL;
         float partner4[4] = {};
         if (partner != ~0ULL) {
-            ft_forward_load4(weights + partner, partner4);
+            ft_forward_load4(output_weights + partner, partner4);
             if (extra_base != 0) {
                 // Piece rows share one king factor, Threat rows share three square factors.
                 // Pin and hand rows can lack the entire group.
@@ -2899,7 +2904,7 @@ __device__ __forceinline__ void ft_fused_optimizer_body(
                     for (unsigned j = 0; j < count; ++j) {
                         const auto offset = static_cast<unsigned long long>(groups[j]) * ft_out;
                         float extra4[4];
-                        ft_forward_load4(weights + extra_base + offset + column, extra4);
+                        ft_forward_load4(output_weights + extra_base + offset + column, extra4);
                         #pragma unroll
                         for (unsigned lane = 0; lane < 4; ++lane) {
                             partner4[lane] = __fadd_rn(partner4[lane], extra4[lane]);
@@ -2951,6 +2956,8 @@ extern "C" __global__ __launch_bounds__(FT_FUSED_BLOCK_THREADS, 16) void ft_fuse
     unsigned long long,
     float* slow_weights,
     unsigned long long,
+    float* output_weights,
+    unsigned long long,
     const float* norms,
     unsigned long long,
     double* column_sum_squared,
@@ -2990,8 +2997,8 @@ extern "C" __global__ __launch_bounds__(FT_FUSED_BLOCK_THREADS, 16) void ft_fuse
     unsigned int flags
 ) {
     ft_fused_optimizer_body<false>(
-        weights, momentum_storage, velocity_storage, gradient, slow_weights, norms,
-        column_sum_squared, active_rows, active_row_count, active_row_base, forward_output,
+        weights, momentum_storage, velocity_storage, gradient, slow_weights, output_weights,
+        norms, column_sum_squared, active_rows, active_row_count, active_row_base, forward_output,
         fold_rows, fold_rows_len, extra_partners, extra_base, ft_bounds, ft_out, norm_width,
         piece_inputs, effect_bucket_factorize, element_begin, element_end,
         norm_learning_rate, norm_factor, norm_epsilon, learning_rate, step_size,
@@ -3010,6 +3017,8 @@ extern "C" __global__ __launch_bounds__(FT_FUSED_BLOCK_THREADS, 16) void ft_wind
     const float* gradient,
     unsigned long long,
     float* slow_weights,
+    unsigned long long,
+    float* output_weights,
     unsigned long long,
     const float* norms,
     unsigned long long,
@@ -3051,8 +3060,8 @@ extern "C" __global__ __launch_bounds__(FT_FUSED_BLOCK_THREADS, 16) void ft_wind
     FtUpdateWindow window
 ) {
     ft_fused_optimizer_body<true>(
-        weights, momentum_storage, velocity_storage, gradient, slow_weights, norms,
-        column_sum_squared, active_rows, active_row_count, active_row_base, forward_output,
+        weights, momentum_storage, velocity_storage, gradient, slow_weights, output_weights,
+        norms, column_sum_squared, active_rows, active_row_count, active_row_base, forward_output,
         fold_rows, fold_rows_len, extra_partners, extra_base, ft_bounds, ft_out, norm_width,
         piece_inputs, effect_bucket_factorize, element_begin, element_end,
         norm_learning_rate, norm_factor, norm_epsilon, learning_rate, step_size,
