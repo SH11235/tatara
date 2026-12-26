@@ -570,7 +570,9 @@ impl FeatureSetSpec {
         }
     }
 
-    /// Drop the training-only FT factorizer while preserving the real feature layout.
+    /// Drop the training-only FT factorizer and the packed full-width layout while preserving the
+    /// real feature rows. The layout is dropped because it does not change the weights, and an
+    /// exported spec has to equal the plain one.
     pub const fn without_ft_factorize(self) -> Self {
         Self {
             ft_factorize: false,
@@ -578,6 +580,7 @@ impl FeatureSetSpec {
             threat_square_factorize: false,
             king_region_factorize: false,
             king_relative: false,
+            packed_full_width: false,
             ..self
         }
     }

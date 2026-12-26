@@ -3410,6 +3410,33 @@ fn packed_rows_without_threat_match_default_training() -> Result<(), Box<dyn std
     Ok(())
 }
 
+#[cfg(feature = "native")]
+#[test]
+fn packed_rows_without_threat_export_yaneuraou() -> Result<(), Box<dyn std::error::Error>> {
+    use nnue_train::trainer::{OutputFormat, TrainerBackend};
+
+    let context = test_cuda_context()?;
+    let path = std::env::temp_dir().join(format!("tatara-packed-yo-{}.bin", std::process::id()));
+    let plain = FeatureSet::HalfKaHmMerged.spec();
+    let export = |feature_set| -> Result<_, Box<dyn std::error::Error>> {
+        let options = LayerStackTestOptions {
+            feature_set,
+            num_buckets: 9,
+            bucket_mode: BucketMode::KingRank9,
+            ..LayerStackTestOptions::standard()
+        };
+        let mut trainer = create_layerstack_trainer_with_options(&context, true, options)?;
+        trainer.save_checkpoint(&path, None, OutputFormat::Yaneuraou)?;
+        let bytes = std::fs::read(&path)?;
+        std::fs::remove_file(&path)?;
+        Ok(bytes)
+    };
+    for spec in [plain, plain.with_ft_factorize()] {
+        assert!(export(spec)? == export(spec.with_packed_rows())?);
+    }
+    Ok(())
+}
+
 #[test]
 fn freeze_ft_keeps_weights_through_norm_decay_and_lookahead()
 -> Result<(), Box<dyn std::error::Error>> {
