@@ -243,7 +243,7 @@ impl Hand {
     pub const EMPTY: Hand = Hand { counts: [0; 7] };
 
     /// 駒種のインデックス
-    const fn piece_index(pt: PieceType) -> Option<usize> {
+    pub(crate) const fn piece_index(pt: PieceType) -> Option<usize> {
         match pt {
             PieceType::Pawn => Some(0),
             PieceType::Lance => Some(1),
