@@ -623,8 +623,9 @@ impl GpuTrainer {
                 DenseOptimizerScratch::new(&self.stream, stacks + shared_and_biases)
             })
             .transpose()?;
-        self.ft_norm_parts = options
-            .ft_grad_keep_norm_in_post
+        self.kept_rows =
+            collect_unmet(&mut unmet, self.new_kept_rows(options.ft_grad_keep_from_l1))?;
+        self.ft_norm_parts = (options.ft_grad_keep_norm_in_post && !options.ft_grad_keep_from_l1)
             .then(|| {
                 DeviceBuffer::zeroed(
                     &self.stream,
@@ -674,6 +675,12 @@ impl GpuTrainer {
                     ));
                 }
             }
+        } else if o.ft_grad_keep_norm_in_post && o.ft_grad_keep_from_l1 {
+            notes.push(
+                "--ft-grad-keep-norm-in-post is inactive for the whole run: \
+                 --ft-grad-keep-from-l1 chooses the positions without that norm"
+                    .into(),
+            );
         } else if o.ft_grad_keep_norm_in_post && self.king_aux_weight != 0.0 {
             notes.push(
                 "--ft-grad-keep-norm-in-post is inactive for the whole run: --king-aux-weight \
@@ -743,24 +750,28 @@ impl GpuTrainer {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use nnue_train::init::LayerInit;
     use shogi_features::{FeatureSet, ThreatProfile};
 
-    const BATCH: usize = 64;
-    const FT_OUT: usize = 512;
+    pub(in crate::trainer_layerstack) const BATCH: usize = 64;
+    pub(in crate::trainer_layerstack) const FT_OUT: usize = 512;
     type NamedTensors = Vec<(&'static str, Vec<f32>)>;
 
     #[derive(Clone, Copy, Debug)]
-    struct Shape {
+    pub(in crate::trainer_layerstack) struct Shape {
         ft_out: usize,
         l1_out: usize,
         /// `None` for a feature set without Threat.
         threat_width: Option<usize>,
     }
 
-    const fn shape(ft_out: usize, l1_out: usize, threat_width: usize) -> Shape {
+    pub(in crate::trainer_layerstack) const fn shape(
+        ft_out: usize,
+        l1_out: usize,
+        threat_width: usize,
+    ) -> Shape {
         Shape {
             ft_out,
             l1_out,
@@ -841,11 +852,12 @@ mod tests {
         batch
     }
 
-    const LOSS: LossKind = LossKind::Sigmoid { scale: 1.0 / 600.0 };
+    pub(in crate::trainer_layerstack) const LOSS: LossKind =
+        LossKind::Sigmoid { scale: 1.0 / 600.0 };
 
     /// The integer FT forward and dense QAT, with weights large enough to reach both ends of
     /// the FT clamp.
-    fn integer_trainer(
+    pub(in crate::trainer_layerstack) fn integer_trainer(
         ctx: &std::sync::Arc<CudaContext>,
         shape: Shape,
     ) -> Result<GpuTrainer, Box<dyn std::error::Error>> {
@@ -880,7 +892,7 @@ mod tests {
     }
 
     /// `batch` with uneven feature counts, including a position without features.
-    fn uneven_batch(t: &GpuTrainer) -> BatchDataOwned {
+    pub(in crate::trainer_layerstack) fn uneven_batch(t: &GpuTrainer) -> BatchDataOwned {
         let mut batch = batch(t);
         let stride = t.feature_set.max_active();
         for (i, nnz) in batch.nnz.iter_mut().enumerate() {
@@ -952,7 +964,10 @@ mod tests {
     }
 
     /// The first `positions` positions of `batch`.
-    fn shortened(mut batch: BatchDataOwned, positions: usize) -> BatchDataOwned {
+    pub(in crate::trainer_layerstack) fn shortened(
+        mut batch: BatchDataOwned,
+        positions: usize,
+    ) -> BatchDataOwned {
         let stride = batch.stm_indices.len() / batch.n_pos;
         batch.n_pos = positions;
         batch.stm_indices.truncate(positions * stride);
@@ -1111,7 +1126,9 @@ mod tests {
         Ok(())
     }
 
-    fn gradient_bits(t: &GpuTrainer) -> Result<Vec<u16>, Box<dyn std::error::Error>> {
+    pub(in crate::trainer_layerstack) fn gradient_bits(
+        t: &GpuTrainer,
+    ) -> Result<Vec<u16>, Box<dyn std::error::Error>> {
         let mut bits = Vec::new();
         for side in [&t.ws.dft_stm_out_h, &t.ws.dft_nstm_out_h] {
             let values = side.as_ref().unwrap().to_host_vec(&t.stream)?;

@@ -165,6 +165,8 @@ struct FtPostGradL1Args {
     bias_gradient: u64,
     clamp_counter: u64,
     norm_parts: u64,
+    kept_factors: u64,
+    kept_slots: u64,
     padded_batch: u32,
     ft_dimension: u32,
     l1_outputs: u32,
@@ -178,7 +180,7 @@ struct FtPostGradL1Args {
 }
 
 #[cfg(feature = "native")]
-const _: () = assert!(std::mem::size_of::<FtPostGradL1Args>() == 128);
+const _: () = assert!(std::mem::size_of::<FtPostGradL1Args>() == 144);
 
 /// Whether the FT activation backward recomputes the L1 input gradient itself
 /// (`ft_post_grad_from_l1*`) instead of reading it from `dcombined_from_l1*`.
@@ -617,7 +619,7 @@ impl GpuTrainer {
         let factors = self
             .sampling
             .as_ref()
-            .map_or(&self.ft_w_grad, |s| &s.factors);
+            .map_or(&self.ft_w_grad, |s| self.gradient_row_factors(s));
         let window = self.ft_window_rows();
         let window_rows = window.unwrap_or(&ws.ft_active_rows);
         let base = self.feature_set.base_ft_in();
@@ -1058,8 +1060,11 @@ impl GpuTrainer {
         // The norm of the kernels for exactly 16 outputs needs the last block to be full.
         let short_norm =
             norm_parts.is_some() && !(ft_out / 2).is_multiple_of(FT_POST_FROM_L1_COLUMNS_PER_BLOCK);
-        let general =
-            l1_out > 32 || short_norm || (variant && l1_out != 16) || self.u8_activation();
+        let general = l1_out > 32
+            || short_norm
+            || (variant && l1_out != 16)
+            || self.u8_activation()
+            || self.kept_rows.is_some();
         macro_rules! launch_post_grad {
             (fp16, $args:tt) => {{
                 if l1_out == 16 {
@@ -1212,15 +1217,20 @@ impl GpuTrainer {
             }
         }
         if self.ft_fp16_out {
+            // The number of kept positions stays on the GPU; the ratio is its expected value.
+            let positions = match (&self.kept_rows, &self.sampling) {
+                (Some(_), Some(sampling)) => (b as f64 * f64::from(sampling.ratio())) as u64,
+                _ => b as u64,
+            };
             self.fp16_clamp_elems_written = self
                 .fp16_clamp_elems_written
-                .saturating_add(2_u64 * b as u64 * ft_out as u64);
+                .saturating_add(2 * positions * ft_out as u64);
         }
         Ok(())
     }
 
     /// `launch_ft_post_grad_from_l1` for one perspective with more than 32 L1 outputs, an inline
-    /// norm, byte activations or without the shared weights. Uses the smallest instance that holds the outputs.
+    /// norm, byte activations, only the kept positions or without the shared weights. Uses the smallest instance that holds the outputs.
     #[cfg(feature = "native")]
     fn launch_ft_post_grad_from_l1_max(
         &self,
@@ -1247,6 +1257,12 @@ impl GpuTrainer {
         let (norm_parts, norm_stride) = self
             .inline_ft_norm_parts()
             .map_or((0, 0), |(parts, stride)| (parts.cu_deviceptr(), stride));
+        let (kept_factors, kept_slots) = match (&self.kept_rows, &self.sampling) {
+            (Some(kept), Some(sampling)) => {
+                (sampling.factors.cu_deviceptr(), kept.slots.cu_deviceptr())
+            }
+            _ => (0, 0),
+        };
         let args = FtPostGradL1Args {
             l1_output_gradient_sorted: ws.dl1_total_sorted.cu_deviceptr(),
             permutation: ws.bucket_perm_dev.cu_deviceptr(),
@@ -1259,6 +1275,8 @@ impl GpuTrainer {
             bias_gradient: self.ft_b_grad.cu_deviceptr(),
             clamp_counter: self.fp16_clamp_counter.cu_deviceptr(),
             norm_parts,
+            kept_factors,
+            kept_slots,
             padded_batch: padded_b as u32,
             ft_dimension: ws.ft_out as u32,
             l1_outputs: ws.l1_out as u32,
@@ -1280,6 +1298,9 @@ impl GpuTrainer {
             shared_mem_bytes: 0,
         };
         debug_assert!(l1_input_gradient_fused(ws.l1_out));
+        if self.kept_rows.is_some() {
+            return self.launch_ft_post_grad_kept(args, config, bucket_only);
+        }
         // SAFETY: the pointers and sizes describe live allocations of the trainer, in FP16 for the
         // `_fp16` kernels. The byte activations of the `_u8` kernels fill half of an FP16
         // allocation, and the forward pass of the same step wrote them. The permutation holds each of the `b` rows once, so each block writes
@@ -2545,6 +2566,8 @@ pub(crate) struct GpuTrainer {
     dense_optimizer: Option<speed::DenseOptimizerScratch>,
     #[cfg(feature = "native")]
     dense_rows: Option<dense_rows::DenseRows>,
+    #[cfg(feature = "native")]
+    kept_rows: Option<kept_rows::KeptRows>,
     #[cfg(feature = "native")]
     /// `--ft-update-interval` の状態。1 なら `None`。
     ft_interval: Option<ft_interval::FtInterval>,
@@ -3871,6 +3894,8 @@ impl GpuTrainer {
             dense_optimizer: None,
             #[cfg(feature = "native")]
             dense_rows: None,
+            #[cfg(feature = "native")]
+            kept_rows: None,
             #[cfg(feature = "native")]
             ft_interval: None,
             #[cfg(feature = "native")]
@@ -8383,7 +8408,10 @@ impl GpuTrainer {
         let u8_activation = false;
         if l1_input_gradient_fused(self.ws.l1_out) {
             #[cfg(feature = "native")]
-            self.launch_ft_post_grad_from_l1(b, dft_scale)?;
+            {
+                self.draw_kept_rows(b, dft_scale)?;
+                self.launch_ft_post_grad_from_l1(b, dft_scale)?;
+            }
         } else if u8_activation {
             #[cfg(feature = "native")]
             self.launch_ft_post_grad_u8(b, dft_scale)?;
@@ -8605,7 +8633,7 @@ impl GpuTrainer {
         // written here nor read there (they take a zero gradient); every other consumer needs
         // the full overwrite.
         #[cfg(feature = "native")]
-        if let Some(sampling) = &self.sampling {
+        if let Some(sampling) = self.sampling.as_ref().filter(|_| self.kept_rows.is_none()) {
             sampling.draw(self, b)?;
             self.begin_dense_rows(b)?;
         }
@@ -8785,23 +8813,45 @@ impl GpuTrainer {
             }?;
             prof_tick!("phB_psum");
             // C: scatter_positions
-            unsafe {
-                // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
-                // stream の完了を待つ同期点まで生存する device allocation。
-                cuda_launch! {
-                    kernel: scatter_positions,
-                    stream: self.stream, module: self.module,
-                    config: cfg_active_features(b, max_active),
-                    args: [
-                        slice(idx_dev),
-                        slice(counts),
-                        slice(offsets),
-                        slice(self.ws.feat_write_ctr),
-                        slice(positions),
-                        b_u32, max_active as u32, index_rows as u32
-                    ]
-                }
-            }?;
+            #[cfg(feature = "native")]
+            let slots = self.kept_rows.as_ref().map(|kept| &kept.slots);
+            #[cfg(feature = "native")]
+            if let Some(slots) = slots {
+                // SAFETY: the filtered counts leave only kept positions, which have a slot.
+                unsafe {
+                    cuda_launch! {
+                        kernel: scatter_slots,
+                        stream: self.stream, module: self.module,
+                        config: cfg_active_features(b, max_active),
+                        args: [slice(idx_dev), slice(counts), slice(offsets),
+                               slice(self.ws.feat_write_ctr), slice(positions), slice(slots),
+                               b_u32, max_active as u32, index_rows as u32]
+                    }
+                }?;
+            }
+            #[cfg(feature = "native")]
+            let scattered = slots.is_some();
+            #[cfg(not(feature = "native"))]
+            let scattered = false;
+            if !scattered {
+                unsafe {
+                    // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は
+                    // stream の完了を待つ同期点まで生存する device allocation。
+                    cuda_launch! {
+                        kernel: scatter_positions,
+                        stream: self.stream, module: self.module,
+                        config: cfg_active_features(b, max_active),
+                        args: [
+                            slice(idx_dev),
+                            slice(counts),
+                            slice(offsets),
+                            slice(self.ws.feat_write_ctr),
+                            slice(positions),
+                            b_u32, max_active as u32, index_rows as u32
+                        ]
+                    }
+                }?;
+            }
             prof_tick!("phC_scat");
             #[cfg(feature = "native")]
             if let Some(stm) = interleaved {
@@ -8836,7 +8886,7 @@ impl GpuTrainer {
                                     args: [slice(stm_grad), slice(stm.positions), slice(stm.offsets),
                                            slice(nstm_grad), slice(positions), slice(offsets),
                                            slice(self.ft_w_grad), slice(self.partial_ft_shape), dft_inv_scale,
-                                           slice(self.ws.ft_active_rows), slice(sampling.factors),
+                                           slice(self.ws.ft_active_rows), slice(self.gradient_row_factors(sampling)),
                                            slice(window_rows)]
                                 }
                             } else {
@@ -8846,7 +8896,7 @@ impl GpuTrainer {
                                     args: [slice(stm_grad), slice(stm.positions), slice(stm.offsets),
                                            slice(nstm_grad), slice(positions), slice(offsets),
                                            slice(self.ft_w_grad), slice(self.partial_ft_shape), dft_inv_scale,
-                                           slice(self.ws.ft_active_rows), slice(sampling.factors)]
+                                           slice(self.ws.ft_active_rows), slice(self.gradient_row_factors(sampling))]
                                 }
                             }
                         }?;
@@ -11486,6 +11536,8 @@ mod checkpoint_snapshot_tests;
 mod dense_rows;
 #[cfg(feature = "native")]
 mod ft_interval;
+#[cfg(feature = "native")]
+mod kept_rows;
 #[cfg(feature = "native")]
 mod optimizer_rows;
 #[cfg(feature = "native")]

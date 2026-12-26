@@ -266,6 +266,10 @@ pub struct SpeedOptions {
     /// 丸めが変わるので、学習の結果が少し変わる。
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub ft_u8_activation: bool,
+    /// FT の勾配に使う局面を、FT の勾配を求める前に L1 の勾配から選ぶ。選ぶ確率が変わり、
+    /// FT のバイアスの勾配も選んだ局面だけから求めるので、学習の結果が変わる。
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ft_grad_keep_from_l1: bool,
     /// 毎 step の loss と入力転送の完了を、CPU を使い続けずに眠って待つ。学習の結果は変わらない。
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub blocking_gpu_wait: bool,
