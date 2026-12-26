@@ -54,7 +54,7 @@
 use std::fs::OpenOptions;
 use std::io::{self, ErrorKind, IsTerminal, Write};
 use std::path::{Component, Components, Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use shogi_features::FeatureSetSpec;
@@ -292,6 +292,16 @@ impl<'a> CheckpointProducer<'a> {
     }
 }
 
+/// How the training thread and the device waited for each other.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StepTiming {
+    /// Time the training thread was blocked on the device.
+    pub gpu_wait: Duration,
+    /// Steps whose first launch was queued after the device had finished the previous step.
+    /// The first step after [`TrainerBackend::flush_pending_loss`] is not counted.
+    pub late_steps: u64,
+}
+
 /// 1 batch 分の training step を実行する backend。
 ///
 /// `bins/nnue_train::GpuTrainer` が impl する。本 trait を介すことで loop driver
@@ -342,6 +352,12 @@ pub trait TrainerBackend {
     /// 1 sb の loss 集計が正確になる。
     fn flush_pending_loss(&mut self) -> io::Result<f64> {
         Ok(0.0)
+    }
+
+    /// Returns and resets the device timing since the last call, or `None` when the backend
+    /// does not measure it.
+    fn take_step_timing(&mut self) -> Option<StepTiming> {
+        None
     }
 
     /// Prepare training state that changes at the start of superbatch `sb` (1-indexed).
@@ -1343,6 +1359,7 @@ where
         let sb_start = Instant::now();
         let mut sb_loss: f64 = 0.0;
         let mut sb_positions: u64 = 0;
+        let mut loader_wait = Duration::ZERO;
         let mut teacher_counts = if cfg.mix_sources.is_empty() {
             Vec::new()
         } else {
@@ -1367,7 +1384,10 @@ where
                     .into()
             };
 
-            let (batch, buckets) = loader.next_batch()?.ok_or_else(|| {
+            let wait_start = Instant::now();
+            let next = loader.next_batch()?;
+            loader_wait += wait_start.elapsed();
+            let (batch, buckets) = next.ok_or_else(|| {
                 io::Error::other(
                     "dataloader stopped supplying batches unexpectedly (workers exited without an error)",
                 )
@@ -1456,6 +1476,7 @@ where
         // で drain して sb_loss に加算することで、1 sb の loss 集計が正確になる
         // (同期 readback の default 実装は `0.0` を返すので no-op)。
         sb_loss += backend.flush_pending_loss()?;
+        let step_timing = backend.take_step_timing();
 
         let king_aux = backend.take_king_aux_metrics()?;
         let sb_secs = sb_start.elapsed().as_secs_f64().max(1e-9);
@@ -1562,7 +1583,7 @@ where
         });
 
         println!(
-            "[train] superbatch {}/{} | loss {:.6} | {:.0} pos/s | lr {:.4e} | wdl {:.3} | sb {:.1}s | ETA {}{}{}",
+            "[train] superbatch {}/{} | loss {:.6} | {:.0} pos/s | lr {:.4e} | wdl {:.3} | sb {:.1}s | ETA {}{}{} | loader_wait {:.2}s{}",
             sb,
             effective_target,
             mean_loss,
@@ -1573,6 +1594,12 @@ where
             format_hms(eta_secs),
             val_str,
             king_aux_str,
+            loader_wait.as_secs_f64(),
+            step_timing.map_or_else(String::new, |timing| format!(
+                " | gpu_wait {:.2}s | late_steps {}",
+                timing.gpu_wait.as_secs_f64(),
+                timing.late_steps
+            )),
         );
 
         for (source, count) in teacher_counts.iter().enumerate() {
@@ -1766,6 +1793,7 @@ where
                 ),
                 king_aux,
             );
+            log.record_waits(loader_wait, step_timing);
             if saved {
                 log.note_checkpoint(format!("{}-{}.bin", cfg.net_id, sb));
                 log.note_checkpoint(format!("{}-{}.ckpt", cfg.net_id, sb));
@@ -2327,6 +2355,7 @@ pub(crate) mod tests {
         write_checkpoints: bool,
         bucketless: bool,
         packed: bool,
+        step_timing: Option<StepTiming>,
         control_updates: Vec<(usize, PathBuf, String)>,
     }
 
@@ -2351,6 +2380,7 @@ pub(crate) mod tests {
                 write_checkpoints: false,
                 bucketless: false,
                 packed: false,
+                step_timing: None,
                 control_updates: vec![],
             }
         }
@@ -2371,6 +2401,10 @@ pub(crate) mod tests {
 
         fn completed_steps(&self) -> u64 {
             self.steps as u64
+        }
+
+        fn take_step_timing(&mut self) -> Option<StepTiming> {
+            self.step_timing
         }
 
         fn train_step(
@@ -3033,6 +3067,52 @@ pub(crate) mod tests {
             resumed.resume_input = crate::loader_state::ResumeInput::Restore;
             resumed.resume_superbatch_override = true;
             train(&resumed).unwrap();
+        }
+    }
+
+    #[test]
+    fn waits_of_the_training_thread_are_recorded_per_superbatch() {
+        for step_timing in [
+            None,
+            Some(StepTiming {
+                gpu_wait: Duration::from_millis(1_250),
+                late_steps: 2,
+            }),
+        ] {
+            let dir = temp_output_dir("waits");
+            let json_path = dir.join("experiment.json");
+            let mut logger = experiment_logger(json_path.clone(), "waits");
+            let mut backend = MockBackend::new();
+            backend.step_timing = step_timing;
+            run(
+                &mut backend,
+                &[sample_psv_path()],
+                &ShogiProgressKPAbs,
+                &ConstantLR { value: 1e-3 },
+                &ConstantWDL { value: 0.0 },
+                &TrainingConfig {
+                    output_dir: dir.clone(),
+                    end_superbatch: 2,
+                    ..base_cfg()
+                },
+                Some(&mut logger),
+            )
+            .unwrap();
+            let json: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&json_path).unwrap()).unwrap();
+            let history = json["history"].as_array().unwrap();
+            assert_eq!(history.len(), 2);
+            for entry in history {
+                assert!(entry["loader_wait_secs"].as_f64().unwrap() >= 0.0);
+                if step_timing.is_some() {
+                    assert_eq!(entry["gpu_wait_secs"], 1.25);
+                    assert_eq!(entry["late_steps"], 2);
+                } else {
+                    assert!(entry.get("gpu_wait_secs").is_none());
+                    assert!(entry.get("late_steps").is_none());
+                }
+            }
+            std::fs::remove_dir_all(&dir).unwrap();
         }
     }
 
