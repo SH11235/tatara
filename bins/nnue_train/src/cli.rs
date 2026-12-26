@@ -400,6 +400,11 @@ pub(crate) struct Cli {
     #[arg(long, global = true, value_name = "PATH|none")]
     pub(crate) mix_score_override: Vec<PathBuf>,
 
+    /// In-check mask for each --mix-data file in matching order, written by the
+    /// in-check-mask subcommand. Use none for files without a mask. Requires --skip-in-check.
+    #[arg(long, global = true, value_name = "PATH|none")]
+    pub(crate) mix_in_check_mask: Vec<PathBuf>,
+
     /// Seed hashed with the mixed-stream position number to select each teacher.
     /// Teacher selection has no mutable random-generator state.
     #[arg(long, global = true, default_value_t = 0)]
@@ -711,6 +716,10 @@ pub(crate) struct Cli {
     /// Exclude positions where the side-to-move king is in check from all training teachers, including tree samples. Check detection uses --threads parallel workers with bounded read-ahead over all rows before sampling. Exclusion counts follow score and keep-rate/ply filters and include prefetched epochs. Validation data is unchanged. Normal input restore rejects changes; --resume-input restart and explicit --start-superbatch allow changes. Old checkpoints without a loader sidecar only warn.
     #[arg(long, global = true)]
     pub(crate) skip_in_check: bool,
+
+    /// Precomputed check results for --data, written by the in-check-mask subcommand from the same files in the same order. With --skip-in-check, the marked rows are excluded without decoding every row for check detection; the training stream and the exclusion counts stay the same. The mask depends only on the positions, so it also fits a teacher with the same rows and different scores. Startup checks its size and compares it with rows sampled across the teacher. When every teacher has a mask (see --mix-in-check-mask), no check workers are started. Requires --skip-in-check.
+    #[arg(long, global = true, value_name = "PATH")]
+    pub(crate) in_check_mask: Option<PathBuf>,
 
     /// Exclude rows marked by a bitmap from the primary --data training stream, including tree samples. Bit k (least significant first) of byte j marks physical row 8*j+k across --data files in order. Supply one bit per row, with zero padding in the last byte. Mixed teachers and validation data are unaffected. After score and keep-rate/ply filters, rows marked by the bitmap count toward skipped_by_mask before --skip-in-check and before per-bucket keep rates, so the count can include rows that bucket thinning would also drop. Normal input restore compares the SHA-256 of the whole bitmap, read at startup. Per-teacher counts appear in [sampling] logs and experiment.json results.
     #[arg(long, global = true, value_name = "PATH")]
@@ -1481,6 +1490,7 @@ impl Cli {
             ("--mix-keep-rate", self.mix_keep_rate.len()),
             ("--mix-dual-label-psv", self.mix_dual_label_psv.len()),
             ("--mix-score-override", self.mix_score_override.len()),
+            ("--mix-in-check-mask", self.mix_in_check_mask.len()),
         ] {
             let given = argv
                 .iter()
@@ -1520,6 +1530,11 @@ impl Cli {
                     .get(i)
                     .filter(|path| path.as_os_str() != "none")
                     .cloned(),
+                in_check_mask: self
+                    .mix_in_check_mask
+                    .get(i)
+                    .filter(|path| path.as_os_str() != "none")
+                    .cloned(),
                 dual_label_psv: match self.mix_dual_label_psv.get(i) {
                     Some(MixDualLabelPsvArg::All) => {
                         Some(nnue_train::dataloader::DualLabelMode::All)
@@ -1532,6 +1547,16 @@ impl Cli {
                 },
             })
             .collect()
+    }
+
+    /// 主教師・追加教師の順の王手の bitmap の basename。どの教師にも無ければ `None`。
+    #[cfg(feature = "gpu")]
+    pub(crate) fn in_check_mask_names(&self) -> Option<Vec<Option<String>>> {
+        let masks: Vec<_> = std::iter::once(self.in_check_mask.clone())
+            .chain(self.mix_sources().into_iter().map(|mix| mix.in_check_mask))
+            .map(|mask| mask.as_deref().map(crate::training::file_basename))
+            .collect();
+        masks.iter().any(Option::is_some).then_some(masks)
     }
 
     pub(crate) fn wdl_jitter(&self) -> nnue_train::wdl_jitter::WdlJitter {
@@ -1614,6 +1639,7 @@ impl Cli {
             ("--mix-keep-rate", self.mix_keep_rate.len()),
             ("--mix-dual-label-psv", self.mix_dual_label_psv.len()),
             ("--mix-score-override", self.mix_score_override.len()),
+            ("--mix-in-check-mask", self.mix_in_check_mask.len()),
         ] {
             if count != 0 && count != self.mix_data.len() {
                 return Err(format!(
@@ -1621,6 +1647,14 @@ impl Cli {
                     self.mix_data.len()
                 ));
             }
+        }
+        if !self.skip_in_check
+            && (self.in_check_mask.is_some() || !self.mix_in_check_mask.is_empty())
+        {
+            return Err("--in-check-mask and --mix-in-check-mask require --skip-in-check".into());
+        }
+        if self.in_check_mask.is_some() && self.data.is_empty() {
+            return Err("--in-check-mask requires --data".into());
         }
         if self
             .mix_dual_label_psv
@@ -1831,6 +1865,11 @@ pub(crate) enum ArchCommand {
     /// are honored; the machine-dependent `auto` resolves to 0 (direct sequential reading).
     #[command(name = "loader-digest")]
     LoaderDigest(LoaderDigestArgs),
+    /// Write the in-check mask of one teacher, for --in-check-mask or --mix-in-check-mask.
+    /// The teacher is the --data files in order; pass each --mix-data teacher as --data in its
+    /// own run. Uses --threads workers and no GPU.
+    #[command(name = "in-check-mask")]
+    InCheckMask(InCheckMaskArgs),
     /// Run the fixed native CUDA throughput benchmark and write a JSON report.
     #[cfg(any(feature = "oxide-parity", feature = "native"))]
     #[command(name = "native-bench")]
@@ -1851,12 +1890,23 @@ impl ArchCommand {
             ArchCommand::LoaderDigest(_) => {
                 unreachable!("loader-digest does not select a training architecture")
             }
+            ArchCommand::InCheckMask(_) => {
+                unreachable!("in-check-mask does not select a training architecture")
+            }
             #[cfg(any(feature = "oxide-parity", feature = "native"))]
             ArchCommand::NativeBench(_) => {
                 unreachable!("native-bench does not select a training architecture")
             }
         }
     }
+}
+
+#[derive(Args, Debug)]
+pub(crate) struct InCheckMaskArgs {
+    /// Mask file to write: one bit per row, least significant bit first, set when the
+    /// side-to-move king is in check. An existing file is replaced once the new mask is complete.
+    #[arg(long, value_name = "PATH")]
+    pub(crate) mask_output: PathBuf,
 }
 
 #[derive(Args, Debug)]

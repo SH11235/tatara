@@ -102,6 +102,7 @@ const NON_RECIPE_PARAMS: &[&str] = &[
     "trainer_backend",
     "ft_pair_rows",
     "threads",
+    "in_check_masks",
     "lr_gamma",
     "lr_step",
     "teacher_shuffle_buffer_mib",
@@ -475,6 +476,9 @@ pub struct Params {
     /// `--skip-mask` の basename・サイズ・ファイル全体の SHA-256。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skip_mask: Option<serde_json::Value>,
+    /// 主教師・追加教師の順の王手の bitmap の basename。使わない教師は `null`。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub in_check_masks: Option<Vec<Option<String>>>,
     /// PSV record 内の DL score 選択方式 (`all` / `gated`)。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dual_label_psv: Option<String>,
@@ -1173,6 +1177,7 @@ mod tests {
             score_override: None,
             score_override_mask: None,
             skip_mask: None,
+            in_check_masks: None,
             dual_label_psv: None,
             init_from: None,
             init_seed: None,

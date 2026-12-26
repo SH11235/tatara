@@ -800,6 +800,9 @@ pub(crate) fn run_training(
         ArchCommand::LoaderDigest(_) => {
             return Err("loader-digest must be dispatched before run_training".into());
         }
+        ArchCommand::InCheckMask(_) => {
+            return Err("in-check-mask must be dispatched before run_training".into());
+        }
         #[cfg(any(feature = "oxide-parity", feature = "native"))]
         ArchCommand::NativeBench(_) => {
             return Err("native-bench must be dispatched before training".into());
@@ -1592,6 +1595,7 @@ pub(crate) fn run_training(
         score_clamp_abs: cli.score_clamp_abs,
         score_source: cli.score_source().map(ScoreSource::to_path_buf),
         skip_mask: cli.skip_mask.clone(),
+        in_check_mask: cli.in_check_mask.clone(),
         mix_sources: cli.mix_sources(),
         mix_seed: cli.mix_seed,
         tree_sample_eval_only: cli.tree_sample_eval_only,
@@ -3077,6 +3081,7 @@ fn build_experiment_params(
             .as_deref()
             .map(nnue_train::loader_state::skip_mask_identity)
             .transpose()?,
+        in_check_masks: cli.in_check_mask_names(),
         teacher_shuffle_buffer_mib,
         teacher_shuffle,
         teacher_shuffle_seed: cli.teacher_shuffle_seed,
@@ -3715,6 +3720,7 @@ pub(crate) fn run_simple_training(
         score_clamp_abs: cli.score_clamp_abs,
         score_source: cli.score_source().map(ScoreSource::to_path_buf),
         skip_mask: cli.skip_mask.clone(),
+        in_check_mask: cli.in_check_mask.clone(),
         mix_sources: cli.mix_sources(),
         mix_seed: cli.mix_seed,
         tree_sample_eval_only: cli.tree_sample_eval_only,

@@ -81,6 +81,7 @@ pub(crate) fn run(cli: &Cli, args: &LoaderDigestArgs) -> Result<(), Box<dyn std:
             train_end_offset: file_size,
             monitor_active: false,
             skip_mask: cli.skip_mask.as_deref(),
+            in_check_mask: cli.in_check_mask.as_deref(),
             labels: LabelOptions {
                 score_source: cli.score_source(),
                 tree_sample_eval_only: cli.tree_sample_eval_only,

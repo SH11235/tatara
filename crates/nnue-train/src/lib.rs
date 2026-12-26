@@ -31,6 +31,7 @@
 //!   i16 score sidecar writer (`OrderedPsvLoader` / `ScoreSidecarWriter`)
 //! - `experiment`: 学習 run ごとの構造化ログ (experiment.json) を組み立て
 //!   incremental に書き出す (`ExperimentLogger` / `ExperimentDoc`)
+//! - `in_check_mask`: 王手局面の行を記録した bitmap の作成と照合
 //! - `init`: 重み初期化の汎用記述 (`Dist` / `Scale` / `LayerInit`) と決定論的
 //!   サンプラ (`sample`) + 各アーキの既定値 (`LayerStackInit::default_uniform` /
 //!   `SimpleInit::default_uniform`)。bin 側 trainer 構築子が初期重みを生成するのに使う
@@ -38,6 +39,7 @@
 pub mod artifact;
 pub mod dataloader;
 pub mod experiment;
+pub mod in_check_mask;
 pub mod init;
 pub mod optimizer;
 pub mod packed_indices;

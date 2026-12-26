@@ -558,6 +558,7 @@ fn bucket_assembly_preserves_sparse_rows_and_replays_partial_chunks() {
                         train_end_offset: 4000,
                         monitor_active: false,
                         skip_mask: None,
+                        in_check_mask: None,
                         labels: LabelOptions::default(),
                         teacher_shuffle_buffer_mib: 0,
                         teacher_shuffle: false,
@@ -735,6 +736,83 @@ fn parallel_check_read_ahead_preserves_sampling_and_restore() {
 }
 
 #[test]
+fn in_check_masks_replace_the_decoded_checks() {
+    for name in ["sample.psv", "sample.hcpe"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(name);
+        std::fs::write(&path, std::fs::read(fixture(name)).unwrap().repeat(3)).unwrap();
+        let end = teacher_data_bytes(&[&path]).unwrap();
+        let mask = dir.path().join("check.bits");
+        crate::in_check_mask::write(&[&path], &mask, 2, |_, _| {}).unwrap();
+        let open = |mask: Option<&Path>| {
+            let mut source = PsvEpochReader::new_range(&[&path], 0, end, None, None, None).unwrap();
+            source.configure_sampling(
+                Sampling {
+                    skip_in_check: true,
+                    keep_rate: 0.7,
+                    skip_seed: 38,
+                    ..Default::default()
+                },
+                None,
+            );
+            if let Some(mask) = mask {
+                source.set_in_check_mask(mask).unwrap();
+            }
+            source
+        };
+        let mut decoded = open(None);
+        let mut masked = open(Some(&mask));
+        for step in 0..700 {
+            let expected = decoded.next().unwrap();
+            let actual = masked.next().unwrap();
+            assert_eq!(
+                (actual.epoch, actual.record_index),
+                (expected.epoch, expected.record_index)
+            );
+            assert_eq!(
+                masked
+                    .sampling_counts
+                    .skipped_in_check
+                    .load(Ordering::Relaxed),
+                decoded
+                    .sampling_counts
+                    .skipped_in_check
+                    .load(Ordering::Relaxed)
+            );
+            if step == 37 {
+                let position = masked.position();
+                masked.restore(&position).unwrap();
+            }
+        }
+
+        // 照合の後で bit を全て立てると全行が除かれる。復号した結果は使わない。
+        let mut masked = open(Some(&mask));
+        std::fs::write(
+            &mask,
+            vec![0xff; std::fs::metadata(&mask).unwrap().len() as usize],
+        )
+        .unwrap();
+        assert!(masked.next_in_epoch().unwrap().is_none());
+
+        // 行数が同じでも内容の違う bitmap は開けない。
+        let mut wrong = open(None);
+        std::fs::write(
+            &mask,
+            vec![0; std::fs::metadata(&mask).unwrap().len() as usize],
+        )
+        .unwrap();
+        let error = wrong.set_in_check_mask(&mask).unwrap_err();
+        assert!(
+            error.to_string().contains("does not match teacher"),
+            "{error}"
+        );
+        std::fs::write(&mask, [0]).unwrap();
+        let error = wrong.set_in_check_mask(&mask).unwrap_err();
+        assert!(error.to_string().contains("has size 1 bytes"), "{error}");
+    }
+}
+
+#[test]
 fn parallel_checks_preserve_full_batches_across_resume_and_workers() {
     let path = fixture("sample.psv");
     for window in [0, 1] {
@@ -744,7 +822,14 @@ fn parallel_checks_preserve_full_batches_across_resume_and_workers() {
             } else {
                 vec![]
             };
-            let open = |threads, position: Option<&TeacherPosition>| {
+            let open_masked = |threads,
+                               position: Option<&TeacherPosition>,
+                               main_mask: Option<&Path>,
+                               mix_mask: Option<&Path>| {
+                let mut mixes = mixes.clone();
+                for mix in &mut mixes {
+                    mix.in_check_mask = mix_mask.map(Path::to_path_buf);
+                }
                 BucketedPrefetchedLoader::spawn_mixed_resumable(
                     &[&path],
                     BucketedLoaderOptions {
@@ -763,6 +848,7 @@ fn parallel_checks_preserve_full_batches_across_resume_and_workers() {
                         train_end_offset: 4000,
                         monitor_active: false,
                         skip_mask: None,
+                        in_check_mask: main_mask,
                         labels: Default::default(),
                         teacher_shuffle_buffer_mib: window,
                         teacher_shuffle: true,
@@ -773,6 +859,9 @@ fn parallel_checks_preserve_full_batches_across_resume_and_workers() {
                     position,
                 )
                 .unwrap()
+            };
+            let open = |threads, position: Option<&TeacherPosition>| {
+                open_masked(threads, position, None, None)
             };
             let collect = |loader: &mut BucketedPrefetchedLoader, count| {
                 let mut positions = Vec::new();
@@ -801,8 +890,38 @@ fn parallel_checks_preserve_full_batches_across_resume_and_workers() {
             drop(loader);
             actual.extend(collect(&mut open(4, Some(&position)), 17));
             assert_eq!(actual, expected);
+
+            let dir = tempfile::tempdir().unwrap();
+            let mask = dir.path().join("check.bits");
+            crate::in_check_mask::write(&[&path], &mask, 1, |_, _| {}).unwrap();
+            for (main, mix) in [
+                (Some(&*mask), None),
+                (None, Some(&*mask)),
+                (Some(&*mask), Some(&*mask)),
+            ] {
+                let mut loader = open_masked(4, None, main, mix);
+                let mut actual = collect(&mut loader, 7);
+                let position = loader.position().clone();
+                drop(loader);
+                actual.extend(collect(&mut open_masked(4, Some(&position), main, mix), 17));
+                assert_eq!(actual, expected);
+            }
         }
     }
+}
+
+#[test]
+fn check_workers_start_only_when_a_teacher_has_no_mask() {
+    let stop = Arc::new(AtomicBool::new(false));
+    let mask = Path::new("check.bits");
+    let open = |skip, masks: &[Option<&Path>]| {
+        shared_check_pool(skip, masks, 3, &stop)
+            .map(|pool| pool.map(|pool| pool.lock().unwrap().workers.len()))
+    };
+    assert_eq!(open(true, &[None, Some(mask)]).unwrap(), Some(3));
+    assert_eq!(open(true, &[Some(mask), Some(mask)]).unwrap(), None);
+    assert_eq!(open(false, &[None, None]).unwrap(), None);
+    assert!(open(false, &[None, Some(mask)]).is_err());
 }
 
 #[test]
