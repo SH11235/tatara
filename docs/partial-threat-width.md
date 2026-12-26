@@ -48,7 +48,7 @@ The training matrix is packed as `[piece real × L, Threat real × T, piece virt
 
 ## Faster training with changed updates
 
-Three options make training faster and also change what the network learns. All
+Four options make training faster and also change what the network learns. All
 are off by default. Compare playing strength before adopting them for a recipe.
 
 - `--ft-grad-keep R` (0.05 to 1) computes FT weight gradients from a random
@@ -82,6 +82,13 @@ are off by default. Compare playing strength before adopting them for a recipe.
   Threat width must be divisible by 8. It cannot be combined with `--freeze-ft`, `--psqt`, `--precision-steps`,
   `--ft-pair-rows` or an `--ft-weight-clamp-i8-interval` above 0. The default of
   1 updates on every step.
+- `--ft-u8-activation` stores the clamped FT activations as bytes in units of
+  1/255 instead of FP16, which halves the memory traffic of the FT outputs. The
+  L1 inputs stay the same. The FT gradient changes slightly: it is zero for
+  columns exactly at the levels 0 and 255, and the activations it is multiplied
+  by have no FP16 rounding. It requires `--qat dense` and `--ft-i8-clamp`, and
+  cannot be combined with a positive `--king-aux-weight`. Steps before both QATs
+  start keep FP16.
 
 `--ft-grad-keep` and `--ft-update-interval` can change during a run. A list such
 as `--ft-update-interval 6,3@120` starts with 6 and uses 3 from superbatch 120

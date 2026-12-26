@@ -1058,7 +1058,8 @@ impl GpuTrainer {
         // The norm of the kernels for exactly 16 outputs needs the last block to be full.
         let short_norm =
             norm_parts.is_some() && !(ft_out / 2).is_multiple_of(FT_POST_FROM_L1_COLUMNS_PER_BLOCK);
-        let general = l1_out > 32 || short_norm || (variant && l1_out != 16);
+        let general =
+            l1_out > 32 || short_norm || (variant && l1_out != 16) || self.u8_activation();
         macro_rules! launch_post_grad {
             (fp16, $args:tt) => {{
                 if l1_out == 16 {
@@ -1219,7 +1220,7 @@ impl GpuTrainer {
     }
 
     /// `launch_ft_post_grad_from_l1` for one perspective with more than 32 L1 outputs, an inline
-    /// norm or without the shared weights. Uses the smallest instance that holds the outputs.
+    /// norm, byte activations or without the shared weights. Uses the smallest instance that holds the outputs.
     #[cfg(feature = "native")]
     fn launch_ft_post_grad_from_l1_max(
         &self,
@@ -1280,9 +1281,31 @@ impl GpuTrainer {
         };
         debug_assert!(l1_input_gradient_fused(ws.l1_out));
         // SAFETY: the pointers and sizes describe live allocations of the trainer, in FP16 for the
-        // `_fp16` kernels. The permutation holds each of the `b` rows once, so each block writes
+        // `_fp16` kernels. The byte activations of the `_u8` kernels fill half of an FP16
+        // allocation, and the forward pass of the same step wrote them. The permutation holds each of the `b` rows once, so each block writes
         // its own cells of the gradient and of `norm_parts`.
         unsafe {
+            if self.u8_activation() {
+                match ws.l1_out {
+                    ..=16 => cuda_launch! {
+                        kernel: ft_post_grad_from_l1_max16_u8, stream: self.stream,
+                        module: self.module, config: config, args: [args]
+                    },
+                    17..=32 => cuda_launch! {
+                        kernel: ft_post_grad_from_l1_max32_u8, stream: self.stream,
+                        module: self.module, config: config, args: [args]
+                    },
+                    33..=48 => cuda_launch! {
+                        kernel: ft_post_grad_from_l1_max48_u8, stream: self.stream,
+                        module: self.module, config: config, args: [args]
+                    },
+                    _ => cuda_launch! {
+                        kernel: ft_post_grad_from_l1_max64_u8, stream: self.stream,
+                        module: self.module, config: config, args: [args]
+                    },
+                }?;
+                return Ok(());
+            }
             match (self.ft_fp16_out, bucket_only, ws.l1_out) {
                 (false, _, ..=48) => cuda_launch! {
                     kernel: ft_post_grad_from_l1_max48, stream: self.stream,
@@ -5159,6 +5182,21 @@ impl GpuTrainer {
                 }
                 .expect("FP16 output allocated");
                 #[cfg(feature = "native")]
+                if self.u8_activation() {
+                    let weights = self.partial_ft_w_h.as_ref().expect("FT weight levels");
+                    let bias = self.ft_b_qat.as_ref().expect("quantized FT bias");
+                    // SAFETY: as below, and byte activations fill half of the FP16 output.
+                    unsafe {
+                        cuda_launch! {
+                            kernel: partial_ft_forward_column_tile_i8_u8, stream: self.stream, module: self.module,
+                            config: ft_column_config(batch, ft_column_tiles(rows, 8)),
+                            args: [slice(weights), slice(indices), slice(self.ws.nnz_dev), slice(output),
+                                   slice(self.partial_ft_shape), batch_order, slice(order), slice(bias)]
+                        }
+                    }?;
+                    continue;
+                }
+                #[cfg(feature = "native")]
                 if let Some(half) = &self.partial_ft_w_h {
                     // SAFETY: the layout is selected from the packed widths and order covers this batch.
                     unsafe {
@@ -6107,6 +6145,20 @@ impl GpuTrainer {
         if self.ft_fp16_out {
             let stm = self.ws.ft_stm_out_h.as_ref().expect("FP16 FT output");
             let nstm = self.ws.ft_nstm_out_h.as_ref().expect("FP16 FT output");
+            if self.u8_activation() {
+                // SAFETY: as below, and byte activations fit in the FP16 allocations. FT widths
+                // are multiples of 16, so four columns stay on one side of each half.
+                unsafe {
+                    cuda_launch! {
+                        kernel: ft_post_perspective_fwd_u8_sorted, stream: self.stream, module: self.module,
+                        config: cfg_1d(b * ft_out / 4),
+                        args: [slice(stm), slice(nstm), slice(self.ws.bucket_inverse_perm_dev),
+                            slice(self.ws.combined_sorted), slice(self.qat_workspace().l1_inputs),
+                            b_u32, ft_out as u32, u32::from(write_combined)]
+                    }
+                }?;
+                return Ok(());
+            }
             if !write_combined {
                 macro_rules! launch_levels {
                     ($args:tt) => {
@@ -8325,9 +8377,16 @@ impl GpuTrainer {
         // `ft_b_grad` は両 path とも f32。stm: d_combined_offset = 0、nstm: = ft_out/2。
         // native backend (L1 出力 64 以下) は L1 入力勾配を buffer に置かず、勾配 kernel が
         // `dl1_total_sorted` と L1 重みからその場で計算する。
+        #[cfg(feature = "native")]
+        let u8_activation = self.u8_activation();
+        #[cfg(not(feature = "native"))]
+        let u8_activation = false;
         if l1_input_gradient_fused(self.ws.l1_out) {
             #[cfg(feature = "native")]
             self.launch_ft_post_grad_from_l1(b, dft_scale)?;
+        } else if u8_activation {
+            #[cfg(feature = "native")]
+            self.launch_ft_post_grad_u8(b, dft_scale)?;
         } else if self.ft_fp16_out {
             unsafe {
                 // SAFETY: kernel signature と args の個数・順序・型は一致し、渡す buffer は

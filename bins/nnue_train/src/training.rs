@@ -4048,6 +4048,7 @@ mod tests {
             ),
             (&["--ft-dense-rows", "256"], "ft_dense_rows", "256"),
             (&["--ft-update-interval", "3"], "ft_update_interval", "3"),
+            (&["--ft-u8-activation"], "ft_u8_activation", "true"),
             (&["--ft-qa", "255"], "ft_qa", "255"),
             (&["--ft-weight-qat"], "ft_weight_qat", "true"),
             (&["--ft-weight-clamp-i8"], "ft_weight_clamp_i8", "true"),

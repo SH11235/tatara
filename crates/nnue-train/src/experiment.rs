@@ -262,6 +262,10 @@ pub struct SpeedOptions {
     /// 変える他の項目と違い、学習の結果が変わる。superbatch で切り替える run では文字列になる。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ft_update_interval: Option<SuperbatchSchedule<u64>>,
+    /// FT の活性を、bias を足して 0..=255 に丸めた 1 byte の整数で保存する。勾配を通す列と
+    /// 丸めが変わるので、学習の結果が少し変わる。
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ft_u8_activation: bool,
     /// 毎 step の loss と入力転送の完了を、CPU を使い続けずに眠って待つ。学習の結果は変わらない。
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub blocking_gpu_wait: bool,
