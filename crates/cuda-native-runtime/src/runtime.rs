@@ -12,6 +12,7 @@ type CuStream = *mut c_void;
 type CuEvent = *mut c_void;
 
 const CUDA_SUCCESS: CuResult = 0;
+const CUDA_ERROR_NOT_READY: CuResult = 600;
 const CU_MEMHOSTALLOC_PORTABLE: u32 = 1;
 const CU_MEMHOSTALLOC_DEVICEMAP: u32 = 2;
 const CU_STREAM_NON_BLOCKING: u32 = 1;
@@ -36,6 +37,7 @@ unsafe extern "C" {
     fn cuEventDestroy_v2(event: CuEvent) -> CuResult;
     fn cuEventRecord(event: CuEvent, stream: CuStream) -> CuResult;
     fn cuEventSynchronize(event: CuEvent) -> CuResult;
+    fn cuEventQuery(event: CuEvent) -> CuResult;
     fn cuMemAlloc_v2(device_ptr: *mut CuDevicePtr, bytes: usize) -> CuResult;
     fn cuMemFree_v2(device_ptr: CuDevicePtr) -> CuResult;
     fn cuMemHostAlloc(host_ptr: *mut *mut c_void, bytes: usize, flags: u32) -> CuResult;
@@ -344,6 +346,16 @@ impl Event {
         set_current(&self.context)?;
         // SAFETY: raw is a live event owned by self.
         unsafe { check(cuEventSynchronize(self.raw)) }
+    }
+
+    /// Whether all work before the last [`Self::record`] has finished, without waiting for it.
+    pub fn query(&self) -> Result<bool> {
+        set_current(&self.context)?;
+        // SAFETY: raw is a live event owned by self.
+        match unsafe { cuEventQuery(self.raw) } {
+            CUDA_ERROR_NOT_READY => Ok(false),
+            code => check(code).map(|()| true),
+        }
     }
 }
 

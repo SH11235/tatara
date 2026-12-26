@@ -603,6 +603,15 @@ pub struct HistoryEntry {
     /// `--test-data` 指定時のみ `Some`。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub test_accuracy: Option<f64>,
+    /// 学習スレッドが次の batch の受け取りに使った秒数。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub loader_wait_secs: Option<f64>,
+    /// 学習スレッドが GPU の完了を待った秒数。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpu_wait_secs: Option<f64>,
+    /// GPU が前の step を終えて空いた後に発行した step の数。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub late_steps: Option<u64>,
 }
 
 /// Compiler and source information embedded in the trainer executable.
@@ -830,6 +839,9 @@ impl ExperimentLogger {
             king_aux,
             test_loss,
             test_accuracy,
+            loader_wait_secs: None,
+            gpu_wait_secs: None,
+            late_steps: None,
         });
 
         if mean_loss.is_finite()
@@ -864,6 +876,20 @@ impl ExperimentLogger {
             0.0
         };
         self.touch();
+    }
+
+    /// 直前の [`Self::record_superbatch`] の点に、学習スレッドの待ち時間を加える。
+    pub fn record_waits(
+        &mut self,
+        loader_wait: std::time::Duration,
+        step_timing: Option<crate::trainer::StepTiming>,
+    ) {
+        let seconds = |wait: std::time::Duration| wait.as_millis() as f64 / 1000.0;
+        if let Some(entry) = self.doc.history.last_mut() {
+            entry.loader_wait_secs = Some(seconds(loader_wait));
+            entry.gpu_wait_secs = step_timing.map(|timing| seconds(timing.gpu_wait));
+            entry.late_steps = step_timing.map(|timing| timing.late_steps);
+        }
     }
 
     /// checkpoint ファイル名を `checkpoints` の生成記録に追加する。

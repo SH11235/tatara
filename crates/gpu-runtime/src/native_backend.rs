@@ -141,6 +141,10 @@ impl CudaEvent {
     pub fn synchronize(&self) -> Result<()> {
         Ok(self.inner.synchronize()?)
     }
+
+    pub fn query(&self) -> Result<bool> {
+        Ok(self.inner.query()?)
+    }
 }
 
 pub struct CudaModule {
