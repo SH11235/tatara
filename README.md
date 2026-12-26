@@ -55,9 +55,10 @@ compare pos/s with and without `--all-optim`):
 ```sh
 # LayerStack (halfka-hm-merged, needs progress)
 cargo run --release --bin nnue-train -- \
-  --data /path/to/teacher.psv --progress-coeff /path/to/progress.bin \
+  --data /path/to/teacher.psv \
   --feature-set halfka-hm-merged --batch-size 65536 --superbatches 8 [--all-optim] \
-  layerstack --layerstack-head split-skip --ft-out {1536|768} --l1 {16|8} --l2 32
+  layerstack --layerstack-head split-skip --progress-coeff /path/to/progress.bin \
+  --ft-out {1536|768} --l1 {16|8} --l2 32
 
 # HalfKP (simple, no progress needed; the simple trainer requires --win-rate-model)
 cargo run --release --bin nnue-train -- \

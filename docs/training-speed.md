@@ -90,7 +90,7 @@ training.
 | Option | Effect | Main requirements | Speed |
 | --- | --- | --- | --- |
 | `--ft-grad-keep R` | Computes the FT weight gradient from a random subset of the positions | Trainable FT weights | See the [measured example](#measured-example) |
-| `--ft-update-interval K` | Updates the FT weights once per K steps | `--ft-grad-keep` below 1, `--optimizer ranger`, FP16 FT weights and activations | See the measured example |
+| `--ft-update-interval K` | Updates the FT weights once per K steps | `--ft-grad-keep` below 1, `--optimizer ranger`, FP16 FT weights and activations, no `--init-from` | See the measured example |
 | `--ft-i8-clamp` | Reads the FT weights as int8, clipped to ±127 | `--ft-weight-qat`, `--ft-qa 255`, FP16 FT weights and activations | See the measured example |
 | `--ft-u8-activation` | Stores the FT activations as bytes | `--qat dense`, `--ft-i8-clamp` | Alone, within measurement noise (about 2%) |
 | `--ft-grad-keep-from-l1` | Chooses the positions of `--ft-grad-keep` before the FT gradient is computed | `--ft-grad-keep` below 1, `--ft-fp16-out`, at most 64 L1 outputs | RTX 5090: about +6% with Threat width 512 and with full width |
@@ -104,7 +104,8 @@ already used `--ft-grad-keep`, `--ft-update-interval 3` and `--ft-i8-clamp`.
 
 ### Measured example
 
-RTX 3080 Ti, without Threat features, adding options one after another:
+RTX 3080 Ti, without Threat features, adding options one after another. Every
+row uses `--all-optim` and `--qat dense`:
 
 | Options | Million positions/s |
 | --- | ---: |
@@ -138,7 +139,7 @@ each are met.
 | `--l1-grad-from-levels` | Computes the L1 weight gradient from the integer L1 inputs | `--qat dense`, `--ft-fp16-out`, `--l1-shared-from-buckets=true` |
 | `--fuse-ft-forward-post` | Computes the FT sums and the L1 inputs in one pass | `--qat dense`, `--ft-i8-clamp` |
 | `--fuse-layerstack-tail` | Computes L2, L3, the loss and their gradients in one kernel | `--qat dense`, `--layerstack-head dense-concat`, 16, 32, 48, 64 or 80 L1 outputs, at most 64 L2 outputs |
-| `--ft-dense-rows N` | Sums the FT gradient of about the N most frequent rows with a matrix product; N is a multiple of 128 up to 4096, and 0 (the default) disables it | `--ft-grad-keep` below 1, `--ft-fp16-out`, a partial `--threat-width` divisible by 8; conflicts with `--freeze-ft`, `--psqt` and `--precision-steps` |
+| `--ft-dense-rows N` | Sums the FT gradient of about the N most frequent rows with a matrix product; N is a multiple of 128 up to 4096, and 0 (the default) disables it | `--ft-grad-keep` below 1, `--ft-fp16-out`; a partial `--threat-width` must be divisible by 8; conflicts with `--freeze-ft`, `--psqt` and `--precision-steps` |
 | `--ft-lazy-moments` | Leaves the stored optimizer moments of FT rows without a gradient as they are and decays them by the elapsed steps at their next use | A partial `--threat-width` must be divisible by 8; conflicts with `--freeze-ft`, `--psqt` and `--precision-steps` |
 
 `--l1-shared-from-buckets` is on by default.
@@ -184,6 +185,9 @@ Start with 0.5. Smaller values add much more variance. The default of 1 keeps
 every position. Values below 1 turn `--ft-pair-rows auto` off, and cannot be
 combined with `--freeze-ft` or a positive `--ft-pair-rows`.
 
+`--teacher-shuffle-seed` is also the seed of this choice, even without a shuffle
+window. Use the same seed to repeat a run.
+
 ### `--ft-update-interval`
 
 `--ft-update-interval K` (1, 2, 3 or 6) updates the FT weights once per K steps
@@ -196,11 +200,13 @@ A superbatch always ends with an update, even when its length is not a multiple
 of K. The first few steps of a new run, before the optimizer uses its variance
 estimate, also update every time.
 
-It requires `--optimizer ranger` (the default), `--ft-grad-keep` below 1,
+A K above 1 requires `--optimizer ranger` (the default), `--ft-grad-keep` below 1,
 `--ft-factorize` (on by default), `--ft-fp16` and `--ft-fp16-out`. A partial
-`--threat-width` must be divisible by 8. It cannot be combined with
-`--freeze-ft`, `--psqt`, `--precision-steps`, a positive `--ft-pair-rows` or an
-`--ft-weight-clamp-i8-interval` above 0. It does not bound the FT weights.
+`--threat-width` must be divisible by 8, and the environment variable
+`TATARA_PARTIAL_FOLD` must be unset or `fused`. It cannot be combined with
+`--init-from` (which turns the FT factorizer off), `--freeze-ft`, `--psqt`,
+`--precision-steps`, a positive `--ft-pair-rows` or an
+`--ft-weight-clamp-i8-interval` above 0. The option does not bound the FT weights.
 
 ### Changing the values during a run
 
@@ -228,7 +234,8 @@ start together with FT weight QAT, so nothing changes before
 
 It requires `--ft-weight-qat`, `--ft-qa 255`, `--ft-fp16` and `--ft-fp16-out`. A
 partial `--threat-width` must be divisible by 16, a position can have at most 257
-active features per perspective, and `TATARA_PARTIAL_FORWARD` must not be set.
+active features per perspective, and `TATARA_PARTIAL_FORWARD` must not be set. It
+cannot be combined with `--precision-steps`.
 
 `--ft-qa 255` changes the exported file: the engine has to support an FT scale of
 255, and `--output-format yaneuraou` cannot be used.
@@ -263,13 +270,14 @@ own scale, set by its largest value over both perspectives, so values below abou
 1/254 of that become zero. Rows summed by `--ft-dense-rows` keep FP16. It adds
 about 2 × batch size × `--ft-out` bytes of GPU memory.
 
-It requires `--ft-grad-keep` below 1, `--ft-fp16-out`, `--ft-out` up to 8192, a
-partial `--threat-width` divisible by 8, and a gather that reads both
-perspectives together. Automatic selection uses such a gather for most widths on
-GPUs with at least 80 MiB of L2; elsewhere set `TATARA_PARTIAL_GATHER` to
-`interleaved` or `interleaved-tile`. It cannot be combined with `--freeze-ft`,
-`--psqt` or `--precision-steps`. It can be combined with the other options of this
-section.
+It requires `--ft-grad-keep` below 1, `--ft-fp16-out`, `--ft-out` up to 8192, and
+a gather that reads both perspectives together. A partial `--threat-width` must be
+divisible by 8. Automatic selection uses such a gather on GPUs with at least
+80 MiB of L2, unless the widths are so large that it uses tile gather (see
+[Choosing the gather](#choosing-the-gather)). In all other cases, set
+`TATARA_PARTIAL_GATHER` to `interleaved` or `interleaved-tile`. The option cannot
+be combined with `--freeze-ft`, `--psqt` or `--precision-steps`. It can be
+combined with the other options of this section.
 
 It is meant for wide FT rows whose gradients do not fit in the L2 cache, and the
 gain varies with the GPU and the width. Compare it with and without the option.
@@ -386,10 +394,11 @@ rounding can differ, especially with TF32, so subsequent training can diverge.
 ### Choosing the gather
 
 A gather is the GPU kernel that sums the FT gradient for each feature row. The
-trainer chooses one from the L2 cache size, the batch size and the widths. With
-full-width Threat or without Threat features, a GPU with a large L2 uses
-interleaved tile gather when the kept FT gradients exceed L2 but 256 columns of
-them fit.
+trainer chooses one from the L2 cache size, the batch size and the widths. When
+`--ft-out` plus the Threat width (0 without Threat features) is 5120 or more, it
+uses tile gather on every GPU. Below that, with full-width Threat or without
+Threat features, a GPU with at least 80 MiB of L2 uses interleaved tile gather
+when the kept FT gradients exceed L2 but 256 columns of them fit.
 
 To compare gathers, set `TATARA_PARTIAL_GATHER` to `row`, `interleaved`, `tile`
 or `interleaved-tile`; the default is `auto`. The last two accept the threads and

@@ -59,7 +59,7 @@ information after uncommitted edits, clean the trainer and rebuild it with the
 features you need:
 
 ```bash
-cargo clean -p nnue-trainer
+cargo clean -p nnue-trainer --release
 cargo build -p nnue-trainer --release
 ```
 

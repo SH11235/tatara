@@ -136,8 +136,8 @@ YaneuraOu SFNN features, so weights are copied without reordering.
 | `HalfKaHmMerged` | `HalfKA_hm2(Friend)` | `halfkahm2` |
 
 The FT output (`ft_out`) must be a multiple of 32 and at most 8192. The L1 output
-(`l1_out`) and L2 output (`l2_out`) can be at most 4096. Build YaneuraOu for the
-same architecture: `YANEURAOU_ENGINE_SFNN_<key>_<ft_out>_<l1_out-1>_<l2_out>_k3k3`,
+(`l1_out`) can be at most 2049, and the L2 output (`l2_out`) at most 4096. Build
+YaneuraOu for the same architecture: `YANEURAOU_ENGINE_SFNN_<key>_<ft_out>_<l1_out-1>_<l2_out>_k3k3`,
 or the suffix `_progress<N>` for progress KP-abs. Only `HalfKaHmMerged` 1536-16-32
 with KingRank9 is written with YaneuraOu's default name `SFNN-1536`; every other
 network gets the generator's name in upper case.

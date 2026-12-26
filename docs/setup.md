@@ -87,8 +87,8 @@ machine code directly; on other supported GPUs it compiles the PTX at load time.
 - Set `TATARA_CUDA_COMPUTE` (for example `75` or `120`) only to override this
   selection.
 - Cargo does not notice a GPU change. After replacing the GPU or moving
-  `target/` to another machine, run `cargo clean -p cuda-native-runtime` and
-  rebuild.
+  `target/` to another machine, run
+  `cargo clean -p cuda-native-runtime --release` and rebuild.
 
 ## Resolving the CUDA toolkit root
 

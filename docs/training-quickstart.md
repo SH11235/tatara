@@ -229,7 +229,8 @@ its weighted input sum exceeds the bias magnitude. A wide zero-centered spread s
 
 You can also delay the rounding with `--ft-weight-qat-start-sb N`: superbatches before
 `N` use the unrounded weights, and the rounding turns on before the first step of
-superbatch `N` (also when resuming at or after `N`). `--eval-only` rejects this option.
+superbatch `N` (also when resuming at or after `N`). It requires `--ft-weight-qat`, and
+`N` must be from 1 to `--superbatches`. `--eval-only` rejects this option.
 
 ### Clamping FT weights to the i8 range
 
@@ -309,9 +310,9 @@ the subcommand; keep a repeated option such as `--data` on one side.
 | `--threads` | 16 | **Always set this.** The GPU is fast enough that the CPU dataloader easily becomes the bottleneck. Start from your CPU's physical core count; a small value such as 1 makes pos/s drop sharply. Use `NNUE_TRAIN_STEP_PROFILE=1` to see the h2d / fwd / bwd / optimizer breakdown and tune accordingly |
 | `--teacher-shuffle-buffer-mib` | 0 | Teacher-data read-ahead and shuffle window size in MiB, per window. The default 0 reads the teacher sequentially without windows (teachers are expected to be pre-shuffled on disk). A positive value enables double-buffered read-ahead plus per-epoch in-window shuffle; `auto` uses 1/16 of the smaller of total RAM and the cgroup limit (including nested cgroup v2 limits), capped at 4096 MiB per window. Two windows are used, so additional window memory (including record metadata) is approximately twice the effective value |
 | `--no-teacher-shuffle` | OFF | Disables only the within-window shuffle while retaining double-buffered sequential read-ahead. Use it to separate the effects of I/O read-ahead and reordering. Takes effect only when `--teacher-shuffle-buffer-mib > 0` |
-| `--teacher-shuffle-seed` | 0 | Base seed combined with the dataset epoch and window index (takes effect only when `--teacher-shuffle-buffer-mib > 0`). The same value reproduces each window permutation; training delivers decoded batches in input order even with multiple workers |
+| `--teacher-shuffle-seed` | 0 | Seed of the shuffle within each window, combined with the dataset epoch and window index. It affects the input order only when `--teacher-shuffle-buffer-mib > 0`. `--ft-grad-keep` below 1 also uses it to choose positions, with or without a window. The same value reproduces each window permutation; training delivers decoded batches in input order even with multiple workers |
 | `--test-tail-positions` | none | Reserve the last N positions of `--data` as a held-out validation set in the same file (see [Held-out validation](#held-out-validation)). Recommended whenever you want held-out validation |
-| `--test-positions` | none (all) | Maximum usable positions evaluated per superbatch with `--test-tail-positions` or `--test-data`. When omitted, every usable position in the held-out source is evaluated. The count rounds down to a multiple of 16 independently of the training batch size |
+| `--test-positions` | none (all) | Maximum usable positions evaluated per superbatch with `--test-tail-positions` or `--test-data`. When omitted, every usable position in the held-out source is evaluated. Must be at least 16. The count rounds down to a multiple of 16 independently of the training batch size |
 | `--bucket-mode` (`layerstack`) | progresskpabs | `progresskpabs` routes by the KP-absolute progress estimate. `progresskpabsq16` routes by the same estimate in integer Q16 arithmetic. `kingrank9` matches YaneuraOu KingRank9, requires 9 buckets, and rejects `--progress-coeff`. `spec` routes by `--bucket-spec` (see [Splitting buckets by position attributes](#splitting-buckets-by-position-attributes)) |
 | `--num-buckets` (`layerstack`) | 8 (9 for `kingrank9`; from the spec for `spec`) | In `progresskpabs` / `progresskpabsq16` mode, an integer in `[1, 64]`; positions route to `min(N-1, floor(progress * N))`. In `kingrank9` mode this must be 9. Pass `--num-buckets 9` to `--resume` / `--init-from` a 9-bucket checkpoint or `.bin` |
 
@@ -519,7 +520,8 @@ number in the mixed stream. A shuffle window, when enabled, is filled from the m
 
 **Score-only positions.** For positions without a game result, store result 0 (draw) and
 use `--wdl-ignore-draws` to train them on the score only. This also affects genuine draws in
-every teacher, but not wins and losses. `--wdl 0` trains every position on the score only.
+every teacher, but not wins and losses. `--wdl 0` trains every position on the score only,
+unless you also use `--wdl-cycle-delta` or WDL jitter.
 
 **Logs and records.** `[teacher-mix]` gives the counts and fractions of the batches actually
 used for training in each superbatch, without unread prefetched positions. Source 0 is the
@@ -592,6 +594,9 @@ teachers and run with or without a window; each teacher is read ahead by at most
 blocks of 4096 rows. One further thread shuffles the windows, whatever the value of
 `--threads`. Batches reach training in the same order for any number of workers. Lower bucket
 rates require decoding more candidates per training position.
+
+When training ends, the trainer waits for reads that are already in progress before it exits.
+On slow or stalled storage this can take a while.
 
 ### Teacher data requirements
 
@@ -717,8 +722,11 @@ precedence rules.
 
 If training stops because of a power loss, an OS restart or a killed process, you
 can resume it from the last saved checkpoint. You lose only the training done after
-that checkpoint: at most `--save-rate` (default 20) superbatches when the save
-completed. When a superbatch takes a long time, choose `--save-rate` from how much
+that checkpoint: at most `--save-rate` (default 20) superbatches if every save
+completed. With LayerStack, a stop while a checkpoint is still being written also
+loses the superbatches since the previous one (see
+[Reducing the work lost when training stops](#reducing-the-work-lost-when-training-stops)).
+When a superbatch takes a long time, choose `--save-rate` from how much
 time you can afford to lose.
 
 Before resuming, check the following:
@@ -765,7 +773,9 @@ original command if present:
 - `--init-from` and the options used with it, `--init-ft-only` and `--threat-ablate`
   (they cannot be combined with `--resume`). `--init-from` turns the FT factorizer off,
   so add `--no-ft-factorize` in its place; without it, the dimensions do not match the
-  checkpoint and training does not start.
+  checkpoint and training does not start. If the run took its bucket spec from the
+  `--init-from` file, also add `--bucket-mode spec --bucket-spec '<spec>'`: `--resume`
+  does not read the spec, and training stops at startup without it.
 - `--transfer-radam-momentum` (a run that moved from RAdam to SGD; keep
   `--optimizer sgd`).
 - `--lineage-kind` (if kept, its value is recorded; without it the trainer decides from
@@ -826,11 +836,14 @@ Regular saves also export quantised `.bin` files and are all kept by default.
 `--keep-checkpoints` applies only to regular saves.
 
 With `--latest-checkpoint-rate N`, a forced termination can cost up to N
-superbatches of work. On Unix, the trainer syncs the directory after each
+superbatches of work, plus what was trained while the last checkpoint was still
+being written. For example, with N = 1, a stop during superbatch 11 before the
+checkpoint of superbatch 10 is complete goes back to superbatch 9. On Unix, the trainer syncs the directory after each
 latest checkpoint. Regular saves write `.loader.json` without syncing its
 directory, whether or not the option is enabled. A power loss shortly
 after a regular save can therefore roll training back to the preceding latest
-checkpoint, costing up to about 2N superbatches of work. If a directory sync
+checkpoint, costing up to about 2N superbatches of work, plus the training done
+during an unfinished write. If a directory sync
 fails with an I/O error, the trainer warns and keeps the older pairs. On
 Windows, recovery goes back to the newest pair whose file replacements the OS
 made durable.
@@ -1044,7 +1057,7 @@ target/release/nnue-train --data <PSV> \
 | `kernel artifact nnue_train.{cubin,ptx,ll} not found` | Opt-in `oxide` builds only: build the kernels first with `bash scripts/build-kernels.sh`. For details, see [docs/setup.md](setup.md) |
 | `libcublas.so` link error at build time | The build did not find the CUDA Toolkit in `CUDA_TOOLKIT_PATH`, `CUDA_HOME`, `CUDA_PATH` or the standard locations such as `/usr/local/cuda`. Build again with `CUDA_TOOLKIT_PATH=/path/to/cuda-12.x` |
 | `libcublas.so` not found at run time | The dynamic loader does not know where the CUDA Toolkit is. Add its `lib64` directory to `LD_LIBRARY_PATH` or to the `ldconfig` settings |
-| `CUDA_ERROR_INVALID_PTX` (driver error 218) | The embedded PTX does not match the GPU. The default build detects the target with `nvidia-smi`, but the detected value is not tracked by Cargo — after swapping the GPU, rebuild with `cargo clean -p cuda-native-runtime` first. On opt-in `oxide` builds with a sub-Ampere GPU (sm_75), export `CUDA_OXIDE_TARGET=sm_75`, then rebuild and rerun |
+| `CUDA_ERROR_INVALID_PTX` (driver error 218) | The embedded PTX does not match the GPU. The default build detects the target with `nvidia-smi`, but the detected value is not tracked by Cargo — after swapping the GPU, rebuild with `cargo clean -p cuda-native-runtime --release` first. On opt-in `oxide` builds with a sub-Ampere GPU (sm_75), export `CUDA_OXIDE_TARGET=sm_75`, then rebuild and rerun |
 | pos/s extremely low (< 500K on an RTX 3080 Ti) | The end of each `[train] superbatch` line shows where the training thread waited: a large `loader_wait` means the dataloader cannot keep up, a large `gpu_wait` means the GPU is the limit, and `late_steps` counts steps queued after the GPU had already gone idle. Increase `--threads` (start from your physical core count, see [Key options](#key-options)) when the dataloader cannot keep up. `NNUE_TRAIN_STEP_PROFILE=1` prints the ms spent in each phase (h2d / fwd / bwd / optimizer) to stderr so you can see the breakdown |
 | rejected with `--batch-size must be a multiple of 16` | The tiled dense matmul kernels require `b % 16 == 0`, so the CLI rejects other values at startup. Pass a multiple of 16 (the default 16384 satisfies the condition) |
 

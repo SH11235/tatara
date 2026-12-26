@@ -349,8 +349,9 @@ The option requires training with `--data` on native CUDA LayerStack,
 HalfKA_hm-merged without effect buckets, an FT that is not frozen, and an FT
 width of at least 3. It can be combined with `--all-optim` and
 `--ft-fp16-out`, and with `--king-features pins` in builds that enable the
-`king-features` cargo feature (off by default). Use the same weight when
-resuming.
+`king-features` cargo feature (off by default). A positive weight cannot be
+combined with `--ft-u8-activation` or `--ft-grad-keep-from-l1`. Use the same
+weight when resuming.
 
 ## WDL lambda schedule
 
