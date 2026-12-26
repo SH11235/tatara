@@ -78,7 +78,7 @@ impl GpuTrainer {
                     && self.ft_fp16_out
                     && self.sampling.is_some()
                     && self.feature_set.ft_factorize(),
-                "--ft-update-interval requires --optimizer ranger, --ft-grad-keep below 1, --ft-fp16, --ft-fp16-out and --ft-factorize; a partial --threat-width must be divisible by 8",
+                "--ft-update-interval requires --optimizer ranger, --ft-grad-keep below 1, --ft-fp16, --ft-fp16-out and --ft-factorize; a partial --threat-width must be divisible by 8, and TATARA_PARTIAL_FOLD must be unset or fused",
             ),
             (
                 !self.freeze_ft
