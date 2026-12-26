@@ -5,6 +5,7 @@
 //! of the interval, which divides `RANGER_K` so that every lookahead falls on such a step, on every
 //! step before the variance estimate is usable, and at the end of a superbatch. The FT bias keeps its per-step update.
 use super::*;
+use nnue_train::superbatch_schedule::SuperbatchSchedule;
 
 /// Kernel parameter; must match `FtUpdateWindow` in `native_kernels.cu`.
 #[repr(C)]
@@ -57,18 +58,18 @@ pub(super) struct FtInterval {
 impl GpuTrainer {
     pub(super) fn new_ft_interval(
         &self,
-        interval: u64,
+        schedule: Option<&SuperbatchSchedule<u64>>,
     ) -> Result<Option<FtInterval>, Box<dyn std::error::Error>> {
-        if interval <= 1 {
+        let Some(interval) = schedule.and_then(|s| s.values().max()).filter(|&k| k > 1) else {
             return Ok(None);
-        }
+        };
         let packed_output = self.partial_threat()
             && self.partial_fold == PartialFold::Fused
             && self.partial_ft_w_h.is_some()
             && self.partial_ft_virtual_rows.is_some();
         speed::reject_unmet(&[
             (
-                RANGER_K.is_multiple_of(interval),
+                schedule.is_none_or(|s| s.values().all(|k| k > 0 && RANGER_K.is_multiple_of(k))),
                 "--ft-update-interval must be 1, 2, 3 or 6",
             ),
             (
@@ -101,6 +102,38 @@ impl GpuTrainer {
             norm_products: DeviceBuffer::zeroed(&self.stream, self.ws.ft_out)?,
             last_step: None,
         }))
+    }
+
+    /// Uses `interval` from the next step on. With 1 the trainer takes the path of a run without
+    /// update windows.
+    pub(super) fn set_ft_interval(&mut self, interval: u64) {
+        let window = self
+            .ft_interval
+            .take()
+            .or_else(|| self.idle_ft_interval.take())
+            .map(|window| FtInterval { interval, ..window });
+        if interval > 1 {
+            self.ft_interval = window;
+        } else {
+            self.idle_ft_interval = window;
+        }
+    }
+
+    /// Switches to the interval that the schedule gives superbatch `sb`.
+    pub(super) fn begin_ft_interval_superbatch(
+        &mut self,
+        sb: usize,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let Some(schedule) = &self.speed.ft_update_interval else {
+            return Ok(());
+        };
+        let interval = schedule.at(sb);
+        if interval != self.ft_interval.as_ref().map_or(1, |w| w.interval) {
+            self.check_ft_window_closed()?;
+            self.set_ft_interval(interval);
+            println!("[train] FT update interval {interval} from superbatch {sb}");
+        }
+        Ok(())
     }
 
     /// Learning rate of each packed optimizer range, in launch order.
@@ -348,9 +381,9 @@ pub(super) mod tests {
         t.ft_qa = FtQa::Qa255;
         t.configure_qat(Some(crate::qat::QatMode::Dense))?;
         t.enable_ft_weight_qat()?;
-        t.configure_ft_sampling(0.5, 91)?;
+        t.configure_ft_sampling(0.5_f32, 91)?;
         t.configure_speed(SpeedOptions {
-            ft_update_interval: interval,
+            ft_update_interval: interval.map(Into::into),
             ft_dense_rows: dense_rows,
             ..Default::default()
         })?;
@@ -813,6 +846,63 @@ pub(super) mod tests {
             }
             assert!(full_state(&t)?.0 == full_state(&copying)?.0);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn scheduled_interval_changes_at_superbatch_starts() -> Result<(), Box<dyn std::error::Error>> {
+        const STEPS: u64 = 7;
+        let ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(4)?;
+        let mut plain = trainer(&ctx, None, PartialGather::Tile, None, 64)?;
+        let mut scheduled = trainer(&ctx, None, PartialGather::Tile, None, 64)?;
+        // The second round starts at superbatch 3, like a resumed run.
+        for (superbatches, starts_plain) in [(1..=5, true), (3..=4, false)] {
+            scheduled.configure_speed(SpeedOptions {
+                ft_update_interval: Some("1,3@2,6@4,1@5".parse()?),
+                ..Default::default()
+            })?;
+            for sb in superbatches {
+                let interval = [1, 3, 3, 6, 1][sb - 1];
+                scheduled.begin_ft_qat_superbatch(sb)?;
+                assert_eq!(scheduled.ft_interval.is_none(), interval == 1);
+                assert_eq!(scheduled.idle_ft_interval.is_some(), interval == 1);
+                let mut deferred = 0;
+                for seed in 0..STEPS as i32 {
+                    let batch = batch(scheduled.feature_set, seed);
+                    scheduled.step(&batch.as_ref(), LR, 0.0, LOSS)?;
+                    deferred += u64::from(scheduled.ft_window_is_open());
+                    // Steps before the variance estimate is usable always update.
+                    if !(starts_plain && sb <= 2) {
+                        assert_eq!(
+                            scheduled.ft_window_is_open(),
+                            !scheduled.step_count.is_multiple_of(interval)
+                        );
+                    }
+                    if starts_plain && sb == 1 {
+                        plain.step(&batch.as_ref(), LR, 0.0, LOSS)?;
+                    }
+                }
+                assert_eq!(deferred > 0, interval > 1);
+                scheduled.finish_clamp_superbatch()?;
+                assert!(!scheduled.ft_window_is_open());
+                scheduled.weights_for_export()?;
+                if starts_plain && sb == 1 {
+                    let expected = plain.ft_w.to_host_vec(&plain.stream)?;
+                    let actual = scheduled.ft_w.to_host_vec(&scheduled.stream)?;
+                    // Two plain runs differ by up to 1e-9: their atomic sums add in any order.
+                    for (i, (e, a)) in expected.iter().zip(&actual).enumerate() {
+                        assert!((e - a).abs() <= 1e-7, "weight {i}: {a} {e}");
+                    }
+                }
+            }
+        }
+        // A switch must not drop the gradients of an open window.
+        scheduled.begin_ft_qat_superbatch(4)?;
+        while !scheduled.ft_window_is_open() {
+            let batch = batch(scheduled.feature_set, 1);
+            scheduled.step(&batch.as_ref(), LR, 0.0, LOSS)?;
+        }
+        assert!(scheduled.begin_ft_qat_superbatch(5).is_err());
         Ok(())
     }
 }

@@ -2526,6 +2526,9 @@ pub(crate) struct GpuTrainer {
     /// `--ft-update-interval` の状態。1 なら `None`。
     ft_interval: Option<ft_interval::FtInterval>,
     #[cfg(feature = "native")]
+    /// `--ft-update-interval` が 1 の superbatch の間、次に使う `ft_interval` を置く場所。
+    idle_ft_interval: Option<ft_interval::FtInterval>,
+    #[cfg(feature = "native")]
     ft_gradient_tiles_supported: bool,
     pub(crate) qat_mode: crate::qat::QatMode,
     #[cfg(feature = "native")]
@@ -3847,6 +3850,8 @@ impl GpuTrainer {
             dense_rows: None,
             #[cfg(feature = "native")]
             ft_interval: None,
+            #[cfg(feature = "native")]
+            idle_ft_interval: None,
             #[cfg(feature = "native")]
             ft_norm_parts: None,
             #[cfg(feature = "native")]
@@ -5787,7 +5792,12 @@ impl GpuTrainer {
     /// Turns on FT weight QAT at the configured superbatch; resuming at or past it turns it on before the first step.
     fn begin_ft_qat_superbatch(&mut self, sb: usize) -> std::io::Result<()> {
         #[cfg(feature = "native")]
-        self.begin_dense_rows_superbatch();
+        {
+            self.begin_dense_rows_superbatch();
+            self.begin_sampling_superbatch(sb);
+            self.begin_ft_interval_superbatch(sb)
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+        }
         let Some(start) = self.ft_weight_qat_start_sb else {
             return Ok(());
         };
@@ -9874,7 +9884,7 @@ mod tests {
         };
         let full = run(&mut trainer)?;
         assert!(full.iter().any(|&x| x != 0.0));
-        trainer.configure_ft_sampling(1.0, 7)?;
+        trainer.configure_ft_sampling(1.0_f32, 7)?;
         assert!(trainer.sampling.is_none());
         assert_eq!(
             full.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
@@ -9883,7 +9893,7 @@ mod tests {
                 .map(f32::to_bits)
                 .collect::<Vec<_>>()
         );
-        trainer.configure_ft_sampling(0.5, 7)?;
+        trainer.configure_ft_sampling(0.5_f32, 7)?;
         let sampled = run(&mut trainer)?;
         let active = trainer.ws.ft_active_rows.to_host_vec(&trainer.stream)?;
         let counts = trainer.gather_counts().to_host_vec(&trainer.stream)?;

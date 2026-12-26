@@ -17,7 +17,8 @@ struct ChosenRows {
 
 pub(super) struct DenseRows {
     count: usize,
-    /// Matrix rows. A kept position beyond them stays in the index.
+    /// Matrix rows in use, at most as many as allocated. A kept position beyond them stays in the
+    /// index.
     capacity: usize,
     /// `None` until the first training batch of a superbatch has been counted.
     chosen: Option<ChosenRows>,
@@ -96,21 +97,21 @@ impl GpuTrainer {
         ])?;
         let sampling = self.sampling.as_ref().expect("sampling is supported");
         let (batch, stream) = (self.ws.len_batch, &self.stream);
-        let capacity = matrix_rows(batch, sampling.ratio());
+        let allocated = self.dense_matrix_rows(sampling.largest_ratio());
         let slots = batch * self.ws.max_active;
         Ok(Some(DenseRows {
             count,
-            capacity,
+            capacity: self.dense_matrix_rows(sampling.ratio()),
             chosen: None,
             slots: DeviceBuffer::zeroed(stream, batch)?,
             used: DeviceBuffer::zeroed(stream, 1)?,
             factors: [
-                DeviceBuffer::zeroed(stream, capacity * count)?,
-                DeviceBuffer::zeroed(stream, capacity * count)?,
+                DeviceBuffer::zeroed(stream, allocated * count)?,
+                DeviceBuffer::zeroed(stream, allocated * count)?,
             ],
             gradients: [
-                DeviceBuffer::zeroed(stream, capacity * self.ws.ft_out)?,
-                DeviceBuffer::zeroed(stream, capacity * self.ws.ft_out)?,
+                DeviceBuffer::zeroed(stream, allocated * self.ws.ft_out)?,
+                DeviceBuffer::zeroed(stream, allocated * self.ws.ft_out)?,
             ],
             lists: [
                 DeviceBuffer::zeroed(stream, slots)?,
@@ -118,6 +119,19 @@ impl GpuTrainer {
             ],
             result: DeviceBuffer::zeroed(stream, count * self.ws.ft_out)?,
         }))
+    }
+
+    /// Rows of the matrix products for a keep ratio.
+    fn dense_matrix_rows(&self, ratio: f32) -> usize {
+        matrix_rows(self.ws.len_batch, ratio)
+    }
+
+    /// Fits the matrix products to a keep ratio of the schedule that sized the buffers.
+    pub(super) fn resize_dense_rows(&mut self, ratio: f32) {
+        let rows = self.dense_matrix_rows(ratio);
+        if let Some(dense) = &mut self.dense_rows {
+            dense.capacity = rows;
+        }
     }
 
     /// Forgets the chosen rows, so that the next training batch chooses them again.
@@ -263,6 +277,7 @@ impl GpuTrainer {
 mod tests {
     use super::*;
     use nnue_train::experiment::SpeedOptions;
+    use nnue_train::superbatch_schedule::SuperbatchSchedule;
     use shogi_features::{FeatureSet, ThreatProfile};
 
     const BATCH: usize = 256;
@@ -306,7 +321,7 @@ mod tests {
         )?;
         t.force_gather_for_test(gather)?;
         t.set_skip_optimizer_for_test(true);
-        t.configure_ft_sampling(0.5, 7)?;
+        t.configure_ft_sampling(0.5_f32, 7)?;
         t.sync_ft_forward_weights()?;
         Ok(t)
     }
@@ -560,6 +575,69 @@ mod tests {
                         let products = dense.result.to_host_vec(&t.stream)?;
                         let row = &products[threat * FT_OUT..][..FT_OUT];
                         assert!(row[width / 2..FT_OUT / 2].iter().any(|&v| v != 0.0));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Each superbatch must act like a run whose fixed ratio is the one of the schedule, also when
+    /// a resumed run starts in the middle.
+    #[test]
+    fn scheduled_keep_ratio_matches_fixed_runs() -> Result<()> {
+        let ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(4)?;
+        for (width, gather) in [(160, PartialGather::Tile), (FT_OUT, PartialGather::Tile)] {
+            let options = SpeedOptions {
+                ft_dense_rows: Some(128),
+                ..Default::default()
+            };
+            let mut scheduled = trainer(&ctx, width, gather)?;
+            let mut fixed = trainer(&ctx, width, gather)?;
+            for (superbatches, first) in [(1..=4, 0.2), (3..=5, 0.2)] {
+                scheduled.configure_ft_sampling(
+                    "0.2,0.5@2,0.35@4,0.75@5".parse::<SuperbatchSchedule<f32>>()?,
+                    7,
+                )?;
+                scheduled.configure_speed(options.clone())?;
+                assert_eq!(scheduled.sampling.as_ref().unwrap().ratio(), first);
+                for sb in superbatches {
+                    let (ratio, rows) =
+                        [(0.2, 128), (0.5, 192), (0.5, 192), (0.35, 192), (0.75, 256)][sb - 1];
+                    scheduled.begin_ft_qat_superbatch(sb)?;
+                    fixed.configure_ft_sampling(ratio, 7)?;
+                    fixed.configure_speed(options.clone())?;
+                    fixed.begin_ft_qat_superbatch(sb)?;
+                    let dense = scheduled.dense_rows.as_ref().unwrap();
+                    assert_eq!(dense.capacity, rows);
+                    assert_eq!(dense.gradients[0].len(), 256 * FT_OUT);
+                    assert_eq!(scheduled.sampling.as_ref().unwrap().ratio(), ratio);
+
+                    for positions in [BATCH, 80] {
+                        let batch = batch(scheduled.feature_set, sb, positions);
+                        let mut runs = Vec::new();
+                        for t in [&mut scheduled, &mut fixed] {
+                            t.step(&batch.as_ref(), 1e-3, 0.0, LOSS)?;
+                            let dense = t.dense_rows.as_ref().unwrap();
+                            assert!(dense.used.to_host_vec(&t.stream)?[0] > 0);
+                            runs.push((
+                                t.sampling
+                                    .as_ref()
+                                    .unwrap()
+                                    .gather_factors_for_test(&t.stream, batch.n_pos)?,
+                                t.ws.ft_active_rows.to_host_vec(&t.stream)?,
+                                t.ft_w_grad.to_host_vec(&t.stream)?,
+                            ));
+                        }
+                        assert_eq!(runs[0].0, runs[1].0);
+                        assert_eq!(runs[0].1, runs[1].1);
+                        let real = scheduled.feature_set.ft_weight_len(FT_OUT);
+                        let largest = runs[1].2.iter().fold(0.0_f32, |m, g| m.max(g.abs()));
+                        let expected: Vec<_> = runs[1].2[..real]
+                            .iter()
+                            .map(|&g| [f64::from(g), 1e-5 * f64::from(largest)])
+                            .collect();
+                        check(&scheduled, &runs[0].2, &expected, &runs[0].1);
                     }
                 }
             }

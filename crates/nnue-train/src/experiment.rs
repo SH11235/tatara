@@ -23,6 +23,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
+use crate::superbatch_schedule::SuperbatchSchedule;
+
 /// `nnue-lab` ExperimentJsonV1 と整合する schema 契約 version。producer (本
 /// トレーナー) 自身の version は [`Generator::version`] が別に持つ。
 ///
@@ -233,7 +235,7 @@ impl SamplingParams {
 
 /// 学習の速さのために計算の順序や精度、更新の頻度を変えるオプション。すべて無効が既定で、
 /// 無効な項目は記録に現れない。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct SpeedOptions {
     /// dense QAT で共有 L1 重みが 0 の step で、その内積を計算しない。
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -257,9 +259,9 @@ pub struct SpeedOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ft_dense_rows: Option<usize>,
     /// FT の重みを、この step 数ごとに勾配の和でまとめて更新する。計算の順序や精度だけを
-    /// 変える他の項目と違い、学習の結果が変わる。
+    /// 変える他の項目と違い、学習の結果が変わる。superbatch で切り替える run では文字列になる。
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub ft_update_interval: Option<u64>,
+    pub ft_update_interval: Option<SuperbatchSchedule<u64>>,
     /// 毎 step の loss と入力転送の完了を、CPU を使い続けずに眠って待つ。学習の結果は変わらない。
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub blocking_gpu_wait: bool,
@@ -372,8 +374,9 @@ pub struct Params {
     pub ft_weight_decay: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ft_weight_clamp_i8: Option<bool>,
+    /// FT の重みの勾配に使う局面の割合。superbatch で切り替える run では文字列になる。
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ft_grad_keep: Option<f32>,
+    pub ft_grad_keep: Option<SuperbatchSchedule<f32>>,
     #[serde(flatten)]
     pub speed: SpeedOptions,
     #[serde(default, skip_serializing_if = "Option::is_none")]

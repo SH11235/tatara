@@ -1,6 +1,9 @@
 use super::*;
+use nnue_train::superbatch_schedule::SuperbatchSchedule;
 
 pub(super) struct Sampling {
+    schedule: SuperbatchSchedule<f32>,
+    /// 現在の superbatch の割合。
     ratio: f32,
     seed: u64,
     pub(super) factors: DeviceBuffer<f32>,
@@ -24,15 +27,17 @@ pub(crate) fn search_config() -> LaunchConfig {
 impl GpuTrainer {
     pub(crate) fn configure_ft_sampling(
         &mut self,
-        ratio: f32,
+        ratio: impl Into<SuperbatchSchedule<f32>>,
         seed: u64,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        self.refresh_auto_interleaved_gather(ratio);
-        self.sampling = if ratio == 1.0 {
+        let schedule = ratio.into();
+        self.refresh_auto_interleaved_gather(schedule.at(1));
+        self.sampling = if schedule.constant() == Some(1.0) {
             None
         } else {
             Some(Sampling {
-                ratio,
+                ratio: schedule.at(1),
+                schedule,
                 seed,
                 factors: DeviceBuffer::zeroed(&self.stream, self.ws.len_batch)?,
                 counts: DeviceBuffer::zeroed(&self.stream, self.ws.len_batch)?,
@@ -40,6 +45,20 @@ impl GpuTrainer {
             })
         };
         Ok(())
+    }
+
+    /// Switches to the keep ratio that the schedule gives superbatch `sb`.
+    pub(super) fn begin_sampling_superbatch(&mut self, sb: usize) {
+        let Some(sampling) = &mut self.sampling else {
+            return;
+        };
+        let ratio = sampling.schedule.at(sb);
+        if ratio != sampling.ratio {
+            sampling.ratio = ratio;
+            self.resize_dense_rows(ratio);
+            self.refresh_auto_interleaved_gather(ratio);
+            println!("[train] FT gradient keep ratio {ratio} from superbatch {sb}");
+        }
     }
 
     pub(super) fn gather_counts(&self) -> &DeviceBuffer<i32> {
@@ -64,6 +83,10 @@ impl Sampling {
 
     pub(super) fn ratio(&self) -> f32 {
         self.ratio
+    }
+
+    pub(super) fn largest_ratio(&self) -> f32 {
+        self.schedule.values().fold(0.0, f32::max)
     }
 
     pub(super) fn draw(

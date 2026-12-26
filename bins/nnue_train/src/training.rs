@@ -718,11 +718,18 @@ pub(crate) fn validate_rescore_qat_forward(cli: &crate::cli::Cli) -> Result<(), 
 }
 
 pub(crate) fn validate_ft_sampling(cli: &crate::cli::Cli) -> Result<(), String> {
-    if !(0.05..=1.0).contains(&cli.ft_grad_keep) {
+    if !cli
+        .ft_grad_keep
+        .values()
+        .all(|ratio| (0.05..=1.0).contains(&ratio))
+    {
         return Err("--ft-grad-keep must be between 0.05 and 1".into());
     }
-    if cli.ft_grad_keep == 1.0 {
+    if cli.ft_grad_keep.constant() == Some(1.0) {
         return Ok(());
+    }
+    if cli.ft_grad_keep.values().any(|ratio| ratio == 1.0) {
+        return Err("--ft-grad-keep values of a superbatch schedule must be below 1".into());
     }
     if !cfg!(feature = "native")
         || !matches!(cli.arch, crate::cli::ArchCommand::LayerStack(_))
@@ -996,7 +1003,7 @@ pub(crate) fn run_training(
         rows,
         feature_set.threat_width(rows),
         feature_set.max_active(),
-    ) && cli.ft_grad_keep == 1.0;
+    ) && cli.ft_grad_keep.constant() == Some(1.0);
     if matches!(layerstack.ft_pair_rows, FtPairRows::Limit(1..)) && !pairs_supported {
         return Err("--ft-pair-rows requires native LayerStack training with unfrozen FT, partial-width Threat, --ft-fp16-out or --all-optim, widths divisible by four and at most 256 active features".into());
     }
@@ -1615,13 +1622,25 @@ pub(crate) fn run_training(
 
     #[cfg(feature = "native")]
     {
-        trainer.configure_ft_sampling(cli.ft_grad_keep, cli.teacher_shuffle_seed)?;
+        trainer.configure_ft_sampling(cli.ft_grad_keep.clone(), cli.teacher_shuffle_seed)?;
         trainer.configure_ft_i8(cli.ft_i8_clamp)?;
         if let Some(note) = forward_only_speed_note(cli, &layerstack.speed) {
             println!("[train] {note}");
         }
         if !is_forward_only(cli) {
             trainer.configure_speed(layerstack.speed.options())?;
+            if cli.ft_grad_keep.constant().is_none() {
+                println!(
+                    "[train] FT gradient keep ratio by superbatch: {}",
+                    cli.ft_grad_keep
+                );
+            }
+            if layerstack.speed.ft_update_interval.constant().is_none() {
+                println!(
+                    "[train] FT update interval by superbatch: {}",
+                    layerstack.speed.ft_update_interval
+                );
+            }
             if !cli.freeze_ft && !crate::trainer_layerstack::l1_input_gradient_fused(layerstack.l1)
             {
                 println!(
@@ -3004,7 +3023,7 @@ fn build_experiment_params(
         weight_decay: finite_or_zero(cli.weight_decay),
         ft_weight_decay: trainer.optim_groups.map(|groups| groups.ft.weight_decay),
         ft_weight_clamp_i8: cli.ft_weight_clamp_i8.then_some(true),
-        ft_grad_keep: (cli.ft_grad_keep < 1.0).then_some(cli.ft_grad_keep),
+        ft_grad_keep: (cli.ft_grad_keep.constant() != Some(1.0)).then(|| cli.ft_grad_keep.clone()),
         speed: match &cli.arch {
             ArchCommand::LayerStack(args) => args.speed.options(),
             _ => Default::default(),
@@ -4017,6 +4036,16 @@ mod tests {
         let base_json = read(&base);
         for (options, key, value) in [
             (&["--ft-grad-keep", "0.5"][..], "ft_grad_keep", "0.5"),
+            (
+                &["--ft-grad-keep", "0.35,0.5@81"],
+                "ft_grad_keep",
+                r#""0.35,0.5@81""#,
+            ),
+            (
+                &["--ft-update-interval", "6,3@120"],
+                "ft_update_interval",
+                r#""6,3@120""#,
+            ),
             (&["--ft-dense-rows", "256"], "ft_dense_rows", "256"),
             (&["--ft-update-interval", "3"], "ft_update_interval", "3"),
             (&["--ft-qa", "255"], "ft_qa", "255"),
@@ -4054,6 +4083,39 @@ mod tests {
             );
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn superbatch_schedules_are_checked_at_startup() {
+        let parse = |options: &[&str]| {
+            Cli::try_parse_from(
+                ["nnue-trainer", "layerstack", "--data", "teacher.psv"]
+                    .into_iter()
+                    .chain(options.iter().copied()),
+            )
+        };
+        for interval in ["4", "6,4@9", "0", "3@9", "6,3@9,2@9"] {
+            assert!(
+                parse(&["--ft-update-interval", interval]).is_err(),
+                "{interval}"
+            );
+        }
+        for (ratio, valid) in [
+            ("0.5", true),
+            ("1", true),
+            ("0.35,0.5@81", true),
+            ("0.5,1@81", false),
+            ("1,0.5@81", false),
+            ("0.5,0.01@81", false),
+        ] {
+            let cli = parse(&["--ft-grad-keep", ratio]).unwrap();
+            let native = cfg!(feature = "native") || ratio == "1";
+            assert_eq!(
+                validate_ft_sampling(&cli).is_ok(),
+                valid && native,
+                "{ratio}"
+            );
+        }
     }
 
     fn producer(net_id: Option<&str>, fingerprint: Option<u64>) -> crate::ckpt::ResumeProducer {

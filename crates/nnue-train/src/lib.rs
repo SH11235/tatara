@@ -47,6 +47,7 @@ pub mod packed_indices;
 pub mod raw_checkpoint;
 pub mod rescore;
 pub mod schedule;
+pub mod superbatch_schedule;
 pub mod trainer;
 pub mod validation;
 
