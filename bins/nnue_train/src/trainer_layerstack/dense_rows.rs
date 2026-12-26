@@ -16,10 +16,10 @@ struct ChosenRows {
 }
 
 /// A copy of the kept positions' gradients in consecutive rows.
-struct CompactedRows {
-    slots: DeviceBuffer<u32>,
+pub(super) struct CompactedRows {
+    pub(super) slots: DeviceBuffer<u32>,
     used: DeviceBuffer<u32>,
-    gradients: [DeviceBuffer<f16>; 2],
+    pub(super) gradients: [DeviceBuffer<f16>; 2],
 }
 
 pub(super) struct DenseRows {
@@ -31,7 +31,7 @@ pub(super) struct DenseRows {
     chosen: Option<ChosenRows>,
     pub(super) factors: [DeviceBuffer<f16>; 2],
     /// `None` when the FT activation gradients already hold the kept positions in consecutive rows.
-    compacted: Option<CompactedRows>,
+    pub(super) compacted: Option<CompactedRows>,
     /// Active features of each perspective without the references that moved to `factors`.
     pub(super) lists: [DeviceBuffer<i32>; 2],
     result: DeviceBuffer<f32>,
@@ -76,7 +76,9 @@ impl GpuTrainer {
             .map(|side| side.as_ref().expect("FP16 gradients allocated"))
     }
 
-    fn dense_rows_supported(&self) -> bool {
+    /// Whether every step samples FP16 FT output gradients whose rows split into words of eight
+    /// bytes, and hands their sums to the fused optimizer.
+    pub(super) fn sampled_fp16_gradient_supported(&self) -> bool {
         let rows = self.ws.ft_out;
         self.sampling.is_some()
             && self.ft_fp16_out
@@ -92,7 +94,7 @@ impl GpuTrainer {
         }
         reject_unmet(&[
             (
-                self.dense_rows_supported(),
+                self.sampled_fp16_gradient_supported(),
                 "--ft-dense-rows requires --ft-grad-keep below 1, --ft-fp16-out, and --ft-out and --threat-width divisible by 8, and conflicts with --freeze-ft, --psqt and --precision-steps",
             ),
             // Every feature set has at least this many rows.
@@ -191,7 +193,8 @@ impl GpuTrainer {
         Ok(())
     }
 
-    /// Numbers the kept positions and copies their gradients into consecutive rows.
+    /// Numbers the kept positions and copies their gradients into consecutive rows, unless
+    /// `pack_int8_gradient` copies them.
     pub(super) fn begin_dense_rows(&self, b: usize) -> Result<()> {
         let (Some(dense), Some(sampling)) = (&self.dense_rows, &self.sampling) else {
             return Ok(());
@@ -199,23 +202,29 @@ impl GpuTrainer {
         let Some(rows) = &dense.compacted else {
             return Ok(());
         };
-        let [stm, nstm] = self.half_output_gradients();
         memset_zero(&self.stream, &rows.used)?;
-        // SAFETY: the counter hands each kept position its own slot, slots beyond `capacity`
-        // are replaced by the invalid slot, and each warp copies one row to its slot.
+        // SAFETY: the counter hands each kept position its own slot, and slots beyond `capacity`
+        // are replaced by the invalid slot.
         unsafe {
             cuda_launch! {
                 kernel: ft_dense_rows_slots, stream: self.stream, module: self.module, config: cfg_1d(b),
                 args: [slice(sampling.factors), slice(rows.slots), slice(rows.used), b as u32,
                        dense.capacity as u32]
-            }?;
+            }
+        }?;
+        if self.int8_gradient.is_some() {
+            return Ok(());
+        }
+        let [stm, nstm] = self.half_output_gradients();
+        // SAFETY: each warp copies one row to its own slot.
+        unsafe {
             cuda_launch! {
                 kernel: ft_dense_rows_compact, stream: self.stream, module: self.module,
                 config: warp_per_position(b),
                 args: [slice(stm), slice(nstm), slice(rows.gradients[0]), slice(rows.gradients[1]),
                        slice(rows.slots), b as u32, self.ws.ft_out as u32]
-            }?;
-        }
+            }
+        }?;
         Ok(())
     }
 
@@ -304,17 +313,17 @@ impl GpuTrainer {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use nnue_train::experiment::SpeedOptions;
     use nnue_train::superbatch_schedule::SuperbatchSchedule;
     use shogi_features::{FeatureSet, ThreatProfile};
 
-    const BATCH: usize = 256;
-    const FT_OUT: usize = 512;
-    const LOSS: LossKind = LossKind::Sigmoid { scale: 1.0 / 600.0 };
+    pub(in super::super) const BATCH: usize = 256;
+    pub(in super::super) const FT_OUT: usize = 512;
+    pub(in super::super) const LOSS: LossKind = LossKind::Sigmoid { scale: 1.0 / 600.0 };
 
-    fn trainer(
+    pub(in super::super) fn trainer(
         ctx: &std::sync::Arc<CudaContext>,
         threat_width: usize,
         gather: PartialGather,
@@ -358,7 +367,7 @@ mod tests {
 
     /// Skewed features: some rows appear in most positions, and some twice in one position. After
     /// a batch with fewer `positions`, the slots beyond it keep the features of an older batch.
-    fn batch(
+    pub(in super::super) fn batch(
         spec: shogi_features::FeatureSetSpec,
         seed: usize,
         positions: usize,
@@ -398,7 +407,10 @@ mod tests {
 
     /// For each cell of the real rows, the exact sum of the last step and an error bound. The
     /// sampling factors may be rounded to FP16.
-    fn reference(t: &GpuTrainer, batch: &BatchDataOwned) -> Result<Vec<[f64; 2]>> {
+    pub(in super::super) fn reference(
+        t: &GpuTrainer,
+        batch: &BatchDataOwned,
+    ) -> Result<Vec<[f64; 2]>> {
         let spec = t.feature_set;
         let (base, stride) = (spec.base_ft_in(), spec.max_active());
         let width = spec.threat_width(FT_OUT);
@@ -469,7 +481,7 @@ mod tests {
 
     /// Compares the indices, the factor matrices and the active rows of the last step with a walk
     /// over the kept positions of `batch`.
-    fn check_index(t: &GpuTrainer, batch: &BatchDataOwned) -> Result<()> {
+    pub(in super::super) fn check_index(t: &GpuTrainer, batch: &BatchDataOwned) -> Result<()> {
         let stream = &t.stream;
         let (rows, stride) = (t.feature_set.ft_in(), t.feature_set.max_active());
         let factors = t.sampling.as_ref().unwrap().factors.to_host_vec(stream)?;

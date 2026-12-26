@@ -2174,6 +2174,17 @@ pub(crate) struct SpeedArgs {
     #[arg(long, default_value_t = 0, value_name = "N")]
     pub(crate) ft_dense_rows: usize,
 
+    /// Round the FT output gradient of each position kept by --ft-grad-keep to int8, with one
+    /// scale per position, before the sparse index sums it. Rows summed by --ft-dense-rows keep
+    /// FP16. Meant for a wide Threat part, where the FP16 gradients do not fit in the L2 cache of
+    /// a large GPU. Changes the training result. Requires --ft-grad-keep below 1, --ft-fp16-out,
+    /// --ft-out up to 8192, --ft-out and --threat-width divisible by 8, and a gather that reads
+    /// both perspectives together: chosen automatically for most widths on GPUs with at least
+    /// 80 MiB of L2, or by the environment variable TATARA_PARTIAL_GATHER=interleaved or
+    /// interleaved-tile. Conflicts with --freeze-ft, --psqt and --precision-steps.
+    #[arg(long)]
+    pub(crate) ft_grad_gather_i8: bool,
+
     /// Do not write the optimizer moments of FT rows without a gradient; decay them by the
     /// elapsed steps when they are read next. Only rounding changes: with --fp16-opt-state the
     /// moments of an idle row are rounded once instead of on every step. Saving a checkpoint
@@ -2233,6 +2244,7 @@ impl SpeedArgs {
             fuse_ft_forward_post: self.fuse_ft_forward_post,
             fuse_layerstack_tail: self.fuse_layerstack_tail,
             ft_dense_rows: (self.ft_dense_rows > 0).then_some(self.ft_dense_rows),
+            ft_grad_gather_i8: self.ft_grad_gather_i8,
             ft_lazy_moments: self.ft_lazy_moments,
             ft_update_interval: (self.ft_update_interval.constant() != Some(1))
                 .then(|| self.ft_update_interval.clone()),

@@ -449,6 +449,11 @@ pub(super) mod tests {
             ft_lazy_moments: true,
             ..kept.clone()
         };
+        let int8 = |options: &SpeedOptions| SpeedOptions {
+            ft_grad_gather_i8: true,
+            ..options.clone()
+        };
+        let (plain_i8, kept_i8, together_i8) = (int8(&plain), int8(&kept), int8(&together));
         for (gather, dense_rows, threat_width, options) in [
             (PartialGather::Row, None, 64, &plain),
             (PartialGather::Row, Some(256), 64, &plain),
@@ -468,6 +473,17 @@ pub(super) mod tests {
             (PartialGather::Tile, Some(256), 64, &together),
             (PartialGather::Interleaved, None, 64, &together),
             (PartialGather::InterleavedTile, Some(256), FT_OUT, &together),
+            (PartialGather::Interleaved, None, 64, &plain_i8),
+            (PartialGather::InterleavedTile, Some(256), 64, &plain_i8),
+            (PartialGather::Interleaved, Some(256), 64, &kept_i8),
+            (PartialGather::InterleavedTile, None, FT_OUT, &kept_i8),
+            (PartialGather::Interleaved, None, 64, &together_i8),
+            (
+                PartialGather::InterleavedTile,
+                Some(256),
+                FT_OUT,
+                &together_i8,
+            ),
         ] {
             let mut t = trainer(&ctx, Some(3), gather, dense_rows, threat_width)?;
             if options.ft_u8_activation {
@@ -564,6 +580,7 @@ pub(super) mod tests {
             assert_eq!(t.u8_activation(), options.ft_u8_activation);
             assert_eq!(t.kept_rows.is_some(), options.ft_grad_keep_from_l1);
             assert_eq!(t.lazy_moments.is_some(), options.ft_lazy_moments);
+            assert_eq!(t.int8_gradient.is_some(), options.ft_grad_gather_i8);
         }
         Ok(())
     }
