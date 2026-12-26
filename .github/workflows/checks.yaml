@@ -59,9 +59,9 @@ jobs:
         if: steps.ws.outputs.empty == 'false'
         run: cargo fmt --all -- --check
 
-      # --exclude する progress-kpabs-train は CUDA toolkit を必須とし、GitHub-hosted
-      # runner では build できない。新しい GPU 依存 crate を追加するときも --exclude を
-      # 更新すること (GPU 込みの full check は `scripts/local-ci.sh` で別途回す)。
+      # --exclude する progress-kpabs-train は build に nvcc を必須とするため、nvcc を入れる
+      # `cuda` job で検査する。GPU 依存 crate を追加するときは、ここの --exclude と
+      # `cuda` job の -p の両方を更新する。
       # nnue-trainer と gpu-runtime は既定 feature が CUDA を要求するため
       # --no-default-features で CPU だけの構成にする。ほかの crate は既定 feature が空で、
       # 構成は変わらない。crate ごとに cargo を分けると依存の feature の組が揃わず
