@@ -27,6 +27,7 @@ impl GpuTrainer {
         ratio: f32,
         seed: u64,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        self.refresh_auto_interleaved_gather(ratio);
         self.sampling = if ratio == 1.0 {
             None
         } else {
@@ -128,9 +129,18 @@ impl Sampling {
         side: usize,
         scale: f32,
         masked: bool,
-        accumulate: bool,
+        window_rows: Option<&DeviceBuffer<u32>>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let ws = &trainer.ws;
+        // The first side decides for each row whether to add to the window's sum, and leaves
+        // every row that the other side adds to initialized.
+        let add = match (side, window_rows) {
+            (0, None) => 0_u32,
+            (0, Some(_)) => 2,
+            _ => 1,
+        };
+        // The kernel reads the window's mask only in that case.
+        let window_rows = window_rows.unwrap_or(&ws.ft_active_rows);
         let rows = ws.ft_out;
         let base = if trainer.partial_threat() {
             trainer.feature_set.base_ft_in()
@@ -151,7 +161,7 @@ impl Sampling {
             }
             let pair = trainer.ft_fp16_out && rows.is_multiple_of(4) && width.is_multiple_of(4);
             let config = if tile {
-                partial_ft_gather_tile_config(count, width)
+                partial_ft_gather_tile_config(count, width, trainer.gather_block)
             } else {
                 let span = if pair { 128 } else { 64 };
                 LaunchConfig {
@@ -167,8 +177,8 @@ impl Sampling {
                         cuda_launch! {
                             kernel: ft_sampled_gather, stream: trainer.stream, module: trainer.module, config: config,
                             args: [slice($gradient), slice(ws.feat_positions), slice(ws.feat_offsets), slice(trainer.ft_w_grad),
-                            slice(ws.ft_active_rows), slice(self.factors), first as u32, count as u32, rows as u32, width as u32,
-                            u32::from(side != 0 || accumulate), $scale, u32::from(masked), u32::from(trainer.ft_fp16_out), u32::from(tile)]
+                            slice(ws.ft_active_rows), slice(self.factors), slice(window_rows), first as u32, count as u32, rows as u32, width as u32,
+                            add, $scale, u32::from(masked), u32::from(trainer.ft_fp16_out), u32::from(tile)]
                         }
                     }?
                 };

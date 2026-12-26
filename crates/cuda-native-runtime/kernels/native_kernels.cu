@@ -3647,6 +3647,29 @@ extern "C" __global__ void dense_bias_grad_tiled(
     }
 }
 
+// Calls `visit(position, i)` for every active slot `i` of the position this warp owns, 32 slots at a
+// time up to the position's own count.
+template <typename Visit>
+__device__ __forceinline__ void visit_active_slots(
+    const int* nonzero_counts, unsigned int batch, unsigned int max_active, Visit visit
+) {
+    const unsigned int position = blockIdx.x * (blockDim.x / warpSize) + threadIdx.x / warpSize;
+    if (position >= batch) {
+        return;
+    }
+    const int count = min(nonzero_counts[position], static_cast<int>(max_active));
+    for (int slot = threadIdx.x % warpSize; slot < count; slot += warpSize) {
+        visit(position, position * max_active + slot);
+    }
+}
+
+// Every store writes the same value, so threads that reach a row together need no atomic.
+__device__ __forceinline__ void mark_feature_row(unsigned int* active_rows, unsigned int feature) {
+    if (active_rows[feature] == 0) {
+        active_rows[feature] = 1;
+    }
+}
+
 extern "C" __global__ void build_feature_counts(
     const int* indices,
     unsigned long long,
@@ -3658,19 +3681,28 @@ extern "C" __global__ void build_feature_counts(
     unsigned int max_active,
     unsigned int columns
 ) {
-    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= batch * max_active) {
-        return;
-    }
-    const unsigned int row = i / max_active;
-    const unsigned int slot = i % max_active;
-    if (static_cast<int>(slot) >= nonzero_counts[row]) {
-        return;
-    }
-    const int feature = indices[i];
-    if (feature >= 0 && static_cast<unsigned int>(feature) < columns) {
-        atomicAdd(counts + feature, 1U);
-    }
+    visit_active_slots(nonzero_counts, batch, max_active, [&](unsigned int, unsigned int i) {
+        const int feature = indices[i];
+        if (feature >= 0 && static_cast<unsigned int>(feature) < columns) {
+            atomicAdd(counts + feature, 1U);
+        }
+    });
+}
+
+// `build_feature_counts` that also sets `active_rows` for the counted features.
+extern "C" __global__ void count_and_mark_features(
+    const int* indices, unsigned long long, const int* nonzero_counts, unsigned long long,
+    unsigned int* counts, unsigned long long, unsigned int* active_rows, unsigned long long,
+    unsigned int batch, unsigned int max_active, unsigned int columns
+) {
+    visit_active_slots(nonzero_counts, batch, max_active, [&](unsigned int, unsigned int i) {
+        const int feature = indices[i];
+        if (feature >= 0 && static_cast<unsigned int>(feature) < columns) {
+            if (atomicAdd(counts + feature, 1U) == 0) {
+                active_rows[feature] = 1;
+            }
+        }
+    });
 }
 
 // Sets `active_rows[feature] = 1` for every feature either perspective uses in the batch. The
@@ -3688,21 +3720,13 @@ extern "C" __global__ void mark_active_feature_rows(
     unsigned int max_active,
     unsigned int columns
 ) {
-    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= batch * max_active) {
-        return;
-    }
-    if (static_cast<int>(i % max_active) >= nonzero_counts[i / max_active]) {
-        return;
-    }
-    const int stm_feature = stm_indices[i];
-    if (stm_feature >= 0 && static_cast<unsigned int>(stm_feature) < columns) {
-        atomicOr(active_rows + stm_feature, 1U);
-    }
-    const int nstm_feature = nstm_indices[i];
-    if (nstm_feature >= 0 && static_cast<unsigned int>(nstm_feature) < columns) {
-        atomicOr(active_rows + nstm_feature, 1U);
-    }
+    visit_active_slots(nonzero_counts, batch, max_active, [&](unsigned int, unsigned int i) {
+        for (const int feature : {stm_indices[i], nstm_indices[i]}) {
+            if (feature >= 0 && static_cast<unsigned int>(feature) < columns) {
+                mark_feature_row(active_rows, feature);
+            }
+        }
+    });
 }
 
 extern "C" __global__ void prefix_sum_block_local(
@@ -3800,20 +3824,13 @@ extern "C" __global__ void scatter_positions(
     unsigned int max_active,
     unsigned int columns
 ) {
-    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= batch * max_active) {
-        return;
-    }
-    const unsigned int row = i / max_active;
-    const unsigned int slot = i % max_active;
-    if (static_cast<int>(slot) >= nonzero_counts[row]) {
-        return;
-    }
-    const int feature = indices[i];
-    if (feature >= 0 && static_cast<unsigned int>(feature) < columns) {
-        const unsigned int rank = atomicAdd(write_counters + feature, 1U);
-        positions[offsets[feature] + rank] = row;
-    }
+    visit_active_slots(nonzero_counts, batch, max_active, [&](unsigned int row, unsigned int i) {
+        const int feature = indices[i];
+        if (feature >= 0 && static_cast<unsigned int>(feature) < columns) {
+            const unsigned int rank = atomicAdd(write_counters + feature, 1U);
+            positions[offsets[feature] + rank] = row;
+        }
+    });
 }
 
 __device__ void gather_feature_gradient(
@@ -6237,12 +6254,51 @@ __device__ __forceinline__ float2 partial_ft_gather_fp16_pair_sum(
     return sum;
 }
 
+// Sum of both perspectives for one column pair. Overlaps their loads while preserving each
+// perspective's FMA order, so the result equals adding two separate perspective sums.
+template <bool Sampled>
+__device__ __forceinline__ float2 gather_ft_perspectives(
+    const __half* stm, const unsigned* sp, unsigned i, unsigned end,
+    const __half* nstm, const unsigned* np, unsigned j, unsigned ne,
+    unsigned rows, float scale, const float* factors
+) {
+    float2 sum = {}, other = {};
+    const bool has_nstm = j != ne;
+#pragma unroll 1
+    for (; end - i >= 12 && ne - j >= 12; i += 12, j += 12) {
+        FtGradientPair x[12], y[12];
+#pragma unroll
+        for (unsigned k = 0; k < 12; ++k) {
+            x[k] = load_ft_pair<Sampled>(stm, sp[i + k], rows, factors);
+            y[k] = load_ft_pair<Sampled>(nstm, np[j + k], rows, factors);
+        }
+#pragma unroll
+        for (unsigned k = 0; k < 12; ++k) {
+            partial_ft_accumulate_pair(sum, x[k].packed, scale * x[k].factor);
+            partial_ft_accumulate_pair(other, y[k].packed, scale * y[k].factor);
+        }
+    }
+    sum = partial_ft_gather_fp16_pair_sum<true, Sampled>(stm, sp, i, end, rows, scale, sum, factors);
+    if (has_nstm) {
+        other = partial_ft_gather_fp16_pair_sum<true, Sampled>(nstm, np, j, ne, rows, scale, other, factors);
+        sum.x = __fadd_rn(sum.x, other.x);
+        sum.y = __fadd_rn(sum.y, other.y);
+    }
+    return sum;
+}
+
+// Whether the gradient of row `f` already holds a sum of this window of accumulated steps. The
+// gather overwrites the other rows, whose old values belong to an earlier window.
+__device__ __forceinline__ bool ft_window_adds(const unsigned* window_rows, unsigned f) {
+    return window_rows[f] != 0;
+}
+
 template <bool Active, bool Interleaved = false, bool Sampled = false>
 __device__ __forceinline__ void partial_ft_gather_fp16_pairs_impl(
     const __half* gradient, const unsigned* positions, const unsigned* offsets,
     float* result, const unsigned* shape, unsigned add, float scale, const unsigned* active_rows,
     const __half* nstm = nullptr, const unsigned* np = nullptr, const unsigned* no = nullptr,
-    const float* factors = nullptr) {
+    const float* factors = nullptr, const unsigned* window_rows = nullptr) {
     const unsigned rows = shape[0], base = shape[1], width = shape[3];
     const unsigned tile_width = 2 * blockDim.x;
     const unsigned piece_tiles = (rows + tile_width - 1) / tile_width;
@@ -6264,34 +6320,11 @@ __device__ __forceinline__ void partial_ft_gather_fp16_pairs_impl(
     float* target = result + start + c;
     float2 sum = {};
     if constexpr (Interleaved) {
-        float2 other = {};
-        unsigned i = begin, j = no[f];
-        const unsigned ne = no[f + 1];
-        if (i == end && j == ne && !active_rows[f]) return;
-        auto load = [&](const __half* input, unsigned position) {
-            return load_ft_pair<Sampled>(input + col, position, rows, factors);
-        };
-        // Overlap loads while preserving each perspective's FMA order.
-#pragma unroll 1
-        for (; end - i >= 12 && ne - j >= 12; i += 12, j += 12) {
-            FtGradientPair x[12], y[12];
-#pragma unroll
-            for (unsigned k = 0; k < 12; ++k) {
-                x[k] = load(gradient, positions[i + k]);
-                y[k] = load(nstm, np[j + k]);
-            }
-#pragma unroll
-            for (unsigned k = 0; k < 12; ++k) {
-                partial_ft_accumulate_pair(sum, x[k].packed, scale * x[k].factor);
-                partial_ft_accumulate_pair(other, y[k].packed, scale * y[k].factor);
-            }
-        }
-        sum = partial_ft_gather_fp16_pair_sum<true, Sampled>(gradient + col, positions, i, end, rows, scale, sum, factors);
-        if (no[f] != ne) {
-            other = partial_ft_gather_fp16_pair_sum<true, Sampled>(nstm + col, np, j, ne, rows, scale, other, factors);
-            sum.x = __fadd_rn(sum.x, other.x);
-            sum.y = __fadd_rn(sum.y, other.y);
-        }
+        const unsigned nb = no[f], ne = no[f + 1];
+        if (window_rows) add = ft_window_adds(window_rows, f);
+        if (begin == end && nb == ne && (add || !active_rows[f])) return;
+        sum = gather_ft_perspectives<Sampled>(
+            gradient + col, positions, begin, end, nstm + col, np, nb, ne, rows, scale, factors);
         if (add) {
             sum.x = __fadd_rn(target[0], sum.x);
             sum.y = __fadd_rn(target[1], sum.y);
@@ -6326,38 +6359,47 @@ extern "C" __global__ void ft_sampled_gather_interleaved(
         stm, sp, so, result, shape, 0, scale, active_rows, nstm, np, no, factors);
 }
 
-// Adds to the rows' existing gradients instead of replacing them.
-extern "C" __global__ void ft_sampled_gather_interleaved_add(
+// Adds to the gradients of the rows marked in `window_rows` and replaces those of the others.
+extern "C" __global__ void ft_sampled_gather_interleaved_window(
     const __half* stm, unsigned long long, const unsigned* sp, unsigned long long,
     const unsigned* so, unsigned long long, const __half* nstm, unsigned long long,
     const unsigned* np, unsigned long long, const unsigned* no, unsigned long long,
     float* result, unsigned long long, const unsigned* shape, unsigned long long,
-    float scale, const unsigned* active_rows, unsigned long long, const float* factors, unsigned long long) {
+    float scale, const unsigned* active_rows, unsigned long long, const float* factors, unsigned long long,
+    const unsigned* window_rows, unsigned long long) {
     partial_ft_gather_fp16_pairs_impl<true, true, true>(
-        stm, sp, so, result, shape, 1, scale, active_rows, nstm, np, no, factors);
+        stm, sp, so, result, shape, 0, scale, active_rows, nstm, np, no, factors, window_rows);
 }
 
-// Clears the gradients of rows that appear for the first time in a window of accumulated steps.
-// One block covers up to 256 columns of one row.
-extern "C" __global__ void ft_window_clear_new_rows(
-    float* gradient, unsigned long long, const unsigned* shape, unsigned long long,
-    const unsigned* active_rows, unsigned long long, const unsigned* window_rows, unsigned long long
+// Both perspectives in one launch, sweeping every feature of a column slab before the next slab.
+// The grid's y dimension walks the slabs and a block holds `blockDim.y` features. With `window` it
+// adds to the rows marked in `window_rows`. `factors` is read only if `sampled`.
+extern "C" __global__ void ft_gather_interleaved_tile(
+    const __half* stm, unsigned long long, const unsigned* sp, unsigned long long,
+    const unsigned* so, unsigned long long, const __half* nstm, unsigned long long,
+    const unsigned* np, unsigned long long, const unsigned* no, unsigned long long,
+    float* result, unsigned long long, const unsigned* active, unsigned long long,
+    const float* factors, unsigned long long, const unsigned* window_rows, unsigned long long,
+    unsigned first, unsigned features, unsigned rows, unsigned width, float scale,
+    unsigned sampled, unsigned window
 ) {
-    const unsigned rows = shape[0], base = shape[1], threats = shape[2], width = shape[3];
-    const unsigned span = 4 * blockDim.x;
-    const unsigned piece_tiles = (rows + span - 1) / span;
-    const bool threat = blockIdx.x >= base * piece_tiles;
-    const unsigned block = threat ? blockIdx.x - base * piece_tiles : blockIdx.x;
-    const unsigned row_width = threat ? width : rows;
-    const unsigned tiles = (row_width + span - 1) / span;
-    const unsigned feature = block / tiles;
-    const unsigned c = block % tiles * span + 4 * threadIdx.x;
-    if (c >= row_width || feature >= (threat ? threats : base)) return;
-    const unsigned row = (threat ? base : 0) + feature;
-    if (active_rows[row] == 0 || window_rows[row] != 0) return;
-    const auto start = (threat ? partial_ft_row_offset(base, rows) : 0)
-        + partial_ft_row_offset(feature, row_width);
-    *reinterpret_cast<float4*>(gradient + start + c) = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+    const unsigned feature = blockIdx.x * blockDim.y + threadIdx.y;
+    const unsigned c = 2 * (blockIdx.y * blockDim.x + threadIdx.x);
+    if (feature >= features || c >= width) return;
+    const unsigned f = first + feature;
+    const unsigned i = so[f], end = so[f + 1], j = no[f], ne = no[f + 1];
+    const bool add = window && ft_window_adds(window_rows, f);
+    if (i == end && j == ne && (add || !active[f])) return;
+    const unsigned col = c >= width / 2 ? c + (rows - width) / 2 : c;
+    float2 sum = sampled
+        ? gather_ft_perspectives<true>(stm + col, sp, i, end, nstm + col, np, j, ne, rows, scale, factors)
+        : gather_ft_perspectives<false>(stm + col, sp, i, end, nstm + col, np, j, ne, rows, scale, nullptr);
+    float* target = result + partial_ft_row_offset(first, rows) + partial_ft_row_offset(feature, width) + c;
+    if (add) {
+        sum.x = __fadd_rn(target[0], sum.x);
+        sum.y = __fadd_rn(target[1], sum.y);
+    }
+    *reinterpret_cast<float2*>(target) = sum;
 }
 
 // Marks in `target` every row marked in `source`.
@@ -7377,10 +7419,12 @@ extern "C" __global__ void ft_sampling_draw(
     norms[i] = keep ? 0x1p24f / threshold : 0.f;
 }
 
+// `add` 0 overwrites every row, 1 adds to every row and 2 adds only to the rows of `window_rows`.
 extern "C" __global__ void ft_sampled_gather(
     const void* gradient, unsigned long long, const unsigned* positions, unsigned long long,
     const unsigned* offsets, unsigned long long, float* result, unsigned long long,
     const unsigned* active, unsigned long long, const float* factors, unsigned long long,
+    const unsigned* window_rows, unsigned long long,
     unsigned first, unsigned features, unsigned rows, unsigned width, unsigned add,
     float scale, unsigned masked, unsigned fp16, unsigned tile) {
     const bool pair = fp16 && !(rows % 4 || width % 4);
@@ -7391,6 +7435,7 @@ extern "C" __global__ void ft_sampled_gather(
     const unsigned c = (tile ? blockIdx.y : blockIdx.x % tiles) * span + stride * threadIdx.x;
     if (feature >= features || c >= width) return;
     const unsigned f = first + feature;
+    if (add == 2) add = ft_window_adds(window_rows, f);
     unsigned p = offsets[f], end = offsets[f + 1];
     if (p == end && (add || (masked && !active[f]))) return;
     const unsigned col = c >= width / 2 ? c + (rows - width) / 2 : c;
@@ -7427,35 +7472,38 @@ extern "C" __global__ void ft_dense_rows_slots(
 
 // Moves the references to `n` chosen rows from the index into a matrix of sampling factors with
 // one row per position, and counts the remaining references per feature. `columns` maps a feature
-// and `slots` a position to its place in the matrix (`UINT_MAX` without one). The caller zeroes
-// the matrix and `row_counts`.
+// and `slots` a position to its place in the matrix (`UINT_MAX` without one). `mark` also sets
+// `active_rows` for every referenced row, moved or not. `n` is even. The caller zeroes the matrix
+// and `row_counts`.
 extern "C" __global__ void ft_dense_rows_split(
     const int* indices, unsigned long long, const int* counts, unsigned long long,
     const unsigned* columns, unsigned long long, const unsigned* slots, unsigned long long,
     const float* factors, unsigned long long, int* rest, unsigned long long,
     unsigned* row_counts, unsigned long long, __half* matrix, unsigned long long,
-    unsigned batch, unsigned max_active, unsigned n, unsigned rows) {
-    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= batch * max_active) return;
-    const unsigned position = i / max_active;
-    if (static_cast<int>(i % max_active) >= counts[position]) return;
-    const int feature = indices[i];
-    if (feature < 0 || static_cast<unsigned>(feature) >= rows) {
-        rest[i] = -1;
-        return;
-    }
-    const unsigned slot = slots[position];
-    bool move = columns[feature] != 0xffffffffU && slot != 0xffffffffU
-        && factors[position] < 65504.f;
-    // The matrix holds one reference per position and row, so a repeated one stays in the index.
-    for (unsigned k = position * max_active; move && k < i; ++k) move = indices[k] != feature;
-    if (move) {
-        rest[i] = -1;
-        matrix[static_cast<unsigned long long>(slot) * n + columns[feature]] = __float2half(factors[position]);
-    } else {
-        rest[i] = feature;
-        atomicAdd(row_counts + feature, 1U);
-    }
+    unsigned* active_rows, unsigned long long,
+    unsigned batch, unsigned max_active, unsigned n, unsigned rows, unsigned mark) {
+    visit_active_slots(counts, batch, max_active, [&](unsigned position, unsigned i) {
+        const int feature = indices[i];
+        if (feature < 0 || static_cast<unsigned>(feature) >= rows) {
+            rest[i] = -1;
+            return;
+        }
+        if (mark) mark_feature_row(active_rows, feature);
+        const unsigned column = columns[feature], slot = slots[position];
+        bool move = column != 0xffffffffU && slot != 0xffffffffU && factors[position] < 65504.f;
+        if (move) {
+            // The matrix holds one reference per position and row, so a repeated one stays in the
+            // index. The nonzero factor is the same for the whole matrix row, so OR-ing it in
+            // again changes nothing and returns that the cell was taken.
+            const auto cell = static_cast<unsigned long long>(slot) * n + column;
+            const unsigned shift = 16 * (cell % 2);
+            const unsigned value = __half_as_ushort(__float2half(factors[position]));
+            const unsigned old = atomicOr(reinterpret_cast<unsigned*>(matrix) + cell / 2, value << shift);
+            move = (old >> shift & 0xffffU) == 0;
+        }
+        rest[i] = move ? -1 : feature;
+        if (!move) atomicAdd(row_counts + feature, 1U);
+    });
 }
 
 // Copies the FP16 gradient rows of the kept positions of both perspectives to `slots`.
