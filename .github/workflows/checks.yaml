@@ -14,9 +14,6 @@ concurrency:
 env:
   CARGO_INCREMENTAL: 0
   CARGO_PROFILE_DEV_DEBUG: 0
-  # nnue-format 等の数値テストは opt-level 0 だと 1 binary で ~50s 掛かる。
-  # debug-assertions / overflow-checks は opt-level と独立なので検査内容は変わらない。
-  CARGO_PROFILE_DEV_OPT_LEVEL: 1
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
 
@@ -62,26 +59,23 @@ jobs:
         if: steps.ws.outputs.empty == 'false'
         run: cargo fmt --all -- --check
 
-      # 以下の --exclude リストは GPU (CUDA toolkit + LLVM 21+ + cuda-oxide) を
-      # 必要とする crate 一式。`#[kernel]` macro 展開で `cuda_host::CudaKernel` が
-      # 要求され、transitive な cuda-bindings build script が `cuda.h` を必要と
-      # するため GitHub-hosted runner では build できない。新しい GPU 依存 crate
-      # を追加するときも --exclude を更新すること (CPU full check は
-      # `scripts/local-ci.sh` で別途回す)。
+      # --exclude する progress-kpabs-train は CUDA toolkit を必須とし、GitHub-hosted
+      # runner では build できない。新しい GPU 依存 crate を追加するときも --exclude を
+      # 更新すること (GPU 込みの full check は `scripts/local-ci.sh` で別途回す)。
+      # nnue-trainer と gpu-runtime は既定 feature が CUDA を要求するため
+      # --no-default-features で CPU だけの構成にする。ほかの crate は既定 feature が空で、
+      # 構成は変わらない。crate ごとに cargo を分けると依存の feature の組が揃わず
+      # nnue-train を二重に build するうえ、build も並列にならないため、1 回にまとめる。
       - name: cargo clippy
         if: steps.ws.outputs.empty == 'false'
-        run: |
-          cargo clippy --workspace --all-targets --exclude gpu-runtime --exclude progress-kpabs-train --exclude nnue-trainer -- -D warnings
-          cargo clippy -p nnue-trainer --no-default-features --all-targets -- -D warnings
-          # gpu-runtime の backend feature なし stub 構成。CUDA 不要でこの runner で
-          # build できるため、gate 漏れ (backend 依存 item の cfg 抜け) をここで検出する。
-          cargo clippy -p gpu-runtime --no-default-features --all-targets -- -D warnings
+        # gpu-runtime は backend feature なしの stub 構成になり、gate 漏れ (backend 依存
+        # item の cfg 抜け) をここで検出する。
+        run: cargo clippy --workspace --all-targets --no-default-features --exclude progress-kpabs-train -- -D warnings
 
+      # gpu-runtime の test は backend feature が無いと 1 件も compile されないため外す。
       - name: cargo test
         if: steps.ws.outputs.empty == 'false'
-        run: |
-          cargo test --workspace --exclude gpu-runtime --exclude progress-kpabs-train --exclude nnue-trainer
-          cargo test -p nnue-trainer --no-default-features
+        run: cargo test --workspace --no-default-features --exclude gpu-runtime --exclude progress-kpabs-train
 
       - name: Optional pinned-piece features
         if: steps.ws.outputs.empty == 'false'
