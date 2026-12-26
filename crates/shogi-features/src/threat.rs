@@ -1222,7 +1222,7 @@ impl ThreatIndexer {
             }
         }
 
-        let occupied = occupied_squares(board);
+        let occupied = board.occupied_squares();
         let occupied = [occupied, occupied.reverse_bits()];
         let lists = &*ATTACK_LISTS;
         // 1 マスにつき利きは最大 8 方向。
@@ -1269,16 +1269,6 @@ impl ThreatIndexer {
             f(index(stm, stm_hm), index(nstm, nstm_hm));
         }
     }
-}
-
-/// 駒のあるマスの bit。
-#[inline]
-fn occupied_squares(board: &ShogiBoard) -> u128 {
-    let mut occupied = 0;
-    for (sq, piece) in board.board.iter().enumerate() {
-        occupied |= u128::from(piece.is_some()) << sq;
-    }
-    occupied
 }
 
 // =============================================================================

@@ -15,7 +15,6 @@ pub mod halfka_hm;
 pub mod kingrank9;
 pub mod progress_kpabs;
 pub mod psqt_material;
-mod simd;
 pub mod threat;
 pub mod threat_exclusion;
 pub mod threat_symmetric;

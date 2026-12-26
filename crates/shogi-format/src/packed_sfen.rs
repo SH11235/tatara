@@ -548,57 +548,105 @@ impl ShogiBoard {
             .map(|(i, _)| Square(i as u8))
     }
 
-    /// 盤上の駒 (玉以外) を **1 回の board 走査** で `(piece_type, color, ascending
-    /// square)` 順に `f(piece, square)` へ供給する。
-    ///
-    /// 内部では board を 81 マス 1-pass で `(piece_type, color)` の bucket
-    /// (固定 stack 配列) に集め、`BOARD_PIECE_TYPES` の順 × `Color::Black/White`
-    /// の順で各 bucket を ascending square で iterate する。各 bucket 内の square
-    /// 順序は board.iter() の order (= ascending) と一致するため、`pieces(color, pt)`
-    /// を 26 通り loop で呼ぶパターンと emit する index 列は byte-identical
-    /// (合法局面 / 駒種数を超えた breakage も含めて完全等価、後述)。
+    /// 駒 (玉を含む) のあるマスの bit。
     #[inline]
-    pub fn for_each_board_piece<F: FnMut(Piece, Square)>(&self, mut f: F) {
-        // PieceType discriminant は `#[repr(u8)]` で 0..=14、Color は同 0..=1。
-        // bucket index = (piece_type as usize) * 2 + (color as usize)。
-        // MAX_PER_PC は board のマス数 = 81 (片色 1 piece type で全マス占有という
-        // 物理上の絶対上限) に揃える: `ShogiBoard` は `pub` で任意配置を構成可、
-        // 合法局面の自然上限 (歩 9 / と金 18 / 他 ≤ 4 等) を越える ad-hoc 局面
-        // (破損 PSV や test fixture) でも emit を欠落させないため。stack ~2.5 KB。
-        const PT_VARIANTS: usize = 15;
-        const COLORS: usize = 2;
-        const MAX_PER_PC: usize = 81;
-        const BUCKETS: usize = PT_VARIANTS * COLORS;
-
-        let mut counts = [0u8; BUCKETS];
-        let mut squares = [Square::NONE; BUCKETS * MAX_PER_PC];
-
-        for (i, &p) in self.board.iter().enumerate() {
-            // None / King は board feature の対象外。
-            if matches!(p.piece_type, PieceType::None | PieceType::King) {
-                continue;
-            }
-            let bucket = (p.piece_type as usize) * COLORS + (p.color as usize);
-            let n = counts[bucket] as usize;
-            // MAX_PER_PC = 81 = board のマス数。`for (i, ..) in board.iter()` で
-            // 1 マス 1 push なので bucket 当たり最大 81 (ad-hoc board で全マスを
-            // 同 piece で埋めた場合の上限)、超過は型レベルで起こらない defensive
-            // 配置。
-            debug_assert!(n < MAX_PER_PC);
-            squares[bucket * MAX_PER_PC + n] = Square(i as u8);
-            counts[bucket] = (n + 1) as u8;
-        }
-
-        for &pt in &BOARD_PIECE_TYPES {
-            for color in [Color::Black, Color::White] {
-                let bucket = (pt as usize) * COLORS + (color as usize);
-                let n = counts[bucket] as usize;
-                let row_start = bucket * MAX_PER_PC;
-                let piece = Piece::new(color, pt);
-                for k in 0..n {
-                    f(piece, squares[row_start + k]);
+    pub fn occupied_squares(&self) -> u128 {
+        #[cfg(target_arch = "x86_64")]
+        {
+            // SSE2 は x86_64 で必ず使える。
+            use core::arch::x86_64::{
+                __m128i, _mm_and_si128, _mm_cmpeq_epi16, _mm_loadu_si128, _mm_movemask_epi8,
+                _mm_packs_epi16, _mm_set1_epi16, _mm_setzero_si128,
+            };
+            const { assert!(size_of::<Piece>() == 2 && std::mem::offset_of!(Piece, piece_type) == 0) }
+            let mut empty = 0u128;
+            // SAFETY: 80 マスまでの 16 マスずつを読むので、`board` の 81 マスを越えない。
+            // `Piece` は隙間のない 2 byte で、下位の byte が駒種。
+            unsafe {
+                let board = self.board.as_ptr();
+                let piece_type = _mm_set1_epi16(0xff);
+                let zero = _mm_setzero_si128();
+                let empty_squares = |at: usize| {
+                    let pieces = _mm_loadu_si128(board.add(at).cast::<__m128i>());
+                    _mm_cmpeq_epi16(_mm_and_si128(pieces, piece_type), zero)
+                };
+                for at in (0..80).step_by(16) {
+                    let squares = _mm_packs_epi16(empty_squares(at), empty_squares(at + 8));
+                    empty |= (_mm_movemask_epi8(squares) as u32 as u128) << at;
                 }
             }
+            empty |= u128::from(self.board[80].is_none()) << 80;
+            !empty & ((1 << 81) - 1)
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let mut occupied = 0;
+            for (sq, piece) in self.board.iter().enumerate() {
+                occupied |= u128::from(piece.is_some()) << sq;
+            }
+            occupied
+        }
+    }
+
+    /// 盤上の駒 (玉以外) を `BOARD_PIECE_TYPES` の順 × 先手・後手 × マスの昇順で
+    /// `f(何番目か, 駒, マス)` へ渡し、駒の数を返す。`f` の呼び出しはマスの昇順で、
+    /// 並びは「何番目か」が表す。
+    #[inline(always)]
+    pub fn place_board_pieces<F: FnMut(usize, Piece, Square)>(&self, mut f: F) -> usize {
+        // 駒種と色の組の順位。玉は最後に置いて数から除く。
+        const GROUPS: usize = BOARD_PIECE_TYPES.len() * 2;
+        const GROUP: [[u8; 2]; 16] = {
+            let mut table = [[GROUPS as u8; 2]; 16];
+            let mut i = 0;
+            while i < BOARD_PIECE_TYPES.len() {
+                table[BOARD_PIECE_TYPES[i] as usize] = [i as u8 * 2, i as u8 * 2 + 1];
+                i += 1;
+            }
+            table
+        };
+        let group =
+            |piece: Piece| usize::from(GROUP[piece.piece_type as usize & 15][piece.color as usize]);
+        let occupied = self.occupied_squares();
+        // 番号の大きい組へ 1 つずらして数え、累積すると各組の先頭になる。
+        let mut starts = [0u8; GROUPS + 2];
+        for_each_bit(occupied, |sq| starts[group(self.board[sq]) + 1] += 1);
+        let mut total = 0;
+        for start in &mut starts {
+            total += *start;
+            *start = total;
+        }
+        let pieces = usize::from(starts[GROUPS]);
+        for_each_bit(occupied, |sq| {
+            let piece = self.board[sq];
+            let group = group(piece);
+            if group < GROUPS {
+                f(usize::from(starts[group]), piece, Square(sq as u8));
+            }
+            starts[group] += 1;
+        });
+        pieces
+    }
+
+    /// 盤上の駒 (玉以外) を `BOARD_PIECE_TYPES` の順 × 先手・後手 × マスの昇順で
+    /// `f(駒, マス)` へ渡す。`pieces(color, pt)` を同じ順に 26 回呼ぶのと同じ列になる。
+    #[inline]
+    pub fn for_each_board_piece<F: FnMut(Piece, Square)>(&self, mut f: F) {
+        let mut sorted = [(Piece::NONE, Square::NONE); 81];
+        let pieces = self.place_board_pieces(|at, piece, sq| sorted[at] = (piece, sq));
+        for &(piece, sq) in &sorted[..pieces] {
+            f(piece, sq);
+        }
+    }
+}
+
+/// 立っている bit の番号を昇順に渡す。
+#[inline(always)]
+fn for_each_bit(bits: u128, mut f: impl FnMut(usize)) {
+    for (word, offset) in [(bits as u64, 0), ((bits >> 64) as u64, 64)] {
+        let mut word = word;
+        while word != 0 {
+            f(offset + word.trailing_zeros() as usize);
+            word &= word - 1;
         }
     }
 }
@@ -779,6 +827,39 @@ mod tests {
                 }
                 assert_decode_matches_reference(&psv);
                 case += 1;
+            }
+        }
+    }
+
+    #[test]
+    fn board_pieces_are_ordered_by_kind_color_and_square() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        for density in [0, 20, 128, 256] {
+            for _ in 0..200 {
+                let mut board = ShogiBoard::default();
+                for piece in &mut board.board {
+                    seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                    if (seed >> 32) % 256 < density {
+                        let kind = PieceType::from_u8(((seed >> 40) % 15) as u8);
+                        let color = [Color::Black, Color::White][(seed >> 60) as usize & 1];
+                        *piece = Piece::new(color, kind);
+                    }
+                }
+                let mut expected = Vec::new();
+                for pt in BOARD_PIECE_TYPES {
+                    for color in [Color::Black, Color::White] {
+                        let squares = board.pieces(color, pt);
+                        expected.extend(squares.map(|sq| (Piece::new(color, pt), sq)));
+                    }
+                }
+                let mut actual = Vec::new();
+                board.for_each_board_piece(|piece, sq| actual.push((piece, sq)));
+                assert_eq!(actual, expected);
+                let occupied = (0..81).filter(|&sq| board.board[sq].is_some());
+                assert_eq!(
+                    board.occupied_squares(),
+                    occupied.fold(0, |bits, sq| bits | 1 << sq)
+                );
             }
         }
     }

@@ -198,6 +198,7 @@ impl Square {
 
 /// 駒 (色 + 駒種)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(C)]
 pub struct Piece {
     /// 駒種
     pub piece_type: PieceType,
