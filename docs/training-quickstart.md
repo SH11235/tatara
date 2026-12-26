@@ -174,10 +174,17 @@ Without threat features it equals `uniform:fanin`. At scale 127, the half-width
 `sqrt(1 / fan_in)` is below half a step (0.5/127) once the FT has more than
 254² = 64,516 input rows (for example `halfka-hm-merged`), so every FT weight
 rounds to zero. If all rounded biases are also zero or negative, the clamp
-outputs zero for every unit and blocks the gradient. LayerStack rejects this
-initialization when rounding starts on the first step.
-To round from the first superbatch, set a positive FT bias with `--init-ft-bias const:0.1`
-(default `zero`, or use `uniform:abs:0.1` for [−0.1, 0.1]). Alternatively, delay rounding with `--ft-weight-qat-start-sb N`: superbatches before `N` use the unrounded
+outputs zero for every unit and blocks the gradient. To avoid
+this, a new LayerStack run that rounds from the first superbatch initializes the
+FT bias to the constant 0.1, whatever the feature set and scale. Other LayerStack runs
+default to `zero`. An explicit `--init-ft-bias` (for example `zero` or `const:0.05`)
+always takes precedence, and LayerStack stops before training if it leaves every
+rounded weight at zero and no rounded bias positive. A unit that starts with a
+negative bias outputs zero and receives no gradient until its weighted input sum
+exceeds the bias magnitude, so a wide zero-centered spread such as
+`uniform:abs:0.1` can leave many units inactive for the whole run. The startup log and `params.init_preset` in the experiment JSON
+show when the 0.1 default applies.
+Alternatively, delay rounding with `--ft-weight-qat-start-sb N`: superbatches before `N` use the unrounded
 weights, and the rounding turns on before the first step of superbatch `N`
 (also when resuming at or after `N`). `--eval-only` rejects this option.
 
@@ -764,7 +771,7 @@ these differences, and for the `params` of the options removed above (`init_from
   not given).
 - `params.start_superbatch` is the checkpoint superbatch + 1.
 - `params.init_preset` (the summary of layers replaced by `--init-ft` and similar
-  options) is omitted, because the weights come from the checkpoint.
+  options, and of the FT bias default used with `--ft-weight-qat`) is omitted, because the weights come from the checkpoint.
 - `lineage` is added. It holds the name and superbatch of the checkpoint used and the
   `id` of the run that saved that checkpoint (`parent_id`), so you can trace back to
   that run's JSON. `parent_id` is omitted for old checkpoints that do not record a run

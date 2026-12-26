@@ -517,8 +517,8 @@ pub struct Params {
     pub freeze_ft: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub init_ft_only: bool,
-    /// 重み初期化の override 要約 (`--init-{ft,l1,l1-shared,l2,l3}` で差し替えた層名)。
-    /// override の無い既定の run では省略する。field 名は experiment.json schema
+    /// 重み初期化の要約 (`--init-{ft,ft-bias,l1,l1-shared,l2,l3}` で差し替えた層名と、
+    /// FT の QAT を最初から使うときの FT bias の既定値)。どちらも無い run では省略する。field 名は experiment.json schema
     /// 互換のため従来どおり `init_preset`。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub init_preset: Option<String>,

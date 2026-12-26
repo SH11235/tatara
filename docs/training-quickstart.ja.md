@@ -148,8 +148,14 @@ Threat 特徴を足すと、`uniform:fanin` の fan_in は駒と Threat の行�
 `sqrt(1 / Threat の行数)` で初期化する。Threat が無い特徴量では `uniform:fanin` と同じになる。
 倍率 127 で FT の入力行が 254² = 64,516 を
 超える特徴量 (例: `halfka-hm-merged`) では半値幅 `sqrt(1 / fan_in)` が半刻み (0.5/127)
-より小さく、FT の重みがすべて 0 に丸まる。丸めた bias もすべて 0 以下なら、clamp 後の出力がすべて 0 になり勾配が流れない。LayerStack は 1 step 目から丸めてこの状態になる初期化を学習開始前に拒否する。
-最初から丸める場合は `--init-ft-bias const:0.1` で正の bias を与える（既定は `zero`、`uniform:abs:0.1` なら [−0.1, 0.1] の一様分布）。
+より小さく、FT の重みがすべて 0 に丸まる。丸めた bias もすべて 0 以下なら、clamp 後の出力がすべて 0 になり勾配が流れない。
+これを避けるため、最初の superbatch から丸める LayerStack の新規の学習では、特徴量や倍率によらず
+FT bias の既定の初期値を定数 0.1 にする。それ以外の LayerStack の学習の既定は `zero`。
+`--init-ft-bias` を指定すると (例: `zero`、`const:0.05`)、常にその値を使う。
+その結果、丸めた重みがすべて 0 で正の bias も無い場合は、学習を始める前にエラーで止まる。
+bias が負で始まったユニットは、入力の重みの和が bias の絶対値を超えない限り出力も勾配も 0 のままになる。
+`uniform:abs:0.1` のように 0 を中心に広く散らす指定では、多くのユニットが学習の最後まで発火しないことがある。
+既定の 0.1 を使ったことは、起動時の log と experiment JSON の `params.init_preset` で確認できる。
 丸めを後から有効にする場合は `--ft-weight-qat-start-sb N` で丸めの開始を遅らせる。`N` より前の superbatch は丸めない
 重みで学習し、superbatch `N` の最初の step の前 (`N` 以降から再開したときも同じ) に丸めを
 有効にする。`--eval-only` とは併用できない。
@@ -679,7 +685,7 @@ checkpoint から再開できる。失うのはその checkpoint より後に学
 - `name` が `<net-id> (resume @sb<checkpoint の sb + 1>)` になる
   (`--experiment-name` を指定しない場合)。
 - `params.start_superbatch` が checkpoint の sb + 1 になる。
-- `params.init_preset` (`--init-ft` などで差し替えた層の要約) は書かれない。
+- `params.init_preset` (`--init-ft` などで差し替えた層と、`--ft-weight-qat` に伴う FT bias の既定値の要約) は書かれない。
   重みを checkpoint から読むため。
 - `lineage` が加わる。再開に使った checkpoint の名前と superbatch、その checkpoint を
   保存した run の `id` (`parent_id`) が入るので、元の run の JSON を辿れる。`parent_id` は

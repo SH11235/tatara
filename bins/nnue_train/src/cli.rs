@@ -1040,6 +1040,8 @@ pub(crate) struct Cli {
     #[arg(long, global = true, default_value = "1", value_name = "R[,R@SB...]")]
     pub(crate) ft_grad_keep: SuperbatchSchedule<f32>,
     /// Use export-quantized FT weights and bias in the training forward pass.
+    /// In a new LayerStack run that quantizes from the first superbatch, the FT bias
+    /// starts at 0.1 unless --init-ft-bias is set.
     #[arg(long, global = true)]
     pub(crate) ft_weight_qat: bool,
     /// Clamp merged forward weights to ±127 and sum as integers with --ft-weight-qat at scale 255.
@@ -1313,8 +1315,11 @@ pub(crate) struct Cli {
     #[arg(long, global = true, value_name = "SPEC", value_parser = nnue_train::init::parse_layer_init_spec)]
     pub(crate) init_ft: Option<nnue_train::init::LayerInitOverride>,
 
-    /// Initialise the LayerStack FT bias (default: zero). Use `const:0.1` for
-    /// a positive bias or `uniform:abs:0.1` for a uniform draw in [-0.1, 0.1].
+    /// Initialise the LayerStack FT bias. Defaults to `const:0.1` in a new run with
+    /// `--ft-weight-qat` active from the first superbatch, and to `zero` otherwise.
+    /// An explicit value always takes precedence. Units that start with a negative
+    /// bias can stay inactive for the whole run, so avoid a zero-centered spread that
+    /// is wide relative to the initial weighted sum of the FT inputs.
     /// Same grammar as `--init-ft`, except `fanin-per-feature`.
     #[arg(long, global = true, value_name = "SPEC", value_parser = nnue_train::init::parse_layer_init_spec)]
     pub(crate) init_ft_bias: Option<nnue_train::init::LayerInitOverride>,

@@ -554,7 +554,7 @@ pub(crate) fn validate_initial_ft_qat(
             .all(|&x| (x * scale).round_ties_even() == 0.0)
     {
         return Err(
-            "Under --ft-weight-qat, all initial FT weights round to zero and no rounded FT bias is positive, so the FT cannot learn. Use a positive bias such as --init-ft-bias const:0.1 or delay rounding with --ft-weight-qat-start-sb N (N >= 2).",
+            "Under --ft-weight-qat, all initial FT weights round to zero and no rounded FT bias is positive, so the FT cannot learn. Omit --init-ft-bias to use the default const:0.1, set another positive bias, or delay rounding with --ft-weight-qat-start-sb N, where N is later than the first superbatch to train.",
         );
     }
     Ok(())

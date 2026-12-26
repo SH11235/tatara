@@ -93,8 +93,10 @@ QAT is enabled. Ordinary L1 shared weights are supported.
   `[-32768, 32767]` and Threat weights to i8 `[-127, 127]` before dividing by
   the FT scale. FP16 mirrors store the resulting values in FP16. At scale 255,
   fan-in initialization for `halfka-hm-merged` retains nonzero FT weights,
-  allowing FT weight QAT from the first superbatch. At scale 127,
-  `--ft-weight-qat-start-sb N` can delay rounding until superbatch `N`.
+  allowing FT weight QAT from the first superbatch. At scale 127, the weights can
+  all round to zero. A new LayerStack run that rounds from the first superbatch
+  therefore starts the FT bias at 0.1 unless `--init-ft-bias` is set, and `--ft-weight-qat-start-sb N` can delay
+  rounding until superbatch `N`.
 - L1 bucket and shared parameters are summed in f32 before one quantization, as
   in export. Dense weights use f64 scaling, half-away rounding and i8 clipping
   to [-128,127] at scale 64. Biases use scale 8128 and i32 clipping.
