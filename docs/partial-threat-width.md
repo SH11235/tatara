@@ -6,7 +6,7 @@ LayerStack training can keep the piece feature transformer at its full output wi
 nnue-train --data /path/to/train.psv --output /path/to/run layerstack --layerstack-head split-skip --ft-out 1536 --threat-profile full --threat-width 512
 ```
 
-Use the normal training data, output and schedule options for your run. `--threat-width` is a LayerStack option, requires a Threat profile and accepts a positive even number no larger than `--ft-out`. Omitting it uses the full FT output width. An explicit full width has the same training and artifact layout as omission. `--threat-square-factorize`, `--ft-i8-clamp`, `--ft-grad-gather-i8` and `--ft-update-interval` above 1 use the packed layout below at full width too; files are unchanged. `experiment.json` records a partial width as `params.threat_width`; the field is omitted for full width.
+Use the normal training data, output and schedule options for your run. `--threat-width` is a LayerStack option, requires a Threat profile and accepts a positive even number no larger than `--ft-out`. Omitting it uses the full FT output width. An explicit full width has the same training and artifact layout as omission. `--threat-square-factorize`, `--king-region-factorize`, `--king-relative-factorize`, `--ft-i8-clamp`, `--ft-grad-gather-i8` and `--ft-update-interval` above 1 use the packed layout below at full width too; files are unchanged. `experiment.json` records a partial width as `params.threat_width`; the field is omitted for full width.
 
 ## Dropping mutual attacks
 
@@ -191,7 +191,8 @@ or `interleaved-tile`; the default is `auto`. The last two accept the threads
 and feature rows of a GPU block, for example `interleaved-tile:512x4`. A block
 covers `2 * threads / rows` columns. The variable applies to native CUDA training
 with FP16 FT output and a partial `--threat-width`, `--ft-i8-clamp`,
-`--ft-grad-gather-i8`, `--threat-square-factorize` or `--ft-update-interval` above 1, when both widths
+`--ft-grad-gather-i8`, `--threat-square-factorize`, `--king-region-factorize`,
+`--king-relative-factorize` or `--ft-update-interval` above 1, when both widths
 are divisible by four. The
 interleaved gathers also need a Threat width divisible by eight, and so does tile
 gather without `--ft-grad-keep`; otherwise row gather runs. The startup log names

@@ -557,4 +557,20 @@ fn only_options_that_need_packed_rows_select_them() {
             assert_eq!(needed, packed, "{global:?} {layerstack:?}");
         }
     }
+    // A checkpoint of such a run has to load for evaluation without any speed option.
+    for mode in [&["--data", "train.psv"][..], &["--eval-only"]] {
+        for factor in [
+            "--threat-square-factorize",
+            "--king-region-factorize",
+            "--king-relative-factorize",
+        ] {
+            let argv = [&["nnue-train"], mode, &[factor, "layerstack"]].concat();
+            let cli = Cli::try_parse_from(argv).expect("layerstack parse");
+            let ArchCommand::LayerStack(args) = &cli.arch else {
+                unreachable!("the layerstack subcommand was parsed");
+            };
+            assert!(crate::training::needs_packed_rows(&cli, args, threat));
+            assert!(!crate::training::needs_packed_rows(&cli, args, pieces));
+        }
+    }
 }

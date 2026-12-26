@@ -1095,8 +1095,8 @@ pub(crate) struct Cli {
     pub(crate) threat_square_factorize: bool,
 
     /// Share additional piece FT rows within king ranks 1–3 and 4–6. Native LayerStack
-    /// and HalfKA_hm-merged only. Requires a --threat-width smaller than --ft-out, or full-width
-    /// Threat together with --threat-square-factorize or --ft-i8-clamp.
+    /// and HalfKA_hm-merged only. Requires the FT factorizer, --threat-profile and an --ft-out
+    /// divisible by 4. Conflicts with --psqt and --precision-steps.
     #[arg(long, global = true)]
     pub(crate) king_region_factorize: bool,
     /// Weight of the training-only king safety and declaration point regression.
@@ -1105,7 +1105,8 @@ pub(crate) struct Cli {
     /// Sample the auxiliary-to-main FT gradient norm ratios once per superbatch.
     #[arg(long, global = true)]
     pub(crate) king_aux_stats: bool,
-    /// Share piece FT rows by signed offsets from the perspective king.
+    /// Share piece FT rows by signed offsets from the perspective king. Has the requirements of
+    /// --king-region-factorize and cannot be combined with it.
     #[arg(long, global = true)]
     pub(crate) king_relative_factorize: bool,
     /// Multiply the FT learning rate for the shared king-relative piece rows. Defaults to 1.0.

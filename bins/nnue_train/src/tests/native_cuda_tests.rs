@@ -3647,88 +3647,108 @@ fn layerstack_threat_square_factors_train_and_export_equivalently()
 
 #[cfg(feature = "native")]
 #[test]
-fn layerstack_king_relative_factors_train_with_threat_squares_and_qat()
+fn layerstack_king_relative_factors_train_with_threat_and_qat()
 -> Result<(), Box<dyn std::error::Error>> {
     use nnue_format::{LayerStackHead, layerstack_weights::FtQa};
 
     let context = test_cuda_context_reserving_gib(4)?;
-    let plain = FeatureSet::HalfKaHmMerged
+    let full = FeatureSet::HalfKaHmMerged
         .spec()
-        .with_threat_profile(ThreatProfile::StepAttacker)
-        .with_threat_width(64);
-    let spec = plain
-        .with_ft_factorize()
-        .with_threat_square_factorize()
-        .with_king_relative_factorize();
-    let options = LayerStackTestOptions {
-        feature_set: spec,
-        norm_loss_factor: Some(1.0e-4),
-        optim_groups: LayerStackTestOptions::standard()
-            .optim_groups
-            .with_king_virtual_lr_mult(Some(0.5)),
-        ..LayerStackTestOptions::standard()
-    };
-    let init = LayerStackInit {
-        ft_w: nnue_train::init::LayerInit::uniform_abs(0.01, 1),
-        ..LayerStackInit::default_uniform()
-    };
-    let mut trainer = LayerStackGpuTrainer::new(
-        &context,
-        SMOKE_BATCH,
-        options.ft_out,
-        options.l1_out,
-        options.l2_out,
-        LayerStackHead::SplitSkip,
-        options.num_buckets,
-        options.bucket_mode,
-        options.precision,
-        spec,
-        options.optimizer,
-        options.optim_groups,
-        options.norm_loss_factor,
-        None,
-        &init,
-    )?;
-    trainer.ft_qa = FtQa::Qa255;
-    trainer.enable_ft_weight_qat()?;
-    trainer.sync_ft_forward_weights()?;
-    let mut batch = BatchData::smoke_dummy(SMOKE_BATCH, spec);
-    for (row, score) in batch.score.iter_mut().enumerate() {
-        *score = (row % 61) as f32 * 40.0 - 1200.0;
-    }
-    for _ in 0..crate::arch::RANGER_K + 1 {
-        assert!(
-            trainer
-                .step(&batch.as_ref(), 1.0e-3, 0.0, SMOKE_LOSS_WRM)?
-                .is_finite()
+        .with_threat_profile(ThreatProfile::StepAttacker);
+    let partial = full.with_threat_width(64);
+    for (plain, spec) in [
+        (
+            partial,
+            partial
+                .with_ft_factorize()
+                .with_threat_square_factorize()
+                .with_king_relative_factorize(),
+        ),
+        (
+            full,
+            full.with_packed_rows()
+                .with_ft_factorize()
+                .with_king_relative_factorize(),
+        ),
+    ] {
+        let options = LayerStackTestOptions {
+            feature_set: spec,
+            norm_loss_factor: Some(1.0e-4),
+            optim_groups: LayerStackTestOptions::standard()
+                .optim_groups
+                .with_king_virtual_lr_mult(Some(0.5)),
+            ..LayerStackTestOptions::standard()
+        };
+        let init = LayerStackInit {
+            ft_w: nnue_train::init::LayerInit::uniform_abs(0.01, 1),
+            ..LayerStackInit::default_uniform()
+        };
+        let mut trainer = LayerStackGpuTrainer::new(
+            &context,
+            SMOKE_BATCH,
+            options.ft_out,
+            options.l1_out,
+            options.l2_out,
+            LayerStackHead::SplitSkip,
+            options.num_buckets,
+            options.bucket_mode,
+            options.precision,
+            spec,
+            options.optimizer,
+            options.optim_groups,
+            options.norm_loss_factor,
+            None,
+            &init,
+        )?;
+        trainer.ft_qa = FtQa::Qa255;
+        trainer.enable_ft_weight_qat()?;
+        trainer.sync_ft_forward_weights()?;
+        let mut batch = BatchData::smoke_dummy(SMOKE_BATCH, spec);
+        for (row, score) in batch.score.iter_mut().enumerate() {
+            *score = (row % 61) as f32 * 40.0 - 1200.0;
+        }
+        for _ in 0..crate::arch::RANGER_K + 1 {
+            assert!(
+                trainer
+                    .step(&batch.as_ref(), 1.0e-3, 0.0, SMOKE_LOSS_WRM)?
+                    .is_finite()
+            );
+        }
+        let (_, groups) = trainer.raw_checkpoint_state_to_host()?;
+        let ft_w = &groups.iter().find(|(name, _)| *name == "ft_w").unwrap().1.0;
+        let region_base = ft_w.len() - spec.king_region_factor_rows() * options.ft_out;
+        assert!(ft_w[region_base..].iter().any(|&w| w != 0.0));
+        let export = trainer.to_layerstack_weights()?;
+        let mut reference = create_layerstack_trainer_with_options(
+            &context,
+            true,
+            LayerStackTestOptions {
+                feature_set: plain,
+                ..options
+            },
+        )?;
+        reference.load_layerstack_weights(&export)?;
+        reference.ft_qa = FtQa::Qa255;
+        reference.enable_ft_weight_qat()?;
+        reference.sync_ft_forward_weights()?;
+        assert_eq!(
+            trainer.ft_forward_state_to_host_for_test()?.0,
+            reference.ft_forward_state_to_host_for_test()?.0,
         );
+        let trained = trainer.validate(&batch.as_ref(), 0.0, SMOKE_LOSS_WRM)?.loss;
+        let folded = reference
+            .validate(&batch.as_ref(), 0.0, SMOKE_LOSS_WRM)?
+            .loss;
+        if plain.packed_rows(options.ft_out) {
+            assert_eq!(trained.to_bits(), folded.to_bits());
+        } else {
+            // The two layouts add the FT rows in different orders.
+            assert!(
+                (trained - folded).abs() <= 1.0e-5 * folded.abs(),
+                "{trained} vs {folded}"
+            );
+        }
     }
-    let (_, groups) = trainer.raw_checkpoint_state_to_host()?;
-    let ft_w = &groups.iter().find(|(name, _)| *name == "ft_w").unwrap().1.0;
-    let region_base = ft_w.len() - spec.king_region_factor_rows() * options.ft_out;
-    assert!(ft_w[region_base..].iter().any(|&w| w != 0.0));
-    let export = trainer.to_layerstack_weights()?;
-    let mut reference = create_layerstack_trainer_with_options(
-        &context,
-        true,
-        LayerStackTestOptions {
-            feature_set: plain,
-            ..options
-        },
-    )?;
-    reference.load_layerstack_weights(&export)?;
-    reference.ft_qa = FtQa::Qa255;
-    reference.enable_ft_weight_qat()?;
-    reference.sync_ft_forward_weights()?;
-    assert_eq!(
-        trainer.ft_forward_state_to_host_for_test()?.0,
-        reference.ft_forward_state_to_host_for_test()?.0,
-    );
-    let trained = trainer.validate(&batch.as_ref(), 0.0, SMOKE_LOSS_WRM)?.loss;
-    let folded = reference
-        .validate(&batch.as_ref(), 0.0, SMOKE_LOSS_WRM)?
-        .loss;
-    assert_eq!(trained.to_bits(), folded.to_bits());
     Ok(())
 }
 

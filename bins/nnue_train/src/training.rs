@@ -2376,7 +2376,9 @@ pub(crate) fn needs_packed_rows(
     feature_set: FeatureSetSpec,
 ) -> bool {
     let threat = feature_set.threat_profile().is_some();
-    if cli.ft_i8_clamp || (threat && cli.threat_square_factorize) {
+    let extra_factors =
+        cli.threat_square_factorize || cli.king_region_factorize || cli.king_relative_factorize;
+    if cli.ft_i8_clamp || (threat && extra_factors) {
         return true;
     }
     let speed = &layerstack.speed;
@@ -2414,7 +2416,7 @@ pub(crate) fn validate_king_region_trainer(
         || !ft_out.is_multiple_of(4)
         || psqt
     {
-        return Err(format!("{} requires native LayerStack, HalfKA_hm-merged, FT factorization, compact Threat rows, FT width divisible by 4, and PSQT disabled", king_factor_flag(relative)).into());
+        return Err(format!("{} requires native LayerStack, HalfKA_hm-merged, FT factorization, --threat-profile, FT width divisible by 4, and PSQT disabled", king_factor_flag(relative)).into());
     }
     Ok(())
 }
@@ -2495,8 +2497,8 @@ fn validate_ft_row_lr_mults(
         );
     }
     let width = feature_set.threat_width(layerstack.ft_out);
-    if width != layerstack.ft_out && !width.is_multiple_of(8) {
-        return Err("different FT row learning rates require --threat-width to be a multiple of 8 for compact Threat rows".into());
+    if feature_set.packed_rows(layerstack.ft_out) && !width.is_multiple_of(8) {
+        return Err("different FT row learning rates require a Threat width (--threat-width, or --ft-out without it) that is a multiple of 8 for packed Threat rows".into());
     }
     Ok(())
 }

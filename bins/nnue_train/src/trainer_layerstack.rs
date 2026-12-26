@@ -10911,16 +10911,20 @@ mod tests {
             .with_threat_width(32)
             .with_ft_factorize();
         let squares = base.with_threat_square_factorize();
-        let full = squares.with_threat_width(128).with_packed_rows();
+        let width = 128;
+        let full = squares.with_threat_width(width).with_packed_rows();
         let pieces = FeatureSet::HalfKaHmMerged.spec().with_packed_rows();
         let buckets = pieces
             .with_effect_bucket_config(EffectBucketConfig::KINGFIXED_2X2)
             .with_ft_factorize_mode(FtFactorizeMode::PerEffectBucket);
-        let width = 128;
         for spec in [
             base.with_king_region_factorize(),
             squares.with_king_relative_factorize(),
             full,
+            full.with_king_region_factorize(),
+            base.with_threat_width(width)
+                .with_packed_rows()
+                .with_king_relative_factorize(),
             pieces.with_ft_factorize(),
             buckets,
         ] {
