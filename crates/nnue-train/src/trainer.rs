@@ -27,6 +27,9 @@
 //!         if keep_raw_checkpoints == Some(n): 直近 n 個より古い *.ckpt を削除
 //! ```
 //!
+//! backend が `snapshot_checkpoint` で状態の写しを返すなら、保存と削除は別 thread で行い、
+//! その間に次の superbatch を学習する。同時に走る保存は 1 つだけ。
+//!
 //! `start_superbatch != 1` で呼ぶと resume になる: lr/wdl scheduler は superbatch
 //! index 駆動 (`StepLR` は `(sb-1)/step` を使う) なので `start_superbatch` を
 //! 渡せば lr が自動で正しい値に戻る。weight + optimizer state の復元自体は
@@ -54,6 +57,7 @@
 use std::fs::OpenOptions;
 use std::io::{self, ErrorKind, IsTerminal, Write};
 use std::path::{Component, Components, Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -61,6 +65,7 @@ use shogi_features::FeatureSetSpec;
 #[cfg(test)]
 use shogi_features::progress_kpabs::ShogiProgressKPAbs;
 
+use crate::checkpoint_writer::{CheckpointSource, CheckpointWriter};
 use crate::dataloader::{Batch, BucketMode, BucketedPrefetchedLoader, DualLabelMode, ScoreSource};
 use crate::experiment::{ExperimentLogger, format_utc_iso, now_epoch_secs};
 use crate::packed_indices::IndexAllocator;
@@ -423,6 +428,19 @@ pub trait TrainerBackend {
         producer: &CheckpointProducer,
         lr_horizon: Option<usize>,
     ) -> io::Result<()>;
+
+    /// Copies everything [`TrainerBackend::save_checkpoint`] and
+    /// [`TrainerBackend::save_resume_checkpoint`] would write now to host memory, so that a
+    /// background thread can write the files while training continues. `None` makes the caller
+    /// write them on the training thread.
+    fn snapshot_checkpoint(
+        &mut self,
+        _superbatch: usize,
+        _producer: &CheckpointProducer,
+        _lr_horizon: Option<usize>,
+    ) -> io::Result<Option<Box<dyn CheckpointSource + Send>>> {
+        Ok(None)
+    }
 
     /// 累積 FP16 clamp event count + 累積処理要素数を device から読み出す。
     ///
@@ -912,11 +930,55 @@ where
     W: WdlScheduler,
     M: Copy + Into<BucketMode>,
 {
+    let mut checkpoint_writer = CheckpointWriter::default();
+    let result = run_superbatches(
+        backend,
+        data_paths,
+        (bucket_mode, prepared),
+        (lr_scheduler, wdl_scheduler),
+        cfg,
+        experiment.as_deref_mut(),
+        &mut checkpoint_writer,
+    );
+    let Err(error) = result else {
+        return Ok(());
+    };
+    match checkpoint_writer.wait() {
+        Ok(files) if files.is_empty() => Err(error),
+        Ok(files) => {
+            note_checkpoints(&mut experiment, files);
+            if let Some(log) = experiment.as_mut() {
+                write_experiment_log(log);
+            }
+            Err(error)
+        }
+        Err(write_error) => Err(io::Error::new(
+            error.kind(),
+            format!("{error}; failed to write a checkpoint: {write_error}"),
+        )),
+    }
+}
+
+fn run_superbatches<B, L, W, M>(
+    backend: &mut B,
+    data_paths: &[impl AsRef<Path>],
+    (bucket_mode, prepared): (&M, Option<crate::sampling::PreparedKeepBucket>),
+    (lr_scheduler, wdl_scheduler): (&L, &W),
+    cfg: &TrainingConfig,
+    mut experiment: Option<&mut ExperimentLogger>,
+    checkpoint_writer: &mut CheckpointWriter,
+) -> io::Result<()>
+where
+    B: TrainerBackend,
+    L: LrScheduler,
+    W: WdlScheduler,
+    M: Copy + Into<BucketMode>,
+{
     cfg.validate()?;
-    let mut latest = if cfg.latest_checkpoint_rate.is_some() {
+    let latest = if cfg.latest_checkpoint_rate.is_some() {
         let checkpoints = LatestCheckpoints::new(&cfg.output_dir, &cfg.net_id);
         checkpoints.check_start(cfg.start_superbatch)?;
-        Some(checkpoints)
+        Some(Arc::new(Mutex::new(checkpoints)))
     } else {
         None
     };
@@ -1441,6 +1503,7 @@ where
                 if let Err(error) = backend.flush_pending_loss() {
                     reason.push_str(&format!("; failed to drain pending work: {error}"));
                 }
+                finish_last_checkpoint(checkpoint_writer, &mut experiment, &mut reason);
                 return Err(record_training_failure(
                     &mut experiment,
                     reason,
@@ -1501,14 +1564,17 @@ where
             sb_loss / sb_positions as f64
         };
         if !mean_loss.is_finite() {
+            let mut reason = format!(
+                "non-finite training loss after pending loss at superbatch {sb}: {mean_loss}"
+            );
+            finish_last_checkpoint(checkpoint_writer, &mut experiment, &mut reason);
             return Err(record_training_failure(
                 &mut experiment,
-                format!(
-                    "non-finite training loss after pending loss at superbatch {sb}: {mean_loss}"
-                ),
+                reason,
                 run_start.elapsed().as_secs_f64(),
             ));
         }
+        note_checkpoints(&mut experiment, checkpoint_writer.poll()?);
         backend.finish_superbatch()?;
         live_control.poll(&control_path);
         if live_control.pause_requested && sb >= effective_target {
@@ -1732,13 +1798,15 @@ where
         }
 
         let saved = sb.is_multiple_of(cfg.save_rate) || sb == effective_target;
-        let mut save_latest = latest.as_mut().filter(|_| {
+        let save_latest = latest.as_ref().filter(|_| {
             !saved
                 && cfg
                     .latest_checkpoint_rate
                     .is_some_and(|rate| sb.is_multiple_of(rate))
         });
+        let mut written = Vec::new();
         if saved || save_latest.is_some() {
+            note_checkpoints(&mut experiment, checkpoint_writer.wait()?);
             let mut loader_state = crate::loader_state::LoaderState::from_position(
                 sb,
                 &identities,
@@ -1746,23 +1814,23 @@ where
                 loader.position(),
                 &settings,
             )?;
-            if saved {
-                std::fs::create_dir_all(&cfg.output_dir)
-                    .map_err(|error| crate::artifact::path_error(&cfg.output_dir, error))?;
-                let path = cfg.output_dir.join(format!("{}-{}.bin", cfg.net_id, sb));
-                backend.save_checkpoint(&path, cfg.fv_scale, cfg.output_format)?;
-                println!("[train] checkpoint saved: {}", path.display());
-            }
-
-            // resume 用 raw checkpoint: weight raw f32 + optimizer state + step + sb。
+            loader_state.wdl_jitter_state =
+                track_batch_jitter.then(|| crate::loader_state::WdlJitterState {
+                    completed_steps: backend.completed_steps(),
+                    batch_state_bits: batch_jitter_state.to_bits(),
+                });
+            let files = CheckpointFiles {
+                superbatch: sb,
+                output_dir: cfg.output_dir.clone(),
+                net_id: cfg.net_id.clone(),
+                fv_scale: cfg.fv_scale,
+                output_format: cfg.output_format,
+                keep_raw_checkpoints: cfg.keep_raw_checkpoints,
+                latest: save_latest.cloned(),
+                loader_state,
+            };
             // 実験ログがあれば run id を渡し `*.ckpt` に埋め込む (resume 時に
             // その run が lineage の親として参照される)。
-            let raw_path = if let Some(latest) = &mut save_latest {
-                latest.create_directory()?;
-                latest.directory.join(format!("{}{sb}.ckpt", latest.prefix))
-            } else {
-                cfg.output_dir.join(format!("{}-{}.ckpt", cfg.net_id, sb))
-            };
             let producer = CheckpointProducer {
                 run_id: experiment
                     .as_deref()
@@ -1773,29 +1841,26 @@ where
                     .as_deref()
                     .map(ExperimentLogger::recipe_fingerprint),
             };
-            backend.save_resume_checkpoint(&raw_path, sb, &producer, lr_scheduler.horizon())?;
-            loader_state.wdl_jitter_state =
-                track_batch_jitter.then(|| crate::loader_state::WdlJitterState {
-                    completed_steps: backend.completed_steps(),
-                    batch_state_bits: batch_jitter_state.to_bits(),
-                });
-            loader_state.save(&raw_path)?;
-            if let Some(latest) = save_latest {
-                println!("[train] latest checkpoint saved: {}", raw_path.display());
-                if let Err(e) = latest.prune_after_sync(sync_latest_directory) {
-                    eprintln!("[train] warning: cannot prune latest checkpoints: {e}");
+            let lr_horizon = lr_scheduler.horizon();
+            let names = files.recorded_names();
+            match backend.snapshot_checkpoint(sb, &producer, lr_horizon)? {
+                Some(mut snapshot) => {
+                    checkpoint_writer.start(names, move || files.write(snapshot.as_mut()))?;
                 }
-            } else {
-                println!("[train] resume checkpoint saved: {}", raw_path.display());
-                if let Some(keep) = cfg.keep_raw_checkpoints {
-                    prune_old_raw_checkpoints(&cfg.output_dir, &cfg.net_id, keep);
+                None => {
+                    files.write(&mut LiveCheckpoint {
+                        backend,
+                        superbatch: sb,
+                        producer: &producer,
+                        lr_horizon,
+                    })?;
+                    written = names;
                 }
             }
         }
 
-        // superbatch の処理 (checkpoint 保存を含む) をすべて終えてから
-        // experiment.json を更新する。これで `checkpoints` に載せたファイル名は
-        // 書き込み時点で実在する。
+        // `checkpoints` に載せるのは書き終えたファイルだけにする。別 thread で書いている
+        // ファイルは、その完了を確かめた後の更新で載る。
         if let Some(log) = experiment.as_mut() {
             log.record_superbatch(
                 sb,
@@ -1809,10 +1874,9 @@ where
                 king_aux,
             );
             log.record_waits(loader_wait, step_timing);
-            if saved {
-                log.note_checkpoint(format!("{}-{}.bin", cfg.net_id, sb));
-                log.note_checkpoint(format!("{}-{}.ckpt", cfg.net_id, sb));
-            }
+        }
+        note_checkpoints(&mut experiment, written);
+        if let Some(log) = experiment.as_ref() {
             write_experiment_log(log);
         }
 
@@ -1821,6 +1885,8 @@ where
         }
         sb += 1;
     }
+
+    note_checkpoints(&mut experiment, checkpoint_writer.wait()?);
 
     // 最後に残った batch を recycle: 直前 sb 末の `flush_pending_loss` 内 event sync で
     // 当該 batch の H2D は完了済、loader に返しても安全。
@@ -1914,6 +1980,113 @@ impl LiveControl {
                 false
             }
         }
+    }
+}
+
+/// The files of one save and what to write to them.
+struct CheckpointFiles {
+    superbatch: usize,
+    output_dir: PathBuf,
+    net_id: String,
+    fv_scale: Option<i32>,
+    output_format: OutputFormat,
+    keep_raw_checkpoints: Option<usize>,
+    /// Set for a save between the regular ones.
+    latest: Option<Arc<Mutex<LatestCheckpoints>>>,
+    loader_state: crate::loader_state::LoaderState,
+}
+
+impl CheckpointFiles {
+    fn regular_name(&self, extension: &str) -> String {
+        format!("{}-{}.{extension}", self.net_id, self.superbatch)
+    }
+
+    /// File names listed in experiment.json once they exist.
+    fn recorded_names(&self) -> Vec<String> {
+        if self.latest.is_some() {
+            Vec::new()
+        } else {
+            vec![self.regular_name("bin"), self.regular_name("ckpt")]
+        }
+    }
+
+    /// Writes the files, reports them, and only then removes older ones.
+    fn write(&self, source: &mut dyn CheckpointSource) -> io::Result<()> {
+        let mut latest = self
+            .latest
+            .as_ref()
+            .map(|latest| latest.lock().unwrap_or_else(PoisonError::into_inner));
+        let raw_path = if let Some(latest) = &mut latest {
+            latest.create_directory()?;
+            latest
+                .directory
+                .join(format!("{}{}.ckpt", latest.prefix, self.superbatch))
+        } else {
+            std::fs::create_dir_all(&self.output_dir)
+                .map_err(|error| crate::artifact::path_error(&self.output_dir, error))?;
+            let path = self.output_dir.join(self.regular_name("bin"));
+            source.save_checkpoint(&path, self.fv_scale, self.output_format)?;
+            println!("[train] checkpoint saved: {}", path.display());
+            self.output_dir.join(self.regular_name("ckpt"))
+        };
+        source.save_resume_checkpoint(&raw_path)?;
+        self.loader_state.save(&raw_path)?;
+        if let Some(latest) = &mut latest {
+            println!("[train] latest checkpoint saved: {}", raw_path.display());
+            if let Err(e) = latest.prune_after_sync(sync_latest_directory) {
+                eprintln!("[train] warning: cannot prune latest checkpoints: {e}");
+            }
+        } else {
+            println!("[train] resume checkpoint saved: {}", raw_path.display());
+            if let Some(keep) = self.keep_raw_checkpoints {
+                prune_old_raw_checkpoints(&self.output_dir, &self.net_id, keep);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Reads the state from the backend while each file is written, which keeps training waiting.
+struct LiveCheckpoint<'a, B> {
+    backend: &'a mut B,
+    superbatch: usize,
+    producer: &'a CheckpointProducer<'a>,
+    lr_horizon: Option<usize>,
+}
+
+impl<B: TrainerBackend> CheckpointSource for LiveCheckpoint<'_, B> {
+    fn save_checkpoint(
+        &mut self,
+        path: &Path,
+        fv_scale: Option<i32>,
+        output_format: OutputFormat,
+    ) -> io::Result<()> {
+        self.backend.save_checkpoint(path, fv_scale, output_format)
+    }
+
+    fn save_resume_checkpoint(&mut self, path: &Path) -> io::Result<()> {
+        self.backend
+            .save_resume_checkpoint(path, self.superbatch, self.producer, self.lr_horizon)
+    }
+}
+
+fn note_checkpoints(experiment: &mut Option<&mut ExperimentLogger>, files: Vec<String>) {
+    if let Some(log) = experiment.as_mut() {
+        for file in files {
+            log.note_checkpoint(file);
+        }
+    }
+}
+
+/// Completes the running checkpoint write of a run that is about to fail for `reason`.
+fn finish_last_checkpoint(
+    writer: &mut CheckpointWriter,
+    experiment: &mut Option<&mut ExperimentLogger>,
+    reason: &mut String,
+) {
+    match writer.wait() {
+        Ok(files) => note_checkpoints(experiment, files),
+        Err(error) => reason.push_str(&format!("; failed to write a checkpoint: {error}")),
     }
 }
 
@@ -2352,6 +2525,7 @@ pub(crate) mod tests {
     pub(crate) struct MockBackend {
         steps: usize,
         step_loss: Option<(usize, f64)>,
+        step_error: Option<usize>,
         pending_losses: std::collections::VecDeque<f64>,
         flush_calls: usize,
         saves: Vec<PathBuf>,
@@ -2372,6 +2546,47 @@ pub(crate) mod tests {
         packed: bool,
         step_timing: Option<StepTiming>,
         control_updates: Vec<(usize, PathBuf, String)>,
+        background: Option<BackgroundWrites>,
+    }
+
+    /// Makes the mock hand out snapshots, whose raw file is written only after `resume_at_step`.
+    #[derive(Default)]
+    struct BackgroundWrites {
+        steps: Arc<std::sync::atomic::AtomicUsize>,
+        resume_at_step: usize,
+        fail_at_superbatch: Option<usize>,
+    }
+
+    struct MockSnapshot {
+        content: String,
+        fails: bool,
+        steps: Arc<std::sync::atomic::AtomicUsize>,
+        resume_at_step: usize,
+    }
+
+    impl CheckpointSource for MockSnapshot {
+        fn save_checkpoint(
+            &mut self,
+            path: &Path,
+            _fv_scale: Option<i32>,
+            _output_format: OutputFormat,
+        ) -> io::Result<()> {
+            std::fs::write(path, &self.content)
+        }
+
+        fn save_resume_checkpoint(&mut self, path: &Path) -> io::Result<()> {
+            let start = Instant::now();
+            while self.steps.load(std::sync::atomic::Ordering::SeqCst) < self.resume_at_step {
+                if start.elapsed().as_secs() > 60 {
+                    return Err(io::Error::other("training did not continue"));
+                }
+                std::thread::yield_now();
+            }
+            if self.fails {
+                return Err(io::Error::other("disk full"));
+            }
+            std::fs::write(path, &self.content)
+        }
     }
 
     impl MockBackend {
@@ -2379,6 +2594,7 @@ pub(crate) mod tests {
             Self {
                 steps: 0,
                 step_loss: None,
+                step_error: None,
                 pending_losses: std::collections::VecDeque::new(),
                 flush_calls: 0,
                 saves: Vec::new(),
@@ -2397,6 +2613,7 @@ pub(crate) mod tests {
                 packed: false,
                 step_timing: None,
                 control_updates: vec![],
+                background: None,
             }
         }
 
@@ -2451,6 +2668,11 @@ pub(crate) mod tests {
                 "bucket in 0..9: {bucket_idx:?}"
             );
             self.steps += 1;
+            if let Some(background) = &self.background {
+                background
+                    .steps
+                    .store(self.steps, std::sync::atomic::Ordering::SeqCst);
+            }
             for (step, path, text) in &self.control_updates {
                 if *step == self.steps {
                     std::fs::write(path, text)?;
@@ -2467,6 +2689,9 @@ pub(crate) mod tests {
             }
             self.seen_lr.push(lr);
             self.seen_wdl.push(wdl_lambda);
+            if self.step_error == Some(self.steps) {
+                return Err(io::Error::other("step failed"));
+            }
             if let Some((step, value)) = self.step_loss
                 && self.steps == step
             {
@@ -2555,6 +2780,25 @@ pub(crate) mod tests {
                 })?;
             }
             Ok(())
+        }
+
+        fn snapshot_checkpoint(
+            &mut self,
+            superbatch: usize,
+            _producer: &CheckpointProducer,
+            _lr_horizon: Option<usize>,
+        ) -> io::Result<Option<Box<dyn CheckpointSource + Send>>> {
+            Ok(self
+                .background
+                .as_ref()
+                .map(|background| -> Box<dyn CheckpointSource + Send> {
+                    Box::new(MockSnapshot {
+                        content: format!("superbatch {superbatch}, step {}", self.steps),
+                        fails: background.fail_at_superbatch == Some(superbatch),
+                        steps: background.steps.clone(),
+                        resume_at_step: background.resume_at_step,
+                    })
+                }))
         }
     }
 
@@ -3200,6 +3444,107 @@ pub(crate) mod tests {
                 );
                 std::fs::remove_dir_all(dir).unwrap();
             }
+        }
+    }
+
+    /// Runs 2 batches per superbatch with a save every 2, and returns the result, the number of
+    /// steps and the checkpoints listed in experiment.json.
+    fn run_with_background_writes(
+        dir: &Path,
+        end_superbatch: usize,
+        background: BackgroundWrites,
+        fault: impl FnOnce(&mut MockBackend),
+    ) -> (io::Result<()>, usize, serde_json::Value) {
+        let cfg = TrainingConfig {
+            output_dir: dir.into(),
+            end_superbatch,
+            keep_raw_checkpoints: Some(1),
+            ..base_cfg()
+        };
+        let mut backend = MockBackend::new();
+        backend.background = Some(background);
+        fault(&mut backend);
+        let log_path = dir.join("experiment.json");
+        let mut log = experiment_logger(log_path.clone(), "background");
+        let result = run(
+            &mut backend,
+            &[sample_psv_path()],
+            &ShogiProgressKPAbs,
+            &ConstantLR { value: 1e-3 },
+            &ConstantWDL { value: 0.0 },
+            &cfg,
+            Some(&mut log),
+        );
+        assert!(backend.saves.is_empty() && backend.resume_saves.is_empty());
+        let json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(log_path).unwrap()).unwrap();
+        (result, backend.steps, json["checkpoints"].clone())
+    }
+
+    #[test]
+    fn background_checkpoints_are_written_while_training_continues() {
+        let dir = tempfile::tempdir().unwrap();
+        let background = BackgroundWrites {
+            resume_at_step: 5,
+            ..Default::default()
+        };
+        let (result, _, checkpoints) =
+            run_with_background_writes(dir.path(), 4, background, |_| {});
+        result.unwrap();
+        assert_eq!(
+            checkpoints,
+            serde_json::json!(["test-2.bin", "test-2.ckpt", "test-4.bin", "test-4.ckpt"])
+        );
+        let read = |name: &str| std::fs::read_to_string(dir.path().join(name)).unwrap();
+        assert_eq!(read("test-2.bin"), "superbatch 2, step 4");
+        assert_eq!(read("test-4.bin"), "superbatch 4, step 8");
+        assert_eq!(read("test-4.ckpt"), "superbatch 4, step 8");
+        assert!(dir.path().join("test-4.loader.json").is_file());
+        assert!(!dir.path().join("test-2.ckpt").exists());
+    }
+
+    #[test]
+    fn background_checkpoint_error_stops_the_run_and_keeps_the_previous_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let background = BackgroundWrites {
+            fail_at_superbatch: Some(4),
+            ..Default::default()
+        };
+        let (result, steps, checkpoints) =
+            run_with_background_writes(dir.path(), 20, background, |_| {});
+        assert!(result.unwrap_err().to_string().contains("disk full"));
+        assert!((9..=12).contains(&steps), "{steps}");
+        assert_eq!(
+            checkpoints,
+            serde_json::json!(["test-2.bin", "test-2.ckpt"])
+        );
+        assert!(dir.path().join("test-2.ckpt").is_file());
+        assert!(!dir.path().join("test-4.ckpt").exists());
+    }
+
+    #[test]
+    fn failing_run_completes_and_records_its_background_checkpoint() {
+        for (step_loss, step_error, message) in [
+            (Some((5, f64::NAN)), None, "non-finite"),
+            (None, Some(5), "step failed"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let background = BackgroundWrites {
+                resume_at_step: 5,
+                ..Default::default()
+            };
+            let (result, steps, checkpoints) =
+                run_with_background_writes(dir.path(), 4, background, |backend| {
+                    backend.step_loss = step_loss;
+                    backend.step_error = step_error;
+                });
+            assert!(result.unwrap_err().to_string().contains(message));
+            assert_eq!(steps, 5);
+            assert_eq!(
+                checkpoints,
+                serde_json::json!(["test-2.bin", "test-2.ckpt"])
+            );
+            assert!(dir.path().join("test-2.loader.json").is_file());
         }
     }
 

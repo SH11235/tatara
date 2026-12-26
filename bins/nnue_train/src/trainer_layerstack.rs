@@ -4541,6 +4541,17 @@ impl GpuTrainer {
     pub(crate) fn to_layerstack_weights(
         &self,
     ) -> Result<LayerStackWeights, Box<dyn std::error::Error>> {
+        let ft_w = self.ft_w.to_host_vec(&self.stream)?;
+        Ok(LayerStackWeights {
+            ft_w: export_ft_weights(&self.feature_set, self.ws.ft_out, ft_w),
+            ..self.to_layerstack_weights_without_ft()?
+        })
+    }
+
+    /// [`Self::to_layerstack_weights`] with an empty `ft_w`.
+    fn to_layerstack_weights_without_ft(
+        &self,
+    ) -> Result<LayerStackWeights, Box<dyn std::error::Error>> {
         // factorizer 有効時は psqt_w (train 形状) もpiece-input 仮想行を実行へ畳み込み base
         // 形状で返す (FT と同じ coalesce を「列 = num_buckets」で再利用)。量子化・
         // 飽和検査は畳み込み後の値に掛かる。
@@ -4574,20 +4585,7 @@ impl GpuTrainer {
                 BucketMode::Spec(s) => Some(s),
                 _ => None,
             },
-            ft_w: {
-                // factorizer 有効時はpiece-input 仮想行を実行へ畳み込み、base 形状で返す
-                // (`save_quantised` の飽和検査・量子化は畳み込み後の値に掛かる)。
-                let ft_w = self.ft_w.to_host_vec(&self.stream)?;
-                if self.feature_set.ft_factorize() {
-                    nnue_format::layerstack_weights::coalesce_ft_factorized(
-                        &self.feature_set,
-                        self.ws.ft_out,
-                        &ft_w,
-                    )
-                } else {
-                    ft_w
-                }
-            },
+            ft_w: Vec::new(),
             ft_b: self.ft_b.to_host_vec(&self.stream)?,
             l1_w: self.l1_w.to_host_vec(&self.stream)?,
             l1_b: self.l1_b.to_host_vec(&self.stream)?,
@@ -4803,6 +4801,43 @@ impl GpuTrainer {
         producer: &CheckpointProducer,
         lr_horizon: Option<usize>,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        self.with_raw_checkpoint_header(superbatch, producer, lr_horizon, |arch, meta| {
+            save_raw_checkpoint_file(
+                path,
+                &self.stream,
+                arch,
+                meta,
+                &self.raw_ckpt_group_sources(),
+            )
+        })
+    }
+
+    /// Copies the state that [`Self::weights_for_export`] and [`Self::save_raw_checkpoint`] read.
+    fn snapshot_checkpoint_files(
+        &self,
+        superbatch: usize,
+        producer: &CheckpointProducer,
+        lr_horizon: Option<usize>,
+    ) -> Result<CheckpointSnapshot, Box<dyn std::error::Error>> {
+        let raw =
+            self.with_raw_checkpoint_header(superbatch, producer, lr_horizon, |arch, meta| {
+                RawCkptSnapshot::new(&self.stream, arch, meta, &self.raw_ckpt_group_sources())
+            })?;
+        Ok(CheckpointSnapshot {
+            raw,
+            train_feature_set: self.feature_set,
+            weights_without_ft: self.to_layerstack_weights_without_ft()?,
+            bounds: self.export_bounds(),
+        })
+    }
+
+    fn with_raw_checkpoint_header<T>(
+        &self,
+        superbatch: usize,
+        producer: &CheckpointProducer,
+        lr_horizon: Option<usize>,
+        save: impl FnOnce(&RawCkptArch, &RawCkptMeta) -> Result<T, Box<dyn std::error::Error>>,
+    ) -> Result<T, Box<dyn std::error::Error>> {
         // forward-only trainer の optimizer state は 0-byte のため、resume 可能な
         // checkpoint を構成できない (D2H が group 長と食い違う)。
         if self.forward_only {
@@ -4819,9 +4854,7 @@ impl GpuTrainer {
         // (4 dims) と弁別する。PSQT 無し ckpt を PSQT 有り設定で `--resume` すると
         // `topo_count` 不一致で reject される (PSQT bootstrap path は `--init-from`)。
         let topology = self.checkpoint_topology();
-        save_raw_checkpoint_file(
-            path,
-            &self.stream,
+        save(
             &RawCkptArch {
                 ft_qa: self.ft_qa,
                 feature_set: self.feature_set,
@@ -4845,7 +4878,6 @@ impl GpuTrainer {
                 fv_scale: None,
                 king_virtual_lr_mult: self.optim_groups.king_virtual_lr_mult,
             },
-            &self.raw_ckpt_group_sources(),
         )
     }
 
@@ -5784,24 +5816,20 @@ impl GpuTrainer {
         #[cfg(feature = "native")]
         self.check_ft_window_closed()?;
         let mut weights = self.to_layerstack_weights()?;
+        self.export_bounds().apply(&mut weights)?;
+        Ok(weights)
+    }
+
+    fn export_bounds(&self) -> ExportBounds {
         #[cfg(feature = "native")]
         let clamp_copy = self.partial_forward == PartialForward::ColumnTileI8;
         #[cfg(not(feature = "native"))]
         let clamp_copy = false;
-        if self.ft_weight_clamp_i8 || clamp_copy {
-            let moved = weights.clamp_piece_ft_i8()?;
-            println!("[train] piece FT export clamp moved={moved}");
-            weights.verify_piece_ft_i8_range()?;
+        ExportBounds {
+            clamp_piece: self.ft_weight_clamp_i8 || clamp_copy,
+            clamp_threat: self.threat_weight_clamp_i8 || clamp_copy,
+            round_ft: self.ft_b_qat.is_some(),
         }
-        if self.threat_weight_clamp_i8 || clamp_copy {
-            let moved = weights.clamp_threat_ft_i8()?;
-            println!("[train] Threat FT export clamp moved={moved}");
-            weights.verify_threat_ft_i8_range()?;
-        }
-        if self.ft_b_qat.is_some() {
-            round_ft_for_export(&mut weights.ft_w, &mut weights.ft_b, self.ft_qa);
-        }
-        Ok(weights)
     }
 
     pub(crate) fn enable_ft_weight_qat(&mut self) -> Result<(), Box<dyn std::error::Error>> {
@@ -9671,6 +9699,77 @@ impl GpuTrainer {
     }
 }
 
+/// Changes made to the exported FT weights so that they match what training used.
+struct ExportBounds {
+    clamp_piece: bool,
+    clamp_threat: bool,
+    round_ft: bool,
+}
+
+impl ExportBounds {
+    fn apply(&self, weights: &mut LayerStackWeights) -> std::io::Result<()> {
+        if self.clamp_piece {
+            let moved = weights.clamp_piece_ft_i8()?;
+            println!("[train] piece FT export clamp moved={moved}");
+            weights.verify_piece_ft_i8_range()?;
+        }
+        if self.clamp_threat {
+            let moved = weights.clamp_threat_ft_i8()?;
+            println!("[train] Threat FT export clamp moved={moved}");
+            weights.verify_threat_ft_i8_range()?;
+        }
+        if self.round_ft {
+            round_ft_for_export(&mut weights.ft_w, &mut weights.ft_b, weights.ft_qa);
+        }
+        Ok(())
+    }
+}
+
+/// factorizer 有効時は piece-input 仮想行を実行へ畳み込み、base 形状で返す
+/// (`save_quantised` の飽和検査・量子化は畳み込み後の値に掛かる)。
+fn export_ft_weights(feature_set: &FeatureSetSpec, ft_out: usize, ft_w: Vec<f32>) -> Vec<f32> {
+    if feature_set.ft_factorize() {
+        nnue_format::layerstack_weights::coalesce_ft_factorized(feature_set, ft_out, &ft_w)
+    } else {
+        ft_w
+    }
+}
+
+/// Host copy of the state that one save writes. The exported FT weights are derived from the raw
+/// ones, so the FT weight table is held only once.
+struct CheckpointSnapshot {
+    raw: RawCkptSnapshot,
+    train_feature_set: FeatureSetSpec,
+    weights_without_ft: LayerStackWeights,
+    bounds: ExportBounds,
+}
+
+impl nnue_train::checkpoint_writer::CheckpointSource for CheckpointSnapshot {
+    fn save_checkpoint(
+        &mut self,
+        path: &Path,
+        fv_scale: Option<i32>,
+        output_format: nnue_train::trainer::OutputFormat,
+    ) -> std::io::Result<()> {
+        let mut weights = self.weights_without_ft.clone();
+        weights.ft_w = nnue_format::layerstack_weights::coalesce_ft_factorized(
+            &self.train_feature_set,
+            weights.ft_b.len(),
+            self.raw.ft_weights(),
+        );
+        self.bounds.apply(&mut weights)?;
+        nnue_train::artifact::write_atomic_keeping_read_only(path, |writer| {
+            weights
+                .save_quantised_export(writer, fv_scale, output_format)
+                .map_err(|error| nnue_train::artifact::path_error(path, error))
+        })
+    }
+
+    fn save_resume_checkpoint(&mut self, path: &Path) -> std::io::Result<()> {
+        self.raw.write(path)
+    }
+}
+
 // step() / step_impl() 実装は別 impl block (file 分割回避のため同 file 内)。
 
 // ===========================================================================
@@ -9682,6 +9781,7 @@ trainer_backend_impl! {
     feature_set: feature_set,
     batch: bucketed,
     weights: weights_for_export,
+    snapshot: snapshot_checkpoint_files,
     index_allocator: packed_index_allocator,
     prepare_pairs: select_ft_pairs,
     begin_superbatch: begin_ft_qat_superbatch,
@@ -11308,6 +11408,8 @@ mod tests {
     }
 }
 
+#[cfg(all(test, feature = "native"))]
+mod checkpoint_snapshot_tests;
 #[cfg(feature = "native")]
 mod dense_rows;
 #[cfg(feature = "native")]
