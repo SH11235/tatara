@@ -1637,7 +1637,11 @@ pub(crate) fn run_training(
         }
         if !is_forward_only(cli) {
             if layerstack.speed.gpu_fast_paths {
-                let expansion = trainer.expand_fast_paths(speed, cli.ft_weight_qat_start_sb);
+                let expansion = trainer.expand_fast_paths(
+                    speed,
+                    cli.ft_weight_qat_start_sb,
+                    cli.batches_per_superbatch,
+                );
                 for line in expansion.log_lines() {
                     println!("[train] {line}");
                 }

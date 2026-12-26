@@ -592,8 +592,14 @@ impl GpuTrainer {
         &self,
         options: SpeedOptions,
         ft_qat_start: Option<u64>,
+        batches_per_superbatch: usize,
     ) -> fast_paths::Expansion {
-        fast_paths::expand(options, &self.fast_path_settings(), ft_qat_start)
+        let qat_starts = fast_paths::QatStarts {
+            dense_warmup: self.qat_warmup_steps,
+            ft_superbatch: ft_qat_start,
+            batches_per_superbatch: batches_per_superbatch as u64,
+        };
+        fast_paths::expand(options, &self.fast_path_settings(), qat_starts)
     }
 
     /// Enables the training speed options. Call after QAT, FT sampling, the integer FT forward,
@@ -2221,7 +2227,7 @@ pub(super) mod tests {
         let ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(3)?;
         let requested = |t: &GpuTrainer| FastPath::ALL.map(|path| path.requested(&t.speed));
         let enable = |t: &mut GpuTrainer, ft_start| -> Result<(), Box<dyn std::error::Error>> {
-            let expansion = t.expand_fast_paths(SpeedOptions::default(), ft_start);
+            let expansion = t.expand_fast_paths(SpeedOptions::default(), ft_start, 100);
             t.configure_speed(expansion.options)
         };
         for (shape, expected) in [
@@ -2283,7 +2289,7 @@ pub(super) mod tests {
             ..Default::default()
         };
         for (ft_start, skips) in [(None, false), (Some(1), false), (Some(2), true)] {
-            let options = t.expand_fast_paths(bytes.clone(), ft_start).options;
+            let options = t.expand_fast_paths(bytes.clone(), ft_start, 100).options;
             assert_eq!(options.l1_skip_zero_shared, skips, "{ft_start:?}");
             assert!(options.fuse_ft_forward_post && options.ft_u8_activation);
         }
