@@ -1,29 +1,29 @@
 # tatara リポ運用規約
 
-## CI 規約 (PR push 前必須)
+## 検証規約
 
-PR 作成 / `git push` の前に `bash scripts/local-ci.sh` を必ず走らせ、exit 0
-(`PASS` 表示) を確認する。script の全 step (fmt / clippy / CUDA feature の compile と lint /
-kernel build / parity / test) が **全 crate (GPU 依存含む) で pass** しない限り push 禁止。
+PR の merge には `.github/workflows/checks.yaml` の green を必須とする。GPU 依存 crate の
+compile と lint、CUDA C++ kernel の compile も GitHub-hosted runner で検査するため、
+push の前に手元で全 check を回す必要はない。
 
-```bash
-bash scripts/local-ci.sh
-```
+runner には GPU が無く、数値の検査 (kernel の CPU 参照実装・cuda-oxide との一致) と
+cuda-oxide 構成の build は CI で確かめられない。kernel の計算の誤りはエラーにならず
+学習結果だけを悪くするので、次を変える PR は **merge 前に 1 回**、CUDA と LLVM のある
+機械で `bash scripts/local-ci.sh` の `PASS` を確認し、結果を PR description に書く:
 
-`.github/workflows/checks.yaml` は GitHub-hosted runner に CUDA / LLVM が無いため
-GPU 依存 crate (`gpu-runtime` / `progress-kpabs-train` / `nnue-trainer`) を
-clippy / test の workspace から exclude しているが、**本機 (CUDA + LLVM 22
-install 済) では exclude なし全 crate check を必須**とする。CI が green でも
-local check を skip することは規約違反 (CI が見えない領域に未検出 lint /
-test fail が溜まる)。
+- `crates/gpu-kernels` / `crates/gpu-runtime` / `crates/cuda-native-runtime`
+- `bins/progress_kpabs_train`、`bins/nnue_train` の kernel 呼び出しと trainer
+  (`src/kernels/`、`src/kernel_module.rs`、`src/trainer_*`、`src/optim_groups.rs`)
+- `rust-toolchain.toml`、cuda-oxide の rev、kernel の build script
+
+コメントや CLI の文言だけの変更のように、GPU で動く計算と呼び出しが変わらないものは
+対象外とする。push と PR 作成はこの確認を待たずに行ってよい。
 
 `scripts/local-ci.sh` の test step は `--release` で実行する。`nnue-trainer` の
 GPU 数値同等性テスト (`gpu_cpu_equivalence_tests::*`) は debug build の f32 fma
 off で tolerance を満たさず fail するが、release では本番経路と同じ codegen に
 なって pass する。kernel build step (`scripts/build-kernels.sh`) は kernel
-source と artifact の silent 不整合を防ぐためのもので、cargo-oxide が build の
-たびに bin の main.rs を touch して再 codegen を強制するため、warm cache でも
-全体で ~40s 掛かる (kernel build + 後続 test の bin 再ビルド分)。
+source と artifact の silent 不整合を防ぐためのもの。
 
 ## rust-version (MSRV) 規約
 
