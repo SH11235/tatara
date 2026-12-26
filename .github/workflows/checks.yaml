@@ -82,3 +82,47 @@ jobs:
         run: |
           cargo clippy -p shogi-features -p nnue-format -p ckpt-average -p eval-sfen -p nnue-trainer --no-default-features --features king-features --all-targets -- -D warnings
           cargo test -p shogi-features -p nnue-format -p ckpt-average --features king-features
+
+  # GPU 依存 crate の既定構成 (native CUDA) を lint し、CUDA C++ kernel を compile する。
+  # nvcc は GPU の無い runner でも動く。link と実行には driver の libcuda が要るので、
+  # 数値の検査は GPU のある機械の `scripts/local-ci.sh` が担う。
+  cuda:
+    name: CUDA compile / clippy
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: install Rust toolchain
+        run: |
+          channel=$(sed -nE 's/^channel\s*=\s*"([^"]+)"/\1/p' rust-toolchain.toml)
+          test -n "$channel"
+          rustup toolchain install "$channel" --profile minimal --component clippy --no-self-update
+          echo "RUSTUP_TOOLCHAIN=$channel" >> "$GITHUB_ENV"
+          rustup toolchain uninstall stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # toolkit 全体 (数 GB) は要らないので、kernel の compile に使う 3 部品だけを NVIDIA の
+      # redistributable から取る。版を上げるときは同じ場所の redistrib_<版>.json の
+      # relative_path と sha256 を写す。
+      - name: install nvcc
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/cuda"
+          while read -r path sha256; do
+            archive="$RUNNER_TEMP/$(basename "$path")"
+            curl -fsSL --retry 3 "https://developer.download.nvidia.com/compute/cuda/redist/$path" -o "$archive"
+            echo "$sha256  $archive" | sha256sum -c -
+            tar -xJf "$archive" --strip-components=1 -C "$RUNNER_TEMP/cuda"
+          done <<'EOF'
+          cuda_nvcc/linux-x86_64/cuda_nvcc-linux-x86_64-12.9.86-archive.tar.xz 7a1a5b652e5ef85c82b721d10672fc9a2dbaab44e9bd3c65a69517bf53998c35
+          cuda_cudart/linux-x86_64/cuda_cudart-linux-x86_64-12.9.79-archive.tar.xz 1f6ad42d4f530b24bfa35894ccf6b7209d2354f59101fd62ec4a6192a184ce99
+          cuda_cccl/linux-x86_64/cuda_cccl-linux-x86_64-12.9.27-archive.tar.xz 8b1a5095669e94f2f9afd7715533314d418179e9452be61e2fde4c82a3e542aa
+          EOF
+          echo "NVCC=$RUNNER_TEMP/cuda/bin/nvcc" >> "$GITHUB_ENV"
+
+      - name: cargo clippy (native CUDA)
+        run: cargo clippy -p cuda-native-runtime -p gpu-runtime -p progress-kpabs-train -p nnue-trainer --all-targets -- -D warnings
