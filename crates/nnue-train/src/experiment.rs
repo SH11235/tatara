@@ -110,6 +110,7 @@ const NON_RECIPE_PARAMS: &[&str] = &[
     "test_positions",
     "validation_wdl",
     "validation_rate",
+    "blocking_gpu_wait",
 ];
 
 /// 学習のレシピ (params から `NON_RECIPE_PARAMS` を除いたものと教師データ名) の指紋。
@@ -259,6 +260,9 @@ pub struct SpeedOptions {
     /// 変える他の項目と違い、学習の結果が変わる。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ft_update_interval: Option<u64>,
+    /// 毎 step の loss と入力転送の完了を、CPU を使い続けずに眠って待つ。学習の結果は変わらない。
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub blocking_gpu_wait: bool,
 }
 
 /// 学習パラメータ。`nnue-lab` が index する key (`architecture` / `lr` 等) と、
@@ -1021,6 +1025,7 @@ mod tests {
         extended.trainer_backend = Some("native".to_string());
         extended.validation_wdl = Some(0.25);
         extended.validation_rate = Some(5);
+        extended.speed.blocking_gpu_wait = true;
         extended.teacher_shuffle_buffer_mib += 256;
         extended.lr_gamma = 0.5;
         extended.lr_step += 3;

@@ -8,7 +8,7 @@ use std::sync::{Arc, Once};
 use gpu_runtime::{CudaEvent, CudaStream, DeviceBuffer};
 use nnue_train::packed_indices::{IndexAllocator, IndexBuffer, PageableIndices};
 
-use crate::trainer_common::copy_host_to_device_async_i32;
+use crate::trainer_common::{copy_host_to_device_async_i32, host_wait_event};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -42,10 +42,14 @@ impl std::fmt::Debug for PinnedIndexBuffer {
 }
 
 impl PinnedIndexBuffer {
-    fn new(stream: &Arc<CudaStream>, len: usize) -> gpu_runtime::Result<Self> {
+    fn new(
+        stream: &Arc<CudaStream>,
+        len: usize,
+        blocking_waits: bool,
+    ) -> gpu_runtime::Result<Self> {
         // Allocation needs a current context, and workers have none.
         stream.context().bind_to_thread()?;
-        let transferred = stream.context().new_event(None)?;
+        let transferred = host_wait_event(stream.context(), blocking_waits)?;
         let bytes = len.max(1) * size_of::<i32>();
         // SAFETY: the returned buffer owns the allocation and frees it once in `drop`.
         let raw = unsafe { gpu_runtime::alloc_pinned_host(bytes)? };
@@ -59,6 +63,11 @@ impl PinnedIndexBuffer {
             transferred,
             pending: AtomicU8::new(IDLE),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn waits_block(&self) -> bool {
+        self.transferred.is_blocking()
     }
 
     pub(crate) fn uses(&self, stream: &Arc<CudaStream>) -> bool {
@@ -116,14 +125,17 @@ impl Drop for PinnedIndexBuffer {
 /// hands out pageable memory, which the upload copies through its own staging buffer.
 pub(crate) struct PinnedIndexAllocator {
     stream: Arc<CudaStream>,
+    /// Writers sleep instead of polling while a transfer reads their buffer.
+    blocking_waits: bool,
     refused: AtomicBool,
     warning: Once,
 }
 
 impl PinnedIndexAllocator {
-    pub(crate) fn new(stream: &Arc<CudaStream>) -> Self {
+    pub(crate) fn new(stream: &Arc<CudaStream>, blocking_waits: bool) -> Self {
         Self {
             stream: Arc::clone(stream),
+            blocking_waits,
             refused: AtomicBool::new(false),
             warning: Once::new(),
         }
@@ -133,7 +145,7 @@ impl PinnedIndexAllocator {
 impl IndexAllocator for PinnedIndexAllocator {
     fn allocate(&self, len: usize) -> io::Result<Box<dyn IndexBuffer>> {
         if !self.refused.load(Ordering::Relaxed) {
-            match PinnedIndexBuffer::new(&self.stream, len) {
+            match PinnedIndexBuffer::new(&self.stream, len, self.blocking_waits) {
                 Ok(buffer) => return Ok(Box::new(buffer)),
                 Err(error) => {
                     self.refused.store(true, Ordering::Relaxed);

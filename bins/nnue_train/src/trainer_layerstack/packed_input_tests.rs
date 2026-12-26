@@ -250,6 +250,62 @@ fn packed_loader_batches_reproduce_padded_training() -> Result<()> {
     Ok(())
 }
 
+/// Sleeping waits, also when chosen while a loss is on its way, give the losses of polling waits.
+#[test]
+fn blocking_waits_reproduce_polling_training() -> Result<()> {
+    let ctx = crate::tests::gpu_test_context::test_cuda_context()?;
+    let run = |blocking_from: Option<usize>| -> Result<(Vec<f64>, GpuTrainer)> {
+        let mut t = trainer(&ctx)?;
+        let configure = |t: &mut GpuTrainer| {
+            t.configure_speed(nnue_train::experiment::SpeedOptions {
+                blocking_gpu_wait: true,
+                ..Default::default()
+            })
+        };
+        if blocking_from == Some(0) {
+            configure(&mut t)?;
+        }
+        let allocator = t.packed_index_allocator().ok_or("allocator")?;
+        let mut loader = loader(None, Some(allocator))?;
+        let mut losses = Vec::new();
+        for step in 0..9 {
+            if step > 0 && blocking_from == Some(step) {
+                configure(&mut t)?;
+            }
+            let slot = loader.next_batch()?.ok_or("batch")?;
+            let indices = slot.0.packed.as_ref().ok_or("packed batch")?;
+            for buffer in indices.buffers() {
+                let buffer = (buffer as &dyn std::any::Any).downcast_ref::<PinnedIndexBuffer>();
+                let buffer = buffer.ok_or("page-locked buffer")?;
+                assert_eq!(buffer.waits_block(), blocking_from == Some(0));
+            }
+            losses.push(TrainerBackend::train_step(
+                &mut t,
+                &slot.0,
+                &slot.1,
+                1e-3,
+                0.0.into(),
+                LOSS,
+            )?);
+            loader.recycle(slot);
+        }
+        losses.push(t.flush_pending_loss()?);
+        assert_eq!(t.input_ring.waits_block(), blocking_from.is_some());
+        assert_eq!(t.loss_ring.waits_block(), blocking_from.is_some());
+        Ok((losses, t))
+    };
+    let (expected, polling) = run(None)?;
+    assert!(expected[1..].iter().all(|&loss| loss > 0.0));
+    for from in [0, 4] {
+        let (losses, sleeping) = run(Some(from))?;
+        for (a, b) in expected.iter().zip(&losses) {
+            assert!((a - b).abs() <= 1e-6 * a, "{expected:?} {losses:?}");
+        }
+        assert_same_weights("sleeping", &polling, &sleeping)?;
+    }
+    Ok(())
+}
+
 #[test]
 fn step_timing_counts_steps_queued_after_the_device_ran_dry() -> Result<()> {
     let ctx = crate::tests::gpu_test_context::test_cuda_context()?;
@@ -325,7 +381,7 @@ fn page_locked_buffers_wait_for_queued_transfers() -> Result<()> {
     const LEN: usize = 16 << 20;
     let ctx = crate::tests::gpu_test_context::test_cuda_context()?;
     let stream = ctx.new_stream()?;
-    let allocator = PinnedIndexAllocator::new(&stream);
+    let allocator = PinnedIndexAllocator::new(&stream, false);
     let first = DeviceBuffer::<i32>::zeroed(&stream, LEN)?;
     let second = DeviceBuffer::<i32>::zeroed(&stream, LEN)?;
     let upload = |buffer: &dyn IndexBuffer, device| {

@@ -578,6 +578,13 @@ impl GpuTrainer {
         if !unmet.is_empty() {
             return Err(UnmetConditions(unmet).into());
         }
+        if self.input_ring.waits_block() != options.blocking_gpu_wait {
+            let ctx = self.stream.context();
+            self.input_ring
+                .set_blocking_waits(ctx, options.blocking_gpu_wait)?;
+            self.loss_ring
+                .set_blocking_waits(ctx, options.blocking_gpu_wait)?;
+        }
         self.speed = options;
         Ok(())
     }

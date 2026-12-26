@@ -1289,6 +1289,29 @@ impl AsyncLossRing {
         })
     }
 
+    /// Chooses how the host waits for the loss of the previous step: asleep or polling.
+    #[cfg(feature = "native")]
+    pub(crate) fn set_blocking_waits(
+        &mut self,
+        ctx: &std::sync::Arc<CudaContext>,
+        blocking: bool,
+    ) -> gpu_runtime::Result<()> {
+        if self.primed {
+            // The new events are not recorded, so a loss still on its way has to arrive first.
+            self.events[(self.step + 1) % 2].synchronize()?;
+        }
+        self.events = [
+            host_wait_event(ctx, blocking)?,
+            host_wait_event(ctx, blocking)?,
+        ];
+        Ok(())
+    }
+
+    #[cfg(all(test, feature = "native"))]
+    pub(crate) fn waits_block(&self) -> bool {
+        self.events.iter().all(CudaEvent::is_blocking)
+    }
+
     /// `loss_acc` (device 1-cell f64) を async D2H で pinned[cur] へ copy、event 記録。
     /// 前 step (= step - 1) の event を sync して pinned[prev] を読み返り値とする。
     /// 最初の呼出 (warmup) は 0.0 を返す。
@@ -1345,6 +1368,18 @@ impl AsyncLossRing {
         self.primed = false;
         self.step = 0;
         Ok(returned)
+    }
+}
+
+#[cfg(feature = "native")]
+pub(crate) fn host_wait_event(
+    ctx: &std::sync::Arc<CudaContext>,
+    blocking: bool,
+) -> gpu_runtime::Result<CudaEvent> {
+    if blocking {
+        ctx.new_blocking_event()
+    } else {
+        ctx.new_event(None)
     }
 }
 
@@ -1502,6 +1537,27 @@ impl InputUploadRing {
             late_steps: 0,
             drained: true,
         })
+    }
+
+    /// Chooses how the host waits for the input copies: asleep or polling.
+    #[cfg(feature = "native")]
+    pub(crate) fn set_blocking_waits(
+        &mut self,
+        ctx: &std::sync::Arc<CudaContext>,
+        blocking: bool,
+    ) -> gpu_runtime::Result<()> {
+        // The new events are not recorded, so copies that read the pinned slots have to finish.
+        self.copy_stream.synchronize()?;
+        self.h2d_done = [
+            host_wait_event(ctx, blocking)?,
+            host_wait_event(ctx, blocking)?,
+        ];
+        Ok(())
+    }
+
+    #[cfg(feature = "native")]
+    pub(crate) fn waits_block(&self) -> bool {
+        self.h2d_done.iter().all(CudaEvent::is_blocking)
     }
 
     /// `batch` の入力 6 slice を pinned 経由で `dev_*` (caller が swap で active 化した

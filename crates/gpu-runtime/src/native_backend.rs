@@ -63,6 +63,17 @@ impl CudaContext {
         Ok(CudaEvent {
             inner: self.inner.create_event()?,
             context: Arc::clone(self),
+            blocking: false,
+        })
+    }
+
+    /// An event whose [`CudaEvent::synchronize`] puts the calling thread to sleep instead of
+    /// polling.
+    pub fn new_blocking_event(self: &Arc<Self>) -> Result<CudaEvent> {
+        Ok(CudaEvent {
+            inner: self.inner.create_blocking_event()?,
+            context: Arc::clone(self),
+            blocking: true,
         })
     }
 
@@ -131,9 +142,15 @@ pub struct CudaEvent {
     inner: native::Event,
     #[allow(dead_code)]
     context: Arc<CudaContext>,
+    blocking: bool,
 }
 
 impl CudaEvent {
+    /// Whether [`Self::synchronize`] sleeps, see [`CudaContext::new_blocking_event`].
+    pub fn is_blocking(&self) -> bool {
+        self.blocking
+    }
+
     pub fn record(&self, stream: &CudaStream) -> Result<()> {
         Ok(self.inner.record(&stream.inner)?)
     }

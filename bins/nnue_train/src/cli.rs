@@ -2179,6 +2179,13 @@ pub(crate) struct SpeedArgs {
     /// an --ft-weight-clamp-i8-interval above 0.
     #[arg(long, default_value_t = 1, value_name = "K", value_parser = parse_update_interval)]
     pub(crate) ft_update_interval: u64,
+
+    /// Put a thread to sleep while it waits for the loss of a step or for an input transfer,
+    /// instead of polling, so that other threads can use its CPU core. The training result does
+    /// not change. Waking up takes longer, which can slow training down when the GPU steps are
+    /// very short.
+    #[arg(long)]
+    pub(crate) blocking_gpu_wait: bool,
 }
 
 impl SpeedArgs {
@@ -2193,6 +2200,7 @@ impl SpeedArgs {
             fuse_layerstack_tail: self.fuse_layerstack_tail,
             ft_dense_rows: (self.ft_dense_rows > 0).then_some(self.ft_dense_rows),
             ft_update_interval: (self.ft_update_interval > 1).then_some(self.ft_update_interval),
+            blocking_gpu_wait: self.blocking_gpu_wait,
         }
     }
 }

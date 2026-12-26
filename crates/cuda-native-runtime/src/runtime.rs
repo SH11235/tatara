@@ -16,6 +16,8 @@ const CUDA_ERROR_NOT_READY: CuResult = 600;
 const CU_MEMHOSTALLOC_PORTABLE: u32 = 1;
 const CU_MEMHOSTALLOC_DEVICEMAP: u32 = 2;
 const CU_STREAM_NON_BLOCKING: u32 = 1;
+const CU_EVENT_DEFAULT: u32 = 0;
+const CU_EVENT_BLOCKING_SYNC: u32 = 1;
 
 #[cfg_attr(target_os = "windows", link(name = "cuda"))]
 #[cfg_attr(not(target_os = "windows"), link(name = "cuda"))]
@@ -249,11 +251,21 @@ impl Context {
         })
     }
 
+    /// Creates an event whose [`Event::synchronize`] polls until the event completes.
     pub fn create_event(&self) -> Result<Event> {
+        self.create_event_with_flags(CU_EVENT_DEFAULT)
+    }
+
+    /// Creates an event whose [`Event::synchronize`] puts the calling thread to sleep.
+    pub fn create_blocking_event(&self) -> Result<Event> {
+        self.create_event_with_flags(CU_EVENT_BLOCKING_SYNC)
+    }
+
+    fn create_event_with_flags(&self, flags: u32) -> Result<Event> {
         self.set_current()?;
         let mut raw = ptr::null_mut();
         // SAFETY: raw points to local output storage and the current context is valid.
-        unsafe { check(cuEventCreate(&mut raw, 0))? };
+        unsafe { check(cuEventCreate(&mut raw, flags))? };
         Ok(Event {
             raw,
             context: Arc::clone(&self.inner),
