@@ -145,9 +145,6 @@ pub(super) fn ft_fused_launch_config(
 const FT_POST_FROM_L1_ROWS_PER_BLOCK: usize = 64;
 #[cfg(feature = "native")]
 const FT_POST_FROM_L1_COLUMNS_PER_BLOCK: usize = 128;
-/// The widest instance of `ft_post_grad_from_l1_max*` in the CUDA source. This is not a hardware
-/// limit: wider layers have no instance and use the separate kernels.
-const FT_POST_FROM_L1_MAX_OUTPUTS: usize = 64;
 
 /// Kernel parameter; must match `FtPostGradL1Args` in `native_kernels.cu`.
 #[cfg(feature = "native")]
@@ -2332,6 +2329,7 @@ impl GpuTrainer {
     }
 }
 
+use crate::arch::FT_POST_FROM_L1_MAX_OUTPUTS;
 use gpu_kernels::pointwise::wdl_jitter::WdlBlend;
 use gpu_kernels::sparse::ft_factorize::FT_FACTORIZE_BASE;
 use gpu_runtime::{CudaContext, CudaModule, CudaStream, DeviceBuffer, LaunchConfig, cuda_launch};

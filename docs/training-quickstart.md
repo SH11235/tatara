@@ -221,6 +221,13 @@ gradient pairs automatically and sums shared L1 gradients from buckets by
 default. See [Sharing FT gradient sums](partial-threat-width.md#sharing-ft-gradient-sums)
 for GPU recommendations, overrides and a short test on your GPU.
 
+`--gpu-fast-paths` (on the `layerstack` subcommand) enables the faster GPU code
+paths that your configuration supports. It keeps the formulas and the number of
+updates, but rounding can differ, and its effect on playing strength has not been
+tested. It is separate from `--all-optim`, which lowers the numerical precision;
+both can be given. See
+[Faster training with the same objective](partial-threat-width.md#faster-training-with-the-same-objective).
+
 ## Key options
 
 `nnue-train`'s CLI defaults are small, for smoke testing. The ones you mainly

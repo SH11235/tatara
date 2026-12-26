@@ -1230,7 +1230,8 @@ pub(crate) struct Cli {
     /// Shortcut to opt into all four risky speed flags at once. Effectively
     /// turns on `--ft-fp16` / `--fp16-opt-state` / (on the subcommand)
     /// `--ft-fp16-out` / `--tf32` together (OR-combined with the individual
-    /// flags; works with both subcommands).
+    /// flags; works with both subcommands). All four lower the numerical precision;
+    /// for faster GPU code paths use --gpu-fast-paths of the layerstack subcommand.
     ///
     /// Default OFF (all flags OFF gives a pure FP32, bit-identical path). When
     /// set, the effective values are expanded in the startup log
@@ -2131,6 +2132,17 @@ fn parse_update_interval(value: &str) -> Result<SuperbatchSchedule<u64>, String>
 /// Native LayerStack options that trade code paths, rounding or update frequency for training speed.
 #[derive(Args, Debug, Clone, Default)]
 pub(crate) struct SpeedArgs {
+    /// Enable every option of this list that applies to the configuration:
+    /// --l1-skip-zero-shared, --ft-grad-keep-norm-in-post, --batch-dense-optimizer,
+    /// --l1-grad-from-levels, --fuse-ft-forward-post and --fuse-layerstack-tail. The formulas and
+    /// the number of updates stay the same, but rounding can differ; the effect on playing
+    /// strength has not been tested. An option whose requirements are not met, or that would have
+    /// no effect with the other options, is left out instead of causing an error; the startup log
+    /// lists the enabled options, and the others with the reason. This is separate from
+    /// --all-optim, which lowers the numerical precision; both can be given.
+    #[arg(long)]
+    pub(crate) gpu_fast_paths: bool,
+
     /// Skip the shared L1 product in the FT gradient while dense QAT holds the shared weights
     /// at zero. The gradient bits do not change. Requires --qat dense and --ft-fp16-out; steps
     /// before QAT starts use the full product. Above 64 L1 outputs it requires
@@ -2239,7 +2251,14 @@ pub(crate) struct SpeedArgs {
 }
 
 impl SpeedArgs {
-    #[cfg(feature = "gpu")]
+    /// Whether any speed option is given.
+    #[cfg(any(feature = "gpu", test))]
+    pub(crate) fn any(&self) -> bool {
+        self.gpu_fast_paths || self.options() != Default::default()
+    }
+
+    /// The individually given options, without those that --gpu-fast-paths adds.
+    #[cfg(any(feature = "gpu", test))]
     pub(crate) fn options(&self) -> nnue_train::experiment::SpeedOptions {
         nnue_train::experiment::SpeedOptions {
             l1_skip_zero_shared: self.l1_skip_zero_shared,

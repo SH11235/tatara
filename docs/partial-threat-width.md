@@ -142,16 +142,31 @@ backend and can be combined when the requirements of each are met.
 | `--ft-dense-rows N` | Sums the FT gradient of about the N most frequent rows with a matrix product; N is a multiple of 128 up to 4096 | `--ft-grad-keep` below 1, `--ft-fp16-out`, `--ft-out` and `--threat-width` divisible by 8; conflicts with `--freeze-ft`, `--psqt` and `--precision-steps` |
 | `--ft-lazy-moments` | Leaves the stored optimizer moments of FT rows without a gradient as they are and decays them by the elapsed steps at their next use | A partial `--threat-width` must be divisible by 8; conflicts with `--freeze-ft`, `--psqt` and `--precision-steps` |
 
+`--gpu-fast-paths` enables the first six options of the table, except those whose
+requirements are not met or that would have no effect with your other options.
+The startup log lists the enabled options, and each one left out with the
+reason; training continues either way. The choice does not depend on where a run
+starts or ends, so a resumed run enables the same options. It does not change
+the formulas or the number of updates, but rounding can differ, and its effect
+on playing strength has not been tested.
+`--ft-dense-rows`, `--ft-lazy-moments`, `--blocking-gpu-wait` and the options
+that change the training result stay as you set them, and it turns on neither
+QAT nor `--ft-grad-keep`. `experiment.json` records the enabled options one by one.
+`--all-optim` is a different bundle: it lowers the numerical precision (FP16
+and TF32). Both can be given together, and `--all-optim` provides the
+`--ft-fp16-out` that several of the options need.
+
 `--blocking-gpu-wait` changes no computation. The threads that wait for the loss
 of a step or for an input transfer sleep instead of polling, which frees up to
 one CPU core for the data loader or other programs. Try it when the CPU limits
 the training speed.
 
 `--l1-shared-from-buckets` is on by default, and `--all-optim` includes
-`--ft-fp16-out`. Training stops at startup when a requirement is not met. The
-startup log also names requested options that stay inactive for the whole run
-or start only once QAT does. With `--eval-only` or `--rescore-input` these
-options have no effect, and the log says so.
+`--ft-fp16-out`. Training stops at startup when a requirement of an option that
+you give individually is not met. The startup log also names requested options
+that stay inactive for the whole run or start only once QAT does. With
+`--eval-only` or `--rescore-input` these options have no effect, and the log
+says so.
 
 ## Sharing FT gradient sums
 

@@ -574,3 +574,43 @@ fn only_options_that_need_packed_rows_select_them() {
         }
     }
 }
+
+#[test]
+fn gpu_fast_paths_is_off_by_default_and_selects_no_option_by_itself() {
+    let parse = |argv: &[&str]| Cli::try_parse_from([&["nnue-train"], argv].concat());
+    let speed = |argv: &[&str]| match parse(&[&["layerstack"], argv].concat()).unwrap().arch {
+        ArchCommand::LayerStack(args) => args.speed,
+        _ => unreachable!("the layerstack subcommand was parsed"),
+    };
+    let default = speed(&[]);
+    assert!(!default.gpu_fast_paths && !default.any());
+    assert_eq!(default.options(), Default::default());
+    let bundle = speed(&["--gpu-fast-paths"]);
+    assert!(bundle.any());
+    assert_eq!(bundle.options(), default.options());
+    let both = speed(&["--gpu-fast-paths", "--batch-dense-optimizer"]);
+    assert!(both.options().batch_dense_optimizer);
+    assert!(parse(&["simple", "--gpu-fast-paths"]).is_err());
+    assert!(parse(&["--all-optim", "layerstack", "--gpu-fast-paths"]).is_ok());
+}
+
+#[cfg(feature = "native")]
+#[test]
+fn forward_only_runs_note_that_gpu_fast_paths_has_no_effect() {
+    for (argv, noted) in [
+        (&["--eval-only", "layerstack", "--gpu-fast-paths"][..], true),
+        (&["--eval-only", "layerstack"], false),
+        (&["layerstack", "--gpu-fast-paths"], false),
+        (
+            &["--rescore-input", "x.psv", "layerstack", "--gpu-fast-paths"],
+            true,
+        ),
+    ] {
+        let cli = Cli::try_parse_from([&["nnue-train"], argv].concat()).unwrap();
+        let ArchCommand::LayerStack(args) = &cli.arch else {
+            unreachable!("the layerstack subcommand was parsed");
+        };
+        let note = crate::training::forward_only_speed_note(&cli, &args.speed);
+        assert_eq!(note.is_some(), noted, "{argv:?}");
+    }
+}

@@ -26,6 +26,11 @@ pub(crate) const DEFAULT_FT_OUT: usize = 1536;
 /// on the same tiled path — `DEFAULT_L1_OUT == 16` is simply one out-tile.
 pub(crate) const DEFAULT_L1_OUT: usize = 16;
 
+/// The widest instance of `ft_post_grad_from_l1_max*` in the CUDA source. This is not a hardware
+/// limit: wider layers have no instance and use the separate kernels.
+#[cfg(any(feature = "gpu", test))]
+pub(crate) const FT_POST_FROM_L1_MAX_OUTPUTS: usize = 64;
+
 /// Default L2 output dim, used when `--l2` is not given.
 ///
 /// The L2 per-bucket dense layer outputs `l2_out` values per position; they feed

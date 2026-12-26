@@ -187,6 +187,8 @@ spec routing は対応する reader が必要。
 
 普段は何も指定しなくてかまいません。LayerStack の学習では、FT の勾配和を共有するかを自動で決め、L1 の共有勾配は既定で各 bucket の勾配から求めます。GPU ごとの目安、手動での指定方法、手元の GPU での比較手順は [FT の勾配和の共有](partial-threat-width.md#sharing-ft-gradient-sums) を参照してください。
 
+`layerstack` の `--gpu-fast-paths` は、GPU の速い計算経路のうち、その構成で使えるものをまとめて有効にします。計算式と更新回数は変えませんが、丸めは変わることがあり、棋力への影響は確かめていません。数値の精度を下げる `--all-optim` とは別の option で、併用できます。対象の option と条件は [Faster training with the same objective](partial-threat-width.md#faster-training-with-the-same-objective) を参照してください。
+
 ## 主な option
 
 `nnue-train` の CLI 既定値は動作確認 (smoke) 向けに小さい。本番学習で主に

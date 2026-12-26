@@ -1,4 +1,5 @@
 use super::*;
+use crate::fast_paths::{self, FastPath, FastPathSettings};
 use nnue_train::experiment::SpeedOptions;
 
 /// Number of squared-norm parts per position: one per perspective and column tile of
@@ -28,8 +29,6 @@ fn l1_levels_grad_config(ft_out: usize, chunks: usize, l1_out: usize) -> LaunchC
 /// Rows per block of the fused layer stack tail, as a shift. Its shared arrays hold up to 64 L2
 /// outputs, and at this block size they exceed 48 KiB from 96 L1 outputs on.
 const FUSED_TAIL_ROW_SHIFT: u32 = 6;
-/// L1 sizes with an instantiation of the fused layer stack tail.
-const FUSED_TAIL_L1_OUTPUTS: [usize; 5] = [16, 32, 48, 64, 80];
 
 /// Conditions of the speed options that a configuration does not meet.
 #[derive(Debug)]
@@ -571,6 +570,38 @@ impl GpuTrainer {
         Ok(())
     }
 
+    fn fast_path_settings(&self) -> FastPathSettings {
+        FastPathSettings {
+            dense_qat: self.qat_mode == crate::qat::QatMode::Dense,
+            ft_fp16_out: self.ft_fp16_out,
+            ft_i8_clamp: self.ft_i8_clamp,
+            sampled: self.sampling.is_some(),
+            l1_shared_from_buckets: self.l1_effective_params.is_some(),
+            freeze_ft: self.freeze_ft,
+            king_aux: self.king_aux_weight != 0.0,
+            head: self.ws.head,
+            l1_out: self.ws.l1_out,
+            l2_out: self.ws.l2_out,
+        }
+    }
+
+    /// Adds the fast paths of `--gpu-fast-paths` that apply to this configuration to `options`.
+    /// Call in the same place as [`Self::configure_speed`]. `ft_qat_start` is the superbatch of
+    /// `--ft-weight-qat-start-sb`.
+    pub(crate) fn expand_fast_paths(
+        &self,
+        options: SpeedOptions,
+        ft_qat_start: Option<u64>,
+        batches_per_superbatch: usize,
+    ) -> fast_paths::Expansion {
+        let qat_starts = fast_paths::QatStarts {
+            dense_warmup: self.qat_warmup_steps,
+            ft_superbatch: ft_qat_start,
+            batches_per_superbatch: batches_per_superbatch as u64,
+        };
+        fast_paths::expand(options, &self.fast_path_settings(), qat_starts)
+    }
+
     /// Enables the training speed options. Call after QAT, FT sampling, the integer FT forward,
     /// the king auxiliary loss and FT freezing are configured. An error lists every unmet
     /// condition, and leaves the options to be configured again.
@@ -578,43 +609,33 @@ impl GpuTrainer {
         &mut self,
         options: SpeedOptions,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut unmet = Vec::new();
-        let sampled = self.sampling.is_some();
         let rows = self.ws.ft_out;
-        let l1_out = self.ws.l1_out;
-        let dense_qat = self.qat_mode == crate::qat::QatMode::Dense;
-        // The separate backward kernels skip the shared product only when the shared gradient
-        // comes from the buckets.
-        let skips_shared = l1_input_gradient_fused(l1_out) || self.l1_effective_params.is_some();
-        if options.l1_skip_zero_shared && !(dense_qat && self.ft_fp16_out && skips_shared) {
-            unmet.push(format!("--l1-skip-zero-shared requires --qat dense and --ft-fp16-out, and above {FT_POST_FROM_L1_MAX_OUTPUTS} L1 outputs also --l1-shared-from-buckets true"));
-        }
-        if options.ft_grad_keep_norm_in_post
-            && !(self.ft_fp16_out && sampled && l1_input_gradient_fused(l1_out))
-        {
-            unmet.push(format!("--ft-grad-keep-norm-in-post requires --ft-grad-keep below 1, --ft-fp16-out and at most {FT_POST_FROM_L1_MAX_OUTPUTS} L1 outputs"));
-        }
-        if options.fuse_ft_forward_post && !(dense_qat && self.ft_i8_clamp) {
-            unmet.push("--fuse-ft-forward-post requires --qat dense and --ft-i8-clamp".into());
-        }
+        let settings = self.fast_path_settings();
+        let unmet_paths = |paths: &[FastPath]| -> Vec<String> {
+            paths
+                .iter()
+                .filter(|path| path.requested(&options))
+                .filter_map(|path| {
+                    let requirement = path.unmet_requirement(&settings)?;
+                    Some(format!("{} requires {requirement}", path.flag()))
+                })
+                .collect()
+        };
+        let mut unmet = unmet_paths(&[
+            FastPath::L1SkipZeroShared,
+            FastPath::FtGradKeepNormInPost,
+            FastPath::BatchDenseOptimizer,
+            FastPath::FuseFtForwardPost,
+        ]);
         if options.ft_u8_activation
-            && !(dense_qat && self.ft_i8_clamp && self.king_aux_weight == 0.0)
+            && !(settings.dense_qat && self.ft_i8_clamp && self.king_aux_weight == 0.0)
         {
             unmet.push("--ft-u8-activation requires --qat dense and --ft-i8-clamp, and conflicts with --king-aux-weight above 0".into());
         }
-        if options.l1_grad_from_levels
-            && !(dense_qat && self.ft_fp16_out && self.l1_effective_params.is_some())
-        {
-            unmet.push("--l1-grad-from-levels requires --qat dense, --ft-fp16-out and --l1-shared-from-buckets true".into());
-        }
-        if options.fuse_layerstack_tail
-            && !(dense_qat
-                && self.ws.head == LayerStackHead::DenseConcat
-                && FUSED_TAIL_L1_OUTPUTS.contains(&self.ws.l1_out)
-                && self.ws.l2_out <= 64)
-        {
-            unmet.push("--fuse-layerstack-tail requires --qat dense, the dense-concat head, 16, 32, 48, 64 or 80 L1 outputs and at most 64 L2 outputs".into());
-        }
+        unmet.extend(unmet_paths(&[
+            FastPath::L1GradFromLevels,
+            FastPath::FuseLayerstackTail,
+        ]));
         self.dense_optimizer = options
             .batch_dense_optimizer
             .then(|| {
@@ -680,52 +701,45 @@ impl GpuTrainer {
     /// updates that starts at superbatch `start_superbatch`. Call after FT weight QAT is set up.
     pub(crate) fn speed_option_notes(&self, start_superbatch: u64, steps: u64) -> Vec<String> {
         let o = &self.speed;
-        let mut notes = Vec::new();
-        if self.freeze_ft {
-            for (requested, flag) in [
-                (o.l1_skip_zero_shared, "--l1-skip-zero-shared"),
-                (o.ft_grad_keep_norm_in_post, "--ft-grad-keep-norm-in-post"),
-            ] {
-                if requested {
-                    notes.push(format!(
-                        "{flag} is inactive for the whole run: --freeze-ft computes no FT gradient"
-                    ));
-                }
-            }
-        } else if o.ft_grad_keep_norm_in_post && o.ft_grad_keep_from_l1 {
-            notes.push(
-                "--ft-grad-keep-norm-in-post is inactive for the whole run: \
-                 --ft-grad-keep-from-l1 chooses the positions without that norm"
-                    .into(),
-            );
-        } else if o.ft_grad_keep_norm_in_post && self.king_aux_weight != 0.0 {
-            notes.push(
-                "--ft-grad-keep-norm-in-post is inactive for the whole run: --king-aux-weight \
-                 changes the gradient after its norm would be taken"
-                    .into(),
-            );
-        }
-        let fused_input_gradient = l1_input_gradient_fused(self.ws.l1_out);
-        if o.l1_skip_zero_shared && !self.freeze_ft && !fused_input_gradient {
-            notes.push(format!(
-                "--l1-skip-zero-shared is inactive for the whole run: above \
-                 {FT_POST_FROM_L1_MAX_OUTPUTS} L1 outputs --l1-shared-from-buckets already skips \
-                 the product"
-            ));
-        }
+        let settings = self.fast_path_settings();
+        let inactive = |path: FastPath| path.inactive_reason(&settings, o);
+        let mut notes: Vec<String> = FastPath::ALL
+            .into_iter()
+            .filter(|path| path.requested(o))
+            .filter_map(|path| {
+                let reason = inactive(path)?;
+                Some(format!(
+                    "{} is inactive for the whole run: {reason}",
+                    path.flag()
+                ))
+            })
+            .collect();
         let warmup = self.qat_warmup_steps.filter(|_| !self.qat_active());
         let ft_start = self.ft_weight_qat_start_sb.filter(|&start| {
             self.partial_forward != PartialForward::ColumnTileI8 && start > start_superbatch
         });
+        let fast_path = |path: FastPath| path.requested(o) && inactive(path).is_none();
         for (requested, flag, needs_ft_qat) in [
             (
-                o.l1_skip_zero_shared && !self.freeze_ft && fused_input_gradient,
-                "--l1-skip-zero-shared",
+                fast_path(FastPath::L1SkipZeroShared),
+                FastPath::L1SkipZeroShared.flag(),
                 false,
             ),
-            (o.l1_grad_from_levels, "--l1-grad-from-levels", false),
-            (o.fuse_layerstack_tail, "--fuse-layerstack-tail", false),
-            (o.fuse_ft_forward_post, "--fuse-ft-forward-post", true),
+            (
+                fast_path(FastPath::L1GradFromLevels),
+                FastPath::L1GradFromLevels.flag(),
+                false,
+            ),
+            (
+                fast_path(FastPath::FuseLayerstackTail),
+                FastPath::FuseLayerstackTail.flag(),
+                false,
+            ),
+            (
+                fast_path(FastPath::FuseFtForwardPost),
+                FastPath::FuseFtForwardPost.flag(),
+                true,
+            ),
             (o.ft_u8_activation, "--ft-u8-activation", true),
         ] {
             if !requested {
@@ -2203,6 +2217,81 @@ pub(super) mod tests {
                 assert!((fused.loss - separate.loss).abs() <= 1e-12 * separate.loss);
                 assert!(separate.loss > 0.0);
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn gpu_fast_paths_enables_only_options_that_the_trainer_accepts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(3)?;
+        let requested = |t: &GpuTrainer| FastPath::ALL.map(|path| path.requested(&t.speed));
+        let enable = |t: &mut GpuTrainer, ft_start| -> Result<(), Box<dyn std::error::Error>> {
+            let expansion = t.expand_fast_paths(SpeedOptions::default(), ft_start, 100);
+            t.configure_speed(expansion.options)
+        };
+        for (shape, expected) in [
+            (shape(FT_OUT, 16, 64), [true; 6]),
+            (piece_shape(FT_OUT, 16), [true; 6]),
+            (shape(FT_OUT, 24, 64), [true, true, true, true, true, false]),
+            (
+                shape(FT_OUT, 80, 64),
+                [false, false, true, true, true, true],
+            ),
+        ] {
+            let mut t = integer_trainer(&ctx, shape)?;
+            enable(&mut t, None)?;
+            assert_eq!(requested(&t), expected, "{shape:?}");
+            assert!(t.speed_option_notes(1, 10).is_empty(), "{shape:?}");
+            let batch = batch(&t);
+            assert!(t.step(&batch.as_ref(), 1e-3, 0.0, LOSS)?.is_finite());
+        }
+        let mut t = trainer_with(
+            &ctx,
+            shape(FT_OUT, 16, 64),
+            &LayerStackInit::default_uniform(),
+        )?;
+        enable(&mut t, None)?;
+        assert_eq!(requested(&t), [false, false, true, false, false, false]);
+        let error = t
+            .configure_speed(SpeedOptions {
+                l1_skip_zero_shared: true,
+                ft_grad_keep_norm_in_post: true,
+                batch_dense_optimizer: true,
+                fuse_ft_forward_post: true,
+                ft_u8_activation: true,
+                l1_grad_from_levels: true,
+                fuse_layerstack_tail: true,
+                ..Default::default()
+            })
+            .unwrap_err()
+            .to_string();
+        let flags: Vec<_> = error
+            .lines()
+            .filter_map(|line| line.strip_prefix("- ")?.split(' ').next())
+            .collect();
+        assert_eq!(
+            flags,
+            [
+                "--l1-skip-zero-shared",
+                "--ft-grad-keep-norm-in-post",
+                "--fuse-ft-forward-post",
+                "--ft-u8-activation",
+                "--l1-grad-from-levels",
+                "--fuse-layerstack-tail"
+            ]
+        );
+
+        let mut t = dense_qat_trainer(&ctx, shape(FT_OUT, 16, 64), FtQa::Qa255)?;
+        t.configure_ft_i8(true)?;
+        let bytes = SpeedOptions {
+            ft_u8_activation: true,
+            ..Default::default()
+        };
+        for (ft_start, skips) in [(None, false), (Some(1), false), (Some(2), true)] {
+            let options = t.expand_fast_paths(bytes.clone(), ft_start, 100).options;
+            assert_eq!(options.l1_skip_zero_shared, skips, "{ft_start:?}");
+            assert!(options.fuse_ft_forward_post && options.ft_u8_activation);
         }
         Ok(())
     }
