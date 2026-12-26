@@ -18,7 +18,7 @@ use nnue_train::experiment::{
     DataInfo, ExperimentDoc, ExperimentLogger, Lineage, LineageKind, Params, SamplingParams,
 };
 #[cfg(feature = "gpu")]
-use nnue_train::init::{LayerStackInit, SimpleInit, WeightLayer};
+use nnue_train::init::{Dist, LayerInitOverride, LayerStackInit, Scale, SimpleInit, WeightLayer};
 #[cfg(feature = "gpu")]
 use nnue_train::optimizer::OptimizerKind;
 #[cfg(any(feature = "gpu", test))]
@@ -1268,6 +1268,12 @@ pub(crate) fn run_training(
     };
 
     let init_spec = build_layerstack_init_spec(cli);
+    if default_qat_ft_bias(cli).is_some() {
+        println!(
+            "[train] FT bias init: const:{DEFAULT_QAT_FT_BIAS} (default when --ft-weight-qat \
+             starts at the first superbatch; override with --init-ft-bias)"
+        );
+    }
     let optim_groups = resolve_layerstack_optim_groups(cli);
     let per_group_recorded = per_group_optim_overridden(cli);
     for (name, value) in ft_row_lr_flags(cli) {
@@ -2790,7 +2796,7 @@ pub(crate) fn file_basename(path: &Path) -> String {
 /// 初期化方式を experiment.json 用に要約する。override が無い既定の run、および
 /// `--init-from` / `--resume` で重みが上書きされる run では `None` を返す (初期化
 /// 選択が実 weight に効かないので記録しても reader を混乱させるだけ)。override が
-/// あれば差し替えた層名を記す。
+/// あれば差し替えた層名を、FT の QAT に伴う bias の既定が効けばその値を記す。
 #[cfg(feature = "gpu")]
 pub(crate) fn init_summary_for_log(cli: &Cli) -> Option<String> {
     if cli.transfer_radam_momentum {
@@ -2810,20 +2816,41 @@ pub(crate) fn init_summary_for_log(cli: &Cli) -> Option<String> {
     .into_iter()
     .filter_map(|(name, set)| set.then_some(name))
     .collect();
-    if overridden.is_empty() {
-        return None;
+    let mut parts = Vec::new();
+    if !overridden.is_empty() {
+        parts.push(format!("overrides: {}", overridden.join(",")));
     }
-    Some(format!("overrides: {}", overridden.join(",")))
+    if default_qat_ft_bias(cli).is_some() {
+        parts.push(format!(
+            "ft_weight_qat default: ft_bias=const:{DEFAULT_QAT_FT_BIAS}"
+        ));
+    }
+    (!parts.is_empty()).then(|| parts.join("; "))
 }
 
 #[cfg(feature = "gpu")]
 fn initial_ft_qat(cli: &Cli) -> Option<nnue_format::layerstack_weights::FtQa> {
-    (cli.ft_weight_qat
-        && cli.ft_weight_qat_start_sb.unwrap_or(1) == 1
+    let first_superbatch = cli.start_superbatch.unwrap_or(1) as u64;
+    (matches!(cli.arch, ArchCommand::LayerStack(_))
+        && cli.ft_weight_qat
+        && cli.ft_weight_qat_start_sb.unwrap_or(1) <= first_superbatch
         && cli.init_from.is_none()
         && cli.resume.is_none()
         && !is_forward_only(cli))
     .then(|| cli.ft_qa())
+}
+
+#[cfg(feature = "gpu")]
+const DEFAULT_QAT_FT_BIAS: f32 = 0.1;
+
+/// `--init-ft-bias` の指定が無く、FT を最初から丸める新規の学習で使う FT bias の初期値。
+/// 初期の重みがすべて 0 に丸まる構成でも、正の bias があれば活性が 0 に張り付かず勾配が流れる。
+#[cfg(feature = "gpu")]
+fn default_qat_ft_bias(cli: &Cli) -> Option<LayerInitOverride> {
+    (cli.init_ft_bias.is_none() && initial_ft_qat(cli).is_some()).then_some(LayerInitOverride {
+        dist: Dist::Constant(DEFAULT_QAT_FT_BIAS),
+        scale: Scale::Abs(0.0),
+    })
 }
 
 /// LayerStack の weight 初期化 spec を CLI から組み立てる (既定値 + per-layer override)。
@@ -2834,7 +2861,7 @@ pub(crate) fn build_layerstack_init_spec(cli: &Cli) -> LayerStackInit {
     if let Some(ov) = cli.init_ft {
         spec.apply_weight_override(WeightLayer::Ft, ov);
     }
-    if let Some(ov) = cli.init_ft_bias {
+    if let Some(ov) = cli.init_ft_bias.or_else(|| default_qat_ft_bias(cli)) {
         spec.apply_ft_bias_override(ov, cli.init_seed.filter(|_| cli.resume.is_none()));
     }
     if let Some(ov) = cli.init_l1 {
@@ -4087,6 +4114,114 @@ mod tests {
             );
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn init_cli(arch: &str, options: &[&str]) -> Cli {
+        Cli::try_parse_from(
+            ["nnue-trainer", arch, "--data", "teacher.psv"]
+                .into_iter()
+                .chain(options.iter().copied()),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn ft_bias_defaults_to_positive_constant_only_when_qat_starts_first() {
+        const DEFAULT_SUMMARY: &str = "ft_weight_qat default: ft_bias=const:0.1";
+        let qat = "--ft-weight-qat";
+        let start = "--ft-weight-qat-start-sb";
+        let bias = "--init-ft-bias";
+        let first = "--start-superbatch";
+        let constant = Dist::Constant;
+        for (options, dist, summary) in [
+            (&[qat][..], constant(0.1), Some(DEFAULT_SUMMARY)),
+            (
+                &[qat, "--ft-qa", "255"],
+                constant(0.1),
+                Some(DEFAULT_SUMMARY),
+            ),
+            (&[qat, start, "1"], constant(0.1), Some(DEFAULT_SUMMARY)),
+            (
+                &[qat, "--init-l1", "zero"],
+                constant(0.1),
+                Some("overrides: l1; ft_weight_qat default: ft_bias=const:0.1"),
+            ),
+            (
+                &[qat, bias, "zero"],
+                Dist::Zeroed,
+                Some("overrides: ft_bias"),
+            ),
+            (
+                &[qat, bias, "const:0.25"],
+                constant(0.25),
+                Some("overrides: ft_bias"),
+            ),
+            (
+                &[qat, start, "3", first, "3"],
+                constant(0.1),
+                Some(DEFAULT_SUMMARY),
+            ),
+            (&[qat, start, "3", first, "2"], Dist::Zeroed, None),
+            (&[qat, start, "2"], Dist::Zeroed, None),
+            (&[], Dist::Zeroed, None),
+            (&[qat, "--resume", "net.ckpt"], Dist::Zeroed, None),
+            (&[qat, "--init-from", "net.bin"], Dist::Zeroed, None),
+            (
+                &[qat, "--init-from", "net.bin", "--init-ft-only"],
+                Dist::Zeroed,
+                None,
+            ),
+            (&[qat, "--eval-only"], Dist::Zeroed, None),
+        ] {
+            let cli = init_cli("layerstack", options);
+            assert_eq!(
+                build_layerstack_init_spec(&cli).ft_b.dist,
+                dist,
+                "{options:?}"
+            );
+            assert_eq!(
+                init_summary_for_log(&cli).as_deref(),
+                summary,
+                "{options:?}"
+            );
+        }
+
+        let simple = init_cli("simple", &[qat]);
+        assert_eq!(
+            format!("{:?}", build_simple_init_spec(&simple).unwrap()),
+            format!("{:?}", SimpleInit::default_uniform())
+        );
+        assert_eq!(init_summary_for_log(&simple), None);
+    }
+
+    #[test]
+    fn default_ft_bias_leaves_other_groups_unchanged() {
+        for seed in [&[][..], &["--init-seed", "7"]] {
+            let options = |extra: &[&'static str]| [seed, extra].concat();
+            let base = build_layerstack_init_spec(&init_cli("layerstack", &options(&[])));
+            let mut qat =
+                build_layerstack_init_spec(&init_cli("layerstack", &options(&["--ft-weight-qat"])));
+            qat.ft_b = base.ft_b;
+            assert_eq!(format!("{qat:?}"), format!("{base:?}"));
+        }
+    }
+
+    #[test]
+    fn initial_ft_qat_rejects_only_an_explicit_zero_bias() {
+        use nnue_train::init::{WeightShape, sample, sample_ft};
+        let features = FeatureSet::HalfKaHmMerged.spec();
+        let ft_out = 2;
+        let validate = |options: &[&str]| {
+            let cli = init_cli("layerstack", options);
+            let spec = build_layerstack_init_spec(&cli);
+            crate::trainer_layerstack::validate_initial_ft_qat(
+                initial_ft_qat(&cli).unwrap(),
+                &sample_ft(features, ft_out, &spec.ft_w, spec.threat_seed),
+                &sample(WeightShape::flat(ft_out, features.ft_in()), &spec.ft_b),
+            )
+        };
+        assert!(validate(&["--ft-weight-qat"]).is_ok());
+        assert!(validate(&["--ft-weight-qat", "--init-ft-bias", "zero"]).is_err());
     }
 
     #[test]
