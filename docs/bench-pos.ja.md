@@ -1,108 +1,98 @@
 [English](bench-pos.md) | **日本語**
 
-# End-to-end学習benchmark
+# 実データを使う学習速度のベンチマーク
 
-`nnue-train bench-pos`は、実PSV、production dataloader、progress bucket算出、選択したGPU
-backendを使って学習throughputを測る。Rust runnerをLinux/WSLとnative Windowsで共用する。
+`nnue-train bench-pos` は、実際の PSV を使って学習の速さを測る。通常の学習と同じ dataloader、progress bucket の計算、選んだ GPU backend を使う。計測の処理は Rust で書かれており、Linux/WSL と Windows で同じものが動く。
 
-`nnue-train native-bench`とは測定契約が異なる。`native-bench`は決定的なmemory上batchで
-trainer/GPU throughputを分離して測る。`bench-pos`は実データを読み、dataloader、feature
-抽出、bucket routing、学習を含むend-to-end変化の検出に使う。
+[`nnue-train native-bench`](native-cuda-benchmark.ja.md) とは測るものが違う。`native-bench` は、メモリ上に作った決まった batch を使い、trainer と GPU の速さだけを測る。
+`bench-pos` は実データを読み、データの読み込み、特徴の抽出、bucket の選択、学習までを含めた全体の速さの変化を調べるときに使う。
 
 ## 設定
 
-設定は2ファイルに分ける。
+設定は 2 つのファイルに分かれている。
 
-- [`bench-pos.toml`](../bench-pos.toml): git管理し、測定条件とcase matrixを固定する。
-- `bench-pos.local.toml`: gitignore対象で、machine固有pathとhardware設定を置く。
+- [`bench-pos.toml`](../bench-pos.toml): 計測の条件と、計測する構成（case）の一覧。git で管理する。
+- `bench-pos.local.toml`: ファイルの場所やハードウェアに合わせた設定など、機械ごとに違うもの。git では管理しない。
 
-初回にlocal設定を作る。
+最初に、例をコピーして `bench-pos.local.toml` を作る。
 
 ```sh
 cp bench-pos.local.toml.example bench-pos.local.toml
 ```
 
-PowerShellでも同じTOMLを使う。
+PowerShell では次のようにする。ファイルの書式は同じである。
 
 ```powershell
 Copy-Item bench-pos.local.toml.example bench-pos.local.toml
 ```
 
-`data`と`progress_coeff`を手元のfileへ向ける。相対pathはlocal config fileのdirectory
-基準で解決する。`data_id`と`progress_id`はreportへ保存する安定した論理名で、絶対pathを
-公開せずに複数machineが同じ入力を意図したか確認できる。reportにはbasenameとbyte sizeも
-記録する。
+`data` と `progress_coeff` に、手元のファイルを指定する。相対パスは、`bench-pos.local.toml` があるディレクトリを基準に解釈する。
+`data_id` と `progress_id` は、結果のレポートに書く名前である。機械によらず同じ名前を付けておくと、絶対パスを公開しなくても、同じ入力で測ったことを確かめられる。レポートには、入力ファイルの名前とバイト数も記録する。
 
-Simple caseだけを選ぶ場合、`progress_coeff`と`progress_id`は省略できる。LayerStack caseを
-選ぶ場合は必須。repositoryへsample `progress.bin`は添付せず、測定対象の学習設定で実際に
-使う係数を指定する。
+Simple の case だけを測るなら、`progress_coeff` と `progress_id` は省略できる。LayerStack の case を測るには両方とも必要である。`progress.bin` の見本はリポジトリに含まれていないので、測りたい学習で使っている係数ファイルを指定する。
 
-`threads`はdataloader worker数なのでmachine固有とする。`lock_gpu_clock = true`では
-`nvidia-smi`を使ってsupported maximum graphics clockへの固定を試みる。権限不足などで
-失敗した場合はwarningを表示し、clock lockなしで続行する。
+`threads` は dataloader のスレッド数で、機械に合わせて決める。
+`lock_gpu_clock = true` にすると、`nvidia-smi` を使って GPU のクロックを、対応している最大値に固定しようとする。権限が足りないなどの理由で失敗したときは、警告を表示し、固定しないまま計測を続ける。
 
-## 固定standard profile
+`work_dir` は省略できる。計測する学習のプロセスに `--output` として渡すディレクトリを指定する（既定は `target/benchmark-work/bench-pos`）。
 
-trackedな`standard-v1` profileはcaseごとに独立processを2回実行する。各processはbatch
-size 65,536、200 batch × 5 superbatchで、file cacheとGPUのwarm-upにあたるsuperbatch 1を
-除き、superbatch 2–5のmeanをrun値とする。熱・clock driftが常に同じcaseへ偏らないよう、
-偶数runではcase順を反転する。
+## 標準の計測条件
 
-matrixは次の4 case。
+`bench-pos.toml` の `standard-v1` profile では、case ごとに学習のプロセスを 2 回、別々に起動する。1 回の学習は、batch サイズ 65,536、200 batch の superbatch を 5 回である。
+最初の superbatch はファイルキャッシュと GPU を温めるために使い、2〜5 番目の superbatch の平均をその回の値にする。温度やクロックの変化がいつも同じ case に有利に働かないよう、偶数回目は case の順番を逆にする。
 
-- LayerStack factorized HalfKaHmMerged、FP32
-- LayerStack factorized HalfKaHmMerged、all-optim
-- Simple factorized HalfKP CReLU 256x2-32-32、FP32
-- Simple factorized HalfKP CReLU 256x2-32-32、all-optim
+計測する case は次の 4 つである。
 
-standardの測定契約を変える場合はprofile名を更新する。machine固有path、thread数、clock
-lock権限はtracked profileへ入れない。
+- LayerStack（factorizer を使う HalfKaHmMerged）、FP32
+- LayerStack（factorizer を使う HalfKaHmMerged）、all-optim
+- Simple（factorizer を使う HalfKP、CReLU、256x2-32-32）、FP32
+- Simple（factorizer を使う HalfKP、CReLU、256x2-32-32）、all-optim
 
-## 実行
+これらの条件を変えるときは、profile に別の名前を付ける。ファイルの場所、スレッド数、クロック固定の設定など、機械ごとに違うものは `bench-pos.toml` に書かない。
 
-測定対象backendでbuildする。default buildはportable CUDA C++ host backendを測る。
+## 実行方法
+
+測りたい backend でビルドしてから実行する。既定のビルドでは CUDA C++ の backend を測る。
 
 ```sh
 cargo build -p nnue-trainer --release
 target/release/nnue-train bench-pos
 ```
 
-native Windowsでも同じcommandを使う。
+Windows でも同じコマンドを使う。
 
 ```powershell
 cargo build -p nnue-trainer --release
 target\release\nnue-train.exe bench-pos
 ```
 
-Linux/WSLでopt-inのcuda-oxide backendを測定する場合:
-
-先に`scripts/setup-cuda-oxide.sh`と`scripts/build-kernels.sh`を実行し、必要な
-LLVM toolchainを導入してruntimeでloadするPTXを生成する。
+Linux/WSL で cuda-oxide の backend を測るには、先に `scripts/setup-cuda-oxide.sh` と `scripts/build-kernels.sh` を実行する。必要な LLVM のツールチェインが入り、実行時に読み込む PTX が作られる。その後、`oxide` feature を付けてビルドする。
 
 ```sh
 cargo build -p nnue-trainer --release --no-default-features --features oxide
 target/release/nnue-train bench-pos
 ```
 
-`--case`は複数回指定でき、matrixの一部だけを実行できる。
+一部の case だけを測るときは `--case` を使う。複数回指定できる。
 
 ```sh
 target/release/nnue-train bench-pos --case layerstack-fp32
 target/release/nnue-train bench-pos --case simple-halfkp-fp32 --case simple-halfkp-all-optim
 ```
 
-非default fileは`--profile`と`--local-config`で指定する。dirty worktreeは既定で拒否し、
-開発中だけ`--allow-dirty`で許可できる。parent CLIから継承されて表示される学習optionは
-このsubcommandでは拒否する。測定・学習条件はtracked profileへ書き、host間で暗黙に
-異ならないようにする。
+別の設定ファイルを使うときは `--profile` と `--local-config`、レポートの出力先を変えるときは `--output-dir` を指定する。
+コミットしていない変更があると計測を始めない。開発中などでそのまま測りたいときは `--allow-dirty` を付ける。
+
+これらの option は `bench-pos` の後ろに書く。`--help` には学習用の共通の option も表示されるが、このサブコマンドで指定するとエラーになる。機械によって条件が気付かないうちに変わらないよう、計測と学習の条件は profile に書く。
 
 ## 結果
 
-JSON reportとchild process logを`target/benchmark-results/bench-pos/`以下へ保存する。report
-は[`bench-pos-v1.schema.json`](schemas/bench-pos-v1.schema.json)に従う。report
-には全superbatch値、各runの測定mean、run間のmean/median/sample SD/min/max/CV、machine
-pathをredactした完全な学習引数、入力identity、commit/dirty、backend feature、GPU、
-driver、CUDA toolkit、rustc、OSを記録する。
+JSON のレポートと各プロセスのログは、既定では `target/benchmark-results/bench-pos/` に保存する。レポートの形式は [`bench-pos-v1.schema.json`](schemas/bench-pos-v1.schema.json) で定義している。レポートには次の内容が入る。
 
-build時間はbenchmark外。superbatchの`pos/s`はproduction training loopの値で、実データ
-読み込みとfeature/bucket処理を含む。各child processの全wall timeは別項目として記録する。
+- すべての superbatch の値と、各回の平均
+- 全部の回を通した平均、中央値、標本標準偏差、最小値、最大値、変動係数（CV）
+- 学習に渡した引数の全体（機械固有のパスは伏せる）と、入力ファイルの情報
+- コミットと未コミットの変更の有無、backend の feature
+- GPU、ドライバ、CUDA toolkit、rustc、OS
+
+ビルドの時間は計測に含まない。superbatch ごとの `pos/s` は、通常の学習のループが出す値で、実データの読み込みと、特徴や bucket の計算を含む。各プロセスの開始から終了までの時間は、別の項目に記録する。

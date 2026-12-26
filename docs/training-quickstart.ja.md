@@ -2,49 +2,64 @@
 
 # 学習 Quickstart
 
-`nnue-train` で将棋 NNUE を 1 から学習するための最短手順。GPU は Ampere+
-(sm_80+) 公式。既定ビルドは搭載 GPU の compute capability (Turing 含む) を
-`nvidia-smi` で自動検出する。toolchain と CUDA / NVCC の準備は
-[docs/setup.ja.md](setup.ja.md) を参照。
+`nnue-train` で将棋 NNUE を一から学習する手順と、よく変える option を説明する。
+公式に対応している GPU は Ampere 以降 (sm_80+)。既定のビルドは、搭載している GPU の
+compute capability を `nvidia-smi` で自動検出する (Turing も検出できる)。
+toolchain と CUDA / NVCC の準備は [docs/setup.ja.md](setup.ja.md) を参照。
 
-学習する NNUE はアーキテクチャ(`simple` / `layerstack`)と入力 feature set を
-選んで決める(選択肢は [README](../README.ja.md) の「学習できる NNUE」を参照)。
-本ページは 2 つの構成を例に手順を示す:
+学習する NNUE は、アーキテクチャ (`simple` / `layerstack`) と入力 feature set を選んで
+決める (選択肢は [README](../README.ja.md) の「学習できる NNUE」を参照)。
+このページでは、次の 2 つの構成を例に手順を示す。
 
-- **例 1: HalfKP NNUE**(`simple` アーキ)— 最小構成。bucket を使わず前準備が少ない
-- **例 2: LayerStack NNUE** — 局面進行度の bucket(既定 8)を使う構成
+- **例 1: HalfKP NNUE** (`simple` アーキテクチャ) — 最小の構成。bucket を使わないので準備が少ない
+- **例 2: LayerStack NNUE** — 局面の進行度で分けた bucket (既定は 8 個) を使う構成
+
+目次:
+
+- [必要な入力](#必要な入力)、[チェックポイントの保存先](#チェックポイントの保存先)
+- [例 1: HalfKP (simple)](#例-1-halfkp-nnue-を学習-simple-アーキ)、[例 2: LayerStack](#例-2-layerstack-nnue-を学習)
+- [GPU ごとの速度の設定](#gpu-ごとの速度の設定)
+- [主な option](#主な-option): [学習量の目安](#学習量の目安)、[学習局面の間引き](#学習局面の間引き)、
+  [別の教師を混ぜる](#別の教師を割合を決めて混ぜる)、[先読みと shuffle](#教師データの先読みとshuffle)、
+  [教師データの条件](#教師データの条件)
+- [教師 pool のリスコア](#教師-pool-のリスコア-score-sidecar)、[held-out validation](#held-out-validation)
+- [学習の中断と再開](#学習中断再開)
+- [出力ファイル](#出力-artifact-の見方)、[動作確認](#動作確認-smoke)、[トラブルシューティング](#トラブルシューティング)
 
 ## 必要な入力
 
-| ファイル | 形式 | 用途 | サイズ目安 |
+| ファイル | 形式 | 用途 | サイズの目安 |
 |---|---|---|---:|
-| 教師データ | PSV: `PackedSfenValue` × N (40 bytes 固定 / 局面)、圧縮した PSV (拡張子 `.zst`、[圧縮した PSV 教師](compressed-teacher.ja.md))、または HCPE: `HuffmanCodedPosAndEval` × N (38 bytes 固定 / 局面、拡張子 `.hcpe`) | `--data` で渡す | 数百 GB |
-| progress 係数 | `progress.bin` (f64 LE、玉 81 マス × KP-abs 駒入力 1548 = `1_003_104` bytes 固定) | LayerStack の `progresskpabs` / `progresskpabsq16` mode で `--progress-coeff` に渡す。`kingrank9` と simple では不要 | 1.0 MB |
-| (任意) pretrained NNUE | 量子化 `.bin` (`save_quantised` 形式) | `--init-from` で weight 注入 (optimizer は reset) | — |
+| 教師データ | PSV: `PackedSfenValue` × N (1 局面 40 bytes 固定)、圧縮した PSV (拡張子 `.zst`、[圧縮した PSV 教師](compressed-teacher.ja.md) を参照)、または HCPE: `HuffmanCodedPosAndEval` × N (1 局面 38 bytes 固定、拡張子 `.hcpe`) | `--data` で渡す | 数百 GB |
+| progress 係数 | `progress.bin` (f64 LE、玉 81 マス × KP-abs 駒入力 1548 = `1_003_104` bytes 固定) | LayerStack の `progresskpabs` / `progresskpabsq16` mode で `--progress-coeff` に渡す。`kingrank9` と `simple` では使わない | 1.0 MB |
+| (任意) 学習済み NNUE | 量子化 `.bin` (`save_quantised` 形式) | `--init-from` で重みを読み込む (optimizer の状態は初期化される) | — |
 
-`--data` を繰り返すと、同じ形式の複数ファイルを指定順に 1 つの教師として読む。形式は拡張子で決まり、`.hcpe` (大文字小文字不問) は HCPE、
-`.zst` は `psv-zstd compress` で作った圧縮 PSV、それ以外は PSV として読む。圧縮と非圧縮の PSV は混ぜてよい。symlink はリンク名と実体の名前が同じ形式を示す必要がある。
+`--data` には 1 つのファイルを渡す。繰り返すと、同じ形式の複数のファイルを指定した順につなぎ、1 つの教師として読む。
+形式は拡張子で決まる。`.hcpe` (大文字と小文字は区別しない) は HCPE、`.zst` は `psv-zstd compress`
+で作った圧縮 PSV、それ以外は PSV として読む。圧縮した PSV と圧縮していない PSV は一緒に使える。
+symlink を渡すときは、リンク名と実体の名前が同じ形式を表している必要がある。
+
 可変長の hcpe3 は直接読めないので、[rshogi のツール群](https://github.com/SH11235/rshogi/tree/main/crates/tools) の
-`hcpe3_to_psv` で PSV に変換してから使う。形式の混在した教師で学習するときは、
-PSV に変換 (HCPE は `hcpe_to_psv`) しておく。教師は事前にシャッフルしておく。
+`hcpe3_to_psv` で PSV に変換する。異なる形式の教師を一緒に使うときも、先に PSV へ変換する
+(HCPE には `hcpe_to_psv` を使う)。教師は事前にシャッフルしておく。
 
 ## チェックポイントの保存先
 
-共有データのディレクトリ構成を使う場合は、`SHOGI_DATA` にチェックアウト外の
-絶対パスを設定する。学習ごとに `$SHOGI_DATA/runs/tatara/` 配下の別ディレクトリを使い、
-チェックポイント、量子化モデル、学習記録をまとめて保存する。
+共有データのディレクトリ構成を使う場合は、`SHOGI_DATA` にチェックアウトの外の
+絶対パスを設定する。学習ごとに `$SHOGI_DATA/runs/tatara/` の下へ別のディレクトリを作り、
+チェックポイント、量子化した `.bin`、`experiment.json` をまとめて保存する。
 
 ```bash
 run_name=my-halfkp-run
 run_dir="${SHOGI_DATA:?Set SHOGI_DATA to your data root}/runs/tatara/$run_name"
 ```
 
-以下の例では `--output` に `$run_dir` を渡す。`--output` には書き込み可能な任意のパスを
-指定できる。省略時は、現在の作業ディレクトリからの相対パス `checkpoints/` を使う。
+以下の例では `--output` に `$run_dir` を渡す。`--output` には書き込める場所なら
+どのパスでも指定できる。省略すると、現在の作業ディレクトリの下の `checkpoints/` を使う。
 
 ## 例 1: HalfKP NNUE を学習 (simple アーキ)
 
-`simple` アーキは bucket を持たないので `progress.bin` が要らない。最小構成:
+`simple` アーキテクチャは bucket を持たないので、`progress.bin` は要らない。最小の構成は次のとおり。
 
 ```bash
 target/release/nnue-train \
@@ -59,40 +74,48 @@ target/release/nnue-train \
   simple
 ```
 
-`simple` トレーナは `--win-rate-model` が必須。int8 の出力層は plain sigmoid loss
-が収束する centipawn スケールの出力を表現できないため、plain sigmoid 経路は起動時に
-reject される。上記の `--wrm-*` 値は WRM を plain sigmoid へ恒等退化させる設定で、
-この設定では `--scale`、各 `--wrm-*-scaling`、`--wrm-nnue2score` に同じ値を使う。
-`simple --fv-scale` を省略した場合は weight 読み込みの有無にかかわらず
-`--scale = --wrm-nnue2score` が必須。書き出す `fv_scale` は v9 以降の
-`--resume` checkpoint に保存された値、`--init-from` の入力 net の値、
-`round(127 × QB / --scale)` の導出値の順に解決する。
-`simple --fv-scale <N>` を明示すると常に `N` を書き出し、この等値要件を免除する。
+`simple` の学習には `--win-rate-model` が必要になる。通常の sigmoid loss では net の出力が
+centipawn の大きさに収束するが、int8 の出力層ではその大きさを表せないため、
+`--win-rate-model` が無いと起動時にエラーになる。上の `--wrm-*` の値を使うと、WRM の式は通常の sigmoid と同じになる。
+そのため、この構成では `--scale`、2 つの `--wrm-*-scaling`、`--wrm-nnue2score` に同じ値を指定する。
 
-導出値は学習ラベル基準の公称値であり、対局での最適値とは限らない。対局で最適値を
-測って `--fv-scale` で焼き込むか、エンジン側 option で指定する。
+`.bin` に書き出す `fv_scale` は次の順に決まる。
 
-`simple` は既定で `--arch 256x2-32-32` / `--activation crelu`。`--superbatches`
-の決め方と、追加で指定できる option は下記「主な option」を参照。
+1. `simple --fv-scale <N>` を指定すると、常に `N` を書き出す。
+2. v9 以降の checkpoint から `--resume` したときは、checkpoint に保存された値を使う。
+3. `--init-from` で読み込んだときは、入力した net の値を使う。
+4. どれにも当てはまらなければ、`round(127 × QB / --scale)` で計算する。
+
+`simple --fv-scale` を省略する場合は、重みを読み込むかどうかによらず、`--scale` と
+`--wrm-nnue2score` を同じ値にする必要がある。`--fv-scale` を指定すれば、同じ値でなくてもよい。
+
+計算で決まる値は教師の評価値の尺度に基づくもので、棋力が最も高くなる値とは限らない。
+最適な値は対局で確かめ、`--fv-scale` で `.bin` に書き込むか、エンジン側の option で指定する。
+
+`simple` の既定は `--arch 256x2-32-32` と `--activation crelu`。`--superbatches` の決め方と、
+ほかに指定できる option は [主な option](#主な-option) を参照。
 
 ## 例 2: LayerStack NNUE を学習
 
-`layerstack` の既定の bucket mode `progresskpabs` は
-局面進行度を 1–64 bucket に分けるため、`progress-kpabs-train` で `progress.bin` を
-学習し、`progress-bucket-survey` で分布を確認する。手順は
-[局面進行度 bucket: `progress.bin` の用意](progress-bin.ja.md) を参照。
-`progresskpabsq16` は同じ `progress.bin` と bucket 数を使い、係数を整数
-(`round(w * 65536)`) で合計して整数の閾値と比べる。rshogi の
-`LS_BUCKET_MODE=progresskpabsq16` が使う routing で、`progresskpabs` と bucket が
-変わるのは、bucket の境界のごく近くで係数の丸めが向きを決める局面だけ。学習・リスコア・推論は同じ mode に揃える。
-`kingrank9` は YaneuraOu KingRank9 と同じく、双方の玉段を手番側視点へ正規化して
-3x3 の固定 9 bucket に分ける。この mode では `progress.bin` は使わない。
+LayerStack は bucket ごとに出力層を持つ。局面をどの bucket に割り当てるかは `--bucket-mode` で選ぶ。
+
+| `--bucket-mode` | bucket 数 | `progress.bin` | 割り当て方 |
+|---|---|---|---|
+| `progresskpabs` (既定) | 1〜64、既定 8 | 使う | 局面の進行度で分ける |
+| `progresskpabsq16` | 1〜64、既定 8 | 使う | 同じ進行度を整数で計算する。`round(w * 65536)` を合計して整数の閾値と比べる方式で、rshogi の `LS_BUCKET_MODE=progresskpabsq16` と同じ。`progresskpabs` と結果が変わるのは、bucket の境界にごく近い局面だけ |
+| `kingrank9` | 9 | 使わない | 手番側から見た両玉の段で 3x3 に分ける。YaneuraOu の KingRank9 と同じ |
+| `spec` | 2〜64 | 使わない | `--bucket-spec` で選んだ局面の属性で分ける ([局面の属性で bucket を分ける](#局面の属性で-bucket-を分ける) を参照) |
+
+学習、リスコア、推論では同じ mode を使う。進行度を使う mode では、`progress-kpabs-train` で
+`progress.bin` を学習し、`progress-bucket-survey` で分布を確かめておく。手順は
+[局面の進行度で分ける bucket: `progress.bin` の用意](progress-bin.ja.md) を参照。
 
 ### 学習
 
-LayerStack の新規学習では `--layerstack-head split-skip` または
-`--layerstack-head dense-concat` を指定する。再開と評価のみの実行では保存済みの
-head を使い、明示する場合は保存済みの値と一致させる。[アーキ形式](arch-string.md)を参照。
+LayerStack を新しく学習するときは、`--layerstack-head split-skip` か
+`--layerstack-head dense-concat` のどちらかを必ず指定する。`--resume` と `--eval-only` では
+保存されている head を使うので、指定する場合は同じものにする。
+詳しくは [アーキテクチャ文字列の形式](arch-string.ja.md) を参照。
 
 ```bash
 run_name=my-layerstack-run
@@ -106,495 +129,495 @@ target/release/nnue-train \
   layerstack --layerstack-head split-skip --progress-coeff <path/to/progress.bin>
 ```
 
-KingRank9 を使う場合は末尾を次のように置き換える:
+KingRank9 を使う場合は、最後の行を次のように置き換える。
 
 ```bash
   layerstack --layerstack-head split-skip --bucket-mode kingrank9
 ```
 
-`kingrank9` では `--num-buckets` を省くと 9 になる(9 以外はエラー)。
+`kingrank9` で `--num-buckets` を省略すると 9 になる。9 以外の値と `--progress-coeff` はエラーになる。
 
-`layerstack` は既定で `--feature-set halfka-hm-merged` / 8 bucket。FT 出力次元は `--ft-out`(128 の倍数、既定 1536)で変えられる。
+進行度を使う 2 つの mode で `--progress-coeff` を付け忘れると、全局面が真ん中の bucket
+(8 個なら 4 番) に入る。起動時に注意が表示されるだけで学習は進むので、気を付ける。
 
-`--bucket-mode spec --bucket-spec '<軸>+<軸>'` は局面の属性で出力の bucket を分ける。
-たとえば KingRank9 (やねうら王でいう k3k3) と同じ、両玉の段を 3 段ずつに分ける 9 bucket は
-`--bucket-spec 'ownking:4/7+oppking:4/7'` と書ける (bucket の番号の並びは `--bucket-mode kingrank9` と異なる)。
-1〜3 軸を `+` で結び、左端の軸を最上位桁とする。
-たとえば `handmajor4+ownking:4/7+oppking:4/7` は 36 bucket に分ける。
-`ownking` / `oppking` は各玉の自陣最下段を 1 とした段で、cut 以下ではなく
-**cut 以上**の値を次の帯に入れる。`ownking:2/3` は 1、2、3〜9 の 3 帯。
-`handmajor3` は双方に手駒の飛角が無い／双方にある=0、手番側だけ=1、相手だけ=2。
-`handmajor4` は双方にある場合を 3 に分ける。bucket 数は軸の帯数の積 (最大 64) で、
-`--num-buckets` を指定する場合は一致が必要。`--progress-coeff` は併用できない。
+`layerstack` の既定は `--feature-set halfka-hm-merged` と 8 bucket。FT の出力次元は
+`--ft-out` で変えられる (128 の倍数、既定 1536)。
 
-LayerStack の `--ft-qa 255` は、駒の FT 重み、FT bias、Threat の重みを細かい刻みで
-量子化する。既定の倍率は 127。255 で書き出した `.bin` には `qa=255` が入り、対応する
-エンジンが必要になる。PSQT と出力層の量子化倍率は共通。raw checkpoint の再開時は
-保存時と同じ FT 倍率を指定する。`--eval-only --init-from <net.bin>` はファイルから倍率を読む。
-`--init-from` から学習する場合、新しい学習の倍率は `--ft-qa` で指定する。
+### 局面の属性で bucket を分ける
 
-`--ft-weight-qat` を指定すると、forward には `.bin` に書き出す FT の整数値を
-FT の倍率で割った値を使う。factorizer の畳み込み後にその倍率を掛け、中間値は偶数側に
-丸める。駒の FT 重みと FT bias は i16 の範囲 `[-32768, 32767]`、Threat の FT 重みは
-対称な i8 の範囲 `[-127, 127]` に収める。`--ft-fp16` の場合は、この値を FP16 で保持する。
-勾配で更新する FP32 master は raw checkpoint に保存する。オプションの重みクランプは
-指定された間隔で別途適用する。LayerStack と、活性化が CReLU または Pairwise の Simple に対応する。
+`--bucket-mode spec --bucket-spec '<軸>+<軸>'` を指定すると、局面の属性で bucket を分ける。
+たとえば `--bucket-spec 'ownking:4/7+oppking:4/7'` は、両玉の段を 3 段ずつに区切って
+9 bucket に分ける。分け方は KingRank9 (YaneuraOu の k3k3) と同じだが、bucket の番号の並びは
+`--bucket-mode kingrank9` と異なる。
 
-LayerStack で `halfka-hm-merged` を fan-in で初期化する場合 (`uniform:fanin`)、
-倍率 255 では丸めた後も非ゼロの値が残り、最初の superbatch から `--ft-weight-qat` を使える。
-Threat 特徴を足すと、`uniform:fanin` の fan_in は駒と Threat の行数の合計になる。
-合計が (2 × 255)² = 260,100 行を超えると、半値幅は倍率 255 の半刻み (0.5/255) より小さくなる。
-`--init-ft uniform:fanin-per-feature` は駒の行を `sqrt(1 / 駒の行数)`、Threat の行を
-`sqrt(1 / Threat の行数)` で初期化する。Threat が無い特徴量では `uniform:fanin` と同じになる。
-倍率 127 で FT の入力行が 254² = 64,516 を
-超える特徴量 (例: `halfka-hm-merged`) では半値幅 `sqrt(1 / fan_in)` が半刻み (0.5/127)
-より小さく、FT の重みがすべて 0 に丸まる。丸めた bias もすべて 0 以下なら、clamp 後の出力がすべて 0 になり勾配が流れない。
-これを避けるため、最初の superbatch から丸める LayerStack の新規の学習では、特徴量や倍率によらず
-FT bias の既定の初期値を定数 0.1 にする。それ以外の LayerStack の学習の既定は `zero`。
-`--init-ft-bias` を指定すると (例: `zero`、`const:0.05`)、常にその値を使う。
-その結果、丸めた重みがすべて 0 で正の bias も無い場合は、学習を始める前にエラーで止まる。
-bias が負で始まったユニットは、入力の重みの和が bias の絶対値を超えない限り出力も勾配も 0 のままになる。
-`uniform:abs:0.1` のように 0 を中心に広く散らす指定では、多くのユニットが学習の最後まで発火しないことがある。
-既定の 0.1 を使ったことは、起動時の log と experiment JSON の `params.init_preset` で確認できる。
-丸めを後から有効にする場合は `--ft-weight-qat-start-sb N` で丸めの開始を遅らせる。`N` より前の superbatch は丸めない
-重みで学習し、superbatch `N` の最初の step の前 (`N` 以降から再開したときも同じ) に丸めを
-有効にする。`--eval-only` とは併用できない。
+軸は `+` で 3 つまでつなげられ、左の軸ほど上位の桁になる。たとえば
+`handmajor4+ownking:4/7+oppking:4/7` は 36 bucket になる。
 
-native CUDA backend の `--ft-weight-clamp-i8` を指定すると、畳み込み後の駒 FT 重みを
-各 superbatch の終了時に ±127 を FT の倍率で割った範囲に収める。
-`--ft-weight-clamp-i8-interval <steps>` で optimizer の N 更新ごとに変更できる
-(0 は superbatch ごと)。raw checkpoint には学習中の重みをそのまま保存する。
-`.bin` に書き出すときは、畳み込み後の駒 FT 重みのコピーをクランプし、指定した FT の倍率で i16 値として保存する。
-FT factorizer や `--ft-fp16` と併用できる。
+| 軸 | 値 |
+|---|---|
+| `ownking:<区切り>` / `oppking:<区切り>` | 手番側 / 相手側の玉の段。それぞれの自陣の最下段を 1 と数える。指定した段から次の帯が始まる。`ownking:2/3` なら 1 段目、2 段目、3〜9 段目の 3 つに分かれる |
+| `handmajor3` | 飛車か角を持ち駒にしているのが、どちらでもないか両方なら 0、手番側だけなら 1、相手側だけなら 2 |
+| `handmajor4` | `handmajor3` と同じだが、両方が持っている場合を 3 として区別する |
 
-native CUDA backend の `--threat-weight-clamp-i8` は、全幅と圧縮幅の Threat FT
-重みを畳み込み後に同じ範囲に収める。`--threat-profile` が必要で、
-単独でも `--ft-weight-clamp-i8` と併用しても使える。間隔の指定には Threat のみを
-有効にした場合も `--ft-weight-clamp-i8-interval` を使う。学習中は実の行の重みを
-調整し、因子分解の仮想行は保持する。`.bin` の書き出しでは畳み込み後のコピーを
-クランプし、raw i8 の範囲を検査する。raw checkpoint には学習中の重みをそのまま保存する。
+bucket 数は各軸の値の数を掛けたもので、2〜64 に収まる必要がある。`--num-buckets` を指定する場合は
+この数と一致させる。`--progress-coeff` は併用できない。
 
-`--init-from <net.bin> --init-ft-only --freeze-ft` で FT (Threat・PSQT を含む) を
-読み込んで固定し、出力層を `--init-l1` / `--init-l1-shared` / `--init-l2` / `--init-l3`
-で初期化して学習できる。入力特徴と FT 幅は元の net に合わせる。
-PSQT は bucket 列を持つため、PSQT 付き net の FT だけを読む場合は bucket 数と spec を変えられない。
-対照には同じ初期化・固定オプションで進行度 mode と係数を指定する。
-保存した `.bin` の `ls_bucket=` token は `--eval-only --init-from <net.bin>` で自動的に読まれる。
-spec routing は対応する reader が必要。
+この mode で学習した `.bin` には `ls_bucket=` という項目が入る。`--init-from <net.bin>` は
+`--eval-only` でも学習でもこれを読み取るので、spec を指定し直す必要はない
+(`--init-ft-only` を付けたときだけは、分け方を自分で指定する)。
+この `.bin` を読むエンジンやツールは、spec による bucket 分けに対応している必要がある。
 
+### FT の量子化倍率と FT 重みの QAT
+
+LayerStack で `--ft-qa 255` を指定すると、駒の FT 重み、FT bias、Threat の重みを
+より細かい刻みで量子化する。既定の倍率は 127。255 で書き出した `.bin` には `qa=255` が記録され、
+対応するエンジンが必要になる。PSQT と dense 層の量子化倍率は変わらない。
+
+- raw checkpoint から再開するときは、保存時と同じ倍率を指定する。
+- `--eval-only --init-from <net.bin>` は、ファイルに記録された倍率を使う。
+- `--init-from` から学習するときは、`--ft-qa` が新しい学習の倍率になる。ファイルの倍率が
+  既定の 127 と違う場合は、`--ft-qa` を明示しないと起動時にエラーで止まる。
+
+`--ft-weight-qat` を指定すると、forward で `.bin` に書き出すときと同じように丸めた FT の値を使う。
+具体的には、書き出す整数値を FT の倍率で割った値になる。factorizer の行があれば先に実際の行へ足し込み、
+そのうえで重みと bias に倍率を掛けて丸める (ちょうど中間の値は偶数側に丸める)。
+駒の FT 重みと FT bias は i16 の範囲 `[-32768, 32767]` に、Threat の FT 重みは対称な i8 の範囲
+`[-127, 127]` に収める。`--ft-fp16` を付けた場合は、この値を FP16 で保持する。
+勾配で更新するのは FP32 の元の重みで、raw checkpoint にもこちらを保存する。
+次の節の重みのクランプは、これとは別に働く。
+対応するのは LayerStack と、活性化関数が CReLU か Pairwise の `simple`。
+
+**初期値の注意。** 初期の重みが小さいと、丸めたときにすべて 0 になり、FT が学習できなくなることがある。
+
+- 倍率 127 では、FT の既定の初期化 `uniform:fanin` の幅 (片側) は `sqrt(1 / fan_in)` になる。FT の入力が
+  254² = 64,516 行を超えると (たとえば `halfka-hm-merged`)、この幅が半刻み (0.5/127) より
+  小さくなり、FT の重みがすべて 0 に丸められる。丸めた bias にも正の値がなければ、
+  クランプ後の出力がすべて 0 になって勾配が流れない。
+- 倍率 255 では、Threat の無い `halfka-hm-merged` なら丸めた後も 0 でない値が残るので、
+  最初の superbatch から `--ft-weight-qat` を使える。
+- Threat 特徴を加えると、`uniform:fanin` の fan_in は駒と Threat の行数の合計になる。
+  合計が (2 × 255)² = 260,100 行を超えると、倍率 255 でも幅が半刻み (0.5/255) より小さくなる。
+  `--init-ft uniform:fanin-per-feature` を使うと、駒の行は `sqrt(1 / 駒の行数)`、
+  Threat の行は `sqrt(1 / Threat の行数)` の幅で初期化する。Threat が無ければ `uniform:fanin` と同じになる。
+
+学習が止まるのを避けるため、最初の superbatch から丸める LayerStack の新しい学習では、
+feature set や倍率によらず FT bias の初期値を定数 0.1 にする。それ以外の LayerStack の学習では
+`zero` が既定になる。0.1 を使ったかどうかは、起動時のログと experiment JSON の
+`params.init_preset` で確かめられる。`--init-ft-bias` を指定すると (たとえば `zero` や `const:0.05`)、
+常にその値を使う。その結果、丸めた重みがすべて 0 で、丸めた bias に正の値も無い場合は、
+学習を始める前にエラーで止まる。
+
+bias が負の値で始まったユニットは、入力の重みの和が bias の絶対値を超えるまで出力が 0 のままで、
+勾配も受け取らない。そのため、`uniform:abs:0.1` のように 0 を中心に広く散らすと、
+多くのユニットが学習の最後まで働かないことがある。
+
+丸めを途中から始めることもできる。`--ft-weight-qat-start-sb N` を指定すると、`N` より前の superbatch では
+丸めない重みを使い、superbatch `N` の最初の step の前に丸めを有効にする
+(`N` 以降から再開したときも丸める)。`--eval-only` では使えない。
+
+### FT 重みを i8 の範囲に収める
+
+次の option は、native CUDA backend の LayerStack を `--data` で学習するときに使える。
+`--freeze-ft` とは併用できない。
+
+| option | 働き |
+|---|---|
+| `--ft-weight-clamp-i8` | factorizer の行を足し込んだ駒の FT 重みを、±127 を FT の倍率で割った範囲に収める |
+| `--threat-weight-clamp-i8` | Threat の重みを同じ範囲に収める。Threat の幅が FT と同じ場合にも、狭い場合にも使える。`--threat-profile` が必要 |
+| `--ft-weight-clamp-i8-interval <steps>` | 各 superbatch の終わりではなく、optimizer の N step ごとに範囲へ収める (既定の 0 は superbatch ごと)。上の 2 つの両方に効き、少なくとも一方の指定が必要 |
+
+2 つのクランプは片方だけでも両方でも使え、FT factorizer や `--ft-fp16` とも併用できる。
+Threat のクランプは実際の行の重みだけを動かし、factorizer の行は変えない。
+
+raw checkpoint には学習中の重みをそのまま保存する。`.bin` を書き出すときは、足し込んだ重みのコピーを
+範囲に収める。駒の FT 重みは指定した倍率の i16 で書き、Threat の重みは i8 の範囲に
+収まっていることを確かめる。
+
+### 出力層だけを学習する
+
+`--init-from <net.bin> --init-ft-only --freeze-ft` を指定すると、FT (Threat と PSQT を含む) を
+読み込んで固定し、出力層だけを新しい初期値から学習する。初期値は `--init-l1` / `--init-l1-shared` /
+`--init-l2` / `--init-l3` で指定できる。同じ FT のまま bucket の分け方だけを変えて試すときに使える。
+比較の基準にする学習では、初期化と固定の option をそろえ、進行度の mode とその係数を指定する。
+
+feature set と FT の幅は元の net に合わせる。PSQT は bucket ごとに列を持つので、`--psqt` を付ける場合は、
+元の net が `--bucket-mode spec` で学習したもので、新しい学習でも同じ spec を使う必要がある。
 
 ## GPU ごとの速度の設定
 
-普段は何も指定しなくてかまいません。LayerStack の学習では、FT の勾配和を共有するかを自動で決め、L1 の共有勾配は既定で各 bucket の勾配から求めます。GPU ごとの目安、手動での指定方法、手元の GPU での比較手順は [FT の勾配和の共有](partial-threat-width.md#sharing-ft-gradient-sums) を参照してください。
+普段は速度の option を指定しなくてよい。LayerStack の学習では、FT の勾配の和を共有するかどうかを
+GPU と構成から自動で決める (`--ft-pair-rows`)。L1 の共有項の勾配は、既定で各 bucket の勾配を
+足し合わせて求める (`--l1-shared-from-buckets`)。GPU ごとの推奨値、手動での指定方法、手元の GPU での
+短い比較の手順は [FT の勾配和の共有](training-speed.ja.md#ft-の勾配和の共有) を参照。
 
-`layerstack` の `--gpu-fast-paths` は、GPU の速い計算経路のうち、その構成で使えるものをまとめて有効にします。計算式と更新回数は変えませんが、丸めは変わることがあり、棋力への影響は確かめていません。数値の精度を下げる `--all-optim` とは別の option で、併用できます。対象の option と条件は [Faster training with the same objective](partial-threat-width.md#faster-training-with-the-same-objective) を参照してください。
+`layerstack` の `--gpu-fast-paths` は、GPU で速く計算する経路のうち、その構成で使えるものを
+まとめて有効にする。計算式と更新回数は変わらないが、丸めが変わることがあり、棋力への影響は
+確かめていない。数値の精度を下げる `--all-optim` (FP16 と TF32) とは別の option で、両方を指定できる。
+対象の option と条件は [計算式を変えない速い計算経路](training-speed.ja.md#計算式を変えない速い計算経路) を参照。
 
 ## 主な option
 
-`nnue-train` の CLI 既定値は動作確認 (smoke) 向けに小さい。本番学習で主に
-変更するのは:
+`nnue-train` の既定値は、動作確認向けの小さい値になっている。実際の学習でよく変える option を表に示す。
+`layerstack` や `simple` と書いた option は、そのサブコマンドの後ろに置く。それ以外は
+サブコマンドの前後どちらにも置ける。`--data` のように繰り返す option は、前か後ろの
+どちらか一方にまとめる。
 
-| option | CLI 既定 | 説明 |
+| option | 既定値 | 説明 |
 |---|---:|---|
-| `--superbatches` | 10 | 学習する superbatch 数。既定 10 は smoke 用、本番はもっと大きくする (下記「学習量の目安」) |
-| `--batch-size` | 16384 | 勾配更新 1 回あたりの局面数。GPU throughput と学習特性 (勾配のばらつき・更新回数) の両方に効く学習ハイパーパラメータ |
-| `--feature-set` | halfka-hm-merged | 入力 feature set。`halfkp` / `halfka-split` / `halfka-merged` / `halfka-hm-split` / `halfka-hm-merged` から選ぶ ([README](../README.ja.md) 参照) |
-| `--latest-checkpoint-rate` | なし | 通常保存の間に N superbatch ごとに raw checkpoint と loader state を `<--output>/latest-checkpoints/` に保存し、新しい 2 組を保持する。`1 <= N < --save-rate` を指定する |
-| `--keep-checkpoints` | 全保持 | 通常保存の raw `.ckpt` (weight + optimizer state) を直近 N 個に保つ。既定の全保持が学習失敗の追跡には無難。ただし `--save-rate 20` で 400 sb 学習すると `.ckpt` 20 本 × 約 1.8 GB (既定 LayerStack アーキ) ≈ 36 GB になるため、ストレージが逼迫する場合は制限する。量子化 `.bin` は常に全保持 |
-| `--win-rate-model` | OFF (layerstack) / 必須 (simple) | WRM (win-rate-model) loss。`net_output ≈ cp / --wrm-nnue2score` で収束する。`layerstack` では任意 (未指定なら plain sigmoid-MSE)。`simple` トレーナは必須で、`simple --fv-scale` 省略時は weight 読み込みの有無にかかわらず `--scale = --wrm-nnue2score` も必須。上の例は両方を 290 とし、`FV_SCALE=28` になる。loss の調整パラメータは [WRM loss のチューニング](wrm-loss-tuning.ja.md) を参照 |
-| `--fv-scale` (`simple`) | なし | export するアーキ文字列に書く正の整数の評価値スケール。明示値が常に最優先。省略時は v9 以降の `--resume` checkpoint、`--init-from` の入力 net、`round(127 × QB / --scale)` の導出値の順に解決し、weight 読み込みの有無にかかわらず `--scale = --wrm-nnue2score` が必須。v9 以降は再指定不要。v8 以前では override を再指定しないと導出値へ戻る |
-| `--optimizer` | ranger | `ranger`、`radam`、`adamw`、`sgd`（古典的な momentum）から選ぶ。raw `.ckpt` からの通常再開は元と同じ optimizer を指定する。 |
-| `--lookahead-init` | zero | LayerStack の Ranger で新規初期化した層の slow 重みを `zero` は 0 に、`fast` は初回更新前の FP32 master 重みに設定する。どちらも `--init-from` で読み込んだ層は読み込み値、`--resume` では保存済みの slow 重みを使う。 |
-| `--beta1` | optimizer ごと | 一次モーメントの減衰率 beta1 を、どの optimizer でもこの値にする。`[0, 1)` の範囲で指定する。省略時は `ranger` が 0.99、`radam`・`adamw`・`sgd` が 0.9（`sgd` では momentum）。使った値は experiment.json の `beta1` に記録される。再開では元と同じ値を指定し、`--lineage-kind` を指定せず続きか派生かを自動で判定するとき、違う値にした run は派生として記録される。 |
-| `--init-seed <u64>` | 組み込みのシード | `layerstack` と `simple` の乱数による重み初期化のシード。乱数を使う `--init-*` の指定にも適用する。`--init-from` との併用には `--init-ft-only` が必要で、新しく初期化する出力層に適用する。`--resume` ではチェックポイントの重みを読み込み、レシピの照合には元のシードを再指定する。 |
-| `--transfer-radam-momentum` | off | `--optimizer sgd --resume <RAdam の .ckpt> --lr <SGD の初期学習率>` と併用する。量子化前の重みと勾配の一次モーメントを引き継ぎ、SGD の更新回数・学習率スケジュール・教師の読み位置を最初から始める。元の run が `--optimizer radam` だったことを確認し、新しい出力先または net ID を指定する。 |
-| `--score-drop-abs` | なし | `|score| >=` この値の局面を loss から除外する (詰み近傍の極端な評価値を弾く) |
-| `--skip-in-check` | off | 手番側の玉に王手がかかっている局面を、主教師・mix プール・tree-sample を含む全学習教師 (PSV・HCPE) から除く。検証用データには適用しない。 |
-| `--in-check-mask <PATH>` / `--mix-in-check-mask <PATH\|none>` | なし | `--skip-in-check` の判定を事前に計算した結果を渡し、判定のための復号を省く。「学習局面の間引き」を参照。 |
-| `--skip-mask <PATH>` | off | LSB-first の bitmap で指定した行を主教師の学習対象から除く。 |
-| `--score-clamp-abs` | なし | drop を生き残った局面の score を `[-N, N]` に飽和させる (教師の clip 上限違いを単一上限へ正規化する) |
-| `--mix-data PATH` / `--mix-rate R` | なし | 対応する順序で繰り返し、別の教師を指定比率で混ぜる。各 R は有限の正数で、合計は 1 未満。残りは `--data` を指定順につないだ主の教師から取る。全教師の形式は同一であること |
-| `--mix-seed` | 0 | 教師の選択に使う状態を持たない乱数の seed。shuffle の seed とは独立 |
-| `--threads` | 16 | **必ず設定する。** GPU 処理が高速なため CPU データローダーが律速になりやすく、大き目の値を推奨。CPU 物理コア数を目安にし、小さい値 (例: 1) だと pos/s が大幅に低下する。`NNUE_TRAIN_STEP_PROFILE=1` で h2d / fwd / bwd / optimizer の内訳を確認しながら調整する |
-| `--teacher-shuffle-buffer-mib` | 0 | 教師データの先読み・shuffle窓サイズ (MiB、1窓あたり)。既定の`0`は窓を使わない直接逐次読み (教師はディスク上でshuffle済みである前提)。正の値で二重バッファ先読み + epochごとの窓内shuffleを有効化。`auto`は総RAMまたはcgroup上限 (nested cgroup v2の上限を含む) の小さい方の1/16を、上限4096 MiB/窓で使う。2窓を使うため識別情報込みの窓の追加メモリは概ね実効値の2倍 |
-| `--no-teacher-shuffle` | OFF | 二重バッファの逐次先読みを維持したまま窓内shuffleだけを無効化する。I/O先読みとshuffleの影響を分けて比較する用途。`--teacher-shuffle-buffer-mib > 0` のときだけ効果がある |
-| `--teacher-shuffle-seed` | 0 | dataset epoch・窓番号と組み合わせる窓内shuffleのbase seed (`--teacher-shuffle-buffer-mib > 0` のときだけ効果がある)。同じ値なら窓の permutation が再現し、複数 worker でも学習には入力順で batch を渡す |
-| `--test-tail-positions` | なし | `--data` の末尾 N 局面を同一ファイル内の held-out 検証集合として確保する (下記「held-out validation」参照)。held-out validation を有効化したいときの推奨経路 |
-| `--test-positions` | なし (全部) | `--test-tail-positions` または `--test-data` 指定時に毎 superbatch 評価する局面数の上限。省略すると held-out source の使用可能な局面をすべて評価する。評価する局面数は学習 batch の大きさに依存せず 16 の倍数に切り下げる |
-| `--bucket-mode` (`layerstack`) | progresskpabs | `progresskpabs` は KP-absolute 進行度で routing する。`progresskpabsq16` は同じ進行度を Q16 整数演算で routing する。`kingrank9` は YaneuraOu KingRank9 と同じ固定 9 bucket で、`--progress-coeff` との併用はエラー |
-| `--num-buckets` (`layerstack`) | 8(`kingrank9` は 9) | `progresskpabs` / `progresskpabsq16` では `[1, 64]` の整数で、各局面を `min(N-1, floor(progress * N))` へ routing する。`kingrank9` では 9 固定。9 bucket の checkpoint / `.bin` から `--resume` / `--init-from` するときは `--num-buckets 9` を指定する |
+| `--superbatches` | 10 | 学習する superbatch 数。既定の 10 は動作確認用なので、実際の学習ではずっと大きい値にする ([学習量の目安](#学習量の目安) を参照) |
+| `--batch-size` | 16384 | 1 回の勾配更新に使う局面数。GPU の処理速度だけでなく、勾配のばらつきや更新回数を通じて学習の結果にも影響する |
+| `--feature-set` | halfka-hm-merged | 入力 feature set。`halfkp` / `halfka-split` / `halfka-merged` / `halfka-hm-split` / `halfka-hm-merged` から選ぶ ([README](../README.ja.md) を参照) |
+| `--latest-checkpoint-rate` | なし | 通常の保存の合間にも、N superbatch ごとに raw checkpoint と教師の読み位置を `<--output>/latest-checkpoints/` へ保存し、新しい 2 組を残す。`1 <= N < --save-rate` で指定する |
+| `--keep-checkpoints` | すべて残す | 通常の保存で作る raw `.ckpt` (重みと optimizer の状態) を、新しい N 個だけ残す。学習の失敗を後から調べるには、すべて残す既定のままが安全。ただし容量は増えていく。`--save-rate 20` で 400 superbatch 学習すると、`.ckpt` 20 個 × 約 1.8 GB (既定の LayerStack) で約 36 GB になる。容量が足りないときに制限する。量子化した `.bin` は常にすべて残る |
+| `--win-rate-model` | OFF (layerstack) / 必須 (simple) | WRM (win-rate-model) loss を使う。`net_output ≈ cp / --wrm-nnue2score` に収束する。`layerstack` では任意で、指定しなければ sigmoid の二乗誤差を使う。`simple` では必須で、`simple --fv-scale` を省略する場合は、重みを読み込むかどうかによらず `--scale` と `--wrm-nnue2score` を同じ値にする。上の例では両方が 290 なので `FV_SCALE=28` になる。調整用の option は [WRM loss のチューニング](wrm-loss-tuning.ja.md) を参照 |
+| `--fv-scale` (`simple`) | なし | アーキテクチャ文字列に書き出す評価値の尺度 (正の整数)。省略したときの値の決まり方と条件は [例 1](#例-1-halfkp-nnue-を学習-simple-アーキ) を参照。v9 以降の checkpoint から再開するときは指定し直さなくてよい。v8 以前では、指定し直さないと `--scale` から計算した値に戻る。`layerstack` にも `--fv-scale` があり、省略すると、通常の sigmoid loss では `--scale` から計算し、WRM loss では値を書き出さないのでエンジン側で指定する |
+| `--optimizer` | ranger | `ranger`、`radam`、`adamw`、`sgd` (古典的な momentum) から選ぶ。raw `.ckpt` から通常の再開をするときは、元と同じ optimizer を指定する |
+| `--lookahead-init` (`layerstack`) | zero | Ranger で、新しく初期化した層の slow 重みの初期値を決める。`zero` は 0 から始める。`fast` は最初の更新の前に FP32 の重みをコピーする。どちらの場合も、`--init-from` で読み込んだ層は読み込んだ重みを、`--resume` では保存された slow 重みを使う |
+| `--beta1` | optimizer による | 一次モーメントの減衰率 (beta1)。どの optimizer でも `[0, 1)` の範囲で指定できる。省略すると `ranger` は 0.99、`radam`・`adamw`・`sgd` は 0.9 になる (`sgd` では momentum の値)。使った値は experiment.json の `beta1` に記録される。再開するときは元と同じ値を指定する。`--lineage-kind` を指定せず自動判定に任せた場合、値が違う run は派生 (fork) として記録される |
+| `--init-seed <u64>` | 組み込みの seed | `layerstack` と `simple` の重みを乱数で初期化するときの seed。乱数を使う `--init-*` の指定にも効く。`--init-from` と併用するには `--init-ft-only` が必要で、新しく初期化する出力層に使われる。`--resume` では checkpoint の重みを使うが、同じ設定の続きと判定されるように元の seed を指定する |
+| `--transfer-radam-momentum` | off | `--optimizer sgd --resume <RAdam の .ckpt> --lr <SGD の学習率>` と一緒に使う。量子化前の重みと勾配の一次モーメントを引き継ぎ、SGD の更新回数、学習率のスケジュール、教師の読み位置は最初から始める。元の run が `--optimizer radam` だったことを確かめ、出力先か net ID を新しくする |
+| `--score-drop-abs` | なし | 評価値の絶対値がこの値以上の局面を学習から除く。詰みに近い極端な評価値を除くのに使う。1 以上で指定する |
+| `--skip-in-check` | off | 手番側の玉に王手がかかっている局面を、すべての学習教師 (PSV と HCPE) から除く。混ぜた教師と tree sample も対象になる。検証用のデータは変わらない |
+| `--in-check-mask <PATH>` / `--mix-in-check-mask <PATH\|none>` | なし | `--skip-in-check` の判定を事前に済ませた結果を渡し、判定のための復号を省く。[学習局面の間引き](#学習局面の間引き) を参照 |
+| `--skip-mask <PATH>` | off | bitmap で指定した行を主教師から除く。[学習局面の間引き](#学習局面の間引き) を参照 |
+| `--score-clamp-abs` | なし | 残った局面の評価値を `[-N, N]` に収める。評価値の上限が異なる教師ファイルをそろえるのに使う。`--score-drop-abs` と併用する場合は、その値より小さくする |
+| `--mix-data PATH` / `--mix-rate R` | なし | 別の教師を指定した割合で混ぜる。2 つを同じ順序で繰り返す。割合はそれぞれ正の値で、合計は 1 未満にする。残りは `--data` から取る。教師の形式はすべて同じにする。[別の教師を割合を決めて混ぜる](#別の教師を割合を決めて混ぜる) を参照 |
+| `--mix-seed` | 0 | 局面ごとにどの教師から取るかを決める seed。shuffle の seed とは独立している。`--mix-data` が必要 |
+| `--threads` | 16 | **必ず設定する。** GPU の処理が速いので、CPU の dataloader が遅さの原因になりやすい。CPU の物理コア数から始めて調整する。1 のような小さい値では pos/s が大きく下がる。`NNUE_TRAIN_STEP_PROFILE=1` を付けると、h2d / fwd / bwd / optimizer それぞれの時間を確認できる |
+| `--teacher-shuffle-buffer-mib` | 0 | 教師を先読みして shuffle する窓の大きさ (1 つの窓あたりの MiB)。既定の `0` では窓を使わず順番に読むので、教師はディスク上でシャッフルしておく。正の値にすると、2 つの窓で先読みし、epoch ごとに窓の中を shuffle する。`auto` では総 RAM と cgroup の上限 (入れ子の cgroup v2 を含む) の小さい方の 1/16 を使い、4096 MiB を上限とする。窓を 2 つ使うので、増えるメモリは実際の値のおよそ 2 倍になる |
+| `--no-teacher-shuffle` | OFF | 2 つの窓による先読みは残し、窓の中の shuffle だけを止める。先読みの効果と並べ替えの効果を分けて調べるのに使う。`--teacher-shuffle-buffer-mib` が 0 より大きいときだけ効く |
+| `--teacher-shuffle-seed` | 0 | 窓の中の shuffle に使う seed。epoch と窓の番号を組み合わせて使う (`--teacher-shuffle-buffer-mib` が 0 より大きいときだけ効く)。同じ値なら並べ替えも同じになる。worker が複数でも、batch は入力の順に学習へ渡る |
+| `--test-tail-positions` | なし | `--data` の末尾 N 局面を検証用に取り分け、学習に使わない ([held-out validation](#held-out-validation) を参照)。held-out validation にはこの方法を勧める |
+| `--test-positions` | なし (全部) | `--test-tail-positions` か `--test-data` を使うとき、1 回の検証で評価する局面数の上限。省略すると、検証用の使える局面をすべて評価する。局面数は、学習の batch size によらず 16 の倍数に切り下げる |
+| `--bucket-mode` (`layerstack`) | progresskpabs | 局面を bucket に割り当てる方法。`progresskpabs` / `progresskpabsq16` / `kingrank9` / `spec` から選ぶ。違いは [例 2](#例-2-layerstack-nnue-を学習) の表を参照 |
+| `--num-buckets` (`layerstack`) | 8 (`kingrank9` は 9、`spec` は定義から決まる) | `progresskpabs` / `progresskpabsq16` では 1〜64 の整数で、局面は `min(N-1, floor(progress * N))` 番の bucket に入る。`kingrank9` では 9 だけを指定できる。9 bucket の checkpoint や `.bin` を進行度の mode で `--resume` / `--init-from` するときは `--num-buckets 9` を指定する |
+
+`--batches-per-superbatch` (6104)、`--lr` (8.75e-4)、`--save-rate` (20) などは既定のままでよい。
+学習率と WDL のスケジュールや、学習時だけ WDL lambda に加える jitter については
+[学習スケジュール](training-schedule.ja.md) を参照。
+
+### 学習量の目安
+
+1 superbatch は `batches-per-superbatch × batch-size` 局面で、既定値では約 1 億局面になる。
+これは、上流のチェス向け NNUE トレーナー
+[nnue-pytorch](https://github.com/official-stockfish/nnue-pytorch) の 1 epoch
+(`--epoch-size` の既定は 1 億局面) とほぼ同じ規模で、nnue-pytorch の既定は 800 epoch。
+`--superbatches` は、教師データの量と過学習の兼ね合いで決める。
+
+所要時間は、GPU と、FP16 を使うかどうかなどの構成によって大きく変わる。
 
 ### 学習局面の間引き
 
-`--skip-in-check` は score による除外と keep-rate / ply の間引きの後、bucket の間引きの前に適用します。
-有効時は `experiment.json` の `params.sampling.skip_in_check` に記録し、省略時は off です。
-通常の入力 restore では checkpoint と値が異なる場合に拒否します。
-`--resume-input restart` と明示の `--start-superbatch` は変更を許可し、
-loader sidecar のない古い checkpoint は警告のみとします。除外件数は `[sampling]` log と
-`results.skipped_in_check` に主教師、mix プールの順で記録します。
-件数は先読み・epoch の再読み込みを含み、起動ごとにゼロから数えます。
-score のフィルタや keep-rate / ply の間引きで除外した行は含みません。
+次の option は、学習に使う局面を間引いたり除いたりする。既定では何も間引かない。検証用の局面
+(`--test-data` と `--test-tail-positions`) には適用しない。
 
-教師の行の読み出しと、bucket 以外の間引きは、全教師で共有する `--threads` 本の補助 worker が 4096 行の塊ごとに並列に行います。
-`--skip-in-check` や shuffle の窓の有無によらず同じ経路を使い、補助 worker は特徴抽出用の worker とは別に起動します。
-教師ごとに最大 64 個の塊を先読みし、教師ごとに元の順で受け取ってから mix・shuffle するため、batch の順序と resume の位置を維持します。
-王手の判定もこの worker が行います。PSV では他の間引きを通った行だけを復号します。
-HCPE は壊れた行を必ず報告するため、判定の結果を渡さない教師では全行を復号します。
+| option | 既定値 | 意味 |
+|------------|------|------|
+| `--keep-rate R` | 1 | 局面を残す確率。`0 < R <= 1` |
+| `--min-ply N` | なし | `game_ply <= N` の PSV の局面を捨てる。HCPE では使えない |
+| `--ply-keep-curve POINTS` | なし | 手数ごとの残す確率を `手数:確率` の点で指定し、カンマで区切る。手数は 0 以上で小さい順に並べ、確率は `[0, 1]` にする。HCPE では使えない |
+| `--bucket-keep-rates r0,r1,...` | なし | bucket ごとの残す確率。間引き用の bucket の数だけ `[0, 1]` の値を並べる。LayerStack の出力層を選ぶ bucket を使うが、[別の bucket を定義する](#ルーティングと別の-bucket-で間引く) こともできる |
+| `--skip-seed N` | 0 | 間引きに使う seed |
+| `--decided-score N` と `--decided-accept F` | 無効 | 主教師だけに適用する。学習に使う評価値の絶対値が `N` 以上の局面を、確率 `F` (`[0, 1]`) で残す。必ず両方を指定する。`N` は `[1, 32768]` |
+| `--wld-skip` | 無効 | 主教師の PSV だけに適用する。学習に使う評価値と、記録された勝敗がどれだけ合っているかに応じて局面を残す |
 
-この復号を省くには、教師ごとに判定の結果を一度書き出し、学習に渡します。
+たとえば `--keep-rate 0.25 --min-ply 18 --ply-keep-curve
+"0:0.025,22:0.05,25.5:0.2,29.5:0.8,32:1"` は、一様な間引きと序盤の間引きを組み合わせる。
+指定した点の間は直線で補間し、両端の外側では端の確率を使う。
+
+**適用の順序と組み合わせ。** `--score-drop-abs`、`--min-ply` と一様な間引き、`--decided-score`、手数ごとの確率、
+`--wld-skip`、`--skip-mask`、`--skip-in-check`、bucket ごとの確率の順に適用する。
+`--score-clamp-abs` は `--decided-score` の直後に適用する。一様な間引き、手数、bucket の確率は掛け合わせる。
+`--decided-score` の判定には別の乱数を使う。
+
+**`--decided-score`** は、dual-label PSV や score sidecar から選んだ後、`--score-clamp-abs` を適用する前の
+評価値で判定する。混ぜた教師と、[`--tree-sample-eval-only`](#tree-sample) で扱う印の付いた局面は
+対象にしない。ログの `decided_kept` と `decided_skipped` は、この判定まで進んだ局面を数える。
+
+**`--wld-skip`** は、評価値を WRM の目標値 `p` に変換する。`p` は引き分けを半分と数える期待値で、
+純粋な勝率ではない。手番側が勝った局面は確率 `p` で、負けた局面は確率 `1 - p` で残す。
+この判定にも別の乱数を使う。
+
+- `p` の計算には、loss と同じクランプ後の評価値と、`--wrm-target-offset`、`--wrm-target-scaling` を使う。
+  sigmoid loss で学習する場合も同じ。
+- 引き分け、勝敗の記録が無い局面、印の付いた tree sample、混ぜた教師は対象にしない。
+  印の付いた tree sample に記録された勝敗は対局の結果ではないため、`--tree-sample-eval-only` を
+  付けない場合も対象外になる。
+- ログの `wld_kept` と `wld_skipped` は、この判定をした局面だけを数える。
+
+**再現性。** 局面を残すかどうかは、seed、教師の番号 (`--data` は 0、`--mix-data` は指定順に 1 から)、
+0 から数えた epoch、教師の中での行の位置だけで決まる。shuffle の窓や `--threads` には左右されない。
+捨てた分は後の局面で補うので、batch の局面数は減らない。教師を 5 周続けて読んでも使える局面が
+1 つも無ければ、エラーで止まる。
+
+**ログと記録。** これらの option を使うと、superbatch ごとに、教師別と全体の累計を `read` (読んだ数) と
+`kept` (残した数) で表示する。先読みした局面も含む。出力層を選ぶ bucket で間引く場合は、
+手前の条件を通った局面数と残した局面数を bucket 別にも表示する。印の付いた tree sample は両方に数える。
+設定は `experiment.json` の `params.sampling` に保存され、学習の設定が同じかを見分ける
+recipe fingerprint に含まれる。すべて既定値なら省略される。
+
+#### 王手がかかっている局面を除く
+
+`--skip-in-check` は、手番側に王手がかかっている局面をすべての学習教師から除く。使ったことは
+`experiment.json` の `params.sampling.skip_in_check` に記録され、項目が無ければ使っていない。
+除いた局面数は、`[sampling]` のログと `results.skipped_in_check` に、主教師、混ぜた教師の順で記録される。
+先読みした分と 2 周目以降に読んだ分も含み、起動するたびに 0 から数える。手前の条件で捨てた局面は含まない。
+
+王手の判定には局面の復号が必要になる。教師ごとに判定の結果を一度書き出しておき、
+学習に渡すと、この復号を省ける。
 
 ```bash
-nnue-train --data <teacher.psv> --threads 16 in-check-mask --mask-output <teacher.check.bits>
-nnue-train --data <teacher.psv> --skip-in-check --in-check-mask <teacher.check.bits> ... layerstack
+target/release/nnue-train --data <teacher.psv> --threads 16 \
+  in-check-mask --mask-output <teacher.check.bits>
+target/release/nnue-train --data <teacher.psv> --skip-in-check \
+  --in-check-mask <teacher.check.bits> ... \
+  layerstack --layerstack-head split-skip ...
 ```
 
-`--data` が複数のときは、両方のコマンドに同じファイルを同じ順序で渡します。
-追加教師の分は、そのファイルを `--data` に指定して書き出し、`--mix-in-check-mask PATH|none` を
-`--mix-data` と同じ順序でファイルごとに一つ指定します。
-省けるのは判定のための復号だけです。行の読み出しと間引きに使うので、全教師に渡しても補助 worker は起動します。
-batch・除外件数・再開位置は、渡しても渡さなくても同じです。再開時に追加しても外しても構いません。
-結果は局面だけで決まるので、同じ行に別の評価値を付けた教師と共有できます。`teacher.psv` で書き出したものは `teacher.psv.zst` にも使えます。
-起動時に大きさを確かめ、教師の全体から選んだ最大 65536 行と照合します。合わなければエラーです。
-復号できない HCPE の行があると書き出しは失敗します。結果を渡した学習では、間引きで捨てる HCPE の行を復号しません。
-使ったファイル名は `params.in_check_masks` に主教師、追加教師の順で記録します。
+- `--data` が複数あるときは、両方のコマンドに同じファイルを同じ順序で渡す。
+- 混ぜる教師の分は、そのファイルを `--data` に指定して書き出す。学習では
+  `--mix-in-check-mask PATH|none` を `--mix-data` と同じ順序で、ファイルごとに 1 つずつ指定する。
+- 渡しても渡さなくても、batch、除いた局面数、再開の位置は変わらない。再開するときに付け外しできる。
+- 判定の結果は局面だけで決まる。同じ局面に別の評価値を付けた教師でも同じファイルを使え、
+  `teacher.psv` から作ったものは `teacher.psv.zst` にも使える。
+- 起動時に大きさを確かめ、教師の全体から選んだ最大 65536 行と照合する。合わなければエラーになる。
+- 復号できない HCPE の行があると、書き出しは失敗する。判定の結果を渡さずに `--skip-in-check` を使う場合は、
+  HCPE の全行を復号するので、壊れた行があれば必ずエラーになる。結果を渡した場合は、間引きで捨てる行を復号しない。
+  PSV で復号するのは、ほかの条件を通った行だけ。
+- 使ったファイル名は、`experiment.json` の `params.in_check_masks` に主教師から順に記録される。
 
-`--skip-mask <PATH>` は、bit が立った行を主教師 `--data` (PSV・HCPE) の学習対象から除きます。tree-sample も対象です。
-`--data` のファイルを指定順に連結した物理行を 0 から数え、byte `j` の下位から `k` 番目の bit を行 `8*j+k` に対応させます。
-ファイルサイズは全行数を 8 で割って切り上げた byte 数で、末尾 byte の未使用 bit は 0 にします。
-検証用に取り置いた末尾も bitmap の行番号に含めます。適用対象は主教師の学習行だけで、mix プールと検証用データには影響しません。
-`--score-override` または `--dual-label-psv` と併用できます。
-score や keep-rate / ply などの間引きを通った行は、王手もかかっている場合を含め、マスクで除外した時点で `skipped_by_mask` に数えます。bucket ごとの keep rate より前で数えるので、bucket の間引きでも落ちる行を含むことがあります。
-`[sampling]` log と `experiment.json` の `results.skipped_by_mask` に、`skipped_in_check` と同じ教師順で件数を記録します。
-通常の入力 restore はマスクの有無、ファイル名、サイズ、ファイル全体の SHA-256 を照合します。SHA-256 は起動時に全体を読んで計算します (1 GiB あたり数秒)。
-再開時にマスクを変更するには `--resume-input restart` または明示の `--start-superbatch` を使います。
+#### 指定した行を除く
 
-間引きは明示指定時だけ学習データに適用します。`--test-data` と
-`--test-tail-positions` の検証局面には適用しません。既定では元の局面列を維持します。
+`--skip-mask <PATH>` は、bitmap で印を付けた行を主教師 (PSV と HCPE) から除く。tree sample も対象になる。
+混ぜた教師と検証用のデータには影響しない。`--score-override` や `--dual-label-psv` と併用できる。
 
-| オプション | 既定 | 意味 |
-|------------|------|------|
-| `--keep-rate R` | 1 | 採る確率。有限値で `0 < R <= 1` |
-| `--min-ply N` | なし | PSV の `game_ply <= N` を捨てる。HCPE では指定不可 |
-| `--ply-keep-curve POINTS` | なし | `手数:確率` をカンマで区切る。手数は非負・昇順、確率は `[0,1]`。HCPE では指定不可 |
-| `--bucket-keep-rates r0,r1,...` | なし | 間引き用 bucket 順に `[0,1]` の確率を指定。既定は LayerStack のルーティング bucket |
-| `--skip-seed N` | 0 | 状態を持たない採否判定の固定 seed |
-| `--decided-score N` と `--decided-accept F` | 無効 | 主教師のみ。学習に使う評価値の絶対値が `N` 以上の局面を確率 `F`（`[0, 1]`）で残します。両方を指定します (`N` は `[1, 32768]`)。無効にするときは両方を省きます。 |
-| `--wld-skip` | 無効 | 主教師の PSV に適用します。学習する評価値と記録された勝敗の合い具合で局面を残します。引き分け・結果不明・探索木サンプルの印が付いた行 (`--tree-sample-eval-only` の有無によらない)・混合教師は対象外です。 |
+- `--data` のファイルを指定順につなぎ、行を 0 から数える。検証用に取り分けた末尾も数に入れる。
+  byte `j` の下位から `k` 番目の bit が、行 `8*j+k` に対応する。
+- ファイルの大きさは、行数を 8 で割って切り上げた byte 数にする。最後の byte で余った bit は 0 にする。
+- 除いた数は、`[sampling]` のログと `results.skipped_by_mask` に `skipped_in_check` と同じ順で記録される。
+  王手もかかっている行はこちらに数える。bucket ごとの確率より前に数えるので、
+  bucket の間引きで捨てられるはずだった行も含まれる。
 
-`--wld-skip` はラベル選択とクランプ後の評価値を、`--wrm-target-offset` と `--wrm-target-scaling` を使って WRM の目標値 `p` に変換します (引き分けの半分を含む期待値で、勝つ確率そのものではありません)。sigmoid loss でも同じ変換を使います。手番側が勝った局面は確率 `p`、負けた局面は確率 `1 - p` で残し、判定には独立した決定的な乱数を使います。`wld_kept` と `wld_skipped` はこのフィルターで判定した局面を数えます。`--decided-score` はクランプ前の評価値を使い、印付きの行は `--tree-sample-eval-only` のときだけ対象外にしますが、このフィルターは loss と同じクランプ後の評価値を使い、印付きの行は常に対象外にします (その行の勝敗は対局の結果ではないため)。
+#### 再開するときに除き方を変える
 
-例: `--keep-rate 0.25 --min-ply 18 --ply-keep-curve
-"0:0.025,22:0.05,25.5:0.2,29.5:0.8,32:1"`。
-折れ線の点の間は直線補間し、端の外側は端の確率を使います。
-ランダム間引き、手数の折れ線、bucket の採用確率は掛け合わせます。
-decided フィルタは `--score-drop-abs`、手数の下限、ランダム間引きの後、手数の折れ線と bucket の判定の前に、独立した乱数で判定します。
-dual-label PSV や sidecar で選んだ評価値を `--score-clamp-abs` の適用前に使います。
-混合教師と、`--tree-sample-eval-only` で扱うマーク付きの探索木局面は対象外です。
-`decided_kept` と `decided_skipped` はこのフィルタまで到達した局面を集計します。
-採否は seed・教師 ID・0 始まりの epoch・物理 record 番号のハッシュで決めます。
-複数の `--data` は指定順につないだ教師 ID 0 の一本の stream として扱い、
-`--mix-data` の教師 ID は指定順に 1, 2, ... とします。
-shuffle の窓や `--threads >= 2` の decode 順に採否は依存しません。
-bucket の判定は並列 decode worker で行い、特徴抽出にも同じ盤面を使います。
-捨てた分は次の record で補い、batch の件数を保ちます。
-5 周連続で採用がゼロなら error になります。
-間引きのオプションを一つでも指定したときだけ、各 superbatch に教師ごとと全体の累積 `read` / `kept` を出します。
-ルーティング bucket で間引く場合は、bucket ごとに reader のフィルタを通過して decode した局面数と、
-採用した局面数も出します。集計対象のマーク付き局面は両方の数に含めます。
-先読み済みの局面も含みます。設定は `experiment.json` の `params.sampling` に保存し、
-recipe fingerprint に含めます。全項目が既定値（seed 0 を含む）の場合だけ省略し、
-既存の recipe fingerprint を維持します。
+通常の再開では、`--skip-in-check` の有無が変わったときと、`--skip-mask` の有無、ファイル名、大きさ、SHA-256 の
+どれかが変わったときにエラーになる。SHA-256 は起動時にファイル全体を読んで計算するので、
+1 GiB あたり数秒かかる。変更して再開するには、`--resume-input restart` を付けるか、
+`--start-superbatch` を明示する。この場合、教師は先頭から読み直す。
+`.loader.json` の無い古い checkpoint では警告だけが出る。
 
 #### ルーティングと別の bucket で間引く
 
-玉段でルーティングしながら進行度で間引くには、次のように指定します。
+玉の段で出力層を選びながら、局面の進行度で間引くには、
+`--keep-progress-coeff progress.bin --keep-num-buckets 8` を使う。
 
 ```bash
-nnue-train --data teacher.psv \
+target/release/nnue-train --data teacher.psv \
   --keep-progress-coeff progress.bin --keep-num-buckets 8 \
   --bucket-keep-rates 1,1,1,1,0.9,0.7,0.5,0.3 \
   layerstack --layerstack-head split-skip --bucket-mode spec --bucket-spec 'ownking:4/7+oppking:4/7'
 ```
 
-spec を使って間引く場合は、たとえば `--keep-bucket-spec 'handmajor3'` に
-3 個の採用確率を渡します。spec では定義から bucket 数が決まります。進行度では
-既定 8、指定範囲は 1〜64 です。独立した定義は `simple` でも使えます。
-[分布調査ツール](progress-bin.ja.md) では教師の分布とルーティング bucket との
-クロス集計を確認できます。
+spec で分けて間引くには、たとえば `--keep-bucket-spec 'handmajor3'` と 3 つの確率を指定する。
+bucket 数は spec から決まる。進行度を使う場合は既定で 8 個、指定できる範囲は 1〜64 個。
+2 つの方法は併用できない。間引き専用の bucket は `simple` でも使える。
+教師の分布と、出力層を選ぶ bucket との重なりは、[bucket の分布を調べるツール](progress-bin.ja.md#bucket-の分布の確認) で確認できる。
 
-追加教師も同じ設定を継承し、数値の `--mix-keep-rate` を指定した教師はその確率を使います。
-`--monitor-keep-buckets` を指定すると、独立した定義を使う教師の読み込み件数と
-採用件数を bucket ごとに正確に数え、`[sampling]` の `keep_bucket` 行に出力します。
-省略時は、同じハッシュから得た乱数値と採用確率の最小値・最大値で採否が確定する局面の
-bucket 計算を省きます。PSV では全 bucket で棄却が確定した局面の decode も省きます。
-正確な集計を有効にすると reader のフィルタを通過した全局面の bucket を計算し、
-採否の判定には同じ乱数値を使います。
-`[teacher-mix]` には間引き後にバッチへ入った局面の割合が出ます。通常局面は
-`--min-ply` を通過した後、bucket の確率、`--keep-rate`、手数曲線の確率を
-掛け合わせます。`--tree-sample-eval-only` のマーク付き局面は
-`--tree-sample-accept` に従います。dual-label PSV はどちらのラベルを使う場合も
-盤面が同じなら同じ bucket に入ります。
+混ぜた教師も同じ設定を使う。ただし、`--mix-keep-rate` に数値を指定した教師では、その確率を使う。
+dual-label PSV では、どちらの評価値を使っても、同じ局面は同じ bucket に入る。
 
-`experiment.json` の `params.sampling.keep_bucket` に spec または進行度係数の
-ファイル名と bucket 数を記録します。保存した入力位置からの再開時には、間引きの定義と
-進行度係数の内容を照合します。
+既定では、どの bucket でも結果が変わらないことが乱数の値から分かった局面では、bucket の計算を省く。
+このため bucket 別の局面数は表示されない。`--monitor-keep-buckets` を付けると、すべての候補を bucket に分け、
+正確な数を `[sampling]` の `keep_bucket` の行に表示する。どちらでも、残る局面は同じになる。
+
+`experiment.json` の `params.sampling.keep_bucket` には、spec、または係数のファイル名と bucket 数を記録する。
+保存した読み位置から再開するときは、間引きの定義と係数ファイルの内容を照合する。
 
 ### 別の教師を割合を決めて混ぜる
 
 ```bash
-nnue-train --data main.psv --mix-data tree.psv --mix-rate 0.03 --mix-seed 42 layerstack --layerstack-head split-skip
+target/release/nnue-train --data main.psv \
+  --mix-data tree.psv --mix-rate 0.03 --mix-seed 42 \
+  layerstack --layerstack-head split-skip --progress-coeff <path/to/progress.bin>
 ```
 
-この例では、学習に流れる局面の約 3% を `tree.psv`、約 97% を `main.psv` から取る。
-複数の教師を混ぜる場合は `--mix-data` / `--mix-rate` を対応する順序で繰り返す。
-同じオプションの繰り返しはサブコマンドの片側にまとめる。比率は score と reader 側の間引きを
-通過した局面の期待値であり、バッチごとの固定割当ではない。
-bucket で棄却されると worker は教師の選択からやり直す。学習バッチに入る割合は、教師ごとの
-選択率に、reader 通過後の局面が bucket の段階で採用される割合を掛けた値に比例する。
-マーク付きの局面と、`--mix-keep-rate` に数値を指定した教師の局面は、この段階で必ず
-採用される。主の教師の局面が bucket で多く棄却されると、これらの局面を含む追加教師の
-割合は指定値より大きくなりうる。`[teacher-mix]` ログの採用件数を見て `--mix-rate` を調整する。
-各教師は独立に末尾から先頭へ戻る。追加教師ごとにスコアの閾値を指定するには、
-`--mix-score-drop-abs N` や
-`--mix-score-clamp-abs N` を `--mix-data` と同じ順序で、ファイルごとに 1 回ずつ指定する。
-個別の教師で主の教師の閾値を使うには `inherit` を指定する。オプションを省略すると
-全教師がその閾値を引き継ぐ。各教師で使用するスコアを確定してから、
-絶対値が drop の閾値以上の局面を除外し、残った局面のスコアを clamp する。両方の閾値が
-ある教師では、clamp の閾値を drop の閾値より小さくする。
-`--mix-keep-rate F`（0 以上 1 以下）も `--mix-data` と同じ順序でファイルごとに
-1 回ずつ指定する。指定した教師では、マークのない局面に対する間引きを確率 F のみにする。
-`inherit` を指定した教師は主の教師の間引き設定を引き継ぐ。オプションを省略すると
-全教師がその設定を引き継ぐ。数値を指定した場合は `experiment.json` の
-`params.mix_data` に `keep_rate` として記録する。
-空の教師や全件が除外される教師は、その教師が選ばれた時点でエラーになる。
-`--test-tail-positions` が確保する末尾は主の教師だけが対象。混ぜる教師は全件を読むため、
-held-out の局面をあらかじめ除いておくこと。
+この例では、学習局面の約 3% を `tree.psv` から、約 97% を `main.psv` から取る。
+さらに教師を増やすときは、`--mix-data` と `--mix-rate` を同じ順序で繰り返す。
 
-教師の選択は `--mix-seed` と混合後の局面の通し番号のハッシュで決め、乱数生成器の
-状態を持たない。shuffle 窓が有効な場合は、混合後の流れで窓を満たしてから shuffle する。
-混合時の窓は個々の教師の epoch 境界をまたぐ。窓の局面数は出典情報を含む要素の
-実メモリサイズから計算し、batch size の倍数へ切り下げる。混合時も各窓は指定 MiB 以内に
-収まり、二つの窓を合わせたメモリは指定値の 2 倍以下になる。
-複数の decode worker でも、学習には読み取り順に batch を渡す。
-bucket 間引き時は、生 record の塊と通し番号を lock 内で取得し、decode・特徴抽出・
-間引きは lock の外で並列に行う。採用局面を塊の番号順に固定サイズの batch へ詰め、
-端数は次の batch に回す。詰め直しでは固定長の sparse index とラベルだけをコピーし、
-decode は繰り返さない。採用率を下げるほど、学習に渡す局面あたりの decode 件数は増える。
-bucket 指定なしでは、従来どおり生 record の塊一つを一つの batch として渡す。
+混ぜる教師ごとの扱いは、次の option で決める。`--mix-data` と同じ順序でファイルごとに 1 つずつ、
+サブコマンドの前か後ろの一方にまとめて指定する。どの教師にも指定しないなら省略できる。
 
-`--dual-label-psv` と `--score-override` (任意のマスクを含む) は、連結した
-`--data` にだけ適用する。`--data` とスコアの取得元を指定するオプションは、サブコマンドの
-同じ側に置く。追加教師には `--mix-dual-label-psv all|gated|none|inherit` を
-`--mix-data` と同じ順序でファイルごとに一つ、サブコマンドの片側に指定する。
-省略時と `none` は第二ラベルを選ばない。`all` と `gated` は主教師と同じ規則で
-第二ラベルを選び、`inherit` は `--dual-label-psv` のモードを使う。主教師のモードが
-未指定なら `inherit` はエラーになる。ラベル選択はスコアの drop・clamp より先に行う。
-PSV 専用で、tree-sample マーク (byte 39 bit 1) のある追加教師とは併用できない。
-解決したモードは `params.mix_data` の `dual_label_psv` に記録し、再開時にも照合する。
+| option | 指定できる値 | 省略したとき |
+|---|---|---|
+| `--mix-score-drop-abs` / `--mix-score-clamp-abs` | `N`、または主教師と同じ値を使う `inherit`。クランプの値は除外の閾値より小さくする | `inherit` |
+| `--mix-keep-rate` | 印の無い局面を残す確率 `F` (`[0, 1]`)。数値を指定すると、ほかの間引きはこの教師に適用しない。`inherit` なら主教師の間引きを使う | `inherit` |
+| `--mix-dual-label-psv` | `all`、`gated`、`none`、または主教師の `--dual-label-psv` と同じにする `inherit` (主教師に指定が無ければエラー) | `none` |
+| `--mix-score-override` | score sidecar のパス、または `none` | `none` |
+| `--mix-in-check-mask` | 王手の判定結果のパス、または `none`。`--skip-in-check` が必要 | `none` |
 
-追加教師ごとに評価値の sidecar を渡すには、`--mix-score-override PATH|none` を
-`--mix-data` と同じ順序でファイルごとに一つ、サブコマンドの片側に指定する。
-sidecar は各行に対応する little-endian i16 の列で、評価値の drop・clamp より先に反映する。
-sidecar を使わない教師には `none` を指定する。両方のオプションを使う場合は、sidecar
-を使う教師の `--mix-dual-label-psv` に `none` を指定する。sidecar のファイル名は
-`params.mix_data` に記録し、入力再開時はファイルの同一性も照合する。
+**割合。** 割合は、bucket によらない条件を通った後の期待値で、batch ごとに局面数を固定するものではない。
+bucket の間引きで局面を捨てると、教師を選ぶところからやり直す。印の付いた tree sample と、
+`--mix-keep-rate` に数値を指定した教師の局面は、bucket の間引きを必ず通る。そのため、主教師の局面が
+多く捨てられると、これらの局面を含む教師の割合が指定より大きくなることがある。
+`[teacher-mix]` のログで実際の局面数を確かめ、`--mix-rate` を調整する。
 
-勝敗の無い局面は result を 0 (draw) として記録し、`--wdl-ignore-draws` を指定すれば
-評価値だけで学習できる。
-この指定は主の教師を含む全教師の実際の引き分けにも効き、勝敗の付いた局面には効かない。
-`--wdl 0` なら全局面を評価値だけで学習する。
+**評価値の選び方。** 教師ごとに、まず使う評価値を選び、除外の閾値以上の局面を捨ててから、
+残りの評価値をクランプする。
 
-各 superbatch の `[teacher-mix]` ログに、実際に学習へ渡したバッチの出典別件数と比率を
-出す。未消費の先読み分は含めない。source 0 が主の教師、1 以降が `--mix-data` の指定順。
-`experiment.json` の `params.mix_data` に指定順の教師 basename、比率、明示したスコア閾値を保存する。
-seed は `params.mix_seed` に保存する。これらの項目は recipe fingerprint に含める。混合の指定がなければ既存の局面列と
-fingerprint は変わらない。`.loader.json` のない古い checkpoint の resume は教師の読み位置を復元しない。
-中断した混合列の再現には、混合後の通し番号と各教師の epoch・次 record 番号の復元も必要になる。
+- PSV の行は、34〜35 byte 目 (0 から数える) に 2 つ目の評価値を持てる。`--dual-label-psv all` は全行でこれを使い、
+  `gated` は 39 byte 目の bit 0 が立っている行だけ元の評価値を使う。`--mix-dual-label-psv` も同じ規則で選ぶ。
+  どちらも PSV でだけ使える。
+- score sidecar は、1 行につき 1 つの little-endian i16 を並べたファイル。`--score-override-mask` を使うと、
+  bitmap の bit が立っている行では元の評価値を残す。
+- `--dual-label-psv` と `--score-override` は `--data` の教師にだけ効く。サブコマンドの前後のうち、
+  `--data` と同じ側に置く。
+- 1 つの教師で sidecar と dual-label は併用できない。`--mix-score-override` と `--mix-dual-label-psv` を
+  両方使うときは、sidecar を使う教師の `--mix-dual-label-psv` を `none` にする。
+
+**読み方。** 各教師は、それぞれ末尾まで読むと先頭に戻る。`--test-tail-positions` が末尾を取り分けるのは
+主教師だけで、混ぜる教師は全部読む。混ぜる教師からは、検証に使う局面をあらかじめ除いておく。
+空の教師や、使える局面が 1 つも無い教師は、選ばれた時点でエラーになる。どの教師から取るかは、
+`--mix-seed` と、混ぜた後の局面の通し番号だけで決まる。shuffle の窓を使う場合は、混ぜた後の局面で窓を埋める。
+
+**評価値だけで学習する局面。** 勝敗の無い局面は、結果を 0 (引き分け) として記録し、
+`--wdl-ignore-draws` を付けると評価値だけで学習できる。この指定は、主教師を含む全教師の
+本当の引き分けにも効く。勝ちと負けの局面には効かない。`--wdl 0` なら、全局面を評価値だけで学習する。
+
+**ログと記録。** `[teacher-mix]` には、各 superbatch で実際に学習した局面の数と割合を教師ごとに表示する。
+先読みしただけの局面は含まない。source 0 が主教師で、1 以降は `--mix-data` の順。
+`experiment.json` には、ファイル名、割合、教師ごとの設定を `params.mix_data` に、seed を `params.mix_seed` に
+記録する。どちらも recipe fingerprint に含まれる。再開するときは、これらの設定と sidecar が
+同じファイルかどうかを照合する。
+
+### tree sample
+
+`--tree-sample-eval-only` は、印の付いた PSV の局面を、WDL のスケジュールによらず
+評価値だけで学習する (WDL の重みは 0)。印は、padding の byte (39 byte 目) の bit 1 で付ける。
+PSV 形式の `--data` が必要で、すべての教師に適用する。
+
+`--tree-sample-accept F` は、印の付いた局面を確率 `F` (0〜1、既定 1) で残す。印の付いた局面には、
+`--keep-rate`、`--min-ply`、`--ply-keep-curve`、`--bucket-keep-rates`、`--mix-keep-rate` を適用しない。
+
+この option を使うとき、padding の byte で立ててよいのは bit 0 と bit 1 だけになる。
+
+- 主教師では、bit 0 は `--dual-label-psv gated` の印として働く。
+- 混ぜる教師では、`--mix-dual-label-psv gated` のときだけ bit 0 をその印として読む。
+  `all` か `gated` (`inherit` で引き継いだ場合を含む) では、bit 1 が立った行はエラーになる。
+- `--test-data` と `--test-tail-positions` に印の付いた局面があるとエラーになる。
 
 ### 教師データの先読みとshuffle
 
-既定 (`--teacher-shuffle-buffer-mib 0`) は窓を使わない直接逐次読みで、教師はディスク上で
-shuffle済みである前提を置く。正の値か`auto`を指定すると窓が有効になる。`auto`は総RAMと
-cgroupメモリ上限 (nested cgroup v2の上限を含む) の小さい方の1/16を1窓の大きさとし
-(上限4096 MiB)、2窓合計が利用可能メモリの1/8に収まるようにする。窓有効時はproducer thread
-がPSVをその大きさずつ逐次読みし、一方の窓を
-CPU dataloaderが消費している間に次の窓を準備する。窓が完成するとFisher–Yatesで並べ替える。
-physical EOFに達した末尾のpartial窓は次のdataset epochと混ぜずに処理し、次epochでは
-epoch番号を含む別のseedを使う。元のPSVが事前shuffle済みでも、複数周の学習で毎回同じ
-順序を繰り返さずに済む。
-
-`auto`の目安は、RAM 8/16/32/64 GiB以上に対して1窓512 MiB/1 GiB/2 GiB/4 GiB。
-窓の局面数は PSV・HCPE とも識別情報込みの要素サイズで割り、batch 単位で切り下げる。
-起動ログの`N MiB x2 (auto)`と`experiment.json`には解決後の実効値を記録する。
-空きメモリ量は使わないため、同じメモリ上限なら他プロセスやpage cacheの状態で値は変わらない。
-
-識別情報込みの窓の追加メモリは概ね実効値の2倍。`--teacher-shuffle-buffer-mib 4096`なら約8 GiB増える。
-大きな窓はHDDの長いstallを
-吸収しやすい一方、初回batchまでの読込時間、窓shuffleのCPU時間、random memory
-trafficも増やす。窓を使う場合、256などの小さい明示値は初回読込・メモリ・shuffleコストを抑える。
-`--threads`はdecode workerと、教師の行を読んで間引く補助workerのそれぞれの数であり、producerの窓shuffle自体は並列化しない。
+既定 (`--teacher-shuffle-buffer-mib 0`) では教師を順番に読むので、ディスク上でシャッフルしておく。
+正の値か `auto` を指定すると shuffle の窓を使う。学習が 1 つの窓を使っている間に、裏で次の窓を読んで
+並べ替える。並べ方は epoch ごとに変わるので、同じファイルを何周読んでも同じ順序にはならない。
 
 ```bash
-# 1 GiB/窓 (窓のメモリは最大約2 GiB追加)、base seedを固定
+# 窓 1 つにつき 1 GiB (追加のメモリは最大で約 2 GiB)、seed を固定
 target/release/nnue-train ... \
   --teacher-shuffle-buffer-mib 1024 --teacher-shuffle-seed 42 \
   layerstack --layerstack-head split-skip ...
 
-# 二重バッファのI/O効果だけを測る
+# 並べ替えずに、先読みの効果だけを測る
 target/release/nnue-train ... \
   --teacher-shuffle-buffer-mib 256 --no-teacher-shuffle \
   layerstack --layerstack-head split-skip ...
 
-# メモリ量に応じた窓サイズで先読み + shuffle (遅いストレージ向けのopt-in)
+# メモリ量に合わせた窓で先読みして shuffle する (遅いストレージ向け)
 target/release/nnue-train ... \
   --teacher-shuffle-buffer-mib auto \
   layerstack --layerstack-head split-skip ...
 ```
 
-score sidecar、`--score-drop-abs`、`--score-clamp-abs`は元ファイル順で適用してから
-窓内shuffleする。`--resume` は checkpoint に隣接する `.loader.json` から
-教師の epoch・読み位置・shuffle 窓内の消費数を復元する。未学習の先読み分は含めない。
-単一 worker では中断しない場合と同じ局面列になり、並列 decode でも入力範囲は連続する。
+- **メモリ。** 窓を 2 つ持つので、増えるメモリは行ごとの管理情報を含めて最大で指定値の 2 倍になる。
+  たとえば 4096 では約 8 GiB 増える。
+- **`auto`。** 総 RAM と cgroup のメモリ上限 (入れ子の cgroup v2 を含む) の小さい方の 1/16 を 1 つの窓に使い、
+  4096 MiB を上限とする。8/16/32/64 GiB 以上のメモリでは、それぞれ 512 MiB/1 GiB/2 GiB/4 GiB になる。
+  ほかのプロセスが使っているメモリの量では変わらない。
+- **大きさの選び方。** 大きい窓は HDD の長い待ちを吸収しやすいが、最初の batch までの時間、並べ替えの CPU 時間、
+  メモリへのランダムアクセスが増える。256 のような小さい値なら、これらを抑えられる。
+- **窓に入る局面数。** batch の倍数に切り下げる。1 batch に満たない大きさはエラーになる。epoch の終わりの局面を
+  次の epoch と混ぜることはない。ただし、教師を混ぜる場合の窓は、個々の教師の epoch の境目をまたぐ。
+- **記録。** 起動時のログ (`N MiB x2 (auto)`) と `experiment.json` で、実際の大きさを確認できる。
 
-学習入力(`--data`)、`--test-data`、`loader-digest`はPSV、圧縮PSV、HCPEを読める。
-再評価(`--rescore-input`)は非圧縮のPSV専用で、`.hcpe`や`.zst`という名前のファイルを拒否する。
-score sidecar(`--score-override`)はレコード数で対応づけるので、どちらの形式でも使える。
-`--dual-label-psv` と `--mix-dual-label-psv all|gated` は PSV 固有の欄から第二ラベルを読むため、HCPE では拒否する。
-レコードと局面の正当性を保証する生成処理で作った教師を使う。
-学習はその内容を信頼し、起動時の全件走査やdecode済みPSV局面ごとの構造検証は行わない。
-HCPEはHuffman符号や駒数が不正なレコードをdecodeした時点でエラーとなり、学習が止まる。
-dataset epochをまたぐ場合も含め、学習中は入力ファイルを変更しない。
-教師を再生成するときは別のファイルに出力する。
-PSVの再評価では、スコアを書き出す前の玉の配置・総駒数の構造検証を引き続き行う。
-この検証は、指し手の合法性やあらゆる形式破損を検証するものではない。
+score sidecar、`--score-drop-abs`、`--score-clamp-abs` は、窓に入れる前に適用する。
 
-学習時の WDL 重みに jitter を加える設定は、[学習スケジュール](training-schedule.ja.md#学習時の-jitter) を参照。
+`--threads` は、局面の復号と特徴の抽出をする worker の数を決める。教師の行を読んで間引く補助の
+worker も、これとは別に同じ数だけ起動する。補助の worker は全教師で共有し、窓を使わないときも動く。
+教師ごとに、4096 行のまとまりを最大 64 個まで先読みする。窓の並べ替えは、`--threads` によらず
+別の 1 スレッドで行う。worker の数が変わっても、batch が学習に渡る順序は変わらない。
+bucket の間引きを強くするほど、学習に使う 1 局面あたりに復号する局面は増える。
 
-`--tree-sample-eval-only` は PSV の padding byte（byte 39）の bit 1 が立つ局面を、
-WDL スケジュールによらず score 項のみ（WDL 重み 0）で学習する。PSV 形式の
-`--data` が必要で、フラグは全教師に適用する。主の教師では padding の bit 0 と bit 1 を許可し、
-bit 0 は dual-label の gate としても働く。`--mix-dual-label-psv gated` では、追加教師の
-bit 0 も主の教師と同じく gate として読む。追加教師の dual-label モードが未指定なら
-bit 0 と bit 1 を許可するが、bit 0 を gate としては読まない。
-`--mix-dual-label-psv all|gated` (または継承したモード) では bit 1 を拒否する。マーク付き局面は
-外部の `--test-data` と `--test-tail-positions` のどちらでも拒否する。
-`--tree-sample-accept F` はこのフラグと併用し、全教師のマーク付き局面を
-確率 F（0 以上 1 以下、既定値 1）で採用する。マーク付き局面には
-`--keep-rate`、`--min-ply`、`--ply-keep-curve`、`--bucket-keep-rates`、
-`--mix-keep-rate` を適用しない。
+### 教師データの条件
 
-学習loaderをdropすると、direct・windowed双方をレコード境界で取り消す。
-高スコアのレコードを読み飛ばしている間や、次のdataset epochを開き直す前も停止を確認する。
-通常終了時の取消はexperimentの失敗として扱わない。OS内で既にblockしているreadは取り消せず、
-そのreadが返るまで終了処理が待つ場合がある。
+`--data`、`--test-data`、`loader-digest` サブコマンドは、PSV、圧縮した PSV、HCPE を読める。
+リスコア (`--rescore-input`) で読めるのは圧縮していない PSV だけで、`.hcpe` や `.zst` という名前のファイルは
+エラーになる。score sidecar は行数で対応づけるので、どの形式でも使える。
+PSV にしか無い項目を読む option (`--dual-label-psv`、`--min-ply`、`--tree-sample-eval-only` など) は、
+HCPE ではエラーになる。
 
-`--batches-per-superbatch` (6104) / `--lr` (8.75e-4) / `--save-rate` (20)
-などは既定のままでよく、変えたいときだけ渡す。
-
-**学習量の目安**: 1 superbatch = `batches-per-superbatch × batch-size` 局面。
-既定の `batch-size` では 1 superbatch ≈ 1 億局面で、これは上流のチェス向け NNUE
-トレーナー [nnue-pytorch](https://github.com/official-stockfish/nnue-pytorch) の
-1 epoch (既定 `--epoch-size` = 1 億局面) とほぼ同じ規模。nnue-pytorch の既定は
-800 epoch。`--superbatches` は教師データ量と過学習の兼ね合いを見て決める。
-
-所要時間は GPU と構成 (FP16 モード有無) で大きく変わる。
+- 行の形式と局面が正しいことを保証する道具で作った教師を使う。学習では、起動時にファイル全体を調べたり、
+  PSV の局面ごとに構造を検査したりしない。HCPE では、Huffman 符号や駒数が正しくない行を復号した時点で、
+  エラーになって学習が止まる。
+- 学習中は入力ファイルを変更しない。教師を作り直すときは、別のファイルに書く。
+- PSV のリスコアでは、評価値を書き出す前に玉の配置と駒の総数を検査する。指し手が合法かどうかや、
+  あらゆる壊れ方を調べるわけではない。
 
 ## 教師 pool のリスコア (score sidecar)
 
-`--rescore-input` は PSV の全 record を学習済み net の forward で relabel し、
-little-endian i16 の score sidecar (`<入力名>.scores.i16`、入力順に 1 record
-1 score) を書き出す:
+`--rescore-input` は、PSV の全行に学習済み net の forward で評価値を付け直し、
+little-endian i16 の score sidecar (`<入力名>.scores.i16`) に入力と同じ順で 1 行に 1 つずつ書き出す。
 
 ```bash
-nnue-train   --rescore-input /path/to/pool.psv   --rescore-output /path/to/scores/   --rescore-score-scale 1200   --batch-size 65536   layerstack   --init-from /path/to/net.bin   --ft-out 3072 --l1 16 --l2 32 --num-buckets 9   --bucket-mode progresskpabs --progress-coeff /path/to/progress.bin
+target/release/nnue-train \
+  --rescore-input /path/to/pool.psv --rescore-output /path/to/scores/ \
+  --rescore-score-scale 1200 --batch-size 65536 \
+  --init-from /path/to/net.bin \
+  layerstack --ft-out 3072 --l1 16 --l2 32 --num-buckets 9 \
+  --bucket-mode progresskpabs --progress-coeff /path/to/progress.bin
 ```
 
-- `--rescore-score-scale` に既定値はない。net 世代の学習に使った
-  `--wrm-nnue2score` を渡す (`score = net_output * scale` を丸めて
-  `± --rescore-score-clip` に飽和)。
-- 重みは `--init-from` (量子化 `.bin`。ラベルは量子化往復を通る) か `--resume`
-  (raw `.ckpt`。fp32 master のラベル) から。どちらを使ったかは sidecar の
+- `--rescore-score-scale` に既定値はない。その net の学習に使った `--wrm-nnue2score` の値を渡す。
+  評価値は `net_output * scale` を丸め、`± --rescore-score-clip` (既定 10000) に収めたもの。
+- 重みは `--init-from` (量子化した `.bin`) か `--resume` (raw `.ckpt`) から読む。`.bin` では、量子化して
+  元に戻した重みで評価し、`.ckpt` では FP32 の元の重みで評価する。どちらを使ったかは
   `.meta.json` に記録される。
-- 中断再開可能: `.in-progress` marker がラベルを変える全条件 (net sha256、
-  routing、progress 係数、score 変換、build commit) の fingerprint を持ち、
-  一致する中断 run は記録済み record 数から追記する。条件が 1 つでも変われば
-  最初から作り直す。正直な制約が 2 つある: 内容 hash で守られるのは
-  `--init-from` の `.bin` と progress 係数 (ロードした byte 列から hash) で、
-  `--resume` の `.ckpt` と入力 PSV は size + mtime 検証のみ — 同サイズかつ
-  mtime を書き戻した置換は検出できない。また dirty / repo 外 build の binary
-  では完了 skip と resume が無効化される (fingerprint に起動ごとの nonce が
-  入る) ため、campaign 実行は clean checkout でビルドすること。
-- リスコアの既定値は厳密な FP32 forward。どちらのモードでも学習用のフィルター
-  (`--score-drop-abs` など) と低精度オプション (`--tf32`、`--ft-fp16` など) は使えない。
+- 中断しても再開できる。`.in-progress` のファイルに、評価値に影響する条件 (net の sha256、bucket の分け方、
+  progress 係数、評価値への変換、ビルドの commit) を記録してある。条件がすべて同じなら記録された行の続きから書き、
+  1 つでも変わっていれば最初から作り直す。ただし、`--resume` の `.ckpt` や入力の PSV を、大きさと更新時刻が同じ
+  別のファイルに置き換えても検出できない。
+- 変更のある Git チェックアウトや、Git の外でビルドした binary では、完了済みの sidecar を飛ばすことも、
+  中断した続きから再開することもできない。長いリスコアには、変更の無いチェックアウトでビルドした binary を使う。
+- 既定では FP32 の厳密な forward を使う。どちらの方式でも、`--score-drop-abs` などの学習用の条件と、
+  `--tf32`・`--ft-fp16` などの精度を下げる option は使えない。既定の方式では `--ft-weight-qat` と dense QAT も
+  使えないので、`--qat dense` で学習した checkpoint を `--resume` に渡すときは `--qat off` を付ける。
+- 進行度を使う bucket mode では、`--progress-coeff` が必要になる。
 
-`--rescore-qat-forward` と `--resume /path/to/net.ckpt` を指定すると、検証時の
-スコアをエンジンの整数評価と局面ごとに比較できる。学習時の検証 forward を再現
-できるのは、学習時の FT forward が FP32 の場合に限る。診断モードでは `--ft-fp16`、
-`--ft-fp16-out`、`--tf32` は使えない。診断スコアは入力順に
-`<入力名>.scores.i16.qat-forward` へ出力し、専用のマーカーと `.meta.json` を付ける。
+`--resume /path/to/net.ckpt` と `--rescore-qat-forward` を付けると、学習中の検証と同じ forward で評価値を計算し、
+エンジンの整数計算による評価値と局面ごとに比べられる。検証の値を再現できるのは、FT の forward を FP32 で
+計算した学習だけ。この方式では `--ft-fp16`、`--ft-fp16-out`、`--tf32` は使えない。
+結果は `<入力名>.scores.i16.qat-forward` に入力と同じ順で書き出す。進行状況のファイルと `.meta.json` も別に作る。
 
-raw checkpoint から重み、完了済みの更新回数、dense QAT の warmup を復元する。
-`--qat` を省略すると保存済みのモードを引き継ぐ。`--ft-qa 127` または
-`--ft-qa 255` は checkpoint の FT スケールに合わせる。checkpoint には FT 重みの
-QAT スケジュールが保存されないため、`--ft-weight-qat` と
-`--ft-weight-qat-start-sb` は省略の有無も含めて学習時と揃える。
-`--ft-weight-qat-start-sb N` を指定した場合、保存済みの superbatch が `N` 以上なら
-丸めが有効になる。起動ログ、マーカーの fingerprint、`.meta.json` に実際に
-適用された QAT の状態を記録する。
+重み、完了した更新回数、dense QAT の warmup は raw checkpoint から読む。`--qat` を省略すると、
+保存された設定を引き継ぐ。`--ft-qa 127` か `--ft-qa 255` は checkpoint の倍率に合わせる。
+FT 重みの QAT の設定は checkpoint に記録されないので、`--ft-weight-qat` と `--ft-weight-qat-start-sb` は、
+付けていなかった場合も含めて学習時と同じにする。`--ft-weight-qat-start-sb N` を指定した場合、
+保存された superbatch が `N` 以上なら丸めが有効になる。実際に使った QAT の状態は、起動時のログ、
+進行状況のファイル、`.meta.json` で確認できる。
 
 ## held-out validation
 
-過学習や数値発散 (NaN) を SPRT 自己対局を待たずに早期検知するには、held-out
-validation を有効化する。勾配更新に一切使わない局面を毎 superbatch 末に集計し、
-`test_loss` / `test_acc` として出力する。`--test-tail-positions`(または
-`--test-data`) で有効化し、評価する局面数は `--test-positions` で絞れる。flag・held-out source の選び方・
-指標の読み方は [held-out validation](held-out-validation.ja.md) を参照。
+過学習や発散 (NaN) に、SPRT の自己対局を待たずに気付くには、held-out validation を使う。
+勾配の更新にまったく使わない局面を superbatch ごとに評価し、`test_loss` と `test_acc` を表示する。
+`--test-tail-positions` (または `--test-data`) で有効になる。検証用の使える局面をすべて評価し、
+`--test-positions` を指定するとその数までに抑える。関連する option、検証用の局面の選び方、指標の読み方は
+[held-out validation](held-out-validation.ja.md) を参照。
 
 ## 学習中断・再開
 
-量子化 `.bin`・raw `.ckpt`・experiment JSON・リスコアの完了 marker は、出力先と
-同じディレクトリに一意な名前の一時ファイルを作り、書き込み・flush・同期の後に
-rename で出力先を置き換える。rename より前の失敗では前回の完全な成果物を保持し、
-一時ファイルを削除する。リスコアの score sidecar 本体は従来どおり追記で書き、
-in-progress marker で再開する。
-
-Unix では rename 後に親ディレクトリを同期する。この同期が失敗しても完全な
-新ファイルは配置済みなので、学習は継続し `[artifact] warning:` の行を出力する。
-この場合、ファイルシステムが自身で永続化するまでは、クラッシュや電源断で rename が
-失われることがある。ディレクトリ同期に非対応のファイルシステムでは warning なしで
-この同期を省略する。Windows ではディレクトリ同期を行わない。
-
-rename による置換に伴う挙動:
-
-- 出力先ファイルが既に存在して書き込み可能でも、出力ディレクトリが書き込み可能で
-  ある必要がある。
-- 既存ファイルの置換では、旧ファイルと新ファイルの両方が同時に収まる空き容量が
-  必要になる。
-- 出力先の symlink は通常ファイルに置き換わり、他の hardlink は旧内容のまま残る。
-- 既存の通常ファイルの Unix permission bits は維持する。所有者と ACL は書き込んだ
-  プロセスのものになる。新規ファイルは現在の umask に従う。
-- 書き込み用に開けない既存の `.bin` (例: `chmod a-w` 済み) は置換せず、保存は
-  permission エラーで失敗する。`.ckpt`・experiment JSON・完了 marker はファイル
-  自体の write permission に関係なく置換するため、これらはディレクトリ側で保護する。
-
-強制終了・保存中の Ctrl-C・OOM kill・電源断では一時ファイルが残ることがある。
-一時ファイルは隠しファイルで、出力先の名前を含む
-`.<出力ファイル名>.<乱数>.tatara-tmp` (例: `.rshogi-100.ckpt.Ab3xYz.tatara-tmp`) と
-いう名前になり、サイズは成果物と同程度になり得る。残留ファイルが checkpoint として
-読まれることはない。他の writer が使用中の可能性があるため自動削除はしないので、
-そのディレクトリへ書き込む trainer が動いていないことを確認してから削除する。
-
-Windows での置換は標準ライブラリの rename を使う。自動テストでは検証していない。
-出力先を開いているプログラムが置換を妨げる場合は、そのプログラムを閉じて再試行する。
-
-raw `.ckpt` は学習状態の **weight + optimizer state (m / v / slow / step) + 現在の
-superbatch 番号** を保存する。format v9 以降は `fv_scale` も保存するため再指定不要。
-v8 以前から resume する場合は override を保つため `simple --fv-scale <N>` を再指定し、
-省略すると `--scale` からの導出値へ戻る。format にかかわらず `--fv-scale` 省略時は
-checkpoint を読む前の検証で `--scale = --wrm-nnue2score` が必須。
-電源断や GPU エラーで止まっても、学習時と同じ option + アーキ サブコマンドに
-`--resume` を足して再開できる (確かめることと外す option は
-[電源断などで止まった後の再開](#電源断などで止まった後の再開)):
+raw `.ckpt` には、**重み、optimizer の状態 (m / v / slow / step)、superbatch の番号** という
+学習の状態がすべて入っている。電源断や GPU のエラーで止まっても、学習時と同じ option と
+サブコマンドに `--resume` を足せば再開できる。確かめることと外す option は
+[電源断などで止まった後の再開](#電源断などで止まった後の再開) を参照。
 
 ```bash
 run_name=my-halfkp-run
@@ -603,7 +626,7 @@ sb=20 # チェックポイントのファイル名にある superbatch 番号に
 target/release/nnue-train \
   --data <path/to/shuffled-psv.bin> \
   --output "${run_dir:?}" --net-id "$run_name" \
-  --feature-set halfkp --superbatches <N> --keep-checkpoints 4 \
+  --feature-set halfkp --superbatches <N> --threads <N> \
   --scale 290 --win-rate-model \
   --wrm-in-offset 0 --wrm-target-offset 0 \
   --wrm-in-scaling 290 --wrm-target-scaling 290 --wrm-nnue2score 290 \
@@ -611,241 +634,266 @@ target/release/nnue-train \
   simple
 ```
 
-`--resume` あり (`--start-superbatch` 省略) なら checkpoint の sb +1 から再開、
-`--start-superbatch N` 明示で過去 sb をやり直すことも可。
+通常は checkpoint の次の superbatch から続ける。`--start-superbatch N` を明示すると、
+過去の superbatch からやり直せる。この場合、教師は先頭から読み直す。
 
-horizon を持つ LR schedule では、checkpoint に解決済 horizon が保存され、resume
-時に `--superbatches` に依らず curve が再現される。優先順位の詳細は
+`simple` の `fv_scale` は、v9 以降の形式の checkpoint に保存されているので指定し直さなくてよい。
+v8 以前から再開するときは `simple --fv-scale <N>` を指定し直す。省略すると `--scale` から計算した値に戻る。
+どの形式でも、`--fv-scale` を省略するなら `--scale` と `--wrm-nnue2score` を同じ値にする必要がある。
+この条件は checkpoint を読む前に検査する。
+
+終点のある学習率スケジュールでは、終点も checkpoint に保存される。再開時に `--superbatches` を変えても、
+学習率の曲線は変わらない。どの値が優先されるかは
 [Horizon と resume](training-schedule.ja.md#horizon-と-resume) を参照。
+
+> **`--resume` と `--init-from` の違い**: `--init-from` は量子化した `.bin` から重みだけを読み込み、
+> optimizer の状態は **初期化する** (fine-tuning や追加の学習に使う)。`--resume` は raw `.ckpt` から
+> 重みと optimizer の状態の両方を復元し、止まったところから続ける。2 つは同時に指定できない。
 
 ### 電源断などで止まった後の再開
 
-電源断・OS の再起動・プロセスの強制終了で学習が止まっても、最後に保存した
-checkpoint から再開できる。失うのはその checkpoint より後に学習した分で、
-保存が間に合っていれば最大 `--save-rate` (既定 20) superbatch 分になる。
-1 superbatch に時間がかかる run では、止まったときに失ってよい時間から
-`--save-rate` を決める。
+電源断、OS の再起動、プロセスの強制終了で学習が止まっても、最後に保存した checkpoint から再開できる。
+失うのは、その checkpoint より後に学習した分だけで、保存が完了していれば最大で
+`--save-rate` (既定 20) superbatch 分になる。1 superbatch に時間がかかる場合は、
+失ってもよい時間から `--save-rate` を決める。
 
-再開の前に次を確かめる。
+再開する前に、次のことを確かめる。
 
-1. 同じ出力先へ書く trainer が動いていないこと。
-2. 学習が終わっていないこと。終了点 (`--superbatches`) の `.bin` と `.ckpt` があれば
-   学習は終わっていて、学習し直す必要は無い (`.loader.json` の有無や、experiment
-   JSON が `completed` になる前に止まったかは問わない)。この判断は、出力先を run ごとに
-   分けていて、前の run のファイルが残っていないことが前提。制御ファイルで終了点を
-   変えていた run は、変えた後の終了点で判断する。
-3. 再開に使う checkpoint を選ぶ。番号が一番大きい `<net-id>-<sb>.ckpt` のうち、
-   同じ保存で書いた `.loader.json` (同名) が隣にあるものを使う。`--latest-checkpoint-rate` を
-   付けた run は `latest-checkpoints/` の組も候補に入れる
-   ([止まったときに失う量を減らす](#止まったときに失う量を減らす))。
-   - 保存は `.bin`・`.ckpt`・`.loader.json` の順に一つずつ置き換える。保存の途中で
-     止まったときや、保存の直後の電源断で `.loader.json` の置き換えだけが失われた
-     ときは、`.loader.json` の無い `.ckpt` が残る。その `.ckpt` から再開すると警告を
-     出して教師を先頭から読み直すので、一つ前の checkpoint を使う。
-   - 同じ出力先で同じ番号を保存し直した (やり直した run がある) 場合は、新しい
-     `.ckpt` の隣に古い `.loader.json` が残り得る。trainer は二つが同じ保存で書かれた
-     ことを照合しないので、番号を保存し直す run は別の出力先に出す。
-   - 使える組が無く `.ckpt` だけがあるなら、`--resume-input restart` で重みと
-     optimizer の状態を戻し、教師を先頭から読み直せる。`.ckpt` が一つも無ければ、
-     最初から学習し直す。
-4. 残った一時ファイルは消してよい。`.bin` と `.ckpt` の一時ファイルは
-   `.tatara-tmp` で終わる隠しファイル (通常は `.<出力ファイル名>.<乱数>.tatara-tmp`)、
-   `.loader.json` の一時ファイルは `.tmp` で始まる隠しファイルになる。どちらも
-   checkpoint として読まれることはない。
-5. 制御ファイル (既定は出力先の `control.json`、`--control-file` を指定した run は
-   そのパス) で終了点を変えていた run は、再開の前に
-   [superbatch 境界で停止する](#superbatch-境界で停止する) の resume の注意に従う。
+1. 同じ出力先に書き込んでいる trainer が無いこと。
+2. 学習が終わっていないこと。最後の superbatch (`--superbatches`) の `.bin` と `.ckpt` があれば、
+   学習は終わっているので、やり直す必要はない。その `.loader.json` が無くても、experiment JSON が
+   `completed` になっていなくても同じ。ただし、これは出力先を run ごとに分け、以前の run の
+   ファイルが残っていない場合の話になる。制御ファイルで終了点を変えた run では、変えた後の終了点で判断する。
+3. 再開に使う checkpoint を選ぶ。同じ保存で書かれた同名の `.loader.json` が隣にある
+   `<net-id>-<sb>.ckpt` のうち、番号が最も大きいものを使う。`--latest-checkpoint-rate` を付けた run では、
+   `latest-checkpoints/` にある組も候補に入れる
+   ([止まったときに失う量を減らす](#止まったときに失う量を減らす) を参照)。
+   - 保存では `.bin`、`.ckpt`、`.loader.json` をこの順に 1 つずつ置き換える。保存の途中で止まったときや、
+     保存直後の電源断で `.loader.json` の置き換えだけが失われたときは、`.loader.json` の無い `.ckpt` が残る。
+     その `.ckpt` から再開すると、警告が出て教師を先頭から読み直すことになるので、1 つ前の checkpoint を使う。
+   - 同じ出力先に同じ番号の superbatch を保存し直すと (学習をやり直した場合など)、新しい `.ckpt` の隣に
+     古い `.loader.json` が残ることがある。trainer は 2 つが同じ保存のものかどうかを調べないので、
+     番号が重なる run は別の出力先に保存する。
+   - `.loader.json` のそろった組が無く `.ckpt` だけがある場合は、`--resume-input restart` を付けると、重みと
+     optimizer の状態を戻し、教師を先頭から読む。`.ckpt` が 1 つも無ければ、最初から学習し直す。
+4. 残っている一時ファイルは削除してよい。`.bin` と `.ckpt` の一時ファイルは `.tatara-tmp` で終わる隠しファイル
+   (通常は `.<出力ファイル名>.<乱数>.tatara-tmp`)、`.loader.json` の一時ファイルは `.tmp` で始まる
+   隠しファイルになっている。どちらも checkpoint として読まれることはない。
+5. 制御ファイル (既定は出力先の `control.json`、`--control-file` を指定した場合はそのパス) で終了点を変えた run では、
+   再開の前に [superbatch 境界で停止する](#superbatch-境界で停止する) の再開時の注意を読んで従う。
    `pause` は起動時には無視されるので、true のままでもよい。
 
-再開のコマンドは、学習時と同じ option とアーキ サブコマンドに
-`--resume <選んだ .ckpt>` を足したものにする ([上の例](#学習中断再開))。
-元のコマンドに次の option があれば外す。
+再開のコマンドは、学習時と同じ option とサブコマンドに `--resume <選んだ .ckpt>` を足したものになる
+([上の例](#学習中断再開) を参照)。元のコマンドに次の option があれば外す。
 
-- `--init-from` と、それと組で使う `--init-ft-only`・`--threat-ablate`
-  (`--resume` と併用できない)。
-- `--transfer-radam-momentum` (RAdam から SGD へ引き継いだ run。`--optimizer sgd` は残す)。
-- `--lineage-kind` (残すとその値が記録される。外すと trainer が checkpoint と設定から決める)。
-- `--start-superbatch` (残すと読み位置を戻さず教師を先頭から読む)。
+- `--init-from` と、それと一緒に使う `--init-ft-only`・`--threat-ablate` (`--resume` と併用できない)。
+  `--init-from` を使うと FT factorizer が無効になるので、代わりに `--no-ft-factorize` を付ける。
+  付けないと checkpoint と次元が合わず、学習が始まらない。
+- `--transfer-radam-momentum` (RAdam から SGD へ移した run の場合。`--optimizer sgd` は残す)。
+- `--lineage-kind` (残すとその値が記録される。外せば trainer が checkpoint と設定から判定する)。
+- `--start-superbatch` (残すと読み位置を復元せず、教師を先頭から読む)。
 - `--resume-input restart` (教師を先頭から読む)。
-- 前の `--resume` (今回選んだ `.ckpt` に置き換える)。
+- 以前の `--resume` (今回選んだ `.ckpt` に置き換える)。
 
-再開すると次の状態が戻る。
+再開すると、次の状態が元に戻る。
 
-- 重みと optimizer の状態 (更新回数を含む)。学習率の予定は再開した superbatch から
-  続く。`--lr-total-steps` を使う one-cycle は更新回数から続く。
-- 教師の読み位置。`.loader.json` から epoch・読み位置・shuffle 窓内の消費数を戻す。
-  decode worker の数 (`--threads`) によらず、止まらなかった場合と同じ局面列で続く
-  ([読み位置を含む一時停止・再開](#読み位置を含む一時停止再開))。
+- 重みと optimizer の状態 (更新回数を含む)。学習率のスケジュールは再開した superbatch から続く。
+  `--lr-total-steps` を使う one-cycle では、更新回数から続く。
+- 教師の読み位置。epoch、読み位置、shuffle の窓の中で使い終えた位置を `.loader.json` から戻す。
+  `--threads` の値によらず、中断しなかった場合と同じ順序の局面で学習が続く
+  ([読み位置を含む一時停止・再開](#読み位置を含む一時停止再開) を参照)。
 
-再開した run の記録は、止まった run とは別の experiment JSON
-(`--output` 配下の `experiments/`、`id` も別) になる。止まった run の JSON は電源断の
-時点で更新が止まるので、status は `running` のまま残る。再開した run の JSON は次の点が
-最初の run と違う (`command_args`・`date`・`history` なども run ごとに変わる)。
-`params` を照合する script では、次の違いと、上で外した option に対応する `params`
-(`init_from`・`init_ft_only` など) が消えることを許す。
+再開した run は、新しい experiment JSON (`--output` の下の `experiments/`、`id` も別) に記録される。
+止まった run の JSON はそこで更新が止まるので、status は `running` のまま残る。再開した run の JSON は、
+最初の run と次の点が違う (`command_args`、`date`、`history` なども run ごとに変わる)。
+`params` を比べるスクリプトでは、これらの違いと、外した option に対応する `params`
+(`init_from`、`init_ft_only` など) が無くなることを考慮する。
 
-- `name` が `<net-id> (resume @sb<checkpoint の sb + 1>)` になる
-  (`--experiment-name` を指定しない場合)。
-- `params.start_superbatch` が checkpoint の sb + 1 になる。
-- `params.init_preset` (`--init-ft` などで差し替えた層と、`--ft-weight-qat` に伴う FT bias の既定値の要約) は書かれない。
-  重みを checkpoint から読むため。
-- `lineage` が加わる。再開に使った checkpoint の名前と superbatch、その checkpoint を
-  保存した run の `id` (`parent_id`) が入るので、元の run の JSON を辿れる。`parent_id` は
-  run の `id` を記録していない古い checkpoint では省かれる。
+- `name` が `<net-id> (resume @sb<checkpoint の番号 + 1>)` になる (`--experiment-name` を指定しない場合)。
+- `params.start_superbatch` が checkpoint の番号 + 1 になる。
+- `params.init_preset` が無くなる。これは `--init-ft` などで初期値を変えた層と、`--ft-weight-qat` に伴う
+  FT bias の既定値を示す項目だが、再開では重みを checkpoint から読むため。
+- `lineage` が加わる。再開に使った checkpoint の名前と superbatch、それを保存した run の
+  `id` (`parent_id`) が入るので、元の run の JSON をたどれる。run の `id` を記録していない古い checkpoint では、
+  `parent_id` は省略される。
 
 ### 止まったときに失う量を減らす
 
-LayerStack の trainer は superbatch の末尾で状態を host memory に写し、次の superbatch を
-学習しながら別の thread でファイルを書く。`checkpoint saved` の行はそのファイルを書き終えた
-時点で出る。`experiment.json` には、書き終わった superbatch の末尾で載る。次の保存の前と
-終了前には、進行中の書き込みを待つ。書き込みに失敗すると、superbatch の末尾か次の保存の前に
-学習が止まる。書き込み中に強制終了するとその checkpoint は失われるが、前の checkpoint は壊れない。
-書き込み中は、空き host memory が `.ckpt` の大きさの約 1.25 倍まで必要になる。
+LayerStack の trainer は、superbatch の終わりに状態をホストのメモリへコピーし、次の superbatch を
+学習しながら別のスレッドでファイルに書く。`checkpoint saved` の行は、そのファイルを書き終えてから表示される。
+`experiment.json` には、書き終えた superbatch の終わりにファイル名が載る。
+次の保存の前と終了の前には、実行中の書き込みが終わるのを待つ。書き込みに失敗すると、superbatch の終わりか
+次の保存の前に学習が止まる。書き込みの途中で強制終了すると、その checkpoint は失われるが、
+それより前の checkpoint は壊れない。書き込みの間は、最大で `.ckpt` の約 1.25 倍の空きメモリが必要になる。
 
-最新の checkpoint (`--output` 下の `latest-checkpoints/` に置く raw checkpoint) は、
-`<net-id>-<sb>.ckpt` と対応する `.loader.json` の組で保存する。新しい組を書き終えるたびに、
-完全な組のうち番号の新しい 2 組より古いものを削除する。次の組の書き込み中は合計で
-3 組分の容量が必要になる。保持した組は学習終了後も残るので、不要なら削除してよい。
-通常保存では量子化 `.bin` も書き出し、既定ではすべて保持する。
-`--keep-checkpoints` は通常保存にだけ適用する。
+`--latest-checkpoint-rate` を使うと、`--output` の下の `latest-checkpoints/` に、`<net-id>-<sb>.ckpt` と
+対応する `.loader.json` の組も保存する。新しい組を書き終えるたびに、そろっている組のうち番号の大きい 2 組を残し、
+それより古い組を削除する。次の組を書いている間は 3 組分の容量が必要になる。
+残った 2 組は学習が終わっても消えないので、要らなければ削除してよい。
+通常の保存では量子化した `.bin` も書き出し、既定ではすべて残す。`--keep-checkpoints` は通常の保存にだけ効く。
 
-`--latest-checkpoint-rate N` を指定した場合、強制終了で失う学習の進みは最大
-N superbatch。Unix では最新の checkpoint を書くたびにディレクトリを同期する。
-通常保存は option の有無にかかわらず同じ経路を通り、`.loader.json` のディレクトリは
-同期しない。通常保存の直後に電源が落ちると、一つ前の最新の checkpoint まで戻り、
-最大でおよそ 2N superbatch 分を失うことがある。ディレクトリの同期時に I/O エラーが
-起きた場合は、警告を出して古い組を保持する。Windows では OS がファイルの置き換えを
-永続化した最新の組まで戻る。
+`--latest-checkpoint-rate N` を使う場合、強制終了で失う学習は最大 N superbatch になる。Unix では、
+`latest-checkpoints/` に保存するたびにディレクトリも同期する。一方、通常の保存では、この option の有無によらず、
+`.loader.json` を書いた後のディレクトリの同期をしない。そのため、通常の保存の直後に電源が落ちると、
+`latest-checkpoints/` にある 1 つ前の組まで戻り、最大でおよそ 2N superbatch を失うことがある。ディレクトリの同期が
+I/O エラーで失敗した場合は、警告を出して古い組を残す。Windows では、OS がファイルの置き換えを
+ディスクに書き終えた、最も新しい組まで戻る。
 
-- **電源断や強制終了に備える**場合は `--save-rate 20 --latest-checkpoint-rate 1` を使う。
-  追加時間の割合は、保存 1 回にかかる時間を 1 superbatch の学習時間で割って見積もる。
-  例えば raw checkpoint が約 3.6 GB、1 superbatch が約 4 分、保存 1 回が約 3 秒なら約 1%。
-- **安定して完走する前提**なら、既定の `--save-rate 20` を使い、`--latest-checkpoint-rate`
-  は付けない。通常保存は途中の net の評価と停止後の再開に使うので、`--save-rate`
-  を大きくしすぎない。
+- **電源断や強制終了に備える場合**は、`--save-rate 20 --latest-checkpoint-rate 1` を使う。
+  増える時間の割合は、1 回の保存にかかる時間を 1 superbatch の時間で割って見積もる。
+  たとえば、約 3.6 GB の raw checkpoint の保存に 3 秒、1 superbatch に約 4 分かかるなら、約 1% になる。
+- **途中で止まる心配が少ない場合**は、既定の `--save-rate 20` を使い、`--latest-checkpoint-rate` は付けない。
+  通常の保存は、途中の net の評価と止まったときの再開に使うので、間隔を空けすぎない。
 
-出力先は run ごとに分け、巻き戻して分岐するときは別の出力先を使う。同じ学習の履歴だけが
-ある出力先なら、通常のディレクトリと `latest-checkpoints/` の両方から、対応する
-`.loader.json` がそろった最も番号の大きい `.ckpt` を選んで `--resume` に渡す。
-`--latest-checkpoint-rate` を付けて起動すると、同じ net-id で開始 superbatch 以上の
-`.ckpt`、`.loader.json`、`.bin` のいずれかが予約ディレクトリに残っている場合は起動を断る。表示された
-ファイルを別の場所へ退避するか、削除してから起動する。例えば、最新の `.ckpt` を
-書いた後、対応する `.loader.json` を書く前に学習が止まった場合は、組になっていない
-`.ckpt` を退避または削除してから、一つ前の組を使って option 付きで再開する。
+出力先は run ごとに分け、過去の superbatch から分岐するときも新しい出力先を使う。出力先に 1 つの学習の
+履歴だけがあるなら、通常のディレクトリと `latest-checkpoints/` の両方から、`.loader.json` のそろった
+最も番号の大きい `.ckpt` を選び、`--resume` に渡す。
 
-`--latest-checkpoint-rate` を付ける場合、net-id には親ディレクトリ成分のない相対パスを使う。
-オプションの有無にかかわらず、保存先が `--output` 直下の `latest-checkpoints/` に入る
-net-id は指定できない。予約ディレクトリ名の判定では ASCII の大文字と小文字を区別しない。
+`--latest-checkpoint-rate` を付けたとき、同じ net ID で、開始する superbatch 以降の番号の `.ckpt`、
+`.loader.json`、`.bin` が `latest-checkpoints/` に残っていると、学習は始まらない。表示されたファイルを移動するか
+削除してから起動する。たとえば、`.ckpt` を書いた後、`.loader.json` を書く前に止まった場合は、
+その `.ckpt` を移動か削除してから、1 つ前の組を使って再開する。
+
+`--latest-checkpoint-rate` を付ける場合、net ID には親ディレクトリ (`..`) を含まない相対パスを使う。
+この option の有無によらず、保存先が `--output` 直下の `latest-checkpoints/` に入る net ID は使えない。
+このディレクトリ名は、ASCII の大文字と小文字を区別せずに判定する。
 
 ### superbatch 境界で停止する
 
-実行中の学習の終了点を superbatch 境界で変えるには、output directory 直下に
-`control.json` を書く:
+実行中の学習の終了点を superbatch の境目で変えるには、出力先に `control.json` を書く。
 
 ```json
 {"target_superbatches": 1000}
 ```
 
-trainer は各 superbatch の開始時にこのファイルを読む。target の下限は開始する
-superbatch。step LR（`--lr-gamma` と `--lr-step`）と一定 WDL の組み合わせのように、
-どちらの schedule にも horizon がなければ、元の `--superbatches` を超えて延長できる。
-どちらかに horizon があれば、元の `--superbatches` を上限とし、run ごとに一度だけ
-警告する。`--lr-final-superbatch` や `--wdl-schedule-superbatch` で horizon を
-明示した schedule にも、曲線が run の終了点に依存しない場合を含め、この上限が適用される。
-最終 superbatch では `--save-rate` に関係なく `.bin`、`.ckpt`、
-`.loader.json` を保存し、`experiment.json` の status は `completed` になる。
+trainer は superbatch を始めるたびにこのファイルを読む。始めようとしている superbatch より小さい値を書いても、
+その superbatch までは学習する。元の `--superbatches` を超えて延ばせるのは、学習率と WDL のどちらの
+スケジュールにも終点が無い場合だけになる (たとえば、`--lr-gamma` と `--lr-step` を使う step と、
+一定の WDL の組み合わせ)。どちらかに終点があれば、元の `--superbatches` が上限になり、run ごとに 1 回だけ
+警告が出る。`--lr-final-superbatch` や `--wdl-schedule-superbatch` で終点を明示し、曲線が学習の終了点に
+左右されない場合も同じ。最後の superbatch では、`--save-rate` によらず `.bin`、`.ckpt`、`.loader.json` を必ず保存し、
+`experiment.json` の status を `completed` にする。
 
-適用した変更は `control_history.jsonl` に追記される。ファイル不在は通常状態として
-無視する。読込失敗や壊れた JSON は warning のみで学習を継続する。LR / WDL
-schedule は元の設定を保ち、進捗と ETA は変更後の target を使う。
+適用した変更は `control_history.jsonl` に追記される。制御ファイルが無いのは普通の状態なので、何も表示しない。
+読み込みに失敗したときや JSON が壊れているときは警告を出し、学習は続ける。学習率と WDL のスケジュールは
+元の設定のままで、進捗と残り時間の表示には新しい終了点を使う。
 
-延長した run を resume する場合は、延長後の終了点と再開 superbatch（通常は
-checkpoint の superbatch に 1 を足した値）の両方を下回らない値を
-`--superbatches` に指定する。
-同じ output directory で resume する前に、`control.json` を削除するか新しい target
-へ書き換えること。resume run の開始 superbatch 未満の target は前の run から残った
-stale な値として warning とともに無視され、`control_history.jsonl` にも記録されない。
+延長した run を再開するときは、`--superbatches` に、延長後の終了点以上で、再開する superbatch
+(通常は checkpoint の番号 + 1) 以上の値を指定する。同じ出力先で再開する場合は、先に `control.json` を
+削除するか、新しい終了点に書き換える。再開する superbatch より小さい値は、前の run の残りとみなして
+警告を出して無視し、`control_history.jsonl` にも記録しない。
 
-既定のファイルは `--output` directory 直下の `control.json`。
-`--control-file /path/to/control.json` を指定すると、そのパスだけを読み、既定の
-ファイルは読まない。読むパスは起動時にログへ一行出す。学習器はファイルを
-書き換えない。更新は一時ファイルへ書いて rename すると、途中の JSON を読まずに済む。
-`experiment.json` の `params.superbatches` には起動時の値が残り、
-`results.target_superbatches` に適用後の終了点が記録される。
+既定では `--output` の下の `control.json` を読む。`--control-file /path/to/control.json` を指定すると、
+既定のファイルの代わりにそのパスだけを読む。読むパスは起動時に 1 回表示する。
+trainer がこのファイルを書き換えることはない。書きかけの JSON を読まれないように、一時ファイルに書いてから rename する。
+`experiment.json` では、`params.superbatches` に起動時の値が残り、
+`results.target_superbatches` に適用した終了点が記録される。
 
-同じ制御ファイルを起動後に書き換え、更新時刻または内容が変わったファイルから
-`"pause": true` を読んだ superbatch の終わりで、一時停止する。
-重み・optimizer の `.ckpt` と読み位置の `.loader.json`、推論用 `.bin` を
-`--save-rate` に関係なく保存し、終了コード **75** で終える。pause は各 superbatch
-終了時に読み、適用を `control_history.jsonl` に追記する。
+同じファイルに `"pause": true` を加えると、学習を一時停止できる。trainer は起動後に書き換えられた
+(更新時刻か内容が変わった) ファイルから `pause=true` を読むと、その superbatch の終わりで止まる。
+このとき、`--save-rate` によらず、重みと optimizer の状態を `.ckpt` に、教師の読み位置を `.loader.json` に、
+推論用の重みを `.bin` に保存し、終了コード **75** で終わる。`pause` は superbatch の終わりごとに読み、
+適用したことを `control_history.jsonl` に追記する。
 
 ```json
 {"target_superbatches": 1000, "pause": true}
 ```
 
-起動時の `pause=true` は警告して無視する。そのまま true を置いても停止しない。
-再び止めるには `pause=true` でファイルを書き換える。途中の false を学習器が読む必要はない。
-最後の superbatch で pause を受けた場合は、無視した旨を一行出して通常完了する
-(終了コード 0、experiment.json は completed)。
-`experiment.json` は一時停止時に interrupted を立て、pause の適用を `control_history`、
-実際の終了 sb と pause の有無を `stopped` に残す。
-SIGINT / SIGTERM は pause に変換しない。保存して止めるには制御ファイルを使う。
+起動した時点で `pause=true` になっていた場合は、警告を出して無視する。true のまま置いておいても止まらない。
+もう一度止めるには、`pause=true` のファイルを書き直す。途中で false にする必要はない。
+最後の superbatch で一時停止を指示した場合は、無視したことを表示し、通常どおり完了して終了コード 0 で終わる。
+一時停止した run の `experiment.json` には、中断したことが記録される。適用した一時停止は `control_history` に、
+終わった superbatch と一時停止かどうかは `stopped` に入る。SIGINT や SIGTERM を受けても、保存して止まる
+動作にはならない。保存して止めるには制御ファイルを使う。
 
 ### 読み位置を含む一時停止・再開
 
-`.ckpt` と同名の `.loader.json` を一緒に保管する。複数の `--data` は指定順に
-連結した一つの教師として扱う。各 `--mix-data` 教師の epoch と次の record、混合の
-通し番号、shuffle 窓内の位置も保存・復元する。形式は version 1 とし、一部だけ使った塊の
-開始位置と、その塊から既に渡した採用局面数も保存する。再開時は塊を読み直して既使用分を
-飛ばすため、先読みが保存位置を追い越さない。未知の version はエラーになる。
-窓を使う場合は実際の局面数 (`window_records`) も保存し、再開時に現在の設定から計算した値と
-一致しなければエラーになる。窓内の位置の意味が変わるためである。
-再開時に全教師の basename とサイズ、間引き確率・seed、混合割合・seed、
-教師範囲・score 処理・shuffle 設定が一致しなければ、違う項目を並べて起動時に
-エラーで止まる。絶対パスは記録のみで照合せず、教師の移動を許容する。bucket 間引き時は
-bucket mode・bucket 数・進行度係数ファイルのサイズと SHA-256 も照合する。
-教師や上記の設定を変えて再開するときは `--resume-input restart` を付ける。重みと optimizer
-state は復元し、教師は先頭から読み直す。同じサイズの内容変更は検出しないため、読み位置を戻す
-再開では教師を変更しないこと。
-sidecar がない古い checkpoint は警告を一行出し、従来どおり教師の先頭から読む。
-`--resume` と `--start-superbatch` の併用時は警告し、読み位置を復元せず教師の先頭から読む。
-batch size と sb 当たり batch 数は変更できる (窓を使う run では、窓の局面数が変わると上記の照合で止まる)。
+`.ckpt` は、同じ名前の `.loader.json` と一緒に保管する。`.loader.json` には、教師ごとの epoch と読み位置
+(複数の `--data` は 1 つの教師として扱う)、教師を混ぜた後の通し番号、shuffle の窓の中の位置が入っている。
+先読みしただけで学習に使っていない局面は、再開したときに読み直す。
 
-同名の `.loader.json` を保管したまま、同じ引数に `--resume <最後の.ckpt>` を
-加えて再開する。起動時の pause は無視されるため、true のままでも再開できる。
+再開するときは、次の項目が保存時と一致している必要がある。違っていると、起動時に違う項目を表示して止まる。
 
-> **`--resume` と `--init-from` の違い**: `--init-from` は量子化 `.bin` から
-> weight だけ注入し optimizer state を **reset** する (fine-tuning / continued
-> training)、`--resume` は raw `.ckpt` から weight + optimizer 両方復元する
-> (真の resume)。両者は排他指定。
+- 各教師のファイル名と大きさ。置き場所のディレクトリは変わってもよい。
+- 間引きの確率と seed、混ぜる割合と seed、学習に使う範囲、評価値の処理、shuffle の設定。
+- 窓を使う場合は、窓に入る局面数。
+- bucket ごとに間引く場合は、bucket の mode と数、進行度係数ファイルの大きさと SHA-256。
+
+batch size と superbatch あたりの batch 数は変えてもよい。ただし、窓を使う場合は、batch size を変えると
+窓に入る局面数が変わり、この照合で止まることがある。大きさが同じまま教師の中身が変わっても検出できないので、
+教師のファイルは変更しない。
+
+教師や設定を変えて再開するには `--resume-input restart` を付ける。重みと optimizer の状態は復元し、
+教師は先頭から読む。`.loader.json` の無い古い checkpoint から再開したときと、`--start-superbatch` を
+指定したときも、警告を出して教師を先頭から読む。`.loader.json` の形式の version が未知の場合はエラーになる。
+
+一時停止した学習を続けるには、`.loader.json` を残したまま、同じ引数に `--resume <最後の .ckpt>` を足して起動する。
+起動時の `pause` は無視されるので、true のままでも再開できる。
+
+### 出力ファイルの置き換え方
+
+量子化した `.bin`、raw `.ckpt`、experiment JSON、リスコアの完了を示すファイルは、出力先と同じディレクトリの
+一時ファイルに書き、ディスクに同期してから、rename で出力先を置き換える。rename より前に失敗した場合は、
+前のファイルが完全なまま残り、一時ファイルは削除される。リスコアの sidecar だけは同じファイルに追記し、
+進行状況のファイルを使って再開する。
+
+Unix では、rename の後に親ディレクトリも同期する。この同期に失敗しても、新しいファイルは完全な状態で
+置かれているので、`[artifact] warning:` の行を表示して学習を続ける。ただし、ファイルシステムが自分で
+書き終えるまでの間は、クラッシュや電源断で rename が失われる可能性がある。ディレクトリの同期に対応していない
+ファイルシステムでは、警告を出さずに省略する。Windows では、ディレクトリの同期を行わない。
+
+rename で置き換えるため、次の点に注意する。
+
+- 出力先のファイルが既にあって書き込める場合でも、ディレクトリに書き込めなければならない。
+- 既存のファイルを置き換えるときは、古いファイルと新しいファイルの両方が入る空き容量が必要になる。
+- 出力先が symlink なら、通常のファイルに置き換わる。ほかの hardlink には古い内容が残る。
+- 既存の通常のファイルの Unix の permission は引き継ぐ。所有者と ACL は、書き込んだプロセスのものになる。
+  新しいファイルは、そのときの umask に従う。
+- 書き込み用に開けない `.bin` (たとえば `chmod a-w` したもの) は置き換えず、保存は permission のエラーで失敗する。
+  `.ckpt`、experiment JSON、完了を示すファイルは、ファイル自体に書き込み権限が無くても置き換える。
+  これらを守りたいときは、ディレクトリの権限で保護する。
+
+強制終了、保存中の Ctrl-C、OOM による終了、電源断では、一時ファイルが残ることがある。一時ファイルは
+`.<出力ファイル名>.<乱数>.tatara-tmp` という名前の隠しファイルで
+(たとえば `.rshogi-100.ckpt.Ab3xYz.tatara-tmp`)、元のファイルと同じくらいの大きさになることもある。
+checkpoint として読まれることはないが、ほかの trainer が使っている可能性があるので、自動では削除しない。
+そのディレクトリに書き込んでいる trainer が無いことを確かめてから削除する。
+
+Windows では、標準ライブラリの rename で置き換える。この動作は自動テストで確認していない。
+ほかのプログラムが出力先を開いていて置き換えられないときは、そのプログラムを閉じてやり直す。
 
 ## 出力 artifact の見方
 
-学習で `--output`（例では `$run_dir`）配下に生成されるファイル:
+学習すると、`--output` (例では `$run_dir`) に次のファイルができる。
 
 | ファイル | 形式 | 用途 |
 |---|---|---|
-| `<run-name>-<sb>.bin` | 量子化 NNUE binary | **推論エンジンに投入する artifact** (binary layout は `crates/nnue-format` 参照) |
-| `<run-name>-<sb>.loader.json` | 教師の識別情報・読み位置 | `.ckpt` と一緒に保管する (`--keep-checkpoints` で一緒に淘汰) |
-| `<run-name>-<sb>.ckpt` | raw f32 + optimizer state | `--resume` 用、推論には使わない (`--keep-checkpoints` で淘汰) |
+| `<net-id>-<sb>.bin` | 量子化した NNUE | **推論エンジンで使うファイル** (形式は `crates/nnue-format` を参照) |
+| `<net-id>-<sb>.ckpt` | raw f32 の重みと optimizer の状態 | `--resume` に使う。推論には使わない (`--keep-checkpoints` で古いものを削除できる) |
+| `<net-id>-<sb>.loader.json` | 教師の識別情報と読み位置 | `.ckpt` と一緒に保管する (`--keep-checkpoints` では `.ckpt` と一緒に削除される) |
+| `experiments/<id>.json` | JSON | 学習の設定、superbatch ごとの結果、再開元の記録 |
 
-`<run-name>-<最終 sb>.bin` が最終 net。これは [rshogi](https://github.com/SH11235/rshogi)
-エンジンでロードする — YaneuraOu など他の将棋エンジンでは読めない
-([学習した net の使い方](../README.ja.md#学習した-net-の使い方) 参照)。棋力検証は
-エンジンに組み込んで測定する。
+`<net-id>-<最後の superbatch>.bin` が最終的な net になる。この `.bin` は
+[rshogi](https://github.com/SH11235/rshogi) エンジンで読み込む。YaneuraOu など、ほかの将棋エンジンでは
+そのままでは読めない ([学習した net の使い方](../README.ja.md#学習した-net-の使い方) を参照)。
+棋力は、エンジンに組み込んで対局で測る。
 
 ## 動作確認 (smoke)
 
-データ準備前に GPU 経路だけ確認したい場合は、アーキ サブコマンドを付けて
-`--data` を省略すると `GpuTrainer` の forward / backward path を 1 step だけ
-実行する smoke test が走る:
+教師を用意する前に GPU の動作だけを確かめたい場合は、`--data` を付けずにサブコマンドだけを指定する。
+forward と backward を 1 step だけ実行する smoke test が動く。
 
 ```bash
 target/release/nnue-train simple
-# → 末尾に "[smoke/simple] PASSED" の行が出れば GPU 経路は健全
+# → 最後に "[smoke/simple] PASSED" の行が出れば、GPU での計算は正常
+
+target/release/nnue-train layerstack --layerstack-head split-skip
+# → "[smoke] PASSED"
 ```
 
-または小規模 run (1 sb × 3 batches) で全 pipeline を数秒で回す:
+`--layerstack-head dense-concat` には smoke test が無く、`--data` が必要になる。
+
+小さな学習 (1 superbatch × 3 batch) で、全体の流れを数秒で確かめることもできる。
 
 ```bash
 target/release/nnue-train --data <PSV> \
@@ -860,18 +908,20 @@ target/release/nnue-train --data <PSV> \
 
 ## トラブルシューティング
 
-| 症状 | 原因 / 対応 |
+| 症状 | 原因と対処 |
 |---|---|
-| `kernel artifact nnue_train.{cubin,ptx,ll} not found` | opt-in の `oxide` ビルドのみ: 初回ビルド時 `cd bins/nnue_train && cargo-oxide build` で `.ll` を生成する必要がある。詳細は [docs/setup.ja.md](setup.ja.md) |
-| `libcublas.so` 系の link / load エラー | CUDA Toolkit が `/usr/local/cuda` / `CUDA_HOME` / `CUDA_PATH` のいずれにも無い。`CUDA_TOOLKIT_PATH=/path/to/cuda-12.x` で明示する (build.rs / runtime 両方が同じ chain で解決) |
-| `CUDA_ERROR_INVALID_PTX` (driver error 218) | 埋め込み PTX が GPU と不一致。既定ビルドは `nvidia-smi` でターゲットを自動検出するが、検出値は Cargo が追跡しないため GPU 交換後は `cargo clean -p cuda-native-runtime` してから再ビルドする。opt-in の `oxide` ビルドで sub-Ampere GPU (sm_75) の場合は `CUDA_OXIDE_TARGET=sm_75` を export してから再ビルド + 実行 |
-| pos/s が極端に低い (< 500K on RTX 3080 Ti) | `[train] superbatch` 行の末尾で学習スレッドの待ちが分かる。`loader_wait` が大きければ dataloader が間に合っておらず、`gpu_wait` が大きければ GPU が律速、`late_steps` は GPU が先に空いてから発行した step の数。`--threads` を増やし (CPU 物理コア数を目安に、上記「主な option」参照)、dataloader の prefetch が間に合っているか確認。`NNUE_TRAIN_STEP_PROFILE=1` で各 phase (h2d / fwd / bwd / optimizer) の所要 ms を stderr に出して内訳を確認できる |
-| `--batch-size must be a multiple of 16` で reject | tiled dense matmul kernel が `b % 16 == 0` を要求するため、CLI が起動時に明示エラーで reject する。16 の倍数を渡す (既定の 16384 は条件を満たす) |
+| `kernel artifact nnue_train.{cubin,ptx,ll} not found` | `oxide` を選んでビルドした場合だけ起きる。最初に `bash scripts/build-kernels.sh` を実行し、kernel を作る必要がある。詳しくは [docs/setup.ja.md](setup.ja.md) を参照 |
+| ビルド時に `libcublas.so` をリンクできない | `CUDA_TOOLKIT_PATH`、`CUDA_HOME`、`CUDA_PATH` と、`/usr/local/cuda` などの標準の場所に CUDA Toolkit が見つからない。`CUDA_TOOLKIT_PATH=/path/to/cuda-12.x` を指定してビルドし直す |
+| 実行時に `libcublas.so` が見つからない | 動的リンカーが CUDA Toolkit の場所を知らない。その `lib64` ディレクトリを `LD_LIBRARY_PATH` か `ldconfig` の設定に加える |
+| `CUDA_ERROR_INVALID_PTX` (driver error 218) | binary に入っている PTX が GPU に合っていない。既定のビルドは `nvidia-smi` で GPU を検出するが、GPU が変わったことを Cargo は検知しない。GPU を交換したら `cargo clean -p cuda-native-runtime` を実行してからビルドし直す。`oxide` のビルドで Ampere より前の GPU (sm_75) を使う場合は、`CUDA_OXIDE_TARGET=sm_75` を export してからビルドし直して実行する |
+| pos/s が極端に低い (RTX 3080 Ti で 500K 未満) | `[train] superbatch` の行の末尾で、学習スレッドが何を待ったかが分かる。`loader_wait` が大きければ dataloader が追いついておらず、`gpu_wait` が大きければ GPU の処理が上限になっている。`late_steps` は、GPU が空いた後に step を送った回数。dataloader が追いついていなければ `--threads` を増やす (CPU の物理コア数から始める。[主な option](#主な-option) を参照)。`NNUE_TRAIN_STEP_PROFILE=1` を付けると、h2d / fwd / bwd / optimizer にかかった時間 (ms) が標準エラー出力に表示される |
+| `--batch-size must be a multiple of 16` というエラー | GPU の行列積の kernel が、batch size が 16 の倍数であることを前提にしている。16 の倍数を指定する (既定の 16384 は条件を満たす) |
 
 ## 関連
 
-- [docs/setup.ja.md](setup.ja.md) — toolchain (CUDA / NVCC、opt-in cuda-oxide) セットアップ
-- [局面進行度 bucket: `progress.bin` の用意](progress-bin.ja.md) — LayerStack の bucket 係数の学習と確認
-- [held-out validation](held-out-validation.ja.md) — `test_loss` / `test_acc` の有効化と指標の読み方
-- [学習スケジュール](training-schedule.ja.md) — 学習率と WDL lambda のスケジューリング
-- [WRM loss のチューニング](wrm-loss-tuning.ja.md) — WRM の変換式と調整引数 (勝率変換 + loss の一般化)
+- [docs/setup.ja.md](setup.ja.md) — toolchain の準備 (CUDA / NVCC、任意で cuda-oxide)
+- [局面の進行度で分ける bucket: `progress.bin` の用意](progress-bin.ja.md) — LayerStack の bucket に使う係数の学習と確認
+- [held-out validation](held-out-validation.ja.md) — `test_loss` / `test_acc` の使い方と読み方
+- [学習スケジュール](training-schedule.ja.md) — 学習率と WDL lambda のスケジュール
+- [WRM loss のチューニング](wrm-loss-tuning.ja.md) — WRM の変換式と調整用の option (勝率への変換と loss の一般化)
+- [学習の高速化](training-speed.ja.md) — 学習を速くする option と、その効果の確かめ方

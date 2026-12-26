@@ -10,9 +10,10 @@ converges to a `cp / 600` scale that matches the quantisation format, etc.) see
 
 This page explains the WRM transform and the CLI options that tune it: the
 win-rate transform geometry (5 options) and the generalized loss form (4
-options, following nnue-pytorch). All of them take effect only when
-`--win-rate-model` is set. The defaults work as-is, so you only need to change
-them when adapting the loss to your score distribution.
+options, following nnue-pytorch). They affect the loss only when
+`--win-rate-model` is set; `--wrm-target-offset` and `--wrm-target-scaling` are
+also used by `--wld-skip`, with or without WRM. The defaults work as-is, so you
+only need to change them when adapting the loss to your score distribution.
 
 ## The WRM transform
 
@@ -41,7 +42,8 @@ difference becomes the final win-rate `qf`. The `offset` is the centre of that
 one-sided sigmoid (the score at which the one-sided win-rate is 0.5), and
 `scaling` is the input scale (the inverse of the slope — smaller means the
 win-rate reacts more sharply to the score). The prediction side and the target
-side take independent offset / scaling values.
+side take independent offset / scaling values. Offsets must be finite; the
+scalings and `--wrm-nnue2score` must be finite and positive.
 
 ## The 5 options
 
@@ -54,11 +56,15 @@ side take independent offset / scaling values.
 | `--wrm-target-scaling` | 380 | target | Input scale of the target one-sided win-rate sigmoid |
 
 On the `simple` trainer, omitting `simple --fv-scale` requires
-`--scale = --wrm-nnue2score` whether or not weights are loaded. To tune
+`--scale = --wrm-nnue2score`, whether or not weights are loaded. To tune
 `--wrm-nnue2score` independently of `--scale`, set the measured export scale
-with `simple --fv-scale <N>`. A v9+ raw checkpoint saves that value, so it needs
-no respecification; when resuming v8 or earlier, repeat the option or the value
-falls back to the `--scale`-derived value.
+with `simple --fv-scale <N>`. Raw checkpoints of version 9 or later save that
+value, so it needs no respecification. When resuming version 8 or earlier,
+repeat the option; otherwise the value derived from `--scale` is used.
+
+On `layerstack`, WRM training writes no `fv_scale` to the exported network
+unless `--fv-scale <N>` is given; see
+[FV_SCALE](net-to-yaneuraou.md#fv_scale) for setting it afterwards.
 
 `--wdl` (the `lambda` above) blends the target between the WRM win-rate and the
 WDL label ({0, 0.5, 1}). At the default 0 the target is `target_wrm` only; at 1
@@ -68,15 +74,9 @@ With `--wdl-ignore-draws`, positions whose WDL label is `0.5` use the teacher-sc
 
 The WRM loss supports the same [training-only WDL lambda jitter](training-schedule.md#training-jitter).
 
-`--tree-sample-eval-only` trains PSV positions marked by padding bit 1 (byte 39)
-on the score term only (WDL weight 0), regardless of the WDL schedule. It requires
-`--data` in PSV format. Bit 0 retains its independent dual-label gate meaning.
-Records with padding bits other than bit 0 and bit 1 are rejected. Marked positions
-are rejected in external `--test-data` and `--test-tail-positions`.
-With this flag, `--tree-sample-accept F` keeps marked positions from any teacher
-with probability F (from 0 to 1, default 1). Marked positions bypass
-`--keep-rate`, `--min-ply`, `--ply-keep-curve`, `--bucket-keep-rates`, and
-`--mix-keep-rate`.
+For training marked positions on the score term only (`--tree-sample-eval-only`)
+and for the lambda used in validation, see
+[Draws and validation](training-schedule.md#draws-and-validation).
 
 ## Generalized loss form (pow_exp / asymmetry / weight boost)
 
@@ -99,7 +99,7 @@ loss   = sum(loss_i) / sum(weight)                # normalized by the weight sum
 | Option | Default | Role |
 |---|---:|---|
 | `--loss-pow-exp` | 2.0 | Exponent of the error term `\|qf - target\|^pow_exp`. 2.0 is squared error; nnue-pytorch uses 2.5. Must be >= 1 |
-| `--loss-qp-asymmetry` | 0.0 | Extra penalty when the prediction exceeds the target (`qf > target`): that position's loss is multiplied by `1 + this`. 0 is symmetric. Must be >= 0 (a negative value would flip the sign of those positions' gradient) |
+| `--loss-qp-asymmetry` | 0.0 | Extra penalty when the prediction exceeds the target (`qf > target`): that position's loss is multiplied by `1 + this`. 0 is symmetric. Must be >= 0 (a value below -1 would flip the sign of those positions' gradient) |
 | `--loss-weight-boost-w1` | 0.0 | Strength of the per-position weight boost. `0` gives uniform weight 1 (no boost); larger emphasizes decisive positions (`pf` near 0/1). Must be >= 0 |
 | `--loss-weight-boost-w2` | 0.5 | Exponent in the weight formula (curve shape). No effect when `w1` is 0. Must be >= 0 |
 
@@ -132,5 +132,5 @@ value, so its effect on playing strength must likewise be validated with SPRT.
 
 ## Related
 
-- [training Quickstart](training-quickstart.md) — the main options, including `--win-rate-model`
+- [Training quickstart](training-quickstart.md) — the main options, including `--win-rate-model`
 - The experiment.json format is defined by the types in `crates/nnue-train/src/experiment.rs` (rustdoc) — how the WRM parameters are recorded

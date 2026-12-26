@@ -1,10 +1,12 @@
+**English** | [日本語](bench-pos.ja.md)
+
 # End-to-end training benchmark
 
 `nnue-train bench-pos` measures training throughput with real PSV data, the production
 dataloader, progress bucket calculation, and the selected GPU backend. The Rust runner is shared
 by Linux/WSL and native Windows.
 
-This benchmark has a different contract from `nnue-train native-bench`. `native-bench` uses a
+[`nnue-train native-bench`](native-cuda-benchmark.md) measures something else: it uses a
 deterministic in-memory batch to isolate trainer and GPU throughput. `bench-pos` reads real data
 and is intended to catch end-to-end changes in data loading, feature extraction, bucket routing,
 and training.
@@ -13,8 +15,8 @@ and training.
 
 The configuration is split into two files:
 
-- [`bench-pos.toml`](../bench-pos.toml) is tracked and defines the measurement contract and case
-  matrix.
+- [`bench-pos.toml`](../bench-pos.toml) is tracked and defines the measurement conditions and the cases
+  to run.
 - `bench-pos.local.toml` is gitignored and contains machine-specific paths and hardware settings.
 
 Create the local file once:
@@ -42,6 +44,9 @@ coefficient file used by the training setup being measured.
 to ask `nvidia-smi` to lock the graphics clock at its supported maximum. Failure to acquire the
 required permission is reported as a warning and does not abort the benchmark.
 
+`work_dir` is optional. It is the output directory passed to the measured training processes
+(default `target/benchmark-work/bench-pos`).
+
 ## Fixed standard profile
 
 The tracked `standard-v1` profile runs two independent training processes per case. Each process
@@ -56,7 +61,7 @@ The matrix contains:
 - Simple factorized HalfKP CReLU 256x2-32-32, FP32
 - Simple factorized HalfKP CReLU 256x2-32-32, all-optim
 
-Changing the standard contract requires a new profile name. Machine-specific paths, thread count,
+Changing these conditions requires a new profile name. Machine-specific paths, thread count,
 and clock-lock permission do not belong in the tracked profile.
 
 ## Running
@@ -76,10 +81,10 @@ cargo build -p nnue-trainer --release
 target\release\nnue-train.exe bench-pos
 ```
 
-To measure the opt-in cuda-oxide backend on Linux/WSL:
-
-First run `scripts/setup-cuda-oxide.sh` and `scripts/build-kernels.sh` to install
-the required LLVM-based toolchain and generate the PTX loaded at runtime.
+To measure the opt-in cuda-oxide backend on Linux/WSL, first run
+`scripts/setup-cuda-oxide.sh` and `scripts/build-kernels.sh` to install the
+required LLVM-based toolchain and generate the PTX loaded at runtime. Then build
+with the `oxide` feature:
 
 ```sh
 cargo build -p nnue-trainer --release --no-default-features --features oxide
@@ -93,14 +98,17 @@ target/release/nnue-train bench-pos --case layerstack-fp32
 target/release/nnue-train bench-pos --case simple-halfkp-fp32 --case simple-halfkp-all-optim
 ```
 
-Use `--profile` or `--local-config` to select non-default files. The runner rejects a dirty
-working tree unless `--allow-dirty` is passed. Training options inherited from the parent CLI are
-rejected by this subcommand; put measurement and training settings in the tracked profile so they
+Use `--profile` or `--local-config` to select non-default files and `--output-dir` to change where
+reports are written. The runner rejects a dirty working tree unless `--allow-dirty` is passed.
+
+Write these options after `bench-pos`. `--help` also lists the global training options, but this
+subcommand rejects them. Put measurement and training settings in the tracked profile so they
 cannot silently differ between hosts.
 
 ## Results
 
-JSON reports and child-process logs are written below `target/benchmark-results/bench-pos/`.
+JSON reports and child-process logs are written below `target/benchmark-results/bench-pos/` by
+default.
 Reports conform to [`bench-pos-v1.schema.json`](schemas/bench-pos-v1.schema.json).
 Reports include every superbatch value, the measured mean for each run, mean/median/sample standard
 deviation/min/max/CV across runs, the exact training arguments with machine paths redacted, input

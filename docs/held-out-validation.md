@@ -4,19 +4,19 @@
 
 To watch for overfitting and divergence (NaN) without waiting for SPRT
 self-play, add held-out validation: positions that are never used for a
-gradient update. Each superbatch ends with a forward-only pass over them; the
-training log prints `test_loss` / `test_acc` (compact field name for
-console), and `experiment.json` records the same numbers as `test_loss` /
-`test_accuracy`. This is opt-in; for the overall training flow see
-[docs/training-quickstart.md](training-quickstart.md).
+gradient update. By default each superbatch ends with a forward-only pass over
+them. The training log prints the result as `test_loss` / `test_acc`, and
+`experiment.json` records the same numbers as `test_loss` / `test_accuracy`.
+Validation is off unless you select a source below. For the overall training flow
+see the [training quickstart](training-quickstart.md).
 
 ## Three related flags
 
-| Flag | Role | Type |
-|---|---|---|
-| `--test-tail-positions <N>` | Held-out **source**: the last N positions of `--data` itself | source A |
-| `--test-data <PATH>` | Held-out **source**: a separate PSV or HCPE file | source B |
-| `--test-positions <K>` | Maximum positions **evaluated** per superbatch from the chosen source (all when omitted) | evaluation size, shared |
+| Flag | Role |
+|---|---|
+| `--test-tail-positions <N>` | Held-out **source**: the last N positions of `--data` itself |
+| `--test-data <PATH>` | Held-out **source**: a separate PSV or HCPE file |
+| `--test-positions <K>` | Maximum positions **evaluated** per pass, whichever source is chosen (all when omitted) |
 
 `--test-tail-positions` and `--test-data` are alternative held-out sources and
 are mutually exclusive — pick one (or neither, to disable held-out
@@ -25,11 +25,11 @@ usable position in the chosen source (the whole `--test-data` file, or the whole
 reserved tail for `--test-tail-positions`). With `--test-positions`, it uses the
 first usable positions in the source up to that limit. Either way the count is
 rounded down to a multiple of 16 independently of the training batch size, and
-validation requires at least 16 usable positions.
+validation requires at least 16 usable positions. `--score-drop-abs` and
+`--score-clamp-abs` apply to held-out positions as they do to training ones.
 
-The held-out set is read once at startup and the same set is evaluated each
-superbatch. Host memory holds the teacher records themselves, about 40 bytes per
-position (about 40 MB per million positions); features are extracted one batch at
+The held-out set is read once at startup and every pass evaluates the same set.
+Host memory holds the teacher records themselves, about 40 bytes per position (about 40 MB per million positions); features are extracted one batch at
 a time during evaluation. While evaluating, up to two decoded batches are held as well
 (about 50 MB at batch size 65536, or about 250 MB with Threat features). Decoding
 uses up to `--threads` threads. Validation time also grows with the number of
@@ -46,19 +46,16 @@ validated ones. A value above 1 is recorded as `params.validation_rate`.
 - **`--test-tail-positions <N>` (recommended)**: reserve the last N positions
   of `--data` itself. Training reads `[0, file_end - N * R)` and validation
   reads `[file_end - N * R, file_end)`, where R is the record size (40 for
-  PSV, 38 for HCPE); the two ranges are disjoint by
-  construction so contamination cannot occur. One file does both jobs, which
-  removes the need to prepare a separate held-out PSV and to keep two files in
-  sync. The only cost is that training loses N positions from its pool — for
-  `N << total positions` (e.g. 1e6 reserved out of 1e9 trained) this is well
-  under 0.1% and not noticeable.
+  PSV, 38 for HCPE). The ranges never overlap, so no reserved record is
+  trained on. There is no separate held-out file to prepare or keep in sync. The
+  only cost is that training loses N positions from its pool; reserving 1e6 out
+  of 1e9 positions, for example, is about 0.1% and not noticeable.
 - **`--test-data <path>`**: a separate PSV or HCPE file used only for validation. The
   `.hcpe` extension selects the 38-byte Apery / dlshogi format; other extensions
-  use the existing 40-byte PSV reader. Use
-  it when you have a held-out set that is meaningfully independent of `--data`
-  (different generator, different time period, etc.) and you want that
-  independence preserved. For ergonomic reasons alone there is no benefit to
-  splitting `--data` into two files.
+  are read as 40-byte PSV, or as [compressed PSV](compressed-teacher.md) for
+  `.psv.zst`. Use it when you have a held-out set that is meaningfully independent
+  of `--data` (different generator, different time period, etc.). There is no
+  benefit in splitting `--data` into two files only for validation.
 
 ## Example
 
@@ -108,14 +105,16 @@ without retraining. They operate on the `layerstack` subcommand only.
 `--eval-only` still needs a held-out source (`--test-tail-positions` or
 `--test-data`); a `--test-positions` limit, when given, must be at least 16. It does **not** require `--data`
 when the source is `--test-data`; `--test-tail-positions` does, because the
-tail comes from `--data`. The `--init-from` net's feature set (including
-`--threat-profile`) must match the net being loaded.
+tail comes from `--data`. Without `--validation-wdl`, it uses the WDL lambda of the
+last superbatch of the schedule. The feature set (including `--threat-profile`),
+`--ft-out`, `--l1`, `--l2` and `--num-buckets` must match the network being
+loaded. `--ft-weight-qat-start-sb` cannot be combined with `--eval-only`.
 
 `--threat-ablate <spec>` accepts: `all`, `slider-attacker`, `step-attacker`,
 `bigslider-attacker`, `defense` (attacker and target on the same side),
 `attack` (opposite sides), `same-class` (attacker class == target class), or
 `random:<seed>:<dims>` (a reproducible null baseline that zeroes that many
-threat columns at random, to calibrate against the structural specs). Without
+Threat feature indices at random, to compare the other specs against). Without
 `--eval-only` it zeroes the rows and then *trains*, so pair it with
 `--eval-only` for contribution measurement.
 

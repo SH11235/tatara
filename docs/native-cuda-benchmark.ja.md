@@ -1,52 +1,46 @@
-# Native CUDA benchmark
+[English](native-cuda-benchmark.md) | **日本語**
 
-`nnue-train native-bench`は、CUDA C++ backend用の再現可能な固定fixture throughput
-benchmarkである。benchmark条件、計時、run順序、統計、環境情報収集、JSON出力をRustに
-集約し、Linux/WSLとnative Windowsで同じ実装を使う。
+# CUDA C++ backend のベンチマーク
 
-`nnue-train bench-pos`は実データを使ったend-to-end学習を測る。一方`native-bench`は
-決定的なmemory上batchでtrainer/GPU throughputを測り、trainer構築とbatch生成は計時に
-含めない。
+`nnue-train native-bench` は、決まった入力を使って CUDA C++ backend の速さを測る、再現しやすいベンチマークである。計測の条件、時間の測定、実行する順番、統計、環境情報の収集、JSON の出力はすべて Rust で実装しており、Linux/WSL と Windows で同じものを使う。このサブコマンドは、既定のビルドと `oxide-parity` のビルドで使える。
 
-## 固定v1 profile
+[`nnue-train bench-pos`](bench-pos.ja.md) は、実データを使って学習全体の速さを測る。これに対して `native-bench` は、メモリ上に作った決まった batch を使い、trainer と GPU の速さを測る。trainer の構築と batch の作成にかかる時間は含まない。
 
-既定値はbatch 16,384、warm-up 3 step、計測100 step、独立3 run。fixture既定値を変更
-するときは新しいprofile versionを追加する。
+## v1 profile の条件
 
-| Architecture | Fixture |
+既定では、batch サイズは 16,384 で、最初の 3 step をウォームアップに使い、続く 100 step の時間を測る。これを独立に 3 回繰り返す。入力の既定値を変えるときは、profile の版を新しくする。
+
+| アーキテクチャ | 入力と構成 |
 |---|---|
-| LayerStack | `layerstack-halfka-hm-merged-factorized-v1`: factorized HalfKaHmMerged、FT 1536、L1 16、L2 32、ProgressKpAbs trainerと同じ9-bucket形状 |
-| Simple | `simple-halfkp-factorized-v1`: factorized HalfKP、CReLU、FT 256、L1 32、L2 32 |
+| LayerStack | `layerstack-halfka-hm-merged-factorized-v1`: factorizer を使う HalfKaHmMerged、FT 1536、L1 16、L2 32。ProgressKpAbs で学習するときと同じ 9 bucket |
+| Simple | `simple-halfkp-factorized-v1`: factorizer を使う HalfKP、CReLU、FT 256、L1 32、L2 32 |
 
-既定では各architectureについて次の2 precisionを測る。
+既定では、どちらのアーキテクチャでも次の 2 つの精度の設定を測る。
 
-- `fp32`: precision flagをすべてOFF。
-- `all-optim`: TF32、FT weight/output FP16、optimizer state FP16をON。
+- `fp32`: 精度に関するフラグをすべて無効にする。
+- `all-optim`: TF32、FT の重みと出力の FP16、optimizer state の FP16 を有効にする。
 
-precisionの実行順はrunごとに反転する。`compare` modeではcuda-oxideとCUDA C++の順序も
-runごとに反転し、先に実行した側の偏りを一方のbackendへ固定しない。
+精度の設定を測る順番は、回ごとに入れ替える。`compare` モードでは cuda-oxide と CUDA C++ の順番も入れ替え、先に測った側がいつも有利になることを防ぐ。
 
-LayerStack benchmarkは`progress.bin`を読まない。memory上batchのbucket indexを
-round-robin（`row % 9`）で決定的に設定し、trainer/GPU throughputだけを測る。progress
-算出と実データ読み込みまで含める場合は`nnue-train bench-pos`を使う。
+LayerStack の計測では `progress.bin` を読まない。batch の各行に bucket の番号を順番に割り当て（`row % 9`）、trainer と GPU の速さだけを測る。progress の計算と実データの読み込みも含めて測りたいときは `nnue-train bench-pos` を使う。
 
 ## 実行方法
 
-WindowsとLinux/WSLで使えるCUDA C++単体計測:
+CUDA C++ backend だけを測る。Windows と Linux/WSL で使える。
 
 ```sh
 cargo run -p nnue-trainer --release -- \
   native-bench --architecture all --precision all
 ```
 
-PowerShellでは次のように実行する。
+PowerShell では次のように書く。
 
 ```powershell
 cargo run -p nnue-trainer --release -- `
   native-bench --architecture all --precision all
 ```
 
-Linux/WSLで使えるcuda-oxide対CUDA C++比較:
+cuda-oxide と CUDA C++ を比べる。Linux/WSL で使える。
 
 ```sh
 bash scripts/build-kernels.sh
@@ -54,26 +48,23 @@ cargo run -p nnue-trainer --release --no-default-features --features oxide-parit
   native-bench --mode compare --architecture all --precision all
 ```
 
-部分実行には`--architecture layerstack|simple`と`--precision fp32|all-optim`を使う。
-`--batch-size`、`--warmup-steps`、`--steps`、`--runs`で条件を変更でき、その場合JSONの
-`parameters.customized`は`true`になる。
+一部だけを測るときは、`--architecture` に `layerstack` か `simple`、`--precision` に `fp32` か `all-optim` を指定する。
+計測の条件は `--batch-size`、`--warmup-steps`、`--steps`、`--runs` で変えられる。変えた場合は、JSON の `parameters.customized` が `true` になる。
+CUDA デバイスは `--device`（既定 0）、レポートの出力先は `--output-dir` で指定する。
 
-WindowsでC++ build toolが`PATH`にない場合はVisual Studio Developer PowerShellから
-実行する。`nvcc`を含むCUDA toolkitも必要。
+Windows で C++ のビルドツールが `PATH` にない場合は、Visual Studio の Developer PowerShell から実行する。`nvcc` を含む CUDA toolkit も必要である。
 
-Windowsでwarning C4819に続いて`identifier ... is undefined`が出る場合は、NVCCの
-host compilerがUTF-8のkernel sourceを既定code pageとして誤解釈している。現行の
-build scriptはMSVCへ`/utf-8`を自動で渡す。古いcommitを測る場合はDeveloper
-PowerShellで`$env:CL = '/utf-8'`を設定してから同じbenchmark commandを実行する。
+Windows で警告 C4819 に続いて `identifier ... is undefined` というエラーが出る場合は、NVCC が使う C++ コンパイラが、UTF-8 の kernel のソースを既定の文字コードとして読んでいる。現在の build script は MSVC に `/utf-8` を自動で渡す。渡さない build script のコミットを測るときは、Developer PowerShell で `$env:CL = '/utf-8'` を設定してから同じコマンドを実行する。
 
 ## 結果
 
-既定の出力先は`target/benchmark-results/native-cuda/`で、
-[`native-cuda-benchmark-v1.schema.json`](schemas/native-cuda-benchmark-v1.schema.json)に従う。
-各run、mean/median/sample SD/min/max、backendのpaired delta、all-optim/FP32 speedup、
-展開済みprecision flag、commit/dirty、platform（Windows/WSL/Linux）、GPU、driver、CUDA toolkit、rustc、Cargo
-feature、完全なcommand lineを記録する。
+レポートは、既定では `target/benchmark-results/native-cuda/` に保存する。形式は [`native-cuda-benchmark-v1.schema.json`](schemas/native-cuda-benchmark-v1.schema.json) で定義している。レポートには次の内容が入る。
 
-既定ではdirty worktreeを拒否する。開発中は`--allow-dirty`を使えるが、JSONには
-`dirty: true`が残る。raw reportはgitignore済みの`target/`に置く。結果を共有する際は、
-tataraのコミットと実行したコマンドを併記する。
+- 各回の値と、平均、中央値、標本標準偏差、最小値、最大値
+- 同じ回どうしで比べた backend の差と、FP32 に対する all-optim の速度の比
+- 精度に関するフラグの内訳と、コマンドラインの全体
+- コミットと未コミットの変更の有無、Cargo の feature
+- プラットフォーム（Windows、WSL、Linux）、GPU、ドライバ、CUDA toolkit、rustc
+
+コミットしていない変更があると、既定では計測を始めない。開発中は `--allow-dirty` を付けて測れるが、レポートには `dirty: true` が残る。
+レポートは git の管理対象外の `target/` に置かれる。結果をほかの人に伝えるときは、tatara のコミットと実行したコマンドを添える。

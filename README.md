@@ -7,29 +7,30 @@
 **A fast Rust trainer for shogi NNUE evaluation networks.**
 
 tatara trains shogi NNUE (Efficiently Updatable Neural Network) evaluation
-networks on NVIDIA GPUs. The trainer, data pipeline, and CUDA Driver API runtime
-are written in Rust, while the native GPU backend compiles hand-fused CUDA C++
-kernels with NVCC into an embedded fat binary.
+networks on NVIDIA GPUs. The trainer, data pipeline, and GPU host runtime are
+written in Rust. The GPU kernels are hand-fused CUDA C++, compiled by NVCC and
+embedded in the executable.
 
-The default `native` feature uses only the NVCC-built kernels and
-portable Rust host runtime. The
-[cuda-oxide](https://github.com/NVlabs/cuda-oxide) Rust → PTX backend remains
-available as an opt-in numerical and performance oracle. Keeping both paths
-preserves the GPU/CPU equivalence-test coverage used to validate the native
-backend. The `oxide-parity` feature enables parity and benchmark comparisons
-across both device backends; invoke it with
-`--no-default-features --features oxide-parity`. It builds the NVCC fat binary
-only, so generate the cuda-oxide PTX first with
-`bash scripts/build-kernels.sh` (see
-[docs/native-cuda-benchmark.md](docs/native-cuda-benchmark.md)).
+To get started, follow the [setup guide](docs/setup.md) and then the
+[training quickstart](docs/training-quickstart.md).
 
-Hand-fusing the GPU kernels makes it **very fast** — the measured cuda-oxide
-backend out-throughputs its upstream CUDA C++ trainer
-[bullet-shogi](https://github.com/SH11235/bullet-shogi), while the native backend
-keeps the same fused training design.
+*tatara (踏鞴), the traditional Japanese furnace that smelts iron sand (raw
+material) into tamahagane steel — forging a net out of raw data.*
+
+> **NVIDIA only** — both GPU backends target NVIDIA CUDA; ROCm / AMD is out of
+> scope. To train comparable shogi NNUE nets on an AMD GPU, see the upstream
+> [bullet-shogi](https://github.com/SH11235/bullet-shogi), which has both CUDA
+> and HIP backends.
+
+## Speed
+
+Hand-fusing the GPU kernels makes training **very fast**. The figures below
+compare the cuda-oxide backend with the upstream CUDA C++ trainer
+[bullet-shogi](https://github.com/SH11235/bullet-shogi); the default backend uses
+the same fused training design (see [GPU backends](#gpu-backends)).
 
 **cuda-oxide vs bullet-shogi (measured on RTX 3080 Ti)**: for LayerStack, even the
-bit-identical default path is **+37%**, and stacking the opt-in FP16 modes reaches
+bit-identical default path is **+37%**, and adding the opt-in FP16 modes reaches
 up to **~2.1×**. For Simple (HalfKP `512x2-8-64`) it is around **+20%** on the
 default and around **+55%** with `--all-optim` (FP16/TF32).
 
@@ -41,6 +42,12 @@ default and around **+55%** with `--all-optim` (FP16/TF32).
 | LayerStack `--ft-out 1536` (`halfka-hm-merged`) | 2.45M → 3.13M (+28%) | 0.99M → 1.59M (+61%) |
 | LayerStack `--ft-out 768` (`halfka-hm-merged`) | 4.24M → 5.10M (+20%) | 2.05M → 2.97M (+45%) |
 | Simple `256x2-32-32` (`halfkp`) | 11.29M → 13.37M (+18%) | 7.30M → 10.10M (+38%) |
+
+`--all-optim` lowers the numerical precision (FP16 / TF32) and can shift playing
+strength, so it is off by default. LayerStack also has separate options for faster
+GPU code paths, starting with `--gpu-fast-paths`. See
+[Training speed](docs/training-speed.md) for what each option changes and
+which ones to try first.
 
 Measurement command (teacher-data / progress paths are environment-specific;
 compare pos/s with and without `--all-optim`):
@@ -62,44 +69,51 @@ cargo run --release --bin nnue-train -- \
   simple --arch 256x2-32-32
 ```
 
-The simple trainer only supports the win-rate-model loss (its int8 output
-layer cannot represent the centipawn-scale output that the plain sigmoid loss
-converges to). The `--wrm-*` values above degenerate the WRM to a plain
-sigmoid, so this configuration uses the same value for `--scale`, every
-`--wrm-*-scaling`, and `--wrm-nnue2score`. When `simple --fv-scale` is omitted,
-`--scale` must equal `--wrm-nnue2score` whether or not weights are loaded. The
-exported `fv_scale` comes from a v9+ `--resume` checkpoint when available, then
-from the `--init-from` input net, and otherwise from
-`round(127 × QB / --scale)`. Set `simple --fv-scale <N>` to always write `N` and
-waive that equality requirement. A v9+ checkpoint preserves the value without
-respecifying it; when resuming a v8 or earlier checkpoint, repeat an override or
-the value falls back to the `--scale`-derived value.
+The simple trainer only supports the win-rate-model loss: its int8 output layer
+cannot represent the centipawn-scale output that the plain sigmoid loss converges
+to. The `--wrm-*` values above reduce the WRM to a plain sigmoid, which is why
+`--scale`, every `--wrm-*-scaling`, and `--wrm-nnue2score` share the same value.
 
-The derived value is a nominal scale based on the training labels, not
-necessarily the playing-strength optimum. Determine the optimum through games
-and bake it in with `--fv-scale`, or set the engine-side option.
+### `fv_scale` of a simple net
 
-*tatara (踏鞴), the traditional Japanese furnace that smelts iron sand (raw
-material) into tamahagane steel — forging a net out of raw data.*
+`fv_scale` is written to the exported net and tells the engine how to convert the
+net output to centipawns. It is resolved in this order:
 
-> **NVIDIA only** — both GPU backends target NVIDIA CUDA; ROCm / AMD is out of
-> scope. To train comparable shogi NNUE nets on an AMD GPU, see the upstream
-> [bullet-shogi](https://github.com/SH11235/bullet-shogi), which has both CUDA
-> and HIP backends.
+1. `simple --fv-scale <N>`, when given
+2. The value saved in the `--resume` checkpoint (v9 or later)
+3. The value of the `--init-from` input net
+4. `round(127 × QB / --scale)`
+
+Without `--fv-scale`, `--scale` must equal `--wrm-nnue2score`, whether or not
+weights are loaded. A v9+ checkpoint keeps the value, so you do not need to repeat
+`--fv-scale` on resume. When resuming a v8 or earlier checkpoint, repeat it;
+otherwise the value falls back to the one derived from `--scale`.
+
+The derived value is a nominal scale based on the training labels and is not
+necessarily the best for playing strength. Find the best value through games, then
+write it to the net with `--fv-scale` or set the engine-side option.
 
 ## What you can train
 
-A trained NNUE is defined by two independent choices: the **architecture**
-(a subcommand), which fixes the network structure, and the **input feature set**
-(`--feature-set`), which fixes how a board position is turned into an input
-vector.
+You choose two things independently: the **architecture** (a subcommand), which
+fixes the network structure, and the **input feature set** (`--feature-set`), which
+fixes how a board position is turned into an input vector.
 
 ### Architecture
 
 | Architecture | Subcommand | Structure |
 |---|---|---|
-| **LayerStack** | `layerstack` | Specializes the output layer per position bucket. `--bucket-mode progresskpabs` uses progress coefficients and 1–64 buckets, 8 by default (`progresskpabsq16` is the same routing with integer Q16 arithmetic); `--bucket-mode kingrank9` uses YaneuraOu KingRank9 with exactly 9 buckets (selected when `--num-buckets` is omitted) and no progress coefficients. FT output `--ft-out` (default 1536) → `--l1` (default 16) → `--l2` (default 32) |
+| **LayerStack** | `layerstack` | Uses separate output layers for each position bucket, the same idea as Stockfish's LayerStacks. FT output `--ft-out` (default 1536) → `--l1` (default 16) → `--l2` (default 32) |
 | **Simple** | `simple` | A plain NNUE with no bucket split (FT → 2 hidden layers → single output). Layer dimensions are set with `--arch <l1>x2-<l2>-<l3>` (`l1` = FT output, `l2`/`l3` = hidden layers; default `256x2-32-32`); activation crelu / screlu / pairwise |
+
+LayerStack chooses the bucket of a position with `--bucket-mode`:
+
+| `--bucket-mode` | How the bucket is chosen | Number of buckets |
+|---|---|---|
+| `progresskpabs` (default) | Game progress estimated with the coefficients in `progress.bin` | 1–64 (default 8) |
+| `progresskpabsq16` | The same rule with integer Q16 arithmetic | 1–64 (default 8) |
+| `kingrank9` | YaneuraOu KingRank9; no progress coefficients | 9 |
+| `spec` | The king ranks and major pieces in hand given by `--bucket-spec`; no progress coefficients | Set by the spec (up to 64) |
 
 ### Input feature set
 
@@ -118,63 +132,99 @@ The default `halfka-hm-merged` applies to shogi the same design as Stockfish's
 **HalfKAv2_hm** (left-right king-square mirroring + own-king/enemy-king features
 sharing one slot).
 
-A separate binary, `progress-kpabs-train`, is a KP-abs progress trainer that
-produces `progress.bin`, the bucket coefficients for LayerStack. The approach of
+On LayerStack, `--threat-profile` adds Threat features (one piece attacking
+another) to this set, and `--effect-bucket` splits each feature by EffectBucket.
+The two cannot be combined.
+
+### Game-progress coefficients
+
+A separate binary, `progress-kpabs-train`, produces `progress.bin`, the
+game-progress coefficients for the LayerStack buckets
+([how to prepare it](docs/progress-bin.md)). The approach of
 learning game progress and assigning it to output buckets is based on an idea
 from [a post by nodchip](https://nodchip.hatenablog.com/entry/2026/02/04/000000).
 
 ## Setup
 
-### Requirements
+- **OS** — Linux has first-class support. On Windows, use WSL2; native Windows
+  works experimentally. macOS cannot build the GPU crates
+- **NVIDIA GPU** — see the
+  [supported GPU matrix](docs/setup.md#supported-gpu-matrix)
+- **CUDA Toolkit 12.x** including NVCC (verified with 12.9)
+- **Rust nightly** — pinned in `rust-toolchain.toml` and installed automatically
+  by rustup
 
-- **OS** — Linux is first-class; Windows is supported via WSL2, with experimental
-  native Windows support through `native`; macOS cannot build the GPU
-  crates
-- **NVIDIA GPU** (see the backend-specific support matrix in `docs/setup.md`)
-- **CUDA Toolkit 12.x** (verified with 12.9)
-- **NVCC** for the default `native` backend; **LLVM 21+** and
-  `cargo-oxide` for the opt-in cuda-oxide oracle
-- **Rust nightly** (pinned in `rust-toolchain.toml`)
+The [setup guide](docs/setup.md) covers installation for each OS, the build, and
+the smoke test. The [training quickstart](docs/training-quickstart.md) covers
+running a training run.
 
-For the native CUDA C++ build command, cuda-oxide setup, detailed per-OS
-instructions, and the supported-GPU matrix, see [docs/setup.md](docs/setup.md).
+### GPU backends
 
-### Build and train
+| Cargo feature | Backend | Use |
+|---|---|---|
+| `native` (default) | CUDA C++ kernels built by NVCC and a portable Rust host runtime | Training |
+| `oxide` | The [cuda-oxide](https://github.com/NVlabs/cuda-oxide) Rust → PTX backend | Reference for checking the numerics and speed of the default backend |
+| `oxide-parity` | Both | Comparing the two in one executable |
 
-For building the kernels and running the smoke test, see
-[docs/setup.md](docs/setup.md); for how to run training, see
-[docs/training-quickstart.md](docs/training-quickstart.md).
+Select a non-default one with `--no-default-features --features <name>`. `oxide` and
+`oxide-parity` also need LLVM 21+, Clang, `cargo-oxide`, and kernels built with
+`bash scripts/build-kernels.sh`; see
+[the cuda-oxide setup](docs/setup.md#optional-the-cuda-oxide-backend) and
+[Native CUDA benchmark](docs/native-cuda-benchmark.md).
 
 ## Documentation
 
-- [Partial Threat width](docs/partial-threat-width.md): train and export compact Threat rows mapped to both pairwise FT halves.
+**Getting started**
 
-- [Dense QAT continuation](docs/dense-qat.md): compare ordinary and quantization-aware tails from the same raw checkpoint.
+- [Setup guide](docs/setup.md) — installation for each OS, the build, supported
+  GPUs, and how the CUDA Toolkit is found
+- [Training quickstart](docs/training-quickstart.md) — training examples for each
+  architecture, the main options, and how to stop and resume
 
-- [Setup guide](docs/setup.md) — per-OS guidance, native CUDA / cuda-oxide build
-  setup, supported-GPU matrix, CUDA toolkit root resolution
-- [Training quickstart](docs/training-quickstart.md) — per-architecture training
-  examples + key CLI options + resume / checkpoint workflow
+**Preparing data**
+
 - [Game-progress buckets: preparing `progress.bin`](docs/progress-bin.md) —
-  training the LayerStack bucket coefficients and surveying the bucket split
-- [End-to-end training benchmark](docs/bench-pos.md) — reproducible real-data
-  throughput measurement on Linux/WSL and native Windows
-- [Compressed PSV teachers](docs/compressed-teacher.md) — converting PSV to
+  training the LayerStack bucket coefficients and checking the bucket split
+- [Compressed PSV teachers](docs/compressed-teacher.md) — converting a PSV to
   `.psv.zst` with `psv-zstd` and training on it without decompressing to disk
-- [Held-out validation](docs/held-out-validation.md) — `test_loss` / `test_acc`
-  setup, choosing the held-out source, and reading the metrics
-- [FT precision diagnostics](docs/precision-diagnostics.md) — sampled moment
-  storage errors and master / forward-copy changes at selected training steps
-- [Training schedules](docs/training-schedule.md) — scheduling the learning rate
+
+**Training options**
+
+- [Training speed](docs/training-speed.md) — the options that shorten training,
+  the order to try them in, and what each one changes
+- [Training schedules](docs/training-schedule.md) — changing the learning rate
   (`--lr-schedule`) and the WDL lambda (`--wdl` / `--start-wdl` / `--end-wdl`)
-  across a run
-- [Fused kernel catalog](docs/kernels/fused-pattern-catalog.md) — which kernel
-  does what
-- [Arch string](docs/arch-string.md) — how the architecture-description string
-  embedded in the quantised `.bin` header is assembled and checked at load time
-  (Japanese only)
-- [Converting between tatara and YaneuraOu LayerStack nets](docs/net-to-yaneuraou.md) —
-  `net_to_yo` / `net_from_yo` usage, supported architecture, and binary layout (Japanese only)
+  during a run
+- [Tuning the WRM loss](docs/wrm-loss-tuning.md) — the win-rate conversion used by
+  `--win-rate-model` and its options
+- [Held-out validation](docs/held-out-validation.md) — enabling `test_loss` /
+  `test_acc`, choosing the held-out positions, and reading the metrics
+- [Partial Threat width](docs/partial-threat-width.md) — narrowing only the Threat
+  weights while keeping the piece FT width, and the exported format
+- [Dense QAT](docs/dense-qat.md) — training the LayerStack dense layers through the
+  integer arithmetic used at inference (`--qat dense`)
+- [FT precision diagnostics](docs/precision-diagnostics.md) — measuring the FP16
+  storage error of the optimizer moments and the FT weight changes at chosen steps
+
+**Using and converting nets**
+
+- [Converting tatara nets to YaneuraOu](docs/net-to-yaneuraou.md) — `net_to_yo`,
+  the supported architectures, and the file layout
+- [Converting YaneuraOu nets to tatara](docs/net-from-yaneuraou.md) — `net_from_yo`
+  and the inputs it cannot convert
+- [Arch string](docs/arch-string.md) — the string in the quantised `.bin` header
+  that describes the architecture, and how it is checked at load time
+
+**Benchmarks and reference**
+
+- [End-to-end training benchmark](docs/bench-pos.md) — measuring training speed on
+  real data with `bench-pos`
+- [Native CUDA benchmark](docs/native-cuda-benchmark.md) — measuring GPU speed on
+  fixed in-memory data with `native-bench`
+- [Trainer build provenance](docs/trainer-build-provenance.md) — which commit and
+  build settings produced a training run
+- [Fused kernel catalog](docs/kernels/fused-pattern-catalog.md) — what each GPU
+  kernel does (Japanese only)
 
 ## Using the trained net
 
@@ -183,8 +233,10 @@ The quantised `.bin` that tatara produces is designed to be loaded by the
 SCReLU / Pairwise activations are specific to this project, so other shogi
 engines such as YaneuraOu cannot necessarily load it as-is; depending on the
 architecture, some nets need additional inference code before they can be
-loaded. A supported LayerStack net can be converted to and from the YaneuraOu
-format with [`net_to_yo` / `net_from_yo`](docs/net-to-yaneuraou.md).
+loaded. A supported LayerStack net can be converted to the YaneuraOu format with
+[`net_to_yo`](docs/net-to-yaneuraou.md) and back with
+[`net_from_yo`](docs/net-from-yaneuraou.md).
+
 Pre-trained reference nets are attached to the
 [GitHub Releases](https://github.com/SH11235/tatara/releases). To train your
 own net, see the [setup guide](docs/setup.md).
@@ -213,7 +265,7 @@ own net, see the [setup guide](docs/setup.md).
 | **RAdam / Ranger** | Rectified Adam / Ranger optimizer (Ranger = RAdam + lookahead) |
 | **WRM** | Win-rate model loss (from bullet `--win-rate-model`) |
 | **WSD** | Warmup-stable-decay — a learning-rate schedule that warms up, holds the peak, and decays at the end (`--lr-schedule wsd`); see [docs/training-schedule.md](docs/training-schedule.md#warmup-stable-decay-wsd) |
-| **QA / QB / FV_SCALE** | Quantisation scale constants. QA = the FT weight / bias quantisation multiplier (on the `simple` architecture it is set by the activation: 127 for CReLU / Pairwise, 255 for SCReLU); QB = dense-weight scale (64). FV_SCALE converts the net output back to a centipawn evaluation. On `simple`, activation outputs are always on a 127 scale, so the default is `round(127 × QB / training scale)`; `--fv-scale` overrides it, while omission retains the value from a v9+ resume checkpoint, then from an `--init-from` input net |
+| **QA / QB / FV_SCALE** | Quantisation scale constants. QA = the FT weight / bias quantisation multiplier (on `simple` it is set by the activation: 127 for CReLU / Pairwise, 255 for SCReLU; on LayerStack it is 127 by default and can be set to 255 with `--ft-qa`); QB = dense-weight scale (64). FV_SCALE converts the net output back to a centipawn evaluation. On `simple`, activation outputs are always on a 127 scale, so the default is `round(127 × QB / training scale)`; `--fv-scale` overrides it, while omission retains the value from a v9+ resume checkpoint, then from an `--init-from` input net |
 | **WDL** | Win/Draw/Loss — the game-result target (1.0 / 0.5 / 0.0) blended against the teacher score by the WDL lambda; see [docs/training-schedule.md](docs/training-schedule.md) |
 | **WLD** | Win/Loss/Draw — the game result that the `--wld-skip` sampling option compares with the target score |
 | **FNV-1a** | Fowler–Noll–Vo hash, variant 1a — a simple non-cryptographic hash. The trainer uses its 64-bit form for the recipe fingerprint stored in resume checkpoints |

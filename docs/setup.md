@@ -2,36 +2,179 @@
 
 # Development environment setup
 
-tatara defaults to CUDA C++ kernels built by NVCC and a portable Rust CUDA
-Driver API host runtime. The cuda-oxide Rust → PTX path remains available as an
-opt-in oracle for numerical and performance parity.
+By default, tatara trains with CUDA C++ kernels that NVCC compiles into the
+executable and a portable Rust host runtime built on the CUDA Driver API. This
+page covers that default (`native`) build first. The cuda-oxide Rust → PTX
+backend is optional; it exists to check the numerics and speed of the default
+backend, and you do not need it for training. Its setup is in
+[Optional: the cuda-oxide backend](#optional-the-cuda-oxide-backend).
 
 ## Supported OSes
 
 | OS | Status | Steps |
 |---|---|---|
-| Linux | First-class support (verified on Ubuntu 22.04 / 24.04) | Follow the steps in this file directly |
-| Windows | The default CUDA C++ backend supports WSL2; native Windows support is experimental | For native Windows see "Native Windows (experimental)"; for WSL2 see "Preparing Windows (WSL2)" |
+| Linux | First-class support (verified on Ubuntu 22.04 / 24.04) | [Build on Linux or WSL2](#build-on-linux-or-wsl2) |
+| Windows (WSL2) | Supported | [Preparing Windows (WSL2)](#preparing-windows-wsl2), then the Linux steps |
+| Windows (native) | Experimental; default backend only | [Native Windows (experimental)](#native-windows-experimental) |
 | macOS | GPU builds unsupported | Work on a remote Linux machine with an NVIDIA GPU (see below) |
 
-cuda-oxide and this repo's GPU crates require an **NVIDIA GPU + the CUDA
-Toolkit**. macOS cannot host an NVIDIA GPU and the CUDA Toolkit is not available
-for it (neither Apple Silicon nor Intel Macs), so macOS alone cannot build the
-GPU crates (`gpu-runtime` / `bins/*`). To develop from macOS, build and train on
-a remote Linux machine with an NVIDIA GPU (an in-house server or a GPU cloud
-instance) and use your local macOS for SSH / editing. Editing a CPU-only crate
-(`shogi-format` / `shogi-features` / `nnue-format`, etc.) on its own and running
-`cargo test -p <crate>` works on macOS, but running `cargo build` across the
-whole workspace fails on the CUDA-dependent builds.
+The GPU crates (`gpu-runtime`, `bins/nnue_train`, `bins/progress_kpabs_train`)
+require an **NVIDIA GPU + the CUDA Toolkit**. macOS has neither (on Apple
+Silicon or Intel Macs), so it cannot build them. To develop from macOS, build
+and train on a remote Linux machine with an NVIDIA GPU (your own server or a GPU
+cloud instance) and use the Mac for SSH and editing. The CPU-only crates
+(`shogi-format` / `shogi-features` / `nnue-format`, etc.) do not depend on CUDA:
+you can edit them on macOS and run `cargo test -p <crate>`. A `cargo build` of
+the whole workspace fails at the CUDA-dependent crates.
+
+## System requirements
+
+| Item | Requirement | Notes |
+|---|---|---|
+| OS | Linux / WSL2; native Windows for the default backend (experimental) | See [Supported OSes](#supported-oses) |
+| GPU | **Official: Ampere+ (sm_80+)**. Turing (sm_75) also works; with cuda-oxide it needs `CUDA_OXIDE_TARGET=sm_75` | See the [supported GPU matrix](#supported-gpu-matrix) |
+| CUDA Toolkit | 12.x (12.9 verified), with an NVCC that supports compute_75 or later | Uses nvcc and **libcublas**. cuda-oxide also uses libNVVM and nvJitLink |
+| Rust | nightly-2026-04-03 | Pinned by `rust-toolchain.toml`. The trainer uses the nightly `f16` type, and cuda-oxide requires this exact version |
+| LLVM (cuda-oxide only) | **21 or later; 22 recommended** | apt.llvm.org provides LLVM 20/21/22 for both jammy and noble |
+| Clang (cuda-oxide only) | **clang-21 or 22** + `libclang-common-{21,22}-dev` | Needed by bindgen in `cuda-bindings` |
+
+## Build on Linux or WSL2
+
+Install the CUDA Toolkit 12.x first (on WSL2, follow
+[Preparing Windows (WSL2)](#preparing-windows-wsl2)) and check that `nvidia-smi`
+and `nvcc --version` work.
+
+### Install Rust
+
+If `rustup` is not yet on the host, install it:
+
+```bash
+wget -qO- https://sh.rustup.rs | sh -s -- -y --default-toolchain none
+. "$HOME/.cargo/env"   # adds ~/.cargo/bin to PATH for the current shell
+```
+
+`--default-toolchain none` skips choosing a host-wide default toolchain. The
+first `cargo` invocation inside the repository installs the nightly pinned in
+`rust-toolchain.toml` together with the `rust-src` / `rustc-dev` /
+`rust-analyzer` / `clippy` / `llvm-tools` components:
+
+```bash
+cd /path/to/tatara
+rustup show active-toolchain   # triggers the pinned-nightly install on first run
+```
+
+### Build and run the smoke test
+
+```bash
+cargo build -p nnue-trainer --release
+cargo run -p nnue-trainer --release -- simple
+```
+
+The second command checks the forward and backward passes on the GPU without
+training data. It has succeeded when the last line starts with
+`[smoke/simple] PASSED`. You can now go to the [training quickstart](training-quickstart.md).
+
+## Choosing the GPU target of the default build
+
+The build selects the lowest compute capability reported by `nvidia-smi` and
+embeds both machine code and PTX for that target. The driver loads compatible
+machine code directly; on other supported GPUs it compiles the PTX at load time.
+
+- If the GPU is newer than the installed toolkit, the target is lowered to the
+  highest architecture listed by `nvcc --list-gpu-arch`.
+- If the GPU or the architecture list cannot be read, the build prints a warning
+  and targets compute capability 75.
+- Set `TATARA_CUDA_COMPUTE` (for example `75` or `120`) only to override this
+  selection.
+- Cargo does not notice a GPU change. After replacing the GPU or moving
+  `target/` to another machine, run `cargo clean -p cuda-native-runtime` and
+  rebuild.
+
+## Resolving the CUDA toolkit root
+
+No configuration is needed when the CUDA Toolkit is in a standard location.
+
+**NVCC** (default build) is taken from the first of these that exists:
+
+1. The path in the `NVCC` environment variable
+2. `bin/nvcc` under `CUDA_TOOLKIT_PATH`, `CUDA_HOME`, then `CUDA_PATH`
+3. On Linux, `/usr/local/cuda/bin/nvcc`, then the last `/usr/local/cuda-*` in name order
+4. `nvcc` on `PATH`
+
+**cuBLAS** is linked dynamically by `bins/nnue_train`, which uses
+`cublasSgemm_v2` for dense matrix products. The build looks for a toolkit root in
+this order:
+
+1. `CUDA_TOOLKIT_PATH` (a legacy alias, read only at build time)
+2. `CUDA_HOME`
+3. `CUDA_PATH`
+4. `/usr/local/cuda` → `/usr/local/cuda-13.2` → `/usr/local/cuda-12.9` → `/opt/cuda`
+
+It uses the first root that has `lib64/libcublas.so` or `lib64/libcublas.so.12`
+(on Windows, `lib\x64\cublas.lib`). If none has it, the build prints a
+`cargo:warning` and falls back to `/usr/local/cuda/lib64` (on Windows,
+`lib\x64` under `CUDA_PATH`); the build then stops only if the linker cannot find
+cuBLAS.
+
+If the toolkit is in a non-standard location:
+
+```bash
+export CUDA_HOME=/path/to/cuda-12.9
+# or, to affect only the build:
+export CUDA_TOOLKIT_PATH=/path/to/cuda-12.9
+```
+
+These variables do not tell the OS where to load the cuBLAS library from at run
+time. If the trainer cannot load `libcublas.so`, add the toolkit's `lib64` to the
+dynamic linker's search path, for example with `LD_LIBRARY_PATH`.
+
+With the cuda-oxide backend, the trainer also looks for `libdevice.10.bc` at run
+time: at the path in `CUDA_OXIDE_LIBDEVICE`, then under the roots in the list
+above except `CUDA_TOOLKIT_PATH`.
+
+## Supported GPU matrix
+
+| Generation | sm | Representative GPUs | Default build | cuda-oxide with `CUDA_OXIDE_TARGET=sm_XX` |
+|---|---|---|---|---|
+| Pascal | sm_60/61 | GTX 10xx, P100 | Untested (the kernels require compute capability 6.0+ for double `atomicAdd` and nothing beyond that) | Untested (LLVM IR compatibility also unverified) |
+| Volta | sm_70 | V100, Titan V | Untested | May work (untested) |
+| Turing | sm_75 | RTX 2070 SUPER, GTX 16xx, T4 | ✅ | ✅ Verified |
+| Ampere | sm_80 | A100, A30 | ✅ | Not needed |
+| Ampere | sm_86 | RTX 3080 Ti, RTX 30xx, A40, A10 | ✅ Verified (primary) | Not needed |
+| Ada | sm_89 | RTX 40xx | ✅ | Not needed |
+| Hopper | sm_90 | H100, H200 | ✅ | Not needed |
+| Blackwell | sm_100/120 | B100, B200, RTX 50xx | ✅ Built for the GPU when the installed NVCC supports it, otherwise for the highest architecture that NVCC supports | Not needed |
+
+## Preparing Windows (WSL2)
+
+WSL2 sees the NVIDIA GPU through CUDA, so the Linux steps in this file work
+inside it. cuda-oxide requires WSL2: its
+[installation documentation](https://nvlabs.github.io/cuda-oxide/getting-started/installation.html)
+states that it targets Linux only and does not support Windows, and it depends
+directly on the rustc internal ABI. Upstream tests it on Ubuntu 24.04.
+
+1. **Install the NVIDIA GPU driver on the Windows host.** WSL2's CUDA uses the
+   Windows-side driver; do not install a GPU driver inside WSL2.
+2. **Install WSL2 and Ubuntu.** In PowerShell (as administrator):
+
+   ```powershell
+   wsl --install -d Ubuntu-24.04
+   ```
+
+3. **Confirm that `nvidia-smi` shows the GPU inside WSL2.** If it does not, update
+   the Windows-side driver and the WSL kernel (`wsl --update`).
+4. **Install the CUDA Toolkit inside WSL2.** From NVIDIA's "CUDA on WSL"
+   distribution, install only `cuda-toolkit-12-x`. Do not install the driver
+   (`cuda-drivers`); it is on the Windows side.
+5. Continue with [Build on Linux or WSL2](#build-on-linux-or-wsl2) in the WSL2
+   shell.
 
 ## Native Windows (experimental)
 
-The `native` feature does not use cuda-oxide. It launches NVCC-built
-CUDA C++ kernels through a portable Rust
-CUDA Driver API runtime. The build, GPU smoke tests, and one native trainer step
-have been verified on Windows 11 with an RTX 5090, driver 596.36, CUDA Toolkit
-12.9.86, Visual Studio 2022 (MSVC 19.44), and Rust nightly-2026-04-03. This is
-currently the default backend, but its native Windows support is experimental.
+The default backend also builds and runs on Windows without WSL2. The build, GPU
+smoke tests, and one trainer step have been verified on Windows 11 with an
+RTX 5090, driver 596.36, CUDA Toolkit 12.9.86, Visual Studio 2022 (MSVC 19.44),
+and Rust nightly-2026-04-03.
 
 ### Prerequisites
 
@@ -41,8 +184,8 @@ currently the default backend, but its native Windows support is experimental.
    with C++". Use Developer PowerShell for VS 2022 if `cl.exe` is not visible
    from a regular PowerShell session. When building from Git Bash or scripts,
    call the `vcvars64.bat` shipped with Visual Studio first, then run cargo in
-   the same cmd session — environment changes are per-process, so running it
-   in a separate window has no effect:
+   the same cmd session. Environment changes are per-process, so running it in a
+   separate window has no effect:
 
    ```bat
    @echo off
@@ -50,10 +193,9 @@ currently the default backend, but its native Windows support is experimental.
    cargo build -p nnue-trainer --release --target-dir target/native
    ```
 
-   Save this as a .cmd file and run it, or type the two lines into a cmd
+   Save this as a .cmd file and run it, or type the last two lines into a cmd
    window (replace `Community` with your edition: Professional, Enterprise, or
-   BuildTools). Builds
-   without `cl.exe` on PATH fail with
+   BuildTools). Builds without `cl.exe` on PATH fail with
    `NVCC failed for kernels/native_kernels.cu with status exit code: 1`; the
    underlying `nvcc fatal : Cannot find compiler 'cl.exe' in PATH` is only
    visible with `-vv`.
@@ -61,15 +203,15 @@ currently the default backend, but its native Windows support is experimental.
    pinned nightly from `rust-toolchain.toml`.
 4. On Windows 11 with Smart App Control enabled, unsigned build-script and test
    executables generated by Cargo may be blocked with OS error 4551. On a
-   development machine used continuously for native Rust work, turn off Smart
-   App Control under Windows Security → App & browser control. Microsoft
-   Defender and Memory integrity can remain enabled. Turning off Smart App
-   Control normally cannot be reversed without resetting or reinstalling
-   Windows; leave it enabled if you only develop through WSL2.
+   machine used continuously for native Rust development, turn off Smart App
+   Control under Windows Security → App & browser control. Microsoft Defender
+   and Memory integrity can remain enabled. Smart App Control normally cannot be
+   turned back on without resetting or reinstalling Windows; leave it enabled if
+   you only develop through WSL2.
 
 Open a new terminal after installing the prerequisites. To continue in the
-current Developer PowerShell session, set both the toolkit root and DLL search
-path explicitly:
+current Developer PowerShell session, set both the toolkit root and the DLL
+search path explicitly:
 
 ```powershell
 $env:CUDA_PATH = 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.9'
@@ -81,20 +223,21 @@ rustc -Vv
 cargo -V
 ```
 
-Also confirm that `CUDA_PATH\lib\x64\cuda.lib` and `cublas.lib` exist. Setting
-`CUDA_PATH` without adding `CUDA_PATH\bin` to `PATH` lets the build succeed but
-causes the trainer to fail at startup with `STATUS_DLL_NOT_FOUND (0xc0000135)`
-when it loads the cuBLAS DLL.
+Also confirm that `CUDA_PATH\lib\x64\cuda.lib` and `cublas.lib` exist. If you set
+`CUDA_PATH` without adding `CUDA_PATH\bin` to `PATH`, the build succeeds but the
+trainer fails at startup with `STATUS_DLL_NOT_FOUND (0xc0000135)` because it
+cannot find the cuBLAS DLL.
 
-The CUDA C++ kernel source contains UTF-8 comments. On Windows, the repository
-build script automatically passes `/utf-8` to NVCC's MSVC host compiler. When
-building an older commit or compiling the source directly, warning C4819
-followed by `identifier ... is undefined` means MSVC interpreted the source as
-the CP932 code page. Set `$env:CL = '/utf-8'` in Developer PowerShell and retry.
+The CUDA C++ kernel source contains UTF-8 comments. On Windows, the build script
+passes `/utf-8` to NVCC's host compiler (MSVC) automatically. When building an
+older commit or compiling the source directly, warning C4819 followed by
+`identifier ... is undefined` means that MSVC read the source in the CP932 code
+page. Set `$env:CL = '/utf-8'` in Developer PowerShell and retry.
 
 ### Build and smoke tests
 
-The default feature set selects only `native`:
+The default features do not include cuda-oxide, which you can confirm with the
+first command:
 
 ```powershell
 cargo tree -p nnue-trainer --no-default-features --features native |
@@ -107,11 +250,12 @@ cargo test -p nnue-trainer --release
 cargo run -p nnue-trainer --release -- simple
 ```
 
-The last command runs a GPU smoke test without training data, restricted to the
-native backend's supported scope. It succeeds with a final `[smoke/simple] PASSED` line.
+The last command runs a GPU smoke test without training data. It has succeeded
+when the last line starts with `[smoke/simple] PASSED`.
 
-To exercise the production CLI, dataloader, extended WRM, factorizer, all FP16
-paths, TF32, AdamW, norm loss, and both checkpoint formats in one short run:
+The following short run covers the training command line, dataloader, extended
+WRM, factorizer, all FP16 paths, TF32, AdamW, norm loss, and both checkpoint
+formats at once:
 
 ```powershell
 $smokeOut = Join-Path ([System.IO.Path]::GetTempPath()) 'tatara-native-simple-cli'
@@ -129,119 +273,46 @@ Get-Item "$smokeOut/native-simple-cli-1.bin", "$smokeOut/native-simple-cli-1.ckp
 
 The run must finish normally and both files must be non-empty.
 
-For an OS-to-OS throughput comparison with the same fixed in-memory fixtures, run:
+To compare throughput between OSes on the same fixed in-memory data, run:
 
 ```powershell
 cargo run -p nnue-trainer --release -- `
   native-bench --architecture all --precision all
 ```
 
-The command measures FP32 and all-optim for both LayerStack and Simple and writes a JSON report
-containing each run and its environment. See [Native CUDA benchmark](native-cuda-benchmark.md)
-for the fixed profile, WSL backend-comparison mode, statistics, and result handling.
+It measures FP32 and `--all-optim` for both LayerStack and Simple and writes a
+JSON report with each run and its environment. See
+[Native CUDA benchmark](native-cuda-benchmark.md) for the fixed profile, the
+backend comparison on Linux/WSL, the statistics, and how to read the results.
 
-The current scope is Simple (including HalfKaHmMerged) and LayerStack. Simple supports
-CReLU / SCReLU / Pairwise and arbitrary hidden dimensions. LayerStack supports its
-configurable dimensions and bucket modes, PSQT, feature factorization, threat and effect
-features, FP32 and FP16 options or state with TF32 on or off, Sigmoid or WRM (including
-extended settings), norm loss, and Ranger / RAdam / AdamW / SGD with momentum. The embedded fat binary
-contains every kernel that either trainer can launch.
+Native Windows runs the same embedded kernels as Linux, and they cover every
+kernel that the two trainers can launch:
 
-## Preparing Windows (WSL2)
+- Simple: CReLU / SCReLU / Pairwise and arbitrary hidden dimensions
+- LayerStack: configurable dimensions and bucket modes, PSQT, feature
+  factorization, and Threat and EffectBucket features
+- Both: FP32 and the FP16 options, TF32 on or off, WRM (including the extended
+  settings), norm loss, and Ranger / RAdam / AdamW / SGD with momentum. The
+  sigmoid loss is available for LayerStack only
 
-Building cuda-oxide on native Windows is **officially unsupported upstream**.
-The cuda-oxide installation documentation (linked under "Related" at the end)
-explicitly states "cuda-oxide currently targets Linux only. Windows is not
-supported." On top of that, cuda-oxide is an experimental backend tied directly to the rustc
-internal ABI, and this repo's `build.rs` also resolves the CUDA toolkit root
-using Linux paths (`/usr/local/cuda` / `lib64/libcublas.so`). Use
-**WSL2 + Ubuntu** when opting into cuda-oxide. NVIDIA GPUs
-are visible through CUDA from WSL2, so inside WSL2 the Linux steps in this file
-work as-is (cuda-oxide is also officially tested on Ubuntu 24.04).
+### CPU-only crates
 
-Note that the CPU-only crates (`shogi-format` / `shogi-features` /
-`gpu-kernels` / `nnue-format` / `nnue-train`) pass `cargo test` even on native
-Windows (the MSVC toolchain). You can run the same scope as the GitHub Actions
-CPU check from your local Windows PowerShell:
+The CPU-only crates (`shogi-format` / `shogi-features` / `gpu-kernels` /
+`nnue-format` / `nnue-train`) pass `cargo test` with the MSVC toolchain and need
+no CUDA Toolkit. This command tests everything except the GPU crates:
 
 ```powershell
 cargo test --workspace --exclude gpu-runtime --exclude progress-kpabs-train --exclude nnue-trainer
 ```
 
-1. **Install the NVIDIA GPU driver on the Windows host.** WSL2's CUDA uses the
-   Windows-side driver; do not install a GPU driver inside WSL2.
-2. **Install WSL2 and Ubuntu.** In PowerShell (as administrator):
+## Optional: the cuda-oxide backend
 
-   ```powershell
-   wsl --install -d Ubuntu-24.04
-   ```
+Set this up only if you want to compare the default backend with the Rust → PTX
+one. It works on Linux and WSL2.
 
-3. **Confirm `nvidia-smi` shows the GPU inside WSL2.** If it does not, update the
-   Windows-side driver and the WSL kernel (`wsl --update`) to the latest.
-4. **Install the CUDA Toolkit inside WSL2.** Use the WSL toolkit package and do
-   not install the driver (`cuda-drivers`) — the driver is on the Windows side.
-   From NVIDIA's "CUDA on WSL" distribution, install only `cuda-toolkit-12-x`.
-5. From here on, run the steps from "System install" in this file in the WSL2
-   shell as-is.
+### System install
 
-
-## System requirements
-
-| Item | Requirement | Notes |
-|---|---|---|
-| OS | Linux / WSL2; native Windows for the experimental backend | See "Supported OSes" |
-| CUDA Toolkit | NVCC supporting compute_75 or later (12.9 verified) | nvcc, libNVVM, nvJitLink, **libcublas** |
-| LLVM | **21+ (floor), 22 recommended** | apt.llvm.org provides LLVM 20/21/22 for both jammy / noble. If `llc-22` is on PATH, cuda-oxide prefers it |
-| Clang | **clang-21 or 22** + `libclang-common-{21,22}-dev` | Needed by `cuda-bindings`' bindgen (even on LLVM 22, one of clang-21/22 is required) |
-| Rust | nightly-2026-04-03 (cuda-oxide pinned) | Pinned by `rust-toolchain.toml` |
-| GPU | **Official: Ampere+ (sm_80+)**. Native CUDA also supports Turing (sm_75); cuda-oxide requires `CUDA_OXIDE_TARGET=sm_75` there | The embedded PTX architecture is bounded by the architectures reported by the installed NVCC |
-
-For the default native backend, the build selects the lowest compute capability
-reported by `nvidia-smi` and embeds both machine code and PTX for that target.
-The driver can load compatible machine code directly. On other supported GPUs
-it compiles the PTX at load time.
-If the GPUs are newer than the installed toolkit, the target is clamped to the
-highest virtual architecture reported by `nvcc --list-gpu-arch`.
-Set `TATARA_CUDA_COMPUTE` only to
-override this selection explicitly.
-
-## Resolving the CUDA toolkit root
-
-`bins/nnue_train` dynamically links against **libcublas** (it runs the L1 shared
-weight backward with `cublasSgemm_v2`). Both build.rs and the runtime look for
-the CUDA toolkit root in the following order of precedence:
-
-1. `CUDA_TOOLKIT_PATH` env (a legacy alias used only by build.rs; highest priority)
-2. `CUDA_HOME` env (shared by build / runtime)
-3. `CUDA_PATH` env (same)
-4. Default paths: `/usr/local/cuda` → `/usr/local/cuda-13.2` → `/usr/local/cuda-12.9` → `/opt/cuda`
-
-It uses the first root where `<root>/lib64/libcublas.so` exists. No extra
-configuration is needed if the CUDA Toolkit is installed in a standard path. If
-you keep it in a non-standard path:
-
-```bash
-export CUDA_HOME=/path/to/cuda-12.9    # picked up by both build.rs and runtime
-# or, to point only build.rs:
-export CUDA_TOOLKIT_PATH=/path/to/cuda-12.9
-```
-
-If build.rs cannot find `libcublas.so`, it emits a `cargo:warning` and falls
-back to emitting `/usr/local/cuda/lib64` (the build itself does not fail; it
-stops only if ld ultimately cannot resolve `-lcublas`).
-
-> **LLVM 22 and atomics syncscope**: cuda-oxide's `atomics` example README
-> states "Atomic operations require llc-22 or newer for correct syncscope".
-> The example completes on LLVM 21 too, but for production kernels that need
-> precise PTX around `memory_order`, upgrading to `llc-22` is preferable.
-> cuda-oxide's `cargo-oxide build` (Rust → `.ll`) auto-discovers in the order
-> `llc-22` → `llc-21` (can be pinned with `CUDA_OXIDE_LLC=/path`). The
-> `.ll`→`.ptx` conversion at binary startup is a separate path that uses env
-> vars such as `LLC_BIN` (see "Smoke test").
-
-## System install
-
-Common to Linux / WSL2. Assumes Ubuntu (apt):
+Assumes Ubuntu (apt):
 
 ```bash
 # Basic tools
@@ -254,7 +325,7 @@ chmod +x /tmp/llvm.sh
 sudo /tmp/llvm.sh 21
 sudo apt-get install -y clang-21 libclang-common-21-dev
 
-# Make clang reachable under its vanilla name
+# Make clang reachable without a version suffix
 sudo update-alternatives --install /usr/bin/clang   clang   /usr/bin/clang-21   100
 sudo update-alternatives --install /usr/bin/clang++ clang++ /usr/bin/clang++-21 100
 
@@ -263,34 +334,19 @@ which llc-21 clang
 llc-21 --version | grep nvptx
 ```
 
-## Install Rust
+LLVM 21 has been used on sm_75 and LLVM 22 on sm_86; either works.
 
-If `rustup` is not yet on the host, bootstrap it:
+> **LLVM 22 and atomics syncscope**: cuda-oxide's
+> [`atomics` example README](https://github.com/NVlabs/cuda-oxide/blob/main/crates/rustc-codegen-cuda/examples/atomics/README.md)
+> states that atomic operations need LLVM 22 or newer for correct syncscope
+> generation. The example completes on LLVM 21 too, but prefer LLVM 22 for
+> kernels that need precise PTX around memory ordering.
 
-```bash
-wget -qO- https://sh.rustup.rs | sh -s -- -y --default-toolchain none
-. "$HOME/.cargo/env"   # adds ~/.cargo/bin to PATH for the current shell
-```
+### Setting up cuda-oxide
 
-`--default-toolchain none` defers picking a host-default; this repo's
-`rust-toolchain.toml` pins the nightly that cuda-oxide requires, so the first
-`cargo` invocation inside the repository auto-installs the matching toolchain
-together with the `rust-src` / `rustc-dev` / `clippy` / `rust-analyzer`
-components:
-
-```bash
-cd /path/to/tatara
-rustup show active-toolchain   # triggers the pinned-nightly install on first run
-```
-
-## Setting up cuda-oxide
-
-Install `cargo-oxide`, the cargo subcommand that compiles GPU kernels to PTX.
-You do not need to manually clone the cuda-oxide repo — upstream officially
-supports `cargo install --git`, and `cargo-oxide` automatically fetches, builds,
-and caches the codegen backend on first run.
-
-The easiest way is to use this repository's wrapper script:
+GPU kernels are compiled by `cargo-oxide`, a cargo subcommand that drives
+cuda-oxide's rustc codegen backend. Install both with this repository's script;
+you do not need to clone cuda-oxide yourself:
 
 ```bash
 bash scripts/setup-cuda-oxide.sh
@@ -298,86 +354,63 @@ bash scripts/setup-cuda-oxide.sh
 
 The script does the following:
 
-- Reads the cuda-oxide rev pinned by `Cargo.lock` (to keep the library side and
-  the codegen backend side on the same rev — a rev mismatch causes a backend ABI
-  mismatch)
-- Checks for the host prerequisites (rustup / cargo / llc / clang / nvcc) and
-  reports their presence (it does not install system packages)
+- Reads the cuda-oxide rev pinned by `Cargo.lock`. The library, `cargo-oxide`, and
+  the codegen backend must use the same rev, otherwise their ABIs do not match
+- Checks for rustup / cargo / git / llc / clang / nvcc and reports what is missing
+  (it does not install system packages)
 - Runs `cargo install --git ... cargo-oxide` at that rev
-- Verifies the **codegen backend cache** (`~/.cargo/cuda-oxide/`) is also on
-  that rev, and rebuilds it from the pinned rev if not (see "Troubleshooting"
-  below for why this matters)
+- Checks that the **codegen backend cache** (`~/.cargo/cuda-oxide/`) is on that rev
+  too, and rebuilds it if not (see [Troubleshooting](#troubleshooting) for why)
 - Diagnoses the environment with `cargo-oxide doctor`
 
-To install manually without the script, match the cuda-oxide rev in
-`Cargo.lock`:
+Make sure `~/.cargo/bin` is on your PATH. The script skips whatever already
+matches the pinned rev, so rerun it whenever the rev in `Cargo.toml`
+(`[workspace.dependencies]`) changes or kernel builds fail for no clear reason.
+
+To install only `cargo-oxide` by hand, use the rev in `Cargo.lock`:
 
 ```bash
 rev=$(grep -m1 -oE 'cuda-oxide\.git\?rev=[0-9a-f]+' Cargo.lock | sed 's/.*rev=//')
 cargo install --git https://github.com/NVlabs/cuda-oxide.git --rev "$rev" --force cargo-oxide
 ```
 
-Make sure `~/.cargo/bin` is on your PATH. The script re-syncs both `cargo-oxide`
-and its backend cache to the pinned rev every time (a no-op if already in
-sync), so when you bump the cuda-oxide rev (when you update the library-side
-`Cargo.toml`) — or if you hit the codegen-backend version-skew issue described
-in "Troubleshooting" — just rerun `bash scripts/setup-cuda-oxide.sh`.
+This does not pin the codegen backend cache, and `scripts/build-kernels.sh` stops
+until `setup-cuda-oxide.sh` has checked it.
 
-## Smoke test
+### Building the kernels
 
-If `cargo-oxide doctor` shows ✓ for every item, the host side is OK. Next, build
-the actual kernels. From the repository root:
+When `cargo-oxide doctor` shows ✓ for every item, build the kernels from the
+repository root and run the smoke test with the `oxide` feature:
 
 ```bash
 bash scripts/build-kernels.sh
+cargo run -p nnue-trainer --release --no-default-features --features oxide -- simple
 ```
 
-This detects the GPU generation with `nvidia-smi` and builds the `nnue_train`
-oracle kernels with `cargo-oxide build`.
-Ampere+ uses the default (sm_80 PTX, forward-compatible) and Turing (sm_75) has
-`CUDA_OXIDE_TARGET` set automatically, so you do not need to type the
-environment variable by hand.
-
-To build only a specific binary, you can do it manually:
+`build-kernels.sh` reads the GPU generation with `nvidia-smi`. On Ampere and later
+it builds sm_80 PTX, which is forward-compatible; on older GPUs such as Turing it
+sets `CUDA_OXIDE_TARGET` for you. If it cannot detect the GPU, it warns and builds
+for sm_80. To choose the target yourself, set the variable:
 
 ```bash
-cd bins/nnue_train
-cargo-oxide build
+CUDA_OXIDE_TARGET=sm_75 bash scripts/build-kernels.sh
 ```
 
-For Ampere and later (sm_80+), this is all you need. **Only for Turing
-(sm_75)**, prefix it with `CUDA_OXIDE_TARGET=sm_75 cargo-oxide build` (see
-"sub-Ampere GPU" below).
+PTX built for sm_80 does not load on a Turing GPU; it fails with
+`CUDA_ERROR_INVALID_PTX` (driver error 218).
 
-`cargo-oxide build` compiles `#[kernel]` to NVPTX IR (`.ll`). At startup the
-binary links this `.ll` with libdevice to produce `.ptx` and loads a CudaModule.
-The `.ll`→`.ptx` step uses LLVM 21+ `llvm-link` / `opt` / `llc`, auto-searching
-`-22` → `-21` (can be pinned with the `LLVM_LINK_BIN` / `OPT_BIN` / `LLC_BIN`
-env vars). If training starts without errors, the pipeline is working.
+The script compiles `#[kernel]` functions to NVPTX IR (`.ll`), links them with
+libdevice, and converts the result to `.ptx` with LLVM 21+ `llvm-link` / `opt` /
+`llc`. It tries the `-22` tools, then `-21`, then the unsuffixed names; the
+`LLVM_LINK_BIN` / `OPT_BIN` / `LLC_BIN` environment variables override them.
 
-## sub-Ampere GPU (sm_75 Turing)
+To compare the two backends in one executable, use the `oxide-parity` feature
+instead; see [Native CUDA benchmark](native-cuda-benchmark.md).
 
-On its own, `cargo-oxide`'s auto-detect (`select_target()`) picks a target from
-the kernel features, and the Basic fallback picks `sm_80`. Even if you pass
-`--arch=sm_75`, auto-detect overrides it, so the PTX header stays
-`.target sm_80` and loading fails on a Turing GPU with `CUDA_ERROR_INVALID_PTX`
-(driver error 218).
+### Limitations on sm_75
 
-The workaround is the **`CUDA_OXIDE_TARGET=sm_75` environment variable**. It is a
-first-class override that bypasses `select_target()` and flows all the way
-through to `llc -mcpu=sm_75`:
-
-```bash
-cd bins/nnue_train
-CUDA_OXIDE_TARGET=sm_75 cargo-oxide build
-```
-
-If typing it every time is tedious, export it in your shell rc.
-
-### sm_75 limitations
-
-`CUDA_OXIDE_TARGET=sm_75` only works when the LLVM IR contains no sm_80+-only
-ops:
+`CUDA_OXIDE_TARGET=sm_75` only works when the LLVM IR contains no operation that
+needs sm_80 or later:
 
 - `cp.async` — asynchronous global → shared copy (sm_80+)
 - `wgmma` — warpgroup matrix-multiply-accumulate (sm_90+ Hopper)
@@ -385,93 +418,68 @@ ops:
 - `tma.*` — Tensor Memory Accelerator (sm_90+)
 - `cluster.*` — Thread Block Cluster (sm_90+)
 
-Compiling IR that contains these to sm_75 PTX fails either at `llc` or at the
-CUDA driver's JIT load stage. Kernels that use a fused optimizer step or async
-copy / Hopper-only ops require an sm_80+ GPU.
-
-You can grep the `.ll` that `cargo-oxide build` produces (it appears in the
-binary's directory where you ran the build) to check for sm_80+ ops:
+IR that contains them fails either in `llc` or when the CUDA driver loads the
+PTX. If you change the kernels, check the generated `.ll`, which is written to the
+repository root or to `bins/nnue_train/`:
 
 ```bash
-grep -E '(cp\.async|wgmma|tcgen05|tma\.|cluster\.)' \
-  bins/nnue_train/nnue_train.ll
+grep -E '(cp\.async|wgmma|tcgen05|tma\.|cluster\.)' bins/nnue_train/nnue_train.ll
 # (no output = OK)
 ```
 
-## Run-only users (not modifying the kernels)
+### How the trainer finds the kernels
 
-A binary looks for the kernel module in the order `<name>.ll` → `<name>.cubin`
-→ `<name>.ptx`; if a `.ll` is present it links it with libdevice and converts it
-to `.ptx`, otherwise it loads a prebuilt `.cubin` / `.ptx` directly. It searches
-both the binary's crate directory and the workspace root.
+The `native` build embeds its kernels, so this applies to the `oxide` build only.
 
-So if you already have a `.ptx` for your target GPU, you can load the kernels
-without `cargo-oxide` or LLVM just by placing it in the binary's crate directory
-or the workspace root. The CUDA driver JITs the `.ptx` into SASS, so a `.ptx`
-generated for `sm_80` runs forward-compatibly on Ampere and later
-(sm_86/89/90/100…) (Turing sm_75 needs a separate sm_75 `.ptx`).
+The trainer looks for `nnue_train.ll`, then `nnue_train.cubin`, then
+`nnue_train.ptx`, first in `bins/nnue_train/` and then in the repository root. A
+`.cubin` or `.ptx` is loaded as is. For a `.ll`, it uses the `.ptx` next to it when
+that is newer; otherwise it converts the `.ll` at startup with the LLVM tools
+above, targeting `CUDA_OXIDE_TARGET` or sm_75 when the variable is unset.
 
-That said, a `.ptx` goes stale when the kernel source changes, and it is
-`.gitignore`d so it is not in git. This repo does not currently distribute
-prebuilt `.ptx`, so even users who do not modify the kernels need
-`cargo-oxide build` on the first run.
-
-## Supported GPU matrix
-
-| Generation | sm | Representative GPUs | Works with a standard build | `CUDA_OXIDE_TARGET=sm_XX` |
-|---|---|---|---|---|
-| Pascal | sm_60/61 | GTX 10xx, P100 | Untested (the kernels require cc 6.0+ for double `atomicAdd` and nothing beyond that) | Untested (LLVM IR compatibility also unverified) |
-| Volta | sm_70 | V100, Titan V | Untested | May work (untested) |
-| Turing | sm_75 | RTX 2070 SUPER, GTX 16xx, T4 | ✅ | ✅ Verified |
-| Ampere | sm_80 | A100, A30 | ✅ | n/a |
-| Ampere | sm_86 | RTX 3080 Ti, RTX 30xx, A40, A10 | ✅ Verified (primary) | n/a |
-| Ada | sm_89 | RTX 40xx | ✅ | n/a |
-| Hopper | sm_90 | H100, H200 | ✅ | n/a |
-| Blackwell | sm_100/120 | B100, B200, RTX 50xx | ✅ when supported by the installed NVCC, otherwise PTX is compiled for its supported maximum | n/a |
-
-The cuda-oxide rev is pinned in this repository's `Cargo.toml`
-(`[workspace.dependencies]`), and `scripts/setup-cuda-oxide.sh` keeps
-`cargo-oxide` on the same rev. LLVM works on either 21 (sm_75) or 22 (sm_86).
+If you already have a `.ptx` for your GPU, placing it in either directory is
+therefore enough to load the kernels without `cargo-oxide` or LLVM. A `.ptx` built
+for sm_80 runs on Ampere and later (sm_86/89/90/100…); Turing needs one built for
+sm_75. A `.ptx` goes stale when the kernel source changes. It is excluded from
+git and this repository does not distribute one, so the first run needs
+`scripts/build-kernels.sh` even if you do not modify the kernels.
 
 ## Troubleshooting
 
 ### Device codegen errors that don't reproduce for others (cuda-oxide backend cache version skew)
 
-Symptom: `cargo-oxide build` fails inside `rustc_codegen_cuda` with a device
-codegen error (e.g. an "Unsupported construct" translation failure), but the
-same source builds fine for other contributors or CI, and nothing about your
-OS/GPU/LLVM setup looks different.
+Symptom: a kernel build fails inside `rustc_codegen_cuda` with a device codegen
+error (e.g. an "Unsupported construct" translation failure), but the same source
+builds for other people, and nothing about your OS/GPU/LLVM setup looks
+different.
 
-Root cause: `cargo-oxide`'s codegen backend
-(`~/.cargo/cuda-oxide/librustc_codegen_cuda.so`) is fetched **once, unpinned**
-— the first time you ever run any `cargo-oxide` subcommand on a machine, it
-shallow-clones whatever `main` HEAD of upstream cuda-oxide happens to be at
-that moment, builds it, and caches it forever. It is never re-validated
-against this repo's `Cargo.lock`-pinned rev, even when `cargo install --rev`
-reinstalls the `cargo-oxide` CLI itself at the correct rev — the CLI binary
-and the backend `.so` it drives are two independent artifacts. If your
-backend cache happened to be populated from a `main` HEAD that has since
-diverged structurally from the pinned rev (cuda-oxide's MIR-translation layer
-changes frequently), you can hit translation failures that a properly
-rev-matched environment never sees.
+Cause: when `cargo-oxide` finds no usable codegen backend
+(`~/.cargo/cuda-oxide/librustc_codegen_cuda.so`), it clones and builds the
+**current `main` of upstream cuda-oxide**, not the rev this repository pins.
+Installing the `cargo-oxide` CLI with `--rev` does not change that, because the
+CLI and the backend `.so` are separate artifacts. cuda-oxide's MIR translation
+changes often, so a backend built from another rev can fail where the pinned one
+does not.
 
-Fix: `bash scripts/setup-cuda-oxide.sh` now detects and repairs this — it
-stamps the backend cache with the pinned rev + your rustc nightly version,
-and rebuilds the cache from the pinned rev whenever that stamp doesn't match.
-Re-running it is a no-op if everything already matches. As a
-last resort, if the script doesn't get you unstuck, `rm -rf
-~/.cargo/cuda-oxide` and re-run the script.
+Fix: run `bash scripts/setup-cuda-oxide.sh`. It records the pinned rev and your
+rustc version next to the backend cache and rebuilds the cache from the pinned
+rev when they do not match. If that does not help, run
+`rm -rf ~/.cargo/cuda-oxide` and run the script again.
 
 ### `cargo build` ICE: "Missing SyntaxContext NN for crate alloc/core/std"
 
 Symptom: `cargo build` panics inside `rustc` with `Missing SyntaxContext NN for
-crate "alloc"` (or `core` / `std`), the query stack ends in `type_of` /
+crate "alloc"` (or `core` / `std`). The query stack ends in `type_of` /
 `associated_item` for a stdlib symbol such as `Vec::from_parts` or
-`RawVecInner::with_capacity_in`, and the same panic reproduces on basic
-dependencies like `libloading` or `clap_lex`. Root cause is a corrupted stdlib
-`.rlib` / `.rmeta` in the installed nightly toolchain — the `decode_syntax_context`
-hashmap inside the precompiled stdlib metadata is missing entries the rest of
-the metadata still points at. Reinstall the pinned nightly:
+`RawVecInner::with_capacity_in`, and the same panic occurs on basic dependencies
+like `libloading` or `clap_lex`.
+
+Cause: the stdlib `.rlib` / `.rmeta` files of the installed nightly toolchain are
+corrupted. Entries are missing from the precompiled metadata that other parts of
+it still refer to.
+
+Fix: reinstall the pinned nightly. You do not need to delete `~/.cargo/registry`
+or build a custom toolchain.
 
 ```bash
 toolchain=$(grep -oP 'channel\s*=\s*"\K[^"]+' rust-toolchain.toml)
@@ -481,12 +489,8 @@ cargo clean
 cargo build
 ```
 
-`rustup` is content-addressed per component, so the reinstall just refetches
-the broken `rust-std` / `rustc-dev` archives. There is no need to delete
-`~/.cargo/registry` or rebuild a custom toolchain.
-
 ## Related
 
+- [Training quickstart](training-quickstart.md)
 - [cuda-oxide upstream](https://github.com/NVlabs/cuda-oxide)
 - [cuda-oxide-book installation requirements](https://nvlabs.github.io/cuda-oxide/getting-started/installation.html)
-- [cuda-oxide atomics example README (the basis for LLVM 22 syncscope)](https://github.com/NVlabs/cuda-oxide/blob/main/crates/rustc-codegen-cuda/examples/atomics/README.md)

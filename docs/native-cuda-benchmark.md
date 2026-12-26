@@ -1,10 +1,13 @@
+**English** | [日本語](native-cuda-benchmark.ja.md)
+
 # Native CUDA benchmark
 
 `nnue-train native-bench` is the reproducible, fixed-fixture throughput benchmark for the CUDA
-C++ backend. The benchmark contract, timing, run ordering, statistics, environment capture, and
-JSON output are implemented in Rust and are shared by Linux/WSL and native Windows.
+C++ backend. Measurement conditions, timing, run ordering, statistics, environment capture, and
+JSON output are implemented in Rust and are shared by Linux/WSL and native Windows. The subcommand
+is available in the default build and in `oxide-parity` builds.
 
-This is different from `nnue-train bench-pos`: that runner measures an end-to-end training job
+This is different from [`nnue-train bench-pos`](bench-pos.md): that runner measures an end-to-end training job
 with real data, while `native-bench` measures trainer/GPU throughput using a deterministic
 in-memory batch and excludes trainer construction and batch generation.
 
@@ -56,14 +59,15 @@ cargo run -p nnue-trainer --release --no-default-features --features oxide-parit
 
 Use `--architecture layerstack` or `simple`, and `--precision fp32` or `all-optim`, to select a
 subset. Timing can be overridden with `--batch-size`, `--warmup-steps`, `--steps`, and `--runs`;
-the JSON report then records `parameters.customized: true`.
+the JSON report then records `parameters.customized: true`. `--device` selects the CUDA device
+(default 0), and `--output-dir` changes where reports are written.
 
 Run the command from a Visual Studio Developer PowerShell on Windows if the C++ build tools are
 not already in `PATH`. The CUDA toolkit containing `nvcc` must also be installed.
 
 If warning C4819 is followed by `identifier ... is undefined` on Windows, NVCC's host compiler
 has interpreted the UTF-8 kernel source using the default code page. The current build script
-passes `/utf-8` to MSVC automatically. For an older commit, set `$env:CL = '/utf-8'` in Developer
+passes `/utf-8` to MSVC automatically. To measure a commit whose build script does not, set `$env:CL = '/utf-8'` in Developer
 PowerShell before running the same benchmark command.
 
 ## Results

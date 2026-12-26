@@ -3,21 +3,21 @@
 # Training schedules
 
 A run has two independent schedulers: the **learning rate** (`--lr-schedule`) and
-the **WDL lambda** (`--wdl` / `--start-wdl` / `--end-wdl` /
-`--wdl-cycle-delta`). Both are recomputed
-each run from the CLI arguments and restored checkpoint state. For the
-per-run training steps themselves see
-[docs/training-quickstart.md](training-quickstart.md); for the exact flag syntax,
-ranges, and defaults run `nnue-train --help` (the help text is the authoritative
-per-flag reference). This document covers the cross-flag behaviour the help text
-can't: what each scheduler does and how it interacts with `--resume`.
+the **WDL lambda** (`--wdl` / `--start-wdl` / `--end-wdl` / `--wdl-cycle-delta`).
+Both are recomputed from the CLI arguments and the restored checkpoint state.
+This document explains what each scheduler does and how it behaves on
+`--resume`, together with the options that change the learning rate of single
+layers and rows.
+
+For how to run training, see the [training quickstart](training-quickstart.md).
+For the exact syntax, range and default of each flag, run `nnue-train --help`.
 
 ## QAT warmup (`--qat-warmup-steps`)
 
 LayerStack `--qat dense --qat-warmup-steps N` disables QAT for the first N
 optimizer updates, then switches it on. The counter is cumulative across resume
 and independent of the LR schedule. An omitted value inherits the checkpoint;
-an explicit mismatch is rejected. Older checkpoints have no warmup.
+an explicit mismatch is rejected. A checkpoint without a saved value has no warmup.
 Validation uses the current QAT state; integer export always quantizes the masters.
 See [Dense QAT](dense-qat.md#warmup) for scope and forward-only resume behavior.
 
@@ -36,26 +36,34 @@ See [Dense QAT](dense-qat.md#warmup) for scope and forward-only resume behavior.
 - `wsd` — warmup-stable-decay: warm up linearly, hold the peak, then
   cosine-decay over the last `--lr-decay-pct` of the horizon (see below).
 
-With `--lr-schedule one-cycle --lr-total-steps N`, the cycle advances once per
-optimizer update, independently of `--superbatches`. N must be positive; only
-one-cycle and wsd accept this option. The initial LR is `--lr / --lr-div-factor`, and the
-final LR is initial LR divided by `--lr-final-div-factor`. Warmup ends at
-a floating-point phase boundary at `--lr-warmup-pct * N - 1`, without rounding.
-The zero-based update index follows PyTorch's half-cosine phases: warmup ends
-at that boundary and cooldown ends at `N - 1`. The warmup percentage is stored
-as f32 and converted to f64 for the boundary calculation. With a nonintegral
-boundary, no update necessarily lands exactly on max LR. With warmup percentage
-1.0, update `N - 1` reaches max LR. Updates `N` and later hold the value of update
-`N - 1`. Zero warmup uses cooldown directly; a zero-length warmup phase at
-update 0 uses max LR.
+### One-cycle by optimizer updates (`--lr-total-steps`)
 
-The checkpoint saves N and the completed optimizer update count. On resume, an
-omitted N inherits the saved value; a different N or a schedule other than
-one-cycle or wsd is rejected. The checkpoint does not record which of the two
-wrote it, so keep the same `--lr-schedule` on resume. A checkpoint without an update-based horizon cannot switch to this mode on resume.
-Changing batch size or batches per superbatch preserves the saved update count
-and LR curve. Keep the other one-cycle options unchanged on resume. Omitting
-`--lr-total-steps` on a fresh run retains superbatch scheduling.
+With `--lr-schedule one-cycle --lr-total-steps N`, the cycle advances once per
+optimizer update, independently of `--superbatches`. N must be positive, and
+only one-cycle and wsd accept the option. Without it, a fresh run schedules by
+superbatch.
+
+- The initial LR is `--lr / --lr-div-factor`; the final LR is the initial LR
+  divided by `--lr-final-div-factor`.
+- Updates are counted from zero, and both phases are half-cosines as in PyTorch.
+  Warmup ends at `--lr-warmup-pct * N - 1` and cooldown ends at `N - 1`. Update
+  N and later hold the value of update `N - 1`.
+- The warmup end is not rounded, so when it is not an integer no update
+  necessarily lands exactly on the maximum LR. The percentage is stored as f32
+  and converted to f64 for this calculation.
+- With a warmup percentage of 1.0, update `N - 1` reaches the maximum LR. With
+  0, the cycle starts with the cooldown. If the warmup phase has zero length at
+  update 0, that update uses the maximum LR.
+
+The checkpoint saves N and the number of completed updates. On resume:
+
+- an omitted N inherits the saved value, and a different N is rejected for
+  one-cycle (wsd accepts one in some cases, see below);
+- a schedule other than one-cycle or wsd is rejected. The checkpoint does not
+  record which of the two wrote it, so pass the same `--lr-schedule`;
+- a checkpoint without an update-based horizon cannot switch to this mode;
+- changing the batch size or the batches per superbatch keeps the saved update
+  count and the LR curve. Keep the other one-cycle options unchanged.
 
 ### Warmup-stable-decay (`wsd`)
 
@@ -70,7 +78,7 @@ nnue-pytorch trainer. Over a horizon of T units, with indices counted from zero:
   `--lr / --lr-div-factor / --lr-final-div-factor` at index `T - 1`, which is
   then held.
 
-`--lr-warmup-pct` must be below 1.0 for wsd, because a warmup over the whole
+`--lr-warmup-pct` must be below 1.0 for wsd because a warmup over the whole
 horizon would never reach the peak or the decay.
 
 The percentages are applied as the decimal values written on the command line
@@ -80,8 +88,8 @@ than a value just below it.
 With `--lr-total-steps N` the unit is the optimizer update (T = N, the index is
 the number of completed updates), as with one-cycle. Without it the unit is the
 superbatch: T is `--lr-final-superbatch` (or `--superbatches` when omitted),
-superbatch n uses index n - 1, and the horizon is saved and restored like the
-decay schedules. The other one-cycle defaults (`--lr-warmup-pct 0.2`,
+superbatch n uses index n - 1, and the horizon is saved and restored as for the
+decay schedules. The one-cycle defaults (`--lr-warmup-pct 0.2`,
 `--lr-final-div-factor 1e4`) also apply to wsd, so pass the values you want
 explicitly. For example, a 5% warmup, a 45% decay and a final divisor of 1000:
 
@@ -133,110 +141,11 @@ The 600-superbatch branch is the trunk itself. On resume:
 Both the update-based and the superbatch-based horizon branch this way. The
 update-based one also keeps the curve when the batch size changes on resume.
 
-`--lr-warmup-steps` additionally wraps any schedule except `one-cycle` and
-`wsd` (which carry their own warmup) in a batch-level warmup over the first
-superbatch.
+### Warmup within the first superbatch (`--lr-warmup-steps`)
 
-`--l1-lr-mult` multiplies the scheduled rate for the first dense layer’s weights,
-including shared weights in both LayerStacks heads. When omitted, L1 uses
-`--dense-lr-mult` in LayerStacks and 1.0 in simple. L1 uses the dense weight
-decay coefficient in LayerStacks (except an explicit shared-L1 override) and the global coefficient in simple.
-On resume, the multiplier comes from the current command line and is part of
-the recipe comparison.
-
-`--l1-shared-weight-decay` overrides decay only for the shared L1 weights in
-LayerStack, including both heads. Bucket-specific L1 weights, other layers and
-biases keep their existing coefficients. The shared weights keep the L1 learning
-rate from `--l1-lr-mult` (or the dense multiplier when omitted). The option must
-be finite and nonnegative; simple rejects it. Omission preserves dense decay.
-
-`--adam-bias-correction` requires `--optimizer adamw`. It enables
-`m_hat = m / (1 - beta1^t)` and `v_hat = v / (1 - beta2^t)`, with update
-`w = w * (1 - lr * wd) - lr * m_hat / (sqrt(v_hat) + epsilon)` followed by
-tatara's existing weight clamp. Omission preserves AdamW without correction.
-Both native CUDA (including fused FT) and cuda-oxide use this correction, also
-with FP16 optimizer states; FP16 storage retains its rounding error.
-The checkpoint records `--adam-bias-correction`; resume requires the same flag
-value. Checkpoints without this field imply correction disabled. Epsilon
-and decay are rescaled along with the gradient step so the shared optimizer
-kernel preserves the effective epsilon and decoupled decay rate.
-
-Supply these options again on resume: the checkpoint restores weights, moments
-and the accumulated optimizer step `t`, while the current CLI selects the
-options. Explicit values appear in startup logs, experiment parameters and the
-recipe fingerprint; omitted options add no parameter fields.
-
-In LayerStacks training, `--ft-piece-lr-mult` scales the learning rate for the
-real piece rows across all effect buckets, and `--threat-lr-mult` scales it for
-real Threat rows, including compact Threat rows. The Threat option requires
-`--threat-profile`. Both default to 1.0 and multiply the scheduled rate after
-`--ft-lr-mult`. Virtual rows and PSQT weights keep the FT group rate. Each row
-uses the FT weight decay coefficient, so decoupled decay follows its optimizer
-rate. Norm loss uses the scheduled rate. On resume, supply the multipliers on
-the command line.
-
-Different rates within the FT weights require the native CUDA fused optimizer.
-For that combination, disable PSQT and precision diagnostics and use a multiple
-of 8 for any compact Threat width.
-
-### Threat square factors (`--threat-square-factorize`)
-
-With the FT factorizer and `--threat-profile`, each attacker/attacked piece pair
-already shares one virtual threat-pair row. `--threat-square-factorize` adds
-three more shared rows to every real Threat row: one per pair and from square,
-one per pair and to square, and one per pair and relative offset between the
-squares (the normalized squares of the Threat index). They start at zero, are
-trained only, and are folded into the real Threat rows on export, so the network
-file and the engines that read it are unchanged. For the `full` profile this adds
-24,948 + 24,948 + 5,688 rows of `--threat-width` columns.
-
-Learning rates of the virtual Threat rows:
-
-- `--threat-pair-virtual-lr-mult` (default 1.0) multiplies the FT rate for the
-  threat-pair rows.
-- `--threat-square-virtual-lr-mult` (default 0.15) multiplies the FT rate times
-  `--threat-lr-mult` for the square rows.
-- `--king-relative-virtual-lr-mult` and `--king-region-virtual-lr-mult` (default 1.0)
-  multiply the FT rate for the shared rows of the corresponding king factorizer.
-  Training resumed from a raw checkpoint requires the same multiplier.
-
-The hierarchical factorizer of the nnue-pytorch trainer that these rows follow has
-no pair row and gives its from / to / relative rows the Threat rate times 0.15,
-so it corresponds to `--threat-pair-virtual-lr-mult 0` (the zero-initialized pair
-rows then stay at zero) with the default square multiplier. Its rule of lowering
-a shared global row to max(0.25, 1 − 2 × multiplier) applies there to the piece
-features, not to Threat rows.
-
-The option requires the native CUDA backend, the layerstack subcommand and a
-Threat width (`--threat-width`, or `--ft-out` without it) that is a multiple of 8. It cannot be
-combined with `--init-from`, `--no-ft-factorize`, effect buckets, `--psqt`,
-or `--precision-steps`. The fold runs as a separate step after the
-fused optimizer. The checkpoint has more FT rows, so resuming requires the same
-setting; a mismatch is reported when the checkpoint is read. `ckpt_average`
-folds the square rows into the real Threat rows when it averages these
-checkpoints.
-
-With `--norm-loss`, each FT output column is regularized using the L2 norm of
-its trainable FP32 weights. This includes the real rows and the virtual piece,
-Threat-pair, and square rows, each counted once. The packed Threat columns
-contribute to the corresponding columns of the two FT halves. This extends the
-same parameter-level regularization used by the FT factorizer to the square
-rows. Folding first would count a shared weight in every real row that uses it.
-
-### King-region piece factors (`--king-region-factorize`)
-
-By default this option is off. It adds one shared piece row per piece input
-for kings in the enemy camp (ranks 1–3) and one for kings on the middle
-ranks (4–6). HalfKA_hm-merged rotates the board 180 degrees for the white
-king before assigning ranks. Kings on ranks 7–9
-use the existing global piece factor alone. The new rows use the FT group's
-learning rate and are folded into the exported network's real piece rows.
-
-This option requires native CUDA LayerStack, `halfka-hm-merged`, a Threat
-profile, an FT width divisible by four, and the FT factorizer. It works
-with norm loss, i8 FT and Threat clamps, FT weight QAT, and
-`--threat-square-factorize`. PSQT and FT precision sampling are unsupported.
-Keep the option setting when resuming a raw checkpoint.
+`--lr-warmup-steps` adds a batch-level warmup over the first superbatch to the
+selected schedule. `one-cycle` and `wsd` have their own warmup, so combining
+them with this option is an error.
 
 ### Changing batch size on resume
 
@@ -262,8 +171,9 @@ The schedules with a **horizon** — the superbatch at which the curve reaches i
 terminal LR — are the `linear` / `cosine` / `exponential` decays (their
 `--lr-final-superbatch`), and `one-cycle` and `wsd` without `--lr-total-steps`
 (wsd also takes `--lr-final-superbatch` as its horizon). When
-`--lr-final-superbatch` is omitted the horizon defaults to `--superbatches`, so a stateless rebuild would
-stretch or shrink the curve whenever you resume with a different `--superbatches`.
+`--lr-final-superbatch` is omitted, the horizon defaults to `--superbatches`. If
+nothing were saved, resuming with a different `--superbatches` would stretch or
+shrink the curve.
 
 To keep the curve reproducible, a checkpoint records the resolved horizon and
 `--resume` restores it. On resume the horizon is taken from, in priority order:
@@ -272,11 +182,175 @@ To keep the curve reproducible, a checkpoint records the resolved horizon and
 2. the horizon saved in the checkpoint;
 3. `--superbatches` — the fallback.
 
-Without `--lr-total-steps`, one-cycle uses a superbatch horizon; its saved horizon always
-wins over `--superbatches`. Checkpoints written before this was recorded (or by
-`step` / `constant` / `drop`, which have no horizon) carry none and fall back to
-`--superbatches`. `step` therefore reproduces the same curve on resume regardless
-of `--superbatches`, since it has no horizon to begin with.
+Without `--lr-total-steps`, one-cycle has a superbatch horizon, and the saved one
+always wins over `--superbatches`. A checkpoint that holds no horizon falls back
+to `--superbatches`. `step`, `constant` and `drop` have no horizon, so their curve
+is the same on resume whatever `--superbatches` is.
+
+## Learning rates and decay per layer and row
+
+The options in this section come from the command line on every run, so supply
+them again on resume. Values given explicitly appear in the startup log, the
+experiment parameters and the recipe fingerprint; omitted options add no fields.
+
+To change `--ft-grad-keep` or `--ft-update-interval` during a run, see
+[Training speed](training-speed.md).
+
+### First dense layer (`--l1-lr-mult`, `--l1-shared-weight-decay`)
+
+`--l1-lr-mult` multiplies the scheduled rate for the weights of the first dense
+layer after the FT, including the shared weights in both LayerStack heads. When
+omitted, LayerStack uses `--dense-lr-mult` and simple uses 1.0. The weight decay
+coefficient of L1 is the dense one in LayerStack and the global one in simple.
+
+`--l1-shared-weight-decay` overrides the decay of the LayerStack L1 weights
+shared by all buckets, in both heads. Bucket-specific L1 weights, other layers
+and biases keep their coefficients, and the learning rate stays the one from
+`--l1-lr-mult`. The value must be finite and nonnegative; simple rejects the
+option. When omitted, the shared weights use the dense decay.
+
+### AdamW bias correction (`--adam-bias-correction`)
+
+`--adam-bias-correction` requires `--optimizer adamw`; without it AdamW runs
+uncorrected. It uses
+
+```text
+m_hat = m / (1 - beta1^t)
+v_hat = v / (1 - beta2^t)
+w     = w * (1 - lr * wd) - lr * m_hat / (sqrt(v_hat) + epsilon)
+```
+
+and then applies the usual weight clamp. Native CUDA (including the fused FT
+optimizer) and cuda-oxide apply the same correction, also with FP16 optimizer
+states, whose rounding error remains. The kernel receives a corrected step size
+with epsilon and decay rescaled to match, so the effective epsilon and the
+decoupled decay rate are those of the formula.
+
+The checkpoint restores the weights, the moments and the accumulated step `t`.
+It also records whether the correction was on, and resume requires the same
+setting. A checkpoint without this field counts as uncorrected.
+
+### FT rows (`--ft-piece-lr-mult`, `--threat-lr-mult`)
+
+In LayerStack training, `--ft-piece-lr-mult` scales the learning rate of the
+real piece rows (in every effect bucket), and `--threat-lr-mult` scales that of
+the real Threat rows, including Threat rows narrower than the FT. The Threat
+option requires `--threat-profile`. Both default to 1.0 and multiply the
+scheduled rate after `--ft-lr-mult`.
+
+PSQT weights and the virtual piece rows of the FT factorizer use the FT group
+rate. The other virtual rows, described below, have their own multipliers. Every
+row uses the FT weight decay coefficient, and because decay is decoupled its
+strength follows the learning rate of the row. Norm loss uses the scheduled rate.
+
+Different rates within the FT weights require the fused optimizer of native
+CUDA. PSQT and `--precision-steps` are then unavailable, and a Threat width
+narrower than the FT must be a multiple of 8.
+
+### Threat square factors (`--threat-square-factorize`)
+
+With the FT factorizer and `--threat-profile`, each attacker/attacked piece pair
+already shares one virtual threat-pair row. `--threat-square-factorize` adds
+three more shared rows to every real Threat row: one per pair and from square,
+one per pair and to square, and one per pair and relative offset between the
+squares (the normalized squares of the Threat index). They start at zero, are
+trained only, and are folded into the real Threat rows on export, so the network
+file and the engines that read it are unchanged. For the `full` profile this adds
+24,948 + 24,948 + 5,688 rows of `--threat-width` columns.
+
+Learning rates of the virtual Threat rows:
+
+- `--threat-pair-virtual-lr-mult` (default 1.0) multiplies the FT rate for the
+  threat-pair rows.
+- `--threat-square-virtual-lr-mult` (default 0.15) multiplies the FT rate times
+  `--threat-lr-mult` for the square rows.
+
+The hierarchical factorizer of the nnue-pytorch trainer that these rows follow has
+no pair row and gives its from / to / relative rows the Threat rate times 0.15,
+so it corresponds to `--threat-pair-virtual-lr-mult 0` (the zero-initialized pair
+rows then stay at zero) with the default square multiplier. Its rule of lowering
+a shared global row to max(0.25, 1 − 2 × multiplier) applies there to the piece
+features, not to Threat rows.
+
+The option requires the native CUDA backend, the layerstack subcommand and a
+Threat width (`--threat-width`, or `--ft-out` without it) that is a multiple of
+8. It cannot be combined with `--init-from`, `--no-ft-factorize`, effect buckets,
+`--psqt`, or `--precision-steps`. The fold runs as a separate step after the
+fused optimizer. The checkpoint has more FT rows, so resuming requires the same
+setting; a mismatch is reported when the checkpoint is read. `ckpt_average`
+folds the square rows into the real Threat rows when it averages these
+checkpoints.
+
+With `--norm-loss`, each FT output column is regularized using the L2 norm of
+its trainable FP32 weights. This includes the real rows and the virtual piece,
+Threat-pair, and square rows, each counted once. The packed Threat columns
+contribute to the corresponding columns of the two FT halves. This extends the
+same parameter-level regularization used by the FT factorizer to the square
+rows. Folding first would count a shared weight in every real row that uses it.
+
+### King-region piece factors (`--king-region-factorize`)
+
+By default this option is off. It adds two shared rows per piece input: one for
+kings in the enemy camp (ranks 1–3) and one for kings on the middle ranks (4–6).
+As in HalfKA_hm-merged, ranks are counted after rotating the board 180 degrees
+for the white king. Kings on ranks 7–9 use only the existing row shared by all
+king positions. The new rows are trained at the FT learning rate times
+`--king-region-virtual-lr-mult` (default 1.0) and are folded into the real piece
+rows on export.
+
+The option requires native CUDA LayerStack, `halfka-hm-merged`, a Threat
+profile, an FT width divisible by four, and the FT factorizer. It works with
+norm loss, the i8 clamps of the FT and Threat weights, FT weight QAT, and
+`--threat-square-factorize`. Effect buckets, `--psqt`, and `--precision-steps`
+are unsupported. When resuming a raw checkpoint, use the same option and the
+same multiplier.
+
+### King-relative piece rows (`--king-relative-factorize`)
+
+`--king-relative-factorize` shares one row among the board pieces of the same
+kind and owner that stand at the same file and rank offset from the king of the
+perspective. The opponent's king counts as a board piece. Pieces in hand are
+not covered. A row describes one piece and one king; it cannot express the
+position of a third piece relative to both kings.
+
+The learning rate multiplier is `--king-relative-virtual-lr-mult` (default 1.0).
+The requirements and the rules for resuming are those of
+`--king-region-factorize`, and the two options are mutually exclusive.
+
+## Auxiliary regression around the king (`--king-aux-weight`)
+
+`--king-aux-weight` (default 0) adds a training-only loss that predicts simple
+facts about the king from the FT. A positive value reads the first three FT
+columns of each perspective, after the bias and before the activation, as fixed
+outputs for these targets:
+
+1. the number of squares next to the king that the opponent attacks, divided by 8;
+2. the number of squares next to the king it can escape to, divided by 8;
+3. the declaration points of the board pieces in the enemy camp and the pieces
+   in hand, divided by 54.
+
+The first two are computed with the king removed from the board. The mean
+squared error of the six outputs is multiplied by the weight, and its gradient
+is added to the main one. The exported network gains no parameters.
+
+The training log prints the mean squared error of each target before weighting,
+and their mean, for every superbatch. `experiment.json` stores them in
+`history[].king_aux`.
+
+`--king-aux-stats` (default off) requires a positive weight. On the first batch
+of each superbatch it also reports the L2 norm of the weighted auxiliary
+gradient divided by that of the main gradient, separately for the weights and
+the biases of the three columns. The auxiliary gradient is measured before it is
+added to the main gradient or rounded to FP16. When the main norm is 0 the log
+shows `n/a` and the JSON stores `null`. The measurement synchronizes with the
+GPU.
+
+The option requires training with `--data` on native CUDA LayerStack,
+HalfKA_hm-merged without effect buckets, an FT that is not frozen, and an FT
+width of at least 3. It can be combined with `--all-optim` and
+`--ft-fp16-out`, and with `--king-features pins` in builds that enable the
+`king-features` cargo feature (off by default). Use the same weight when
+resuming.
 
 ## WDL lambda schedule
 
@@ -398,17 +472,18 @@ with probability F (from 0 to 1, default 1). Marked positions bypass
 
 ## Where the values are recorded
 
-The effective schedules are written to the run's `experiment.json` under
-`params`. `lr_schedule` holds the resolved LR schedule string, including the
-effective horizon (so a resumed run shows the restored horizon, not the
-`--superbatches`-derived default). The `wdl` field is always present (the
-constant lambda); a linear taper additionally records `start_wdl` / `end_wdl`
-(omitted otherwise), and in that case the scheduler derives `lambda` from those
-endpoints and ignores `wdl`. Unless `--validation-wdl` is set, `test_loss` uses the
-unperturbed WDL schedule at each superbatch (see
-[Held-out validation](held-out-validation.md)).
-Cycle runs also record `wdl_cycle_delta`, `wdl_cycle_warmup_pct`, and
-`wdl_schedule_superbatch` (the latter only when explicitly set).
-`validation_wdl` is recorded only when specified; `wdl_ignore_draws` and
-`tree_sample_eval_only` are recorded only when true.
-When at least one jitter standard deviation is positive, the settings are recorded under `wdl_jitter`.
+The effective schedules are written to `params` in the run's `experiment.json`.
+
+| Field | Content |
+|---|---|
+| `lr_schedule` | The resolved LR schedule as a string, including the effective horizon. A resumed run shows the restored horizon |
+| `wdl` | The constant lambda; always present |
+| `start_wdl` / `end_wdl` | Recorded only for a linear taper. Lambda then comes from these two values and `wdl` is ignored |
+| `wdl_cycle_delta` / `wdl_cycle_warmup_pct` | Recorded for the cosine cycle |
+| `wdl_schedule_superbatch` | Recorded only when set explicitly |
+| `validation_wdl` | Recorded only when specified |
+| `wdl_ignore_draws` / `tree_sample_eval_only` | Recorded only when true |
+| `wdl_jitter` | The jitter settings, recorded when at least one standard deviation is positive |
+
+Unless `--validation-wdl` is set, `test_loss` uses the unperturbed WDL schedule at
+each superbatch (see [Held-out validation](held-out-validation.md)).
