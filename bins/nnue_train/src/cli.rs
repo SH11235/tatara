@@ -2137,9 +2137,9 @@ pub(crate) struct SpeedArgs {
     /// --l1-grad-from-levels, --fuse-ft-forward-post and --fuse-layerstack-tail. The formulas and
     /// the number of updates stay the same, but rounding can differ; the effect on playing
     /// strength has not been tested. An option whose requirements are not met, or that would have
-    /// no effect, is left out instead of causing an error; the startup log lists the enabled
-    /// options, and the others with the reason. This is separate from --all-optim, which lowers
-    /// the numerical precision; both can be given.
+    /// no effect with the other options, is left out instead of causing an error; the startup log
+    /// lists the enabled options, and the others with the reason. This is separate from
+    /// --all-optim, which lowers the numerical precision; both can be given.
     #[arg(long)]
     pub(crate) gpu_fast_paths: bool,
 

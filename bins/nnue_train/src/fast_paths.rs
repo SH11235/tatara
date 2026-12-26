@@ -32,31 +32,6 @@ pub(crate) struct FastPathSettings {
     pub(crate) l2_out: usize,
 }
 
-/// When the integer forward passes of a run start.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct QatSchedule {
-    /// Optimizer updates before dense QAT starts, or `None` if it is already active.
-    pub(crate) dense_warmup: Option<u64>,
-    /// Superbatch where FT weight QAT starts, or `None` if it is active from the first step.
-    pub(crate) ft_start: Option<u64>,
-    /// Optimizer updates completed at the end of the run.
-    pub(crate) last_update: u64,
-}
-
-impl QatSchedule {
-    /// Why a path that needs dense QAT never runs, if it does not.
-    pub(crate) fn dense_never_starts(&self) -> Option<String> {
-        let last = self.last_update;
-        self.dense_warmup
-            .filter(|&warmup| warmup >= last)
-            .map(|warmup| {
-                format!(
-                    "dense QAT starts after {warmup} optimizer updates, and the run ends at {last}"
-                )
-            })
-    }
-}
-
 impl FastPath {
     pub(crate) const ALL: [Self; 6] = [
         Self::L1SkipZeroShared,
@@ -158,30 +133,24 @@ impl FastPath {
         }
     }
 
-    fn needs_dense_qat(self) -> bool {
-        !matches!(self, Self::FtGradKeepNormInPost | Self::BatchDenseOptimizer)
-    }
-
     /// Why `--gpu-fast-paths` leaves this path out, if it does.
     fn left_out_reason(
         self,
         s: &FastPathSettings,
         options: &SpeedOptions,
-        qat: &QatSchedule,
+        ft_qat_start: Option<u64>,
     ) -> Option<String> {
         if let Some(requirement) = self.unmet_requirement(s) {
             return Some(format!("requires {requirement}"));
         }
-        self.inactive_reason(s, options)
-            .or_else(|| qat.dense_never_starts().filter(|_| self.needs_dense_qat()))
-            .or_else(|| {
-                // Byte activations start with the later of the two QATs, so the product is left
-                // to skip only when dense QAT can start first.
-                (self == Self::L1SkipZeroShared
-                    && options.ft_u8_activation
-                    && qat.ft_start.is_none())
-                .then(|| "--ft-u8-activation already skips the product".into())
-            })
+        self.inactive_reason(s, options).or_else(|| {
+            // Byte activations start with the later of the two QATs, so the product is left to
+            // skip only when dense QAT can start first.
+            (self == Self::L1SkipZeroShared
+                && options.ft_u8_activation
+                && ft_qat_start.is_none_or(|superbatch| superbatch <= 1))
+            .then(|| "--ft-u8-activation already skips the product".into())
+        })
     }
 }
 
@@ -195,12 +164,16 @@ pub(crate) struct Expansion {
     left_out: Vec<(FastPath, String)>,
 }
 
-/// Adds every fast path that has an effect in this run to the individually requested options,
-/// which stay as they are even if they do not apply.
+/// Adds every fast path that can have an effect with these settings to the individually requested
+/// options, which stay as they are even if they do not apply. `ft_qat_start` is the superbatch of
+/// `--ft-weight-qat-start-sb`.
+///
+/// The result is part of the recipe fingerprint, so it must not depend on where a run starts or
+/// ends: a resumed run would otherwise be recorded as a fork.
 pub(crate) fn expand(
     requested: SpeedOptions,
     settings: &FastPathSettings,
-    qat: &QatSchedule,
+    ft_qat_start: Option<u64>,
 ) -> Expansion {
     let mut expansion = Expansion {
         options: requested.clone(),
@@ -211,7 +184,7 @@ pub(crate) fn expand(
     for path in FastPath::ALL {
         if path.requested(&requested) {
             expansion.given.push(path);
-        } else if let Some(reason) = path.left_out_reason(settings, &requested, qat) {
+        } else if let Some(reason) = path.left_out_reason(settings, &requested, ft_qat_start) {
             expansion.left_out.push((path, reason));
         } else {
             path.enable(&mut expansion.options);
@@ -263,13 +236,6 @@ mod tests {
         }
     }
 
-    fn active() -> QatSchedule {
-        QatSchedule {
-            last_update: 100,
-            ..Default::default()
-        }
-    }
-
     fn all_options() -> SpeedOptions {
         SpeedOptions {
             l1_skip_zero_shared: true,
@@ -284,7 +250,7 @@ mod tests {
 
     #[test]
     fn a_run_that_meets_every_requirement_enables_exactly_the_six_options() {
-        let expansion = expand(SpeedOptions::default(), &all_met(), &active());
+        let expansion = expand(SpeedOptions::default(), &all_met(), None);
         assert_eq!(expansion.options, all_options());
         assert_eq!(
             expansion.log_lines(),
@@ -298,7 +264,7 @@ mod tests {
 
     #[test]
     fn unusable_paths_are_left_out_with_their_reason() {
-        type Change = fn(&mut FastPathSettings, &mut SpeedOptions, &mut QatSchedule);
+        type Change = fn(&mut FastPathSettings, &mut SpeedOptions, &mut Option<u64>);
         let all_qat = [
             L1SkipZeroShared,
             L1GradFromLevels,
@@ -390,29 +356,23 @@ mod tests {
                 "--ft-u8-activation already skips",
             ),
             (
+                "byte activations from the first superbatch",
+                |_, o, start| (o.ft_u8_activation, *start) = (true, Some(1)),
+                &[L1SkipZeroShared],
+                "--ft-u8-activation already skips",
+            ),
+            (
                 "byte activations later",
-                |_, o, q| (o.ft_u8_activation, q.ft_start) = (true, Some(2)),
+                |_, o, start| (o.ft_u8_activation, *start) = (true, Some(2)),
                 &[],
                 "",
-            ),
-            (
-                "QAT during the run",
-                |_, _, q| q.dense_warmup = Some(99),
-                &[],
-                "",
-            ),
-            (
-                "QAT after the run",
-                |_, _, q| q.dense_warmup = Some(100),
-                &all_qat,
-                "dense QAT starts after 100 optimizer updates, and the run ends at 100",
             ),
         ];
         for (name, change, expected, reason) in cases {
-            let (mut settings, mut requested, mut qat) =
-                (all_met(), SpeedOptions::default(), active());
-            change(&mut settings, &mut requested, &mut qat);
-            let expansion = expand(requested.clone(), &settings, &qat);
+            let (mut settings, mut requested, mut ft_qat_start) =
+                (all_met(), SpeedOptions::default(), None);
+            change(&mut settings, &mut requested, &mut ft_qat_start);
+            let expansion = expand(requested.clone(), &settings, ft_qat_start);
             let left_out: Vec<_> = expansion.left_out.iter().map(|(path, _)| *path).collect();
             assert_eq!(left_out, *expected, "{name}");
             for (path, got) in &expansion.left_out {
@@ -447,7 +407,7 @@ mod tests {
             ft_dense_rows: Some(128),
             ..Default::default()
         };
-        let expansion = expand(requested.clone(), &settings, &active());
+        let expansion = expand(requested.clone(), &settings, None);
         assert_eq!(expansion.options, requested);
         assert!(FuseLayerstackTail.unmet_requirement(&settings).is_some());
         let lines = expansion.log_lines();

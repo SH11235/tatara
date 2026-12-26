@@ -1629,9 +1629,6 @@ pub(crate) fn run_training(
     #[cfg(feature = "native")]
     let mut speed = layerstack.speed.options();
     #[cfg(feature = "native")]
-    let planned_steps = ((cli.superbatches + 1).saturating_sub(start_superbatch) as u64)
-        .saturating_mul(cli.batches_per_superbatch as u64);
-    #[cfg(feature = "native")]
     {
         trainer.configure_ft_sampling(cli.ft_grad_keep.clone(), cli.teacher_shuffle_seed)?;
         trainer.configure_ft_i8(cli.ft_i8_clamp)?;
@@ -1640,12 +1637,7 @@ pub(crate) fn run_training(
         }
         if !is_forward_only(cli) {
             if layerstack.speed.gpu_fast_paths {
-                let expansion = trainer.expand_fast_paths(
-                    speed,
-                    cli.ft_weight_qat_start_sb,
-                    start_superbatch as u64,
-                    planned_steps,
-                );
+                let expansion = trainer.expand_fast_paths(speed, cli.ft_weight_qat_start_sb);
                 for line in expansion.log_lines() {
                     println!("[train] {line}");
                 }
@@ -1689,7 +1681,9 @@ pub(crate) fn run_training(
     trainer.sync_ft_forward_weights()?;
     #[cfg(feature = "native")]
     if !is_forward_only(cli) {
-        for note in trainer.speed_option_notes(start_superbatch as u64, planned_steps) {
+        let superbatches = (cli.superbatches + 1).saturating_sub(start_superbatch) as u64;
+        let steps = superbatches.saturating_mul(cli.batches_per_superbatch as u64);
+        for note in trainer.speed_option_notes(start_superbatch as u64, steps) {
             println!("[train] {note}");
         }
     }
@@ -4311,6 +4305,107 @@ mod tests {
                 "{ratio}"
             );
         }
+    }
+
+    /// Resuming moves the start past the FT weight QAT, and a longer run reaches the dense QAT.
+    #[cfg(feature = "native")]
+    #[test]
+    fn resuming_with_gpu_fast_paths_keeps_the_recipe() -> Result<(), Box<dyn std::error::Error>> {
+        let _ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(3)?;
+        let teacher = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../crates/shogi-format/tests/data/sample.psv"
+        );
+        for (name, options, superbatches) in [
+            (
+                "bytes",
+                &[
+                    "--ft-weight-qat-start-sb=2",
+                    "layerstack",
+                    "--ft-u8-activation",
+                ][..],
+                ["3", "3"],
+            ),
+            (
+                "warmup",
+                &["layerstack", "--qat-warmup-steps=2"],
+                ["1", "3"],
+            ),
+        ] {
+            let output = std::env::temp_dir().join(format!(
+                "tatara-resume-fast-paths-{name}-{}",
+                std::process::id()
+            ));
+            let run = |superbatches: &str, resume: Option<&str>| {
+                let mut args: Vec<String> = [
+                    "nnue-train",
+                    "--data",
+                    teacher,
+                    "--net-id=net",
+                    "--batch-size=64",
+                    "--batches-per-superbatch=2",
+                    "--save-rate=1",
+                    "--threads=1",
+                    "--all-optim",
+                    "--ft-qa=255",
+                    "--ft-weight-qat",
+                    "--ft-i8-clamp",
+                    "--ft-grad-keep=0.5",
+                    "--superbatches",
+                    superbatches,
+                ]
+                .into_iter()
+                .chain(options.iter().copied())
+                .chain([
+                    "--gpu-fast-paths",
+                    "--layerstack-head=dense-concat",
+                    "--bucket-mode=kingrank9",
+                    "--ft-out=512",
+                    "--l1=16",
+                    "--qat=dense",
+                ])
+                .map(String::from)
+                .collect();
+                args.extend(["--output".into(), output.to_string_lossy().into_owned()]);
+                if let Some(checkpoint) = resume {
+                    let path = output.join(checkpoint);
+                    args.extend(["--resume".into(), path.to_string_lossy().into_owned()]);
+                }
+                let cli = Cli::try_parse_from(args)?;
+                run_training(&cli, cli.resolve_layerstack_head()?)?;
+                let experiments = output.join("experiments");
+                let log = std::fs::read_dir(&experiments)?.next().ok_or("no log")??;
+                let json: serde_json::Value =
+                    serde_json::from_str(&std::fs::read_to_string(log.path())?)?;
+                std::fs::remove_dir_all(experiments)?;
+                Ok::<_, Box<dyn std::error::Error>>(json)
+            };
+            let first = run(superbatches[0], None)?;
+            let resumed = run(superbatches[1], Some("net-1.ckpt"))?;
+            let later = (name == "bytes")
+                .then(|| run(superbatches[1], Some("net-2.ckpt")))
+                .transpose()?;
+            for json in [Some(&resumed), later.as_ref()].into_iter().flatten() {
+                assert_eq!(json["lineage"]["kind"], "resume", "{name}");
+            }
+            for json in [Some(&first), Some(&resumed), later.as_ref()]
+                .into_iter()
+                .flatten()
+            {
+                for option in [
+                    "l1_skip_zero_shared",
+                    "ft_grad_keep_norm_in_post",
+                    "batch_dense_optimizer",
+                    "l1_grad_from_levels",
+                    "fuse_ft_forward_post",
+                    "fuse_layerstack_tail",
+                ] {
+                    assert_eq!(json["params"][option], true, "{name} {option}");
+                }
+            }
+            std::fs::remove_dir_all(output)?;
+        }
+        Ok(())
     }
 
     fn producer(net_id: Option<&str>, fingerprint: Option<u64>) -> crate::ckpt::ResumeProducer {

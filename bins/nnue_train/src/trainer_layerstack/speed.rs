@@ -1,5 +1,5 @@
 use super::*;
-use crate::fast_paths::{self, FastPath, FastPathSettings, QatSchedule};
+use crate::fast_paths::{self, FastPath, FastPathSettings};
 use nnue_train::experiment::SpeedOptions;
 
 /// Number of squared-norm parts per position: one per perspective and column tile of
@@ -585,37 +585,15 @@ impl GpuTrainer {
         }
     }
 
-    /// The QAT schedule of a run of `steps` optimizer updates from superbatch `start_superbatch`,
-    /// with FT weight QAT starting at `ft_qat_start` or, if `None`, at the first step.
-    fn qat_schedule(
-        &self,
-        ft_qat_start: Option<u64>,
-        start_superbatch: u64,
-        steps: u64,
-    ) -> QatSchedule {
-        QatSchedule {
-            dense_warmup: self.qat_warmup_steps.filter(|_| !self.qat_active()),
-            ft_start: ft_qat_start.filter(|&start| {
-                self.partial_forward != PartialForward::ColumnTileI8 && start > start_superbatch
-            }),
-            last_update: self.step_count + steps,
-        }
-    }
-
-    /// Adds the fast paths of `--gpu-fast-paths` that apply to this run to `options`. Call in the
-    /// same place as [`Self::configure_speed`]; the arguments are those of `qat_schedule`.
+    /// Adds the fast paths of `--gpu-fast-paths` that apply to this configuration to `options`.
+    /// Call in the same place as [`Self::configure_speed`]. `ft_qat_start` is the superbatch of
+    /// `--ft-weight-qat-start-sb`.
     pub(crate) fn expand_fast_paths(
         &self,
         options: SpeedOptions,
         ft_qat_start: Option<u64>,
-        start_superbatch: u64,
-        steps: u64,
     ) -> fast_paths::Expansion {
-        fast_paths::expand(
-            options,
-            &self.fast_path_settings(),
-            &self.qat_schedule(ft_qat_start, start_superbatch, steps),
-        )
+        fast_paths::expand(options, &self.fast_path_settings(), ft_qat_start)
     }
 
     /// Enables the training speed options. Call after QAT, FT sampling, the integer FT forward,
@@ -627,19 +605,31 @@ impl GpuTrainer {
     ) -> Result<(), Box<dyn std::error::Error>> {
         let rows = self.ws.ft_out;
         let settings = self.fast_path_settings();
-        let mut unmet: Vec<String> = FastPath::ALL
-            .into_iter()
-            .filter(|path| path.requested(&options))
-            .filter_map(|path| {
-                let requirement = path.unmet_requirement(&settings)?;
-                Some(format!("{} requires {requirement}", path.flag()))
-            })
-            .collect();
+        let unmet_paths = |paths: &[FastPath]| -> Vec<String> {
+            paths
+                .iter()
+                .filter(|path| path.requested(&options))
+                .filter_map(|path| {
+                    let requirement = path.unmet_requirement(&settings)?;
+                    Some(format!("{} requires {requirement}", path.flag()))
+                })
+                .collect()
+        };
+        let mut unmet = unmet_paths(&[
+            FastPath::L1SkipZeroShared,
+            FastPath::FtGradKeepNormInPost,
+            FastPath::BatchDenseOptimizer,
+            FastPath::FuseFtForwardPost,
+        ]);
         if options.ft_u8_activation
             && !(settings.dense_qat && self.ft_i8_clamp && self.king_aux_weight == 0.0)
         {
             unmet.push("--ft-u8-activation requires --qat dense and --ft-i8-clamp, and conflicts with --king-aux-weight above 0".into());
         }
+        unmet.extend(unmet_paths(&[
+            FastPath::L1GradFromLevels,
+            FastPath::FuseLayerstackTail,
+        ]));
         self.dense_optimizer = options
             .batch_dense_optimizer
             .then(|| {
@@ -718,7 +708,10 @@ impl GpuTrainer {
                 ))
             })
             .collect();
-        let qat = self.qat_schedule(self.ft_weight_qat_start_sb, start_superbatch, steps);
+        let warmup = self.qat_warmup_steps.filter(|_| !self.qat_active());
+        let ft_start = self.ft_weight_qat_start_sb.filter(|&start| {
+            self.partial_forward != PartialForward::ColumnTileI8 && start > start_superbatch
+        });
         let fast_path = |path: FastPath| path.requested(o) && inactive(path).is_none();
         for (requested, flag, needs_ft_qat) in [
             (
@@ -746,15 +739,19 @@ impl GpuTrainer {
             if !requested {
                 continue;
             }
-            if let Some(reason) = qat.dense_never_starts() {
-                notes.push(format!("{flag} is inactive for the whole run: {reason}"));
+            if let Some(warmup) = warmup.filter(|&n| n >= self.step_count + steps) {
+                notes.push(format!(
+                    "{flag} is inactive for the whole run: dense QAT starts after {warmup} \
+                     optimizer updates, and the run ends at {}",
+                    self.step_count + steps
+                ));
                 continue;
             }
             let mut starts = Vec::new();
-            if let Some(warmup) = qat.dense_warmup {
+            if let Some(warmup) = warmup {
                 starts.push(format!("dense QAT starts after {warmup} optimizer updates"));
             }
-            if let Some(start) = qat.ft_start.filter(|_| needs_ft_qat) {
+            if let Some(start) = ft_start.filter(|_| needs_ft_qat) {
                 starts.push(format!("FT weight QAT starts at superbatch {start}"));
             }
             if !starts.is_empty() {
@@ -2224,7 +2221,7 @@ pub(super) mod tests {
         let ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(3)?;
         let requested = |t: &GpuTrainer| FastPath::ALL.map(|path| path.requested(&t.speed));
         let enable = |t: &mut GpuTrainer, ft_start| -> Result<(), Box<dyn std::error::Error>> {
-            let expansion = t.expand_fast_paths(SpeedOptions::default(), ft_start, 1, 10);
+            let expansion = t.expand_fast_paths(SpeedOptions::default(), ft_start);
             t.configure_speed(expansion.options)
         };
         for (shape, expected) in [
@@ -2250,6 +2247,34 @@ pub(super) mod tests {
         )?;
         enable(&mut t, None)?;
         assert_eq!(requested(&t), [false, false, true, false, false, false]);
+        let error = t
+            .configure_speed(SpeedOptions {
+                l1_skip_zero_shared: true,
+                ft_grad_keep_norm_in_post: true,
+                batch_dense_optimizer: true,
+                fuse_ft_forward_post: true,
+                ft_u8_activation: true,
+                l1_grad_from_levels: true,
+                fuse_layerstack_tail: true,
+                ..Default::default()
+            })
+            .unwrap_err()
+            .to_string();
+        let flags: Vec<_> = error
+            .lines()
+            .filter_map(|line| line.strip_prefix("- ")?.split(' ').next())
+            .collect();
+        assert_eq!(
+            flags,
+            [
+                "--l1-skip-zero-shared",
+                "--ft-grad-keep-norm-in-post",
+                "--fuse-ft-forward-post",
+                "--ft-u8-activation",
+                "--l1-grad-from-levels",
+                "--fuse-layerstack-tail"
+            ]
+        );
 
         let mut t = dense_qat_trainer(&ctx, shape(FT_OUT, 16, 64), FtQa::Qa255)?;
         t.configure_ft_i8(true)?;
@@ -2258,7 +2283,7 @@ pub(super) mod tests {
             ..Default::default()
         };
         for (ft_start, skips) in [(None, false), (Some(1), false), (Some(2), true)] {
-            let options = t.expand_fast_paths(bytes.clone(), ft_start, 1, 10).options;
+            let options = t.expand_fast_paths(bytes.clone(), ft_start).options;
             assert_eq!(options.l1_skip_zero_shared, skips, "{ft_start:?}");
             assert!(options.fuse_ft_forward_post && options.ft_u8_activation);
         }

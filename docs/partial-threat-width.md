@@ -143,10 +143,12 @@ backend and can be combined when the requirements of each are met.
 | `--ft-lazy-moments` | Leaves the stored optimizer moments of FT rows without a gradient as they are and decays them by the elapsed steps at their next use | A partial `--threat-width` must be divisible by 8; conflicts with `--freeze-ft`, `--psqt` and `--precision-steps` |
 
 `--gpu-fast-paths` enables the first six options of the table, except those whose
-requirements are not met or that would have no effect. The startup log lists the
-enabled options, and each one left out with the reason; training continues
-either way. It does not change the formulas or the number of updates, but
-rounding can differ, and its effect on playing strength has not been tested.
+requirements are not met or that would have no effect with your other options.
+The startup log lists the enabled options, and each one left out with the
+reason; training continues either way. The choice does not depend on where a run
+starts or ends, so a resumed run enables the same options. It does not change
+the formulas or the number of updates, but rounding can differ, and its effect
+on playing strength has not been tested.
 `--ft-dense-rows`, `--ft-lazy-moments`, `--blocking-gpu-wait` and the options
 that change the training result stay as you set them, and it turns on neither
 QAT nor `--ft-grad-keep`. `experiment.json` records the enabled options one by one.
