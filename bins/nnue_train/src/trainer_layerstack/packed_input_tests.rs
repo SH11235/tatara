@@ -299,6 +299,23 @@ fn step_timing_counts_steps_queued_after_the_device_ran_dry() -> Result<()> {
     t.take_step_timing();
     step(&mut t)?;
     assert_eq!(t.take_step_timing().ok_or("timing")?.late_steps, 0);
+
+    // Dense QAT queues work before the upload, so a step is counted once, before that work.
+    t.configure_qat(Some(crate::qat::QatMode::Dense))?;
+    for _ in 0..3 {
+        t.stream.synchronize()?;
+        step(&mut t)?;
+    }
+    assert_eq!(t.take_step_timing().ok_or("timing")?.late_steps, 3);
+    for _ in 0..200 {
+        copy_ft_qat(&t.stream, &t.module, &from, &to, 0, FtQa::Qa127)?;
+    }
+    step(&mut t)?;
+    t.take_step_timing();
+    t.input_ring.count_late_step_before_upload()?;
+    t.stream.synchronize()?;
+    step(&mut t)?;
+    assert_eq!(t.take_step_timing().ok_or("timing")?.late_steps, 0);
     Ok(())
 }
 

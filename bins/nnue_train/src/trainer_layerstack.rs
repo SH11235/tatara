@@ -6103,6 +6103,7 @@ impl GpuTrainer {
         }
         #[cfg(feature = "native")]
         if self.qat_active() {
+            self.input_ring.count_late_step_before_upload()?;
             self.qat_prepare()?;
         }
         let result: Result<Option<StepOutput>, Box<dyn std::error::Error>> = (|| {

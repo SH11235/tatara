@@ -1391,7 +1391,8 @@ pub(crate) struct InputUploadRing {
     waited: Duration,
     /// 前 step の compute が終わってから入力を発行した step の数。
     late_steps: u64,
-    /// `true` なら次の step は GPU が空の状態から始まるので `late_steps` に数えない。
+    /// `true` なら、次の入力の転送では `late_steps` を数えない。GPU が空の状態から始まる step か、
+    /// 転送より前に数え終えた step。
     pub(crate) drained: bool,
 }
 
@@ -1740,6 +1741,17 @@ impl InputUploadRing {
         self.waited = waited;
         self.late_steps = late_steps;
         self.drained = true;
+    }
+
+    /// 入力の転送より先に compute を発行する step が、その直前に呼ぶ。転送のときに数え直すと、
+    /// 先に発行した compute が動いている間に前 step が終わった場合も遅れに数えてしまう。
+    #[cfg(feature = "native")]
+    pub(crate) fn count_late_step_before_upload(
+        &mut self,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        self.count_late_step()?;
+        self.drained = true;
+        Ok(())
     }
 
     /// 本 step の最初の compute を発行する直前に呼ぶ。
