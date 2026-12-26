@@ -955,11 +955,8 @@ pub(crate) fn run_training(
     } else {
         feature_set
     };
-    // Only the packed Threat path implements these two options.
-    let feature_set = if feature_set.threat_profile().is_some()
-        && (cli.ft_i8_clamp || cli.threat_square_factorize)
-    {
-        feature_set.with_packed_threat()
+    let feature_set = if needs_packed_rows(cli, layerstack, feature_set) {
+        feature_set.with_packed_rows()
     } else {
         feature_set
     };
@@ -2357,7 +2354,7 @@ pub(crate) fn validate_threat_square_trainer(
         return Err("--threat-square-factorize cannot be combined with effect buckets".into());
     }
     let width = feature_set.threat_width(ft_out);
-    if !feature_set.packed_threat(ft_out) || !width.is_multiple_of(8) || !ft_out.is_multiple_of(4) {
+    if !feature_set.packed_rows(ft_out) || !width.is_multiple_of(8) || !ft_out.is_multiple_of(4) {
         return Err(
             "--threat-square-factorize requires packed Threat rows, a Threat width \
                     (--threat-width, or --ft-out without it) that is a multiple of 8, \
@@ -2369,6 +2366,29 @@ pub(crate) fn validate_threat_square_trainer(
         return Err("--threat-square-factorize cannot be combined with --psqt".into());
     }
     Ok(())
+}
+
+/// Whether an option is implemented only for the packed row layout.
+#[cfg(feature = "gpu")]
+pub(crate) fn needs_packed_rows(
+    cli: &Cli,
+    layerstack: &LayerstackArgs,
+    feature_set: FeatureSetSpec,
+) -> bool {
+    let threat = feature_set.threat_profile().is_some();
+    let extra_factors =
+        cli.threat_square_factorize || cli.king_region_factorize || cli.king_relative_factorize;
+    if cli.ft_i8_clamp || (threat && extra_factors) {
+        return true;
+    }
+    let speed = &layerstack.speed;
+    cfg!(feature = "native")
+        && !is_forward_only(cli)
+        && (speed.ft_grad_gather_i8
+            || speed
+                .ft_update_interval
+                .values()
+                .any(|interval| interval > 1))
 }
 
 #[cfg(feature = "gpu")]
@@ -2391,11 +2411,12 @@ pub(crate) fn validate_king_region_trainer(
         || spec.feature_set() != shogi_features::FeatureSet::HalfKaHmMerged
         || !spec.ft_factorize()
         || spec.effect_bucket_config().is_some()
-        || !spec.packed_threat(ft_out)
+        || spec.threat_profile().is_none()
+        || !spec.packed_rows(ft_out)
         || !ft_out.is_multiple_of(4)
         || psqt
     {
-        return Err(format!("{} requires native LayerStack, HalfKA_hm-merged, FT factorization, compact Threat rows, FT width divisible by 4, and PSQT disabled", king_factor_flag(relative)).into());
+        return Err(format!("{} requires native LayerStack, HalfKA_hm-merged, FT factorization, --threat-profile, FT width divisible by 4, and PSQT disabled", king_factor_flag(relative)).into());
     }
     Ok(())
 }
@@ -2476,8 +2497,8 @@ fn validate_ft_row_lr_mults(
         );
     }
     let width = feature_set.threat_width(layerstack.ft_out);
-    if width != layerstack.ft_out && !width.is_multiple_of(8) {
-        return Err("different FT row learning rates require --threat-width to be a multiple of 8 for compact Threat rows".into());
+    if feature_set.packed_rows(layerstack.ft_out) && !width.is_multiple_of(8) {
+        return Err("different FT row learning rates require a Threat width (--threat-width, or --ft-out without it) that is a multiple of 8 for packed Threat rows".into());
     }
     Ok(())
 }

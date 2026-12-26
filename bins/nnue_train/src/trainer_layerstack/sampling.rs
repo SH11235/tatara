@@ -175,8 +175,8 @@ impl Sampling {
         // The kernel reads the window's mask only in that case.
         let window_rows = window_rows.unwrap_or(&ws.ft_active_rows);
         let rows = ws.ft_out;
-        let base = if trainer.partial_threat() {
-            trainer.feature_set.base_ft_in()
+        let base = if trainer.packed_rows() {
+            trainer.feature_set.piece_rows()
         } else {
             ws.ft_in
         };

@@ -1046,7 +1046,7 @@ pub(crate) struct Cli {
     pub(crate) ft_weight_qat: bool,
     /// Clamp merged forward weights to ±127 and sum as integers with --ft-weight-qat at scale 255.
     /// Clips the export copy too. Leaves the FP32 master intact. Requires native LayerStack,
-    /// --threat-profile, --ft-fp16 and --ft-fp16-out.
+    /// --ft-fp16 and --ft-fp16-out.
     #[arg(long, global = true)]
     pub(crate) ft_i8_clamp: bool,
     /// First superbatch (1-indexed) trained with --ft-weight-qat; earlier superbatches use unquantized FT weights.
@@ -1095,8 +1095,8 @@ pub(crate) struct Cli {
     pub(crate) threat_square_factorize: bool,
 
     /// Share additional piece FT rows within king ranks 1–3 and 4–6. Native LayerStack
-    /// and HalfKA_hm-merged only. Requires a --threat-width smaller than --ft-out, or full-width
-    /// Threat together with --threat-square-factorize or --ft-i8-clamp.
+    /// and HalfKA_hm-merged only. Requires the FT factorizer, --threat-profile and an --ft-out
+    /// divisible by 4. Conflicts with --psqt and --precision-steps.
     #[arg(long, global = true)]
     pub(crate) king_region_factorize: bool,
     /// Weight of the training-only king safety and declaration point regression.
@@ -1105,7 +1105,8 @@ pub(crate) struct Cli {
     /// Sample the auxiliary-to-main FT gradient norm ratios once per superbatch.
     #[arg(long, global = true)]
     pub(crate) king_aux_stats: bool,
-    /// Share piece FT rows by signed offsets from the perspective king.
+    /// Share piece FT rows by signed offsets from the perspective king. Has the requirements of
+    /// --king-region-factorize and cannot be combined with it.
     #[arg(long, global = true)]
     pub(crate) king_relative_factorize: bool,
     /// Multiply the FT learning rate for the shared king-relative piece rows. Defaults to 1.0.
@@ -2179,14 +2180,14 @@ pub(crate) struct SpeedArgs {
     #[arg(long, default_value_t = 0, value_name = "N")]
     pub(crate) ft_dense_rows: usize,
 
-    /// Round the FT output gradient of each position kept by --ft-grad-keep to int8, with one
-    /// scale per position, before the sparse index sums it. Rows summed by --ft-dense-rows keep
-    /// FP16. Meant for a wide Threat part, where the FP16 gradients do not fit in the L2 cache of
-    /// a large GPU. Changes the training result. Requires --ft-grad-keep below 1, --ft-fp16-out,
-    /// --ft-out up to 8192, --ft-out and --threat-width divisible by 8, and a gather that reads
-    /// both perspectives together: chosen automatically for most widths on GPUs with at least
-    /// 80 MiB of L2, or by the environment variable TATARA_PARTIAL_GATHER=interleaved or
-    /// interleaved-tile. Conflicts with --freeze-ft, --psqt and --precision-steps.
+    /// Round the FT output gradient of each position kept by --ft-grad-keep to int8, with one scale
+    /// per position, before the sparse index sums it. Rows summed by --ft-dense-rows keep FP16.
+    /// Meant for wide rows (a wide Threat part or a wide FT), where the FP16 gradients do not fit
+    /// in the L2 cache of a large GPU. Changes the training result. Requires --ft-grad-keep below
+    /// 1, --ft-fp16-out, --ft-out up to 8192, --ft-out and --threat-width divisible by 8, and a
+    /// gather that reads both perspectives together: chosen automatically for most widths on GPUs
+    /// with at least 80 MiB of L2, or by the environment variable TATARA_PARTIAL_GATHER=interleaved
+    /// or interleaved-tile. Conflicts with --freeze-ft, --psqt and --precision-steps.
     #[arg(long)]
     pub(crate) ft_grad_gather_i8: bool,
 
@@ -2204,10 +2205,9 @@ pub(crate) struct SpeedArgs {
     /// layers after the FT keep their per-step updates. The first few steps of a new run, before
     /// the optimizer uses its variance estimate, and the last step of a superbatch always update.
     /// Changes the training result. Requires --optimizer ranger, --ft-grad-keep below 1,
-    /// --ft-fp16, --ft-fp16-out, --ft-factorize, and a Threat profile with a partial
-    /// --threat-width, --ft-i8-clamp or --threat-square-factorize. The Threat width must be
-    /// divisible by 8. Conflicts with --freeze-ft, --psqt, --precision-steps, --ft-pair-rows and
-    /// an --ft-weight-clamp-i8-interval above 0. A list such as 6,3@120 starts with 6 and uses 3
+    /// --ft-fp16, --ft-fp16-out and --ft-factorize. A partial --threat-width must be divisible
+    /// by 8. Conflicts with --freeze-ft, --psqt, --precision-steps, --ft-pair-rows and an
+    /// --ft-weight-clamp-i8-interval above 0. A list such as 6,3@120 starts with 6 and uses 3
     /// from superbatch 120 on.
     #[arg(long, default_value = "1", value_name = "K[,K@SB...]", value_parser = parse_update_interval)]
     pub(crate) ft_update_interval: SuperbatchSchedule<u64>,

@@ -712,10 +712,6 @@ pub fn network_hash(feature_hash: u32, ft_out: usize, l2_out: usize) -> u32 {
     compute_fc_hash(ft_out, l2_out) ^ ft_hash(feature_hash, ft_out)
 }
 
-fn piece_ft_rows(feature_set: &FeatureSetSpec) -> usize {
-    feature_set.ft_in() - feature_set.threat_dims()
-}
-
 fn piece_ft_factor_rows<'a>(
     feature_set: &FeatureSetSpec,
     ft_out: usize,
@@ -724,7 +720,7 @@ fn piece_ft_factor_rows<'a>(
     let piece_inputs = feature_set.piece_inputs();
     let nb = feature_set.effect_bucket_config().map_or(1, |cfg| cfg.nb);
     let mode = feature_set.ft_factorize_mode();
-    (0..piece_ft_rows(feature_set)).map(move |feat| {
+    (0..feature_set.piece_rows()).map(move |feat| {
         let row = match mode {
             FtFactorizeMode::Base => feat % piece_inputs,
             FtFactorizeMode::PoolEffectBuckets => (feat / nb) % piece_inputs,
@@ -885,7 +881,7 @@ pub struct LayerStackWeights {
 impl LayerStackWeights {
     /// Clamp the merged piece FT to the signed i8 range at the export quantization scale.
     pub fn clamp_piece_ft_i8(&mut self) -> io::Result<usize> {
-        let n = piece_ft_rows(&self.feature_set) * self.ft_b.len();
+        let n = self.feature_set.piece_rows() * self.ft_b.len();
         let piece_weights = self.ft_w.get_mut(..n).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -897,7 +893,7 @@ impl LayerStackWeights {
 
     /// Check the merged piece FT using the i16 export quantization scale.
     pub fn verify_piece_ft_i8_range(&self) -> io::Result<()> {
-        let n = piece_ft_rows(&self.feature_set) * self.ft_b.len();
+        let n = self.feature_set.piece_rows() * self.ft_b.len();
         let piece_weights = self.ft_w.get(..n).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -935,7 +931,7 @@ impl LayerStackWeights {
 
     fn threat_ft_weight_range(&self) -> std::ops::Range<usize> {
         let ft_out = self.ft_b.len();
-        piece_ft_rows(&self.feature_set) * ft_out..self.feature_set.ft_weight_len(ft_out)
+        self.feature_set.piece_rows() * ft_out..self.feature_set.ft_weight_len(ft_out)
     }
 
     fn write_quantised_header<W: Write>(
@@ -1170,7 +1166,7 @@ impl LayerStackWeights {
         }
         // threat は base FT block と raw i8 threat block に分ける。effect bucket は追加 block
         // を持たず、拡張済み row 全体を通常の i16 FT block に書く。
-        let base_ft_w_n = piece_ft_rows(&self.feature_set) * ft_out;
+        let base_ft_w_n = self.feature_set.piece_rows() * ft_out;
         let ft_w_base = &self.ft_w[..base_ft_w_n];
         warn_if_i16_saturates("ft_w", ft_w_base, qa_f);
         let ft_w_i16: Vec<i16> = ft_w_base
@@ -2091,7 +2087,7 @@ fn warn_if_i8_clamp_saturates(name: &str, values: &[f32], scale: f64) {
 mod tests {
     #[test]
     fn threat_weight_clamp_i8_export_checks_and_clamps_packed_threat_weights() {
-        use super::{LayerStackWeights, QA, piece_ft_rows};
+        use super::{LayerStackWeights, QA};
         use shogi_features::{FeatureSet, ThreatProfile};
 
         let spec = FeatureSet::HalfKaHmMerged
@@ -2099,7 +2095,7 @@ mod tests {
             .with_threat_profile(ThreatProfile::CrossSide)
             .with_threat_width(2);
         let mut net = LayerStackWeights::zeroed(spec, 4, 4, 4, 2);
-        let start = piece_ft_rows(&spec) * 4;
+        let start = spec.piece_rows() * 4;
         let last = net.ft_w.len() - 1;
         net.ft_w[0] = 2.0;
         net.ft_w[start..start + 4].copy_from_slice(&[127.4 / QA as f32, -1.0, -0.0, 0.5]);

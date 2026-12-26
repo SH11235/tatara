@@ -59,19 +59,27 @@ pub(crate) fn fold_kernel_args(feature_set: &FeatureSetSpec) -> (u64, u32, u32) 
     )
 }
 
+/// 駒の実行に畳む仮想行の番号。
+#[cfg(feature = "native")]
+pub(crate) fn piece_virtual_row(feature_set: &FeatureSetSpec, row: usize) -> usize {
+    let (_, _, pi, nb, mode) = params(feature_set);
+    gpu_kernels::sparse::ft_factorize::virtual_row(row, pi, nb, mode)
+}
+
+/// 駒の実行の仮想行を決める effect bucket 数と mode ([`kernel_pack`])。
+pub(crate) fn piece_fold_mode(feature_set: &FeatureSetSpec) -> u32 {
+    let (_, _, _, nb, mode) = params(feature_set);
+    kernel_pack(nb, mode)
+}
+
 /// fold/reduce に共通する派生量 `(base_ft_in, ft_in, pi, nb, mode)`。
 ///
-/// `base_ft_in` は piece-input 仮想行を持つ実行の行数 (effect bucket では base+bucket
-/// 展開後の全行、それ以外は threat を除いた base 行)。`ft_in` は base+threat (= 仮想
+/// `base_ft_in` は piece-input 仮想行を持つ実行の行数 (threat を除いた全行)。`ft_in` は base+threat (= 仮想
 /// 行の手前 / comb サイズ)。piece-input ordinal で割り切れない feature set は仮想行
 /// 対応が崩れるため release でも弾く (全 feature set で成立する不変条件)。
 fn params(feature_set: &FeatureSetSpec) -> (usize, usize, usize, usize, u32) {
     let ft_in = feature_set.ft_in();
-    let base_ft_in = if feature_set.effect_bucket_config().is_some() {
-        ft_in
-    } else {
-        feature_set.base_ft_in()
-    };
+    let base_ft_in = feature_set.piece_rows();
     let pi = feature_set.piece_inputs();
     let nb = feature_set.effect_bucket_config().map_or(1, |cfg| cfg.nb);
     let mode = kernel_mode(feature_set);

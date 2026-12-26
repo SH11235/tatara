@@ -495,6 +495,19 @@ mod tests {
     }
 
     #[test]
+    fn exports_weights_trained_with_packed_rows() {
+        let plain = FeatureSet::HalfKaHmMerged.spec();
+        let trained = plain.with_packed_rows().with_ft_factorize();
+        let [expected, actual] = [plain, trained.without_ft_factorize()].map(|spec| {
+            let mut bytes = Vec::new();
+            let weights = LayerStackWeights::zeroed(spec, 32, 4, 3, YANEURAOU_LAYER_STACKS);
+            save_yaneuraou(&mut bytes, &weights).unwrap();
+            bytes
+        });
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
     fn affine_weights_are_row_major_and_padded() {
         let mut output = Vec::new();
         write_affine(

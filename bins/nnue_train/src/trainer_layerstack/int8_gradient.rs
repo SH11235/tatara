@@ -45,7 +45,7 @@ impl GpuTrainer {
             ),
             (
                 self.partial_gather.is_interleaved(),
-                "--ft-grad-gather-i8 requires a Threat profile and a gather that reads both perspectives together; on a GPU where it is not chosen automatically, set TATARA_PARTIAL_GATHER to interleaved or interleaved-tile",
+                "--ft-grad-gather-i8 requires a gather that reads both perspectives together; on a GPU where it is not chosen automatically, set TATARA_PARTIAL_GATHER to interleaved or interleaved-tile",
             ),
         ])?;
         let (batch, stream) = (self.ws.len_batch, &self.stream);
@@ -121,7 +121,7 @@ impl GpuTrainer {
         let block = self.int8_gather_block();
         let columns = self.int8_gather_columns();
         let tile = self.partial_gather == PartialGather::InterleavedTile;
-        let base = self.feature_set.base_ft_in();
+        let base = self.feature_set.piece_rows();
         for (first, count, width) in [
             (0, base, rows),
             (
@@ -364,7 +364,13 @@ mod tests {
             (160, PartialGather::InterleavedTile),
             (FT_OUT, PartialGather::Interleaved),
             (FT_OUT, PartialGather::InterleavedTile),
-        ] {
+        ]
+        .map(|(width, gather)| (Some(width), gather))
+        .into_iter()
+        .chain([
+            (None, PartialGather::Interleaved),
+            (None, PartialGather::InterleavedTile),
+        ]) {
             let mut t = trainer(&ctx, width, gather)?;
             let shapes: &[(usize, usize)] = match gather {
                 PartialGather::InterleavedTile => &[(128, 1), (64, 2), (32, 1)],
@@ -421,7 +427,7 @@ mod tests {
                     let error = relative_error(&actual, &active_gradient(&t)?);
                     let sparse_error = relative_error(&sparse, &sparse_fp16);
                     println!(
-                        "threat width {width}, {gather:?} {threads}x{rows}, dense rows {dense_rows:?}, matrix rows {capacity:?}, from L1 {from_l1}: relative error {error:.5}, without dense rows {sparse_error:.5}"
+                        "threat width {width:?}, {gather:?} {threads}x{rows}, dense rows {dense_rows:?}, matrix rows {capacity:?}, from L1 {from_l1}: relative error {error:.5}, without dense rows {sparse_error:.5}"
                     );
                     assert!((1e-4..0.02).contains(&sparse_error), "{sparse_error}");
                     assert!((1e-5..0.02).contains(&error), "{error}");
@@ -436,13 +442,15 @@ mod tests {
     #[test]
     fn int8_levels_of_unusual_rows() -> Result<()> {
         let ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(4)?;
-        for (gather, from_l1) in [
-            (PartialGather::Interleaved, false),
-            (PartialGather::InterleavedTile, false),
-            (PartialGather::Interleaved, true),
-            (PartialGather::InterleavedTile, true),
+        for (width, gather, from_l1) in [
+            (Some(160), PartialGather::Interleaved, false),
+            (Some(160), PartialGather::InterleavedTile, false),
+            (Some(160), PartialGather::Interleaved, true),
+            (Some(160), PartialGather::InterleavedTile, true),
+            (None, PartialGather::InterleavedTile, false),
+            (None, PartialGather::Interleaved, true),
         ] {
-            let mut t = trainer(&ctx, 160, gather)?;
+            let mut t = trainer(&ctx, width, gather)?;
             t.configure_speed(options(None, from_l1, true))?;
             let batch = batch(t.feature_set, 0, BATCH);
             t.step(&batch.as_ref(), 1e-3, 0.0, LOSS)?;

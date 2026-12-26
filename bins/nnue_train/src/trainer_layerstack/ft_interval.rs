@@ -63,7 +63,7 @@ impl GpuTrainer {
         let Some(interval) = schedule.and_then(|s| s.values().max()).filter(|&k| k > 1) else {
             return Ok(None);
         };
-        let packed_output = self.partial_threat()
+        let packed_output = self.packed_rows()
             && self.partial_fold == PartialFold::Fused
             && self.partial_ft_w_h.is_some()
             && self.partial_ft_virtual_rows.is_some();
@@ -78,7 +78,7 @@ impl GpuTrainer {
                     && self.ft_fp16_out
                     && self.sampling.is_some()
                     && self.feature_set.ft_factorize(),
-                "--ft-update-interval requires --optimizer ranger, --ft-grad-keep below 1, --ft-fp16, --ft-fp16-out, --ft-factorize, and a Threat profile with a partial --threat-width, --ft-i8-clamp or --threat-square-factorize; the Threat width must be divisible by 8",
+                "--ft-update-interval requires --optimizer ranger, --ft-grad-keep below 1, --ft-fp16, --ft-fp16-out and --ft-factorize; a partial --threat-width must be divisible by 8, and TATARA_PARTIAL_FOLD must be unset or fused",
             ),
             (
                 !self.freeze_ft
@@ -333,20 +333,25 @@ pub(super) mod tests {
     const WINDOW_LR: f32 = 0.3;
     const LOSS: LossKind = LossKind::Sigmoid { scale: 1.0 / 600.0 };
 
+    /// Without a Threat width the trainer has no Threat rows.
     pub(crate) fn trainer(
         ctx: &std::sync::Arc<CudaContext>,
         interval: Option<u64>,
         gather: PartialGather,
         dense_rows: Option<usize>,
-        threat_width: usize,
+        threat_width: impl Into<Option<usize>>,
     ) -> Result<GpuTrainer, Box<dyn std::error::Error>> {
-        let spec = FeatureSet::HalfKaHmMerged
+        let pieces = FeatureSet::HalfKaHmMerged
             .spec()
-            .with_threat_profile(ThreatProfile::StepAttacker)
-            .with_threat_width(threat_width)
-            .with_packed_threat()
-            .with_ft_factorize()
-            .with_threat_square_factorize();
+            .with_packed_rows()
+            .with_ft_factorize();
+        let spec = match threat_width.into() {
+            Some(width) => pieces
+                .with_threat_profile(ThreatProfile::StepAttacker)
+                .with_threat_width(width)
+                .with_threat_square_factorize(),
+            None => pieces,
+        };
         let mut t = GpuTrainer::new(
             ctx,
             BATCH,
@@ -391,10 +396,19 @@ pub(super) mod tests {
         Ok(t)
     }
 
-    /// A piece row and a Threat row that every position uses before `seed` 20 and then only at
-    /// 21, and another pair used again only at 22.
+    /// The first Threat row, or a piece row far from row 0 without Threat rows.
+    pub(crate) fn second_block(spec: shogi_features::FeatureSetSpec) -> i32 {
+        let row = match spec.threat_dims() {
+            0 => spec.piece_rows() / 2,
+            _ => spec.piece_rows(),
+        };
+        row as i32
+    }
+
+    /// A pair of a piece row and a row of the second block that every position uses before `seed`
+    /// 20 and then only at 21, and another pair used again only at 22.
     fn late_rows(spec: shogi_features::FeatureSetSpec) -> [[i32; 2]; 2] {
-        let base = spec.base_ft_in() as i32;
+        let base = second_block(spec);
         [[1, base + 1], [2, base + 2]]
     }
 
@@ -444,6 +458,10 @@ pub(super) mod tests {
             ft_grad_keep_from_l1: true,
             ..Default::default()
         };
+        let kept_lazy = SpeedOptions {
+            ft_lazy_moments: true,
+            ..kept.clone()
+        };
         let together = SpeedOptions {
             ft_u8_activation: true,
             ft_lazy_moments: true,
@@ -455,35 +473,64 @@ pub(super) mod tests {
         };
         let (plain_i8, kept_i8, together_i8) = (int8(&plain), int8(&kept), int8(&together));
         for (gather, dense_rows, threat_width, options) in [
-            (PartialGather::Row, None, 64, &plain),
-            (PartialGather::Row, Some(256), 64, &plain),
-            (PartialGather::Tile, None, FT_OUT, &plain),
-            (PartialGather::Tile, Some(256), 64, &plain),
-            (PartialGather::Interleaved, None, 64, &plain),
-            (PartialGather::Interleaved, Some(256), 64, &plain),
-            (PartialGather::Interleaved, Some(256), FT_OUT, &plain),
-            (PartialGather::InterleavedTile, None, FT_OUT, &plain),
-            (PartialGather::InterleavedTile, Some(256), 64, &plain),
-            (PartialGather::InterleavedTile, Some(256), FT_OUT, &plain),
-            (PartialGather::Tile, Some(256), 64, &kept),
-            (PartialGather::Interleaved, None, 64, &kept),
-            (PartialGather::Interleaved, Some(256), 64, &kept),
-            (PartialGather::InterleavedTile, None, FT_OUT, &kept),
-            (PartialGather::InterleavedTile, Some(256), FT_OUT, &kept),
-            (PartialGather::Tile, Some(256), 64, &together),
-            (PartialGather::Interleaved, None, 64, &together),
-            (PartialGather::InterleavedTile, Some(256), FT_OUT, &together),
-            (PartialGather::Interleaved, None, 64, &plain_i8),
-            (PartialGather::InterleavedTile, Some(256), 64, &plain_i8),
-            (PartialGather::Interleaved, Some(256), 64, &kept_i8),
-            (PartialGather::InterleavedTile, None, FT_OUT, &kept_i8),
-            (PartialGather::Interleaved, None, 64, &together_i8),
+            (PartialGather::Row, None, Some(64), &plain),
+            (PartialGather::Row, Some(256), Some(64), &plain),
+            (PartialGather::Tile, None, Some(FT_OUT), &plain),
+            (PartialGather::Tile, Some(256), Some(64), &plain),
+            (PartialGather::Interleaved, None, Some(64), &plain),
+            (PartialGather::Interleaved, Some(256), Some(64), &plain),
+            (PartialGather::Interleaved, Some(256), Some(FT_OUT), &plain),
+            (PartialGather::InterleavedTile, None, Some(FT_OUT), &plain),
+            (PartialGather::InterleavedTile, Some(256), Some(64), &plain),
             (
                 PartialGather::InterleavedTile,
                 Some(256),
-                FT_OUT,
+                Some(FT_OUT),
+                &plain,
+            ),
+            (PartialGather::Tile, Some(256), Some(64), &kept),
+            (PartialGather::Interleaved, None, Some(64), &kept),
+            (PartialGather::Interleaved, Some(256), Some(64), &kept),
+            (PartialGather::InterleavedTile, None, Some(FT_OUT), &kept),
+            (
+                PartialGather::InterleavedTile,
+                Some(256),
+                Some(FT_OUT),
+                &kept,
+            ),
+            (PartialGather::Tile, Some(256), Some(64), &together),
+            (PartialGather::Interleaved, None, Some(64), &together),
+            (
+                PartialGather::InterleavedTile,
+                Some(256),
+                Some(FT_OUT),
+                &together,
+            ),
+            (PartialGather::Interleaved, None, Some(64), &plain_i8),
+            (
+                PartialGather::InterleavedTile,
+                Some(256),
+                Some(64),
+                &plain_i8,
+            ),
+            (PartialGather::Interleaved, Some(256), Some(64), &kept_i8),
+            (PartialGather::InterleavedTile, None, Some(FT_OUT), &kept_i8),
+            (PartialGather::Interleaved, None, Some(64), &together_i8),
+            (
+                PartialGather::InterleavedTile,
+                Some(256),
+                Some(FT_OUT),
                 &together_i8,
             ),
+            (PartialGather::Row, None, None, &plain),
+            (PartialGather::Row, Some(256), None, &plain),
+            (PartialGather::Tile, None, None, &plain),
+            (PartialGather::Tile, Some(256), None, &plain),
+            (PartialGather::Interleaved, Some(256), None, &plain),
+            (PartialGather::InterleavedTile, None, None, &plain),
+            (PartialGather::Row, Some(256), None, &kept),
+            (PartialGather::Tile, None, None, &kept_lazy),
+            (PartialGather::InterleavedTile, Some(256), None, &kept_lazy),
         ] {
             let mut t = trainer(&ctx, Some(3), gather, dense_rows, threat_width)?;
             if options.ft_u8_activation {
@@ -629,7 +676,7 @@ pub(super) mod tests {
         let mut layout = Vec::with_capacity(before.weights.len());
         for (end, row_width, multiplier) in ranges {
             let begin = layout.len();
-            assert!(begin < end);
+            assert!(begin < end || (begin == end && t.feature_set.threat_dims() == 0));
             // The halves of a narrow row belong to the first columns of each perspective half.
             layout.extend((0..end - begin).map(|i| match i % row_width {
                 c if c < row_width / 2 => (c, multiplier),
@@ -689,7 +736,11 @@ pub(super) mod tests {
                 .expect("a range");
             moved[range] = moved[range].max(change.abs());
         }
-        assert!(moved.iter().all(|&m| m > 1e-5), "{moved:?}");
+        let mut begin = 0;
+        for (&(end, ..), &moved) in ranges.iter().zip(&moved) {
+            assert!(begin == end || moved > 1e-5, "{begin}..{end}: {moved}");
+            begin = end;
+        }
         Ok(())
     }
 
@@ -743,24 +794,51 @@ pub(super) mod tests {
     #[test]
     fn superbatch_end_closes_a_short_window() -> Result<(), Box<dyn std::error::Error>> {
         let ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(3)?;
-        let mut t = trainer(&ctx, Some(6), PartialGather::Tile, None, 64)?;
-        for seed in 0..8 {
-            t.step(&batch(t.feature_set, seed).as_ref(), LR, 0.0, LOSS)?;
+        for threat_width in [Some(64), None] {
+            let mut t = trainer(&ctx, Some(6), PartialGather::Tile, None, threat_width)?;
+            for seed in 0..8 {
+                t.step(&batch(t.feature_set, seed).as_ref(), LR, 0.0, LOSS)?;
+            }
+            assert!(t.ft_window_is_open());
+            let before = t.ft_w.to_host_vec(&t.stream)?;
+            t.finish_clamp_superbatch()?;
+            assert!(!t.ft_window_is_open());
+            let after = t.ft_w.to_host_vec(&t.stream)?;
+            assert_ne!(before, after);
+            assert!(after.iter().all(|w| w.is_finite()));
+            // The next window starts from a clean gradient at a step that is not a multiple of six.
+            for seed in 8..13 {
+                assert!(
+                    t.step(&batch(t.feature_set, seed).as_ref(), LR, 0.0, LOSS)?
+                        .is_finite()
+                );
+                assert_eq!(t.ft_window_is_open(), !t.step_count.is_multiple_of(6));
+            }
         }
-        assert!(t.ft_window_is_open());
-        let before = t.ft_w.to_host_vec(&t.stream)?;
-        t.finish_clamp_superbatch()?;
-        assert!(!t.ft_window_is_open());
-        let after = t.ft_w.to_host_vec(&t.stream)?;
-        assert_ne!(before, after);
-        assert!(after.iter().all(|w| w.is_finite()));
-        // The next window starts from a clean gradient at a step that is not a multiple of six.
-        for seed in 8..13 {
-            assert!(
-                t.step(&batch(t.feature_set, seed).as_ref(), LR, 0.0, LOSS)?
-                    .is_finite()
-            );
-            assert_eq!(t.ft_window_is_open(), !t.step_count.is_multiple_of(6));
+        Ok(())
+    }
+
+    /// Without int8 forward weights the windows leave the FT weights unbounded.
+    #[test]
+    fn windows_keep_weights_beyond_i8() -> Result<(), Box<dyn std::error::Error>> {
+        let ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(2)?;
+        let mut t = trainer(&ctx, Some(3), PartialGather::Tile, None, None)?;
+        let mut weights = t.ft_w.to_host_vec(&t.stream)?;
+        weights[..FT_OUT].fill(1.5);
+        weights[FT_OUT..2 * FT_OUT].fill(-1.5);
+        t.ft_w.copy_from_host(&t.stream, &weights)?;
+        t.ft_w_slow.copy_from_host(&t.stream, &weights)?;
+        t.sync_ft_forward_weights()?;
+        for variant in 0..6 {
+            let batch = uniform_batch(t.feature_set, variant % 3, BATCH);
+            t.step(&batch.as_ref(), LR, 0.0, LOSS)?;
+        }
+        let exported = t.weights_for_export()?.ft_w;
+        let (forward, _) = t.ft_forward_state_to_host_for_test()?;
+        let forward = forward.ok_or("a forward copy")?;
+        for column in 0..FT_OUT {
+            assert!(exported[column] > 1.4 && forward[column] > 1.4);
+            assert!(exported[FT_OUT + column] < -1.4 && forward[FT_OUT + column] < -1.4);
         }
         Ok(())
     }
@@ -776,7 +854,7 @@ pub(super) mod tests {
         batch.score.fill(500.0);
         batch.nnz.fill(4);
         batch.bucket_idx.fill(1);
-        let base = spec.base_ft_in() as i32;
+        let base = second_block(spec);
         for side in [&mut batch.stm_indices, &mut batch.nstm_indices] {
             side.fill(-1);
             for row in side.chunks_exact_mut(spec.max_active()) {
@@ -814,10 +892,11 @@ pub(super) mod tests {
     fn lookahead_writes_one_buffer() -> Result<(), Box<dyn std::error::Error>> {
         let ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(4)?;
         for (interval, threat_width) in [
-            (None, 64),
-            (Some(3), 64),
-            (Some(3), FT_OUT),
-            (Some(6), FT_OUT),
+            (None, Some(64)),
+            (Some(3), Some(64)),
+            (Some(3), Some(FT_OUT)),
+            (Some(6), Some(FT_OUT)),
+            (Some(3), None),
         ] {
             let create = || -> Result<GpuTrainer, Box<dyn std::error::Error>> {
                 let mut t = trainer(
@@ -828,7 +907,7 @@ pub(super) mod tests {
                     threat_width,
                 )?;
                 t.ft_weight_clamp_i8 = true;
-                t.threat_weight_clamp_i8 = true;
+                t.threat_weight_clamp_i8 = threat_width.is_some();
                 t.ft_weight_clamp_i8_interval = Some(0);
                 // The FP64 norm sums can round differently from run to run.
                 t.norm_loss_factor = None;
@@ -871,7 +950,7 @@ pub(super) mod tests {
             }
 
             let path = std::env::temp_dir().join(format!(
-                "tatara-lookahead-{}-{interval:?}-{threat_width}.ckpt",
+                "tatara-lookahead-{}-{interval:?}-{threat_width:?}.ckpt",
                 std::process::id()
             ));
             assert!(t.ft_slow_in_master);
@@ -903,10 +982,20 @@ pub(super) mod tests {
 
     #[test]
     fn scheduled_interval_changes_at_superbatch_starts() -> Result<(), Box<dyn std::error::Error>> {
-        const STEPS: u64 = 7;
         let ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(4)?;
-        let mut plain = trainer(&ctx, None, PartialGather::Tile, None, 64)?;
-        let mut scheduled = trainer(&ctx, None, PartialGather::Tile, None, 64)?;
+        for threat_width in [Some(64), None] {
+            check_interval_schedule(&ctx, threat_width)?;
+        }
+        Ok(())
+    }
+
+    fn check_interval_schedule(
+        ctx: &std::sync::Arc<CudaContext>,
+        threat_width: Option<usize>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        const STEPS: u64 = 7;
+        let mut plain = trainer(ctx, None, PartialGather::Tile, None, threat_width)?;
+        let mut scheduled = trainer(ctx, None, PartialGather::Tile, None, threat_width)?;
         // The second round starts at superbatch 3, like a resumed run.
         for (superbatches, starts_plain) in [(1..=5, true), (3..=4, false)] {
             scheduled.configure_speed(SpeedOptions {

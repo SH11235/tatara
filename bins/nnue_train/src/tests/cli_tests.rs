@@ -523,3 +523,54 @@ fn rescore_rejects_reduced_precision_and_qat() {
         assert!(validate(flags).is_err(), "{flags:?}");
     }
 }
+
+#[cfg(feature = "native")]
+#[test]
+fn only_options_that_need_packed_rows_select_them() {
+    let pieces = shogi_features::FeatureSet::HalfKaHmMerged.spec();
+    let threat = pieces.with_threat_profile(shogi_features::ThreatProfile::CrossSide);
+    let training: &[&str] = &["--data", "train.psv"];
+    let cases: &[(&[&str], &[&str], bool)] = &[
+        (training, &[], false),
+        (training, &["--ft-update-interval", "3"], true),
+        (training, &["--ft-update-interval", "1,3@2"], true),
+        (training, &["--ft-update-interval", "1"], false),
+        (
+            training,
+            &["--ft-dense-rows", "1024", "--ft-lazy-moments"],
+            false,
+        ),
+        (training, &["--ft-grad-gather-i8"], true),
+        (&["--eval-only"], &["--ft-update-interval", "3"], false),
+        (&["--eval-only"], &["--ft-grad-gather-i8"], false),
+        (&["--data", "train.psv", "--ft-i8-clamp"], &[], true),
+        (&["--eval-only", "--ft-i8-clamp"], &[], true),
+    ];
+    for &(global, layerstack, packed) in cases {
+        let argv = [&["nnue-train"], global, &["layerstack"], layerstack].concat();
+        let cli = Cli::try_parse_from(argv).expect("layerstack parse");
+        let ArchCommand::LayerStack(args) = &cli.arch else {
+            unreachable!("the layerstack subcommand was parsed");
+        };
+        for spec in [pieces, threat] {
+            let needed = crate::training::needs_packed_rows(&cli, args, spec);
+            assert_eq!(needed, packed, "{global:?} {layerstack:?}");
+        }
+    }
+    // A checkpoint of such a run has to load for evaluation without any speed option.
+    for mode in [&["--data", "train.psv"][..], &["--eval-only"]] {
+        for factor in [
+            "--threat-square-factorize",
+            "--king-region-factorize",
+            "--king-relative-factorize",
+        ] {
+            let argv = [&["nnue-train"], mode, &[factor, "layerstack"]].concat();
+            let cli = Cli::try_parse_from(argv).expect("layerstack parse");
+            let ArchCommand::LayerStack(args) = &cli.arch else {
+                unreachable!("the layerstack subcommand was parsed");
+            };
+            assert!(crate::training::needs_packed_rows(&cli, args, threat));
+            assert!(!crate::training::needs_packed_rows(&cli, args, pieces));
+        }
+    }
+}

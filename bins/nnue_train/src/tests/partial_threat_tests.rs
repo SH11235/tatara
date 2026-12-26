@@ -1006,8 +1006,10 @@ where
         ],
     )?;
     let pair_starts = DeviceBuffer::from_host(stream, &pairs)?;
-    let virtual_rows =
-        DeviceBuffer::from_host(stream, &partial_ft_virtual_rows(base, pieces, &pairs))?;
+    let virtual_rows = DeviceBuffer::from_host(
+        stream,
+        &partial_ft_virtual_rows(base, |row| row % pieces, &pairs),
+    )?;
     let initial = |period, scale| {
         (0..train_n)
             .map(|i| (1 + i % period) as f32 * scale)

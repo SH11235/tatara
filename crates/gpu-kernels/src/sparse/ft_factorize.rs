@@ -57,7 +57,8 @@ pub fn base_virtual_rows(piece_inputs: usize, nb: usize, mode: u32) -> usize {
     }
 }
 
-fn virtual_row(feature: usize, piece_inputs: usize, nb: usize, mode: u32) -> usize {
+/// Piece virtual row that the piece row `feature` folds.
+pub fn virtual_row(feature: usize, piece_inputs: usize, nb: usize, mode: u32) -> usize {
     match mode {
         FT_FACTORIZE_BASE => feature % piece_inputs,
         FT_FACTORIZE_POOL_EFFECT_BUCKETS => (feature / nb) % piece_inputs,

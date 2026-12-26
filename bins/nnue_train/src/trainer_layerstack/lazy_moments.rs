@@ -151,7 +151,7 @@ mod tests {
     fn create(
         ctx: &std::sync::Arc<CudaContext>,
         interval: Option<u64>,
-        threat_width: usize,
+        threat_width: impl Into<Option<usize>>,
         lazy: bool,
     ) -> Result<GpuTrainer, Box<dyn std::error::Error>> {
         let mut t = trainer(
@@ -237,9 +237,14 @@ mod tests {
     #[test]
     fn idle_rows_match_storing_every_row() -> Result<(), Box<dyn std::error::Error>> {
         let ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(4)?;
-        for (interval, threat_width) in
-            [(None, 64), (None, FT_OUT), (Some(3), 64), (Some(3), FT_OUT)]
-        {
+        for (interval, threat_width) in [
+            (None, Some(64)),
+            (None, Some(FT_OUT)),
+            (Some(3), Some(64)),
+            (Some(3), Some(FT_OUT)),
+            (None, None),
+            (Some(3), None),
+        ] {
             let mut lazy = create(&ctx, interval, threat_width, true)?;
             let mut every = create(&ctx, interval, threat_width, false)?;
             let spec = lazy.feature_set;
@@ -462,7 +467,8 @@ mod tests {
     #[test]
     fn resumes_with_the_decayed_moments() -> Result<(), Box<dyn std::error::Error>> {
         let ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(4)?;
-        for (interval, threat_width) in [(None, 64), (Some(3), FT_OUT)] {
+        for (interval, threat_width) in [(None, Some(64)), (Some(3), Some(FT_OUT)), (Some(3), None)]
+        {
             let mut t = create(&ctx, interval, threat_width, true)?;
             let mut resumed = create(&ctx, interval, threat_width, true)?;
             let spec = t.feature_set;
@@ -485,7 +491,7 @@ mod tests {
             assert_eq!((steps[0], steps[1000]), (8, 0));
             assert!(steps.iter().any(|&s| s > 0 && s < 8));
             let path = std::env::temp_dir().join(format!(
-                "tatara-lazy-moments-{}-{threat_width}.ckpt",
+                "tatara-lazy-moments-{}-{threat_width:?}.ckpt",
                 std::process::id()
             ));
             t.save_raw_checkpoint(&path, 1, &CheckpointProducer::run_id_only("lazy"), None)?;

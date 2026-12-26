@@ -6000,9 +6000,15 @@ __host__ __device__ constexpr unsigned long long partial_ft_row_offset(
 
 static_assert(partial_ft_row_offset(138510, 32768) == 4538695680ULL);
 
+// Effect bucket count and factorizer mode of the piece rows, as `ft_piece_virtual_row` takes them.
+__device__ __forceinline__ unsigned partial_ft_piece_fold_mode(
+    const unsigned* shape, unsigned long long shape_len) {
+    return shape_len > 10 ? shape[10] : 0;
+}
+
 extern "C" __global__ void partial_ft_fold(
     const float* weight, unsigned long long, const unsigned* pairs, unsigned long long pair_len,
-    const unsigned* shape, unsigned long long, float* comb, unsigned long long n,
+    const unsigned* shape, unsigned long long shape_len, float* comb, unsigned long long n,
     unsigned int qat
 ) {
     unsigned long long k = static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -6013,9 +6019,13 @@ extern "C" __global__ void partial_ft_fold(
     float value = weight[k];
     if (shape[6]) {
         unsigned long long partner;
-        if (k < base_n) partner = real_n + ft_piece_virtual_row(k / rows, shape[5], 0) * rows + k % rows;
-        else partner = ft_threat_partner_index((k - base_n) / width, (k - base_n) % width, width,
-            real_n + partial_ft_row_offset(shape[5], rows), pairs, pair_len);
+        if (k < base_n) {
+            const unsigned fold_mode = partial_ft_piece_fold_mode(shape, shape_len);
+            partner = real_n + ft_piece_virtual_row(k / rows, shape[5], fold_mode) * rows + k % rows;
+        } else {
+            partner = ft_threat_partner_index((k - base_n) / width, (k - base_n) % width, width,
+                real_n + partial_ft_row_offset(shape[5], rows), pairs, pair_len);
+        }
         value += weight[partner];
     }
     if (qat) value = ft_qat_value(value, k >= base_n, qat == 2);
@@ -6025,7 +6035,7 @@ extern "C" __global__ void partial_ft_fold(
 
 extern "C" __global__ void partial_ft_fold_to_fp16(
     const float* weight, unsigned long long, const unsigned* pairs, unsigned long long pair_len,
-    const unsigned* shape, unsigned long long, __half* comb, unsigned long long,
+    const unsigned* shape, unsigned long long shape_len, __half* comb, unsigned long long,
     unsigned int qat
 ) {
     const unsigned feature = blockIdx.x;
@@ -6041,7 +6051,8 @@ extern "C" __global__ void partial_ft_fold_to_fp16(
     if (factorized) {
         if (threadIdx.x == 0) {
             if (!threat) {
-                virtual_start = real_n + ft_piece_virtual_row(feature, piece, 0) * rows;
+                const unsigned fold_mode = partial_ft_piece_fold_mode(shape, shape_len);
+                virtual_start = real_n + ft_piece_virtual_row(feature, piece, fold_mode) * rows;
             } else {
                 virtual_start = ft_threat_partner_index(feature - base, 0, width,
                     real_n + partial_ft_row_offset(piece, rows), pairs, pair_len);
