@@ -6721,19 +6721,25 @@ __device__ __forceinline__ float4 ft_gather_four(
         partial_ft_accumulate_pair(low, pair.x, scale * factor);
         partial_ft_accumulate_pair(high, pair.y, scale * factor);
     };
+#if defined(TATARA_FT_PIECE_DEPTH8)
+#define FT_PIECE_DEPTH 8
+#else
+#define FT_PIECE_DEPTH 4
+#endif
 #pragma unroll 1
-    for (; end - begin >= 4; begin += 4) {
-        uint2 values[4];
-        float weights[4];
+    for (; end - begin >= FT_PIECE_DEPTH; begin += FT_PIECE_DEPTH) {
+        uint2 values[FT_PIECE_DEPTH];
+        float weights[FT_PIECE_DEPTH];
 #pragma unroll
-        for (unsigned k = 0; k < 4; ++k) {
+        for (unsigned k = 0; k < FT_PIECE_DEPTH; ++k) {
             const unsigned p = positions[begin + k];
             values[k] = load(p);
             weights[k] = factors[p];
         }
 #pragma unroll
-        for (unsigned k = 0; k < 4; ++k) accumulate(values[k], weights[k]);
+        for (unsigned k = 0; k < FT_PIECE_DEPTH; ++k) accumulate(values[k], weights[k]);
     }
+#undef FT_PIECE_DEPTH
     for (; begin < end; ++begin) {
         const unsigned p = positions[begin];
         accumulate(load(p), factors[p]);
@@ -6762,19 +6768,28 @@ extern "C" __global__ void ft_gather_interleaved_tile(
     const unsigned i = so[f], end = so[f + 1], j = no[f], ne = no[f + 1];
     const bool add = window && ft_window_adds(window_rows, f);
     if (i == end && j == ne && (add || !active[f])) return;
-    // Only the piece launch starts at row zero. Four columns per thread need half of the grid,
-    // which is sized for column pairs.
+    // Only the piece launch starts at row zero. Keep the guard for partial blocks
+    // and callers that size the grid for column pairs.
     if (first == 0 && width == rows && rows % 4 == 0 && sampled) {
         if (c >= width / 2) return;
         const unsigned column = 2 * c;
+#if defined(TATARA_FT_PIECE_EARLY)
+        auto* dst = reinterpret_cast<float4*>(result + partial_ft_row_offset(f, rows) + column);
+        // Each thread owns its four cells. An unmarked row can contain stale data.
+        const float4 previous4 = add ? __ldcs(dst) : float4{};
+#endif
         auto sum4 = ft_gather_four(stm + column, sp, i, end, rows, scale, factors);
         auto add4 = [](float4 a, float4 b) {
             return make_float4(__fadd_rn(a.x, b.x), __fadd_rn(a.y, b.y),
                                __fadd_rn(a.z, b.z), __fadd_rn(a.w, b.w));
         };
         if (j != ne) sum4 = add4(sum4, ft_gather_four(nstm + column, np, j, ne, rows, scale, factors));
+#if defined(TATARA_FT_PIECE_EARLY)
+        if (add) sum4 = add4(previous4, sum4);
+#else
         auto* dst = reinterpret_cast<float4*>(result + partial_ft_row_offset(f, rows) + column);
         if (add) sum4 = add4(__ldcs(dst), sum4);
+#endif
         __stcs(dst, sum4);
         return;
     }

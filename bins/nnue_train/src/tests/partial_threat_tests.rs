@@ -556,6 +556,26 @@ fn check_partial_threat_active_gather_bits(
     Ok(())
 }
 
+#[cfg(feature = "native")]
+#[test]
+fn sampled_piece_grid_covers_every_column() {
+    use crate::trainer_layerstack::{GatherBlock, interleaved_fp16_grid};
+
+    let compact = option_env!("TATARA_FT_PIECE_GRID") == Some("1");
+    for (threads, rows) in [(32, 1), (128, 1), (128, 2), (96, 3), (512, 8)] {
+        let block = GatherBlock { threads, rows };
+        for width in (2_usize..=4096).step_by(2) {
+            for (first, sampled) in [(0, true), (0, false), (5, true)] {
+                let cfg = interleaved_fp16_grid(first, 7, width, width, block, sampled);
+                let wide = compact && sampled && first == 0 && width.is_multiple_of(4);
+                let columns = (threads / rows) * if wide { 4 } else { 2 };
+                assert_eq!(cfg.grid_dim.1 as usize, width.div_ceil(columns));
+                assert_eq!(cfg.grid_dim.0 as usize, 7_usize.div_ceil(rows));
+            }
+        }
+    }
+}
+
 /// The gathers of an update window overwrite the rows that are new in it. The reference clears
 /// those rows first and then adds to every row. The gather by column slabs matches the one by
 /// rows bit for bit with every block shape.
@@ -563,7 +583,8 @@ fn check_partial_threat_active_gather_bits(
 #[test]
 fn window_gathers_match_clearing_new_rows() -> Result<(), Box<dyn std::error::Error>> {
     use crate::trainer_layerstack::{
-        GatherBlock, partial_ft_gather_row_config, partial_ft_gather_tile_config,
+        GatherBlock, interleaved_fp16_grid, partial_ft_gather_row_config,
+        partial_ft_gather_tile_config,
     };
 
     const BATCH: usize = 61;
@@ -610,6 +631,8 @@ fn window_gathers_match_clearing_new_rows() -> Result<(), Box<dyn std::error::Er
         (1536, 1536),
         (1024, 1024),
         (520, 168),
+        (768, 512),
+        (1028, 1028),
     ] {
         let gradients = [0, 1].map(|side| {
             let values: Vec<f16> = (0..BATCH * rows)
@@ -742,7 +765,7 @@ fn window_gathers_match_clearing_new_rows() -> Result<(), Box<dyn std::error::Er
                     unsafe {
                         cuda_launch! {
                             kernel: ft_gather_interleaved_tile, stream: stream, module: module,
-                            config: partial_ft_gather_tile_config(count, width, block),
+                            config: interleaved_fp16_grid(first, count, rows, width, block, sampled),
                             args: [slice(gradients[0]), slice(index[0].0), slice(index[0].1),
                                    slice(gradients[1]), slice(index[1].0), slice(index[1].1),
                                    slice(slabs), slice(active), slice(factors), slice(window),
