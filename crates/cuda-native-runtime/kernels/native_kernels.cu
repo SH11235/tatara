@@ -6185,7 +6185,8 @@ __device__ __forceinline__ void ft_i8_accumulate8(const signed char* source, uns
     #pragma unroll
     for (unsigned j = 0; j < 2; ++j) {
         packed[2*j] += words[j] & 0x00ff00ffU;
-        packed[2*j+1] += (words[j] >> 8) & 0x00ff00ffU;
+        // (words[j] >> 8) & 0x00ff00ff in one instruction.
+        packed[2*j+1] += __byte_perm(words[j], 0U, 0x4341);
     }
 }
 
@@ -6400,22 +6401,36 @@ __device__ __forceinline__ void native_partial_ft_forward_post(
         ? nnz[static_cast<unsigned long long>(batch) + order_base + b] : nnz[b];
     const signed char* threat_weight = weight + partial_ft_row_offset(base, rows) + col;
     unsigned packed_a[4] = {}, packed_b[4] = {}, bias = 0;
-    for (int n = 0; n < count; ++n) {
-        const unsigned f = static_cast<unsigned>(features[n]);
-        const signed char* source;
-        unsigned distance;
-        if (f < base) {
-            source = weight + partial_ft_row_offset(f, rows) + col;
-            distance = half;
-        } else if (f < base + threats && uses_threat) {
-            source = threat_weight + partial_ft_row_offset(f - base, width);
-            distance = width / 2;
-        } else {
-            continue;
+    // Equal widths make the piece and Threat rows one matrix. Padding and virtual rows are
+    // still skipped because each counted row adds 128 to the bias.
+    if (width == rows) {
+#pragma unroll 2
+        for (int n = 0; n < count; ++n) {
+            const unsigned f = static_cast<unsigned>(features[n]);
+            if (f >= base + threats) continue;
+            const auto* source = weight + partial_ft_row_offset(f, rows) + col;
+            ft_i8_accumulate8(source, packed_a);
+            ft_i8_accumulate8(source + half, packed_b);
+            bias += 128;
         }
-        ft_i8_accumulate8(source, packed_a);
-        ft_i8_accumulate8(source + distance, packed_b);
-        bias += 128;
+    } else {
+        for (int n = 0; n < count; ++n) {
+            const unsigned f = static_cast<unsigned>(features[n]);
+            const signed char* source;
+            unsigned distance;
+            if (f < base) {
+                source = weight + partial_ft_row_offset(f, rows) + col;
+                distance = half;
+            } else if (f < base + threats && uses_threat) {
+                source = threat_weight + partial_ft_row_offset(f - base, width);
+                distance = width / 2;
+            } else {
+                continue;
+            }
+            ft_i8_accumulate8(source, packed_a);
+            ft_i8_accumulate8(source + distance, packed_b);
+            bias += 128;
+        }
     }
     unsigned level_words[2] = {};
     unsigned words_a[2] = {}, words_b[2] = {};
@@ -6578,7 +6593,7 @@ __device__ __forceinline__ float2 partial_ft_gather_fp16_pair_sum(
 
 // Sum of both perspectives for one column pair. Overlaps their loads while preserving each
 // perspective's FMA order, so the result equals adding two separate perspective sums.
-template <bool Sampled>
+template <bool Sampled, unsigned Depth = 12>
 __device__ __forceinline__ float2 gather_ft_perspectives(
     const __half* stm, const unsigned* sp, unsigned i, unsigned end,
     const __half* nstm, const unsigned* np, unsigned j, unsigned ne,
@@ -6587,15 +6602,15 @@ __device__ __forceinline__ float2 gather_ft_perspectives(
     float2 sum = {}, other = {};
     const bool has_nstm = j != ne;
 #pragma unroll 1
-    for (; end - i >= 12 && ne - j >= 12; i += 12, j += 12) {
-        FtGradientPair x[12], y[12];
+    for (; end - i >= Depth && ne - j >= Depth; i += Depth, j += Depth) {
+        FtGradientPair x[Depth], y[Depth];
 #pragma unroll
-        for (unsigned k = 0; k < 12; ++k) {
+        for (unsigned k = 0; k < Depth; ++k) {
             x[k] = load_ft_pair<Sampled>(stm, sp[i + k], rows, factors);
             y[k] = load_ft_pair<Sampled>(nstm, np[j + k], rows, factors);
         }
 #pragma unroll
-        for (unsigned k = 0; k < 12; ++k) {
+        for (unsigned k = 0; k < Depth; ++k) {
             partial_ft_accumulate_pair(sum, x[k].packed, scale * x[k].factor);
             partial_ft_accumulate_pair(other, y[k].packed, scale * y[k].factor);
         }
@@ -6693,9 +6708,44 @@ extern "C" __global__ void ft_sampled_gather_interleaved_window(
         stm, sp, so, result, shape, 0, scale, active_rows, nstm, np, no, factors, window_rows);
 }
 
+// Sum of one perspective for four adjacent columns, which share the position and factor
+// lookups. Adds the positions in the order of `gather_ft_perspectives`, so the bits match.
+__device__ __forceinline__ float4 ft_gather_four(
+    const __half* input, const unsigned* positions, unsigned begin, unsigned end,
+    unsigned rows, float scale, const float* factors) {
+    float2 low = {}, high = {};
+    auto load = [&](unsigned p) {
+        return *reinterpret_cast<const uint2*>(input + partial_ft_row_offset(p, rows));
+    };
+    auto accumulate = [&](uint2 pair, float factor) {
+        partial_ft_accumulate_pair(low, pair.x, scale * factor);
+        partial_ft_accumulate_pair(high, pair.y, scale * factor);
+    };
+#pragma unroll 1
+    for (; end - begin >= 4; begin += 4) {
+        uint2 values[4];
+        float weights[4];
+#pragma unroll
+        for (unsigned k = 0; k < 4; ++k) {
+            const unsigned p = positions[begin + k];
+            values[k] = load(p);
+            weights[k] = factors[p];
+        }
+#pragma unroll
+        for (unsigned k = 0; k < 4; ++k) accumulate(values[k], weights[k]);
+    }
+    for (; begin < end; ++begin) {
+        const unsigned p = positions[begin];
+        accumulate(load(p), factors[p]);
+    }
+    return make_float4(low.x, low.y, high.x, high.y);
+}
+
 // Both perspectives in one launch, sweeping every feature of a column slab before the next slab.
 // The grid's y dimension walks the slabs and a block holds `blockDim.y` features. With `window` it
 // adds to the rows marked in `window_rows`. `factors` is read only if `sampled`.
+// Each result cell is read and written at most once per launch, so those accesses use the streaming
+// cache hint.
 extern "C" __global__ void ft_gather_interleaved_tile(
     const __half* stm, unsigned long long, const unsigned* sp, unsigned long long,
     const unsigned* so, unsigned long long, const __half* nstm, unsigned long long,
@@ -6712,16 +6762,35 @@ extern "C" __global__ void ft_gather_interleaved_tile(
     const unsigned i = so[f], end = so[f + 1], j = no[f], ne = no[f + 1];
     const bool add = window && ft_window_adds(window_rows, f);
     if (i == end && j == ne && (add || !active[f])) return;
+    // Only the piece launch starts at row zero. Four columns per thread need half of the grid,
+    // which is sized for column pairs.
+    if (first == 0 && width == rows && rows % 4 == 0 && sampled) {
+        if (c >= width / 2) return;
+        const unsigned column = 2 * c;
+        auto sum4 = ft_gather_four(stm + column, sp, i, end, rows, scale, factors);
+        auto add4 = [](float4 a, float4 b) {
+            return make_float4(__fadd_rn(a.x, b.x), __fadd_rn(a.y, b.y),
+                               __fadd_rn(a.z, b.z), __fadd_rn(a.w, b.w));
+        };
+        if (j != ne) sum4 = add4(sum4, ft_gather_four(nstm + column, np, j, ne, rows, scale, factors));
+        auto* dst = reinterpret_cast<float4*>(result + partial_ft_row_offset(f, rows) + column);
+        if (add) sum4 = add4(__ldcs(dst), sum4);
+        __stcs(dst, sum4);
+        return;
+    }
+    auto* target = reinterpret_cast<float2*>(
+        result + partial_ft_row_offset(first, rows) + partial_ft_row_offset(feature, width) + c);
+    // The old sum is requested before the gradient loads.
+    const float2 previous = add ? __ldcs(target) : float2{};
     const unsigned col = c >= width / 2 ? c + (rows - width) / 2 : c;
     float2 sum = sampled
-        ? gather_ft_perspectives<true>(stm + col, sp, i, end, nstm + col, np, j, ne, rows, scale, factors)
+        ? gather_ft_perspectives<true, 8>(stm + col, sp, i, end, nstm + col, np, j, ne, rows, scale, factors)
         : gather_ft_perspectives<false>(stm + col, sp, i, end, nstm + col, np, j, ne, rows, scale, nullptr);
-    float* target = result + partial_ft_row_offset(first, rows) + partial_ft_row_offset(feature, width) + c;
     if (add) {
-        sum.x = __fadd_rn(target[0], sum.x);
-        sum.y = __fadd_rn(target[1], sum.y);
+        sum.x = __fadd_rn(previous.x, sum.x);
+        sum.y = __fadd_rn(previous.y, sum.y);
     }
-    *reinterpret_cast<float2*>(target) = sum;
+    __stcs(target, sum);
 }
 
 // Marks in `target` every row marked in `source`.
@@ -6882,6 +6951,28 @@ extern "C" __global__ void partial_ft_reduce_squares_active(
     const unsigned* offsets, unsigned long long, const unsigned* members, unsigned long long,
     unsigned long long square_base, unsigned long long n,
     const unsigned* active_rows, unsigned long long) {
+    // Four adjacent columns per thread need a quarter of the grid, which is sized for one.
+    // The members are added in the same order as the scalar path.
+    const unsigned width = shape[3];
+    if (((width | shape[0] | square_base | n) & 3ULL) == 0 && width != 0) {
+        const auto k = (static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x) * 4;
+        if (k >= n) return;
+        const unsigned group = static_cast<unsigned>(k / width);
+        const auto column = k % width;
+        const auto start = partial_ft_row_offset(shape[1], shape[0]) + column;
+        float4 sum = {};
+        for (unsigned i = offsets[group]; i < offsets[group + 1]; ++i) {
+            const unsigned f = members[i];
+            if (!active_rows[shape[1] + f]) continue;
+            const auto v = *reinterpret_cast<const float4*>(grad + start + partial_ft_row_offset(f, width));
+            sum.x = __fadd_rn(sum.x, v.x);
+            sum.y = __fadd_rn(sum.y, v.y);
+            sum.z = __fadd_rn(sum.z, v.z);
+            sum.w = __fadd_rn(sum.w, v.w);
+        }
+        *reinterpret_cast<float4*>(grad + square_base + k) = sum;
+        return;
+    }
     partial_ft_reduce_squares_impl(grad, shape, offsets, members, square_base, n, active_rows);
 }
 

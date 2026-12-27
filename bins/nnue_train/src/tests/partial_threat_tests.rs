@@ -568,7 +568,7 @@ fn window_gathers_match_clearing_new_rows() -> Result<(), Box<dyn std::error::Er
 
     const BATCH: usize = 61;
     const PIECES: usize = 5;
-    const THREATS: usize = 3;
+    const THREATS: usize = 7;
     // (active, already in the window, references of each side)
     const FEATURES: [(u32, u32, [usize; 2]); PIECES + THREATS] = [
         (1, 1, [29, 14]),
@@ -577,6 +577,10 @@ fn window_gathers_match_clearing_new_rows() -> Result<(), Box<dyn std::error::Er
         (1, 0, [0, 0]),
         (0, 0, [0, 0]),
         (1, 0, [27, 0]),
+        (1, 1, [3, 3]),
+        (1, 0, [1, 2]),
+        (1, 1, [0, 3]),
+        (1, 0, [4, 2]),
         (1, 1, [0, 0]),
         (0, 1, [0, 0]),
     ];
@@ -601,7 +605,12 @@ fn window_gathers_match_clearing_new_rows() -> Result<(), Box<dyn std::error::Er
         ))
     };
     let index = [index(0)?, index(1)?];
-    for (rows, width) in [(1536_usize, 512_usize), (1536, 1536), (520, 168)] {
+    for (rows, width) in [
+        (1536_usize, 512_usize),
+        (1536, 1536),
+        (1024, 1024),
+        (520, 168),
+    ] {
         let gradients = [0, 1].map(|side| {
             let values: Vec<f16> = (0..BATCH * rows)
                 .map(|i| (((i * 277 + side * 91) % 4099) as f32 * 0.03 - 61.0) as f16)
@@ -1926,6 +1935,84 @@ fn ft_sampling_unbiased_zero_and_replay() -> Result<(), Box<dyn std::error::Erro
         .zip(result.to_host_vec(&stream)?)
     {
         assert_eq!(actual.to_bits(), expected.to_bits());
+    }
+    Ok(())
+}
+
+#[cfg(feature = "native")]
+#[test]
+fn ordered_active_reductions_match_scalar_bits() -> Result<(), Box<dyn std::error::Error>> {
+    let ctx = test_cuda_context()?;
+    let stream = gpu_runtime::create_compute_stream(&ctx)?;
+    let module = load_kernel_module_with_fallback(&ctx, "nnue_train")?;
+    let rows = 1536_usize;
+    let offsets = [0_u32, 0, 1, 4, 35, 67, 100, 169];
+    let groups = offsets.len() - 1;
+    let count = *offsets.last().unwrap() as usize;
+    let members: Vec<u32> = (0..count).map(|i| (i * 37 % count) as u32).collect();
+    let ranges = DeviceBuffer::from_host(&stream, &offsets)?;
+    let ids = DeviceBuffer::from_host(&stream, &members)?;
+    for width in [18, 24, 32, 512, 1024, 1536] {
+        let shape = [rows as u32, 1, count as u32, width as u32, 0, 1, 1, 0, 1];
+        let shape = DeviceBuffer::from_host(&stream, &shape)?;
+        let real = rows + count * width;
+        let n = groups * width;
+        let square = real + rows + n;
+        for period in [0, 1, 3] {
+            let active: Vec<u32> = (0..=count)
+                .map(|i| u32::from(i == 0 || (period != 0 && i % period == 0)))
+                .collect();
+            let mask = DeviceBuffer::from_host(&stream, &active)?;
+            let mut data = vec![f32::NAN; square + n];
+            data[..rows].fill(1.0);
+            for f in 0..count {
+                if active[f + 1] != 0 {
+                    for c in 0..width {
+                        data[rows + f * width + c] =
+                            [1.0e8, 1.0, -1.0e8, -0.25, 0.125][(f + c) % 5];
+                    }
+                }
+            }
+            let grad = DeviceBuffer::from_host(&stream, &data)?;
+            // SAFETY: one piece row precedes the Threat rows. The two launches write
+            // disjoint virtual ranges and all member indices refer to real rows.
+            unsafe {
+                cuda_launch! {
+                    kernel: partial_ft_reduce_active, stream: stream, module: module,
+                    config: cfg_1d(rows + n),
+                    args: [slice(grad), slice(ranges), slice(shape), slice(mask)]
+                }?;
+                cuda_launch! {
+                    kernel: partial_ft_reduce_squares_active, stream: stream, module: module,
+                    config: cfg_1d(n),
+                    args: [slice_mut(grad), slice(shape), slice(ranges), slice(ids),
+                           square as u64, n as u64, slice(mask)]
+                }?;
+            }
+            let got = grad.to_host_vec(&stream)?;
+            assert_eq!(got[real..real + rows], data[..rows]);
+            for start in [real + rows, square] {
+                for k in 0..n {
+                    let g = k / width;
+                    let mut sum = 0.0_f32;
+                    for i in offsets[g]..offsets[g + 1] {
+                        let f = if start == square {
+                            members[i as usize]
+                        } else {
+                            i
+                        } as usize;
+                        if active[f + 1] != 0 {
+                            sum += data[rows + f * width + k % width];
+                        }
+                    }
+                    assert_eq!(
+                        got[start + k].to_bits(),
+                        sum.to_bits(),
+                        "{width}/{period}/{start}/{k}"
+                    );
+                }
+            }
+        }
     }
     Ok(())
 }

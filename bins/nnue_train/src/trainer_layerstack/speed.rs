@@ -1238,6 +1238,8 @@ pub(super) mod tests {
         let ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(6)?;
         for (shape, freeze_ft) in [
             (shape(1536, 16, 512), false),
+            (shape(1536, 16, 1536), false),
+            (shape(1024, 16, 1024), false),
             (shape(640, 8, 64), false),
             (shape(512, 32, 64), true),
             (piece_shape(1536, 16), false),
@@ -1245,7 +1247,12 @@ pub(super) mod tests {
         ] {
             let mut t = integer_trainer(&ctx, shape)?;
             t.set_freeze_ft(freeze_ft);
-            let batch = uneven_batch(&t);
+            let mut batch = uneven_batch(&t);
+            // An unused slot among the counted ones, which must not reach the bias of the sums.
+            let position = batch.nnz.iter().position(|&nnz| nnz > 2).unwrap();
+            let slot = position * t.feature_set.max_active() + 1;
+            batch.stm_indices[slot] = -1;
+            batch.nstm_indices[slot] = -1;
             for l1_grad_from_levels in [false, true] {
                 let mut results = Vec::new();
                 let mut l1_gradients = Vec::new();
