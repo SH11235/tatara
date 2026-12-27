@@ -3086,6 +3086,19 @@ extern "C" __global__ __launch_bounds__(FT_FUSED_BLOCK_THREADS, 16) void ft_wind
     ft_fused_optimizer_body<true, true>(FT_FUSED_STEP_ARGUMENTS, window, idle_moments);
 }
 
+// Packed real rows with FP16 moments and an int8 forward cache. The host checks the
+// fixed flags and scales. Norm loss and Ranger lookahead remain dynamic.
+extern "C" __global__ __launch_bounds__(FT_FUSED_BLOCK_THREADS, 16) void ft_window_optimizer_packed_i8(
+    FT_FUSED_STEP_PARAMETERS,
+    FtUpdateWindow window,
+    FtIdleMoments idle_moments
+) {
+    flags = (flags & (2U | 4U | 64U | 4096U)) | 1U | 8U | 32U | 128U | 2048U;
+    momentum_scale = 0x1p28F;
+    velocity_scale = 0x1p40F;
+    ft_fused_optimizer_body<true, true>(FT_FUSED_STEP_ARGUMENTS, window, idle_moments);
+}
+
 // Sets `row_steps` to `step` for the rows whose moments an update stored, or for all rows. It must
 // follow every launch that reads the previous steps.
 extern "C" __global__ void ft_idle_moments_mark_rows(

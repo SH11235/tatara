@@ -2114,9 +2114,27 @@ impl GpuTrainer {
             // Virtual rows always have a gradient.
             let idle = idle_moments.filter(|_| begin < real_n);
             let config = ft_fused_launch_config(end - begin, row_width, self.optimizer_rows)?;
+            // The int8 cache returns before the QAT, Threat and QA flags are read.
+            // Other output modes and moment formats need the generic entry point.
+            let packed_i8 = launch_flags
+                & (FT_FUSED_HALF_STATE | FT_FUSED_ACTIVE_ROWS | FT_FUSED_I8_CLAMP)
+                == (FT_FUSED_HALF_STATE | FT_FUSED_ACTIVE_ROWS | FT_FUSED_I8_CLAMP)
+                && out == (FT_FUSED_OUT_PACKED | FT_FUSED_OUT_COMB_F16)
+                && FT_OPT_M_SCALE == (1_u32 << 28) as f32
+                && FT_OPT_V_SCALE == (1_u64 << 40) as f32;
+            #[cfg(test)]
+            let packed_i8 = packed_i8 && self.packed_i8_launches.is_some();
+            #[cfg(test)]
+            if packed_i8 && window.is_some() && idle.is_some() {
+                *self.packed_i8_launches.as_mut().unwrap() += 1;
+            }
             macro_rules! launch_update {
                 ([$($args:tt)*]) => {
                     match (window, idle) {
+                        (Some(window), Some(idle)) if packed_i8 => cuda_launch! {
+                            kernel: ft_window_optimizer_packed_i8, stream: self.stream,
+                            module: self.module, config: config, args: [$($args)*, window, idle]
+                        },
                         (Some(window), Some(idle)) => cuda_launch! {
                             kernel: ft_window_optimizer_step_idle_moments, stream: self.stream,
                             module: self.module, config: config, args: [$($args)*, window, idle]
@@ -2872,6 +2890,9 @@ pub(crate) struct GpuTrainer {
     /// other real rows hold stale values, so only the fused FT optimizer may consume the step.
     #[cfg(feature = "native")]
     ft_grad_active_rows_only: bool,
+    /// Count specialized launches, or force the generic kernel with None.
+    #[cfg(all(test, feature = "native"))]
+    packed_i8_launches: Option<usize>,
     /// Per-column FT norms read by the fused FT optimizer (`ft_out` floats).
     #[cfg(feature = "native")]
     ft_norms: DeviceBuffer<f32>,
@@ -4144,6 +4165,8 @@ impl GpuTrainer {
             skip_optimizer_for_test: false,
             #[cfg(feature = "native")]
             ft_grad_active_rows_only: false,
+            #[cfg(all(test, feature = "native"))]
+            packed_i8_launches: Some(0),
             #[cfg(feature = "native")]
             ft_norms: DeviceBuffer::<f32>::zeroed(&stream, ft_out)?,
             #[cfg(feature = "native")]

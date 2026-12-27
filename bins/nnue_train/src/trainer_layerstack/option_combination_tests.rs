@@ -59,6 +59,28 @@ fn assert_same_state(a: &FullState, b: &FullState, name: &str) {
     assert!(a.1 == b.1, "{name}: forward copy");
 }
 
+/// Compare checkpoint and forward bits after both live and idle updates.
+#[test]
+fn packed_i8_optimizer_matches_generic_window() -> Result<()> {
+    let ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(6)?;
+    for shape in [FULL_THREAT, shape(FT_OUT, 16, FT_OUT / 2)] {
+        let mut states = Vec::new();
+        for specialized in [false, true] {
+            let mut t = trainer(&ctx, shape, PartialGather::InterleavedTile)?;
+            t.configure_speed(together())?;
+            t.packed_i8_launches = specialized.then_some(0);
+            for i in 0..18 {
+                step(&mut t, i / 6, BATCH)?;
+            }
+            t.finish_clamp_superbatch()?;
+            assert_eq!(t.packed_i8_launches.unwrap_or_default() > 0, specialized);
+            states.push(full_state(&t)?);
+        }
+        assert_same_state(&states[0], &states[1], "packed int8 optimizer");
+    }
+    Ok(())
+}
+
 /// The column-slab gather gives the bits of the plain one with every other option on.
 #[test]
 fn column_slab_gather_keeps_the_bits_of_a_whole_run() -> Result<()> {
