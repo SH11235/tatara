@@ -321,6 +321,11 @@ gather を比べるには、`TATARA_PARTIAL_GATHER` に `row`、`interleaved`、
 `tile` と `interleaved-tile` では、`interleaved-tile:512x4` のように、GPU の 1 block あたりのスレッド数と特徴の行数も指定できます。
 スレッド数は 1024 以下の 32 の倍数で、行数で割り切れる値にしてください。1 block が担当する列数は `2 * スレッド数 / 行数` です。
 
+`interleaved-tile` では、駒と Threat の順に block の形を 2 つ指定できます。
+たとえば `TATARA_PARTIAL_GATHER=interleaved-tile:128x1,64x1` では、駒の 1 行を 128 スレッド、Threat の 1 行を 64 スレッドで処理します。
+形を 1 つだけ指定すると両方に適用します。1 スレッドが担当する列数は FP16 で 2 列、int8 で 4 列です。
+同じ教師データで `interleaved-tile:128x1` と速度を比べてください。
+
 この環境変数が有効になるのは、native CUDA の学習で FT の出力を FP16 にし、両方の幅が 4 の倍数で、かつ次のいずれかを使う場合です。
 対象は、部分幅の `--threat-width`、`--ft-i8-clamp`、`--ft-grad-gather-i8`、`--threat-square-factorize`、`--king-region-factorize`、`--king-relative-factorize`、2 以上の `--ft-update-interval` です。
 さらに、interleaved と interleaved tile には、Threat の幅が 8 の倍数であることと、`--psqt` を使わないことも必要です。

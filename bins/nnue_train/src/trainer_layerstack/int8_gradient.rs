@@ -59,9 +59,9 @@ impl GpuTrainer {
     }
 
     /// Block of the int8 gather: the threads of the FP16 gather, each with twice the columns.
-    fn int8_gather_block(&self) -> GatherBlock {
+    fn int8_gather_block(&self, first: usize) -> GatherBlock {
         match self.partial_gather {
-            PartialGather::InterleavedTile => self.gather_block,
+            PartialGather::InterleavedTile => self.interleaved_block(first),
             _ => GatherBlock {
                 threads: 64,
                 rows: 1,
@@ -69,8 +69,16 @@ impl GpuTrainer {
         }
     }
 
-    pub(super) fn int8_gather_columns(&self) -> usize {
-        2 * self.int8_gather_block().columns()
+    pub(super) fn int8_gather_columns(&self) -> String {
+        let pieces = 2 * self.int8_gather_block(0).columns();
+        let threats = 2 * self
+            .int8_gather_block(self.feature_set.piece_rows())
+            .columns();
+        if pieces == threats {
+            pieces.to_string()
+        } else {
+            format!("{pieces} piece and {threats} Threat")
+        }
     }
 
     /// Rounds the gradients of the kept positions, and copies them for the matrix product of the
@@ -118,8 +126,6 @@ impl GpuTrainer {
         let window = self.ft_window_rows();
         // The kernel reads the window's mask only when it exists.
         let window_rows = window.unwrap_or(&ws.ft_active_rows);
-        let block = self.int8_gather_block();
-        let columns = self.int8_gather_columns();
         let tile = self.partial_gather == PartialGather::InterleavedTile;
         let base = self.feature_set.piece_rows();
         for (first, count, width) in [
@@ -133,7 +139,8 @@ impl GpuTrainer {
             if count == 0 {
                 continue;
             }
-            let tiles = width.div_ceil(columns);
+            let block = self.int8_gather_block(first);
+            let tiles = width.div_ceil(2 * block.columns());
             let grid_dim = if tile {
                 (count.div_ceil(block.rows) as u32, tiles as u32, 1)
             } else {

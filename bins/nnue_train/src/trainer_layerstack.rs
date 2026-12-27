@@ -350,6 +350,28 @@ impl GatherBlock {
         valid.then_some(Self { threads, rows })
     }
 
+    /// The two sections have separate launches and can use different column spans.
+    fn split_request(request: &str) -> Result<(&str, Option<Self>), &'static str> {
+        let Some((pieces, threats)) = request.split_once(',') else {
+            return Ok((request, None));
+        };
+        if !pieces.starts_with("interleaved-tile:") {
+            return Err("two block shapes require interleaved-tile:THREADSxROWS,THREADSxROWS");
+        }
+        let block = Self::parse(threats).ok_or(
+            "invalid Threat block in TATARA_PARTIAL_GATHER, expected THREADSxROWS with threads a multiple of 32 up to 1024 that rows divides",
+        )?;
+        Ok((pieces, Some(block)))
+    }
+
+    fn for_section(self, first: usize, threat: Option<Self>) -> Self {
+        if first == 0 {
+            self
+        } else {
+            threat.unwrap_or(self)
+        }
+    }
+
     const fn columns(self) -> usize {
         2 * self.threads / self.rows
     }
@@ -617,6 +639,11 @@ impl GpuTrainer {
         }
     }
 
+    fn interleaved_block(&self, first: usize) -> GatherBlock {
+        self.gather_block
+            .for_section(first, self.threat_gather_block)
+    }
+
     /// Gathers both perspectives into the real block, one column slab at a time. `stm` is the
     /// index of the side to move and the workspace holds that of the other side.
     fn launch_ft_gather_interleaved_tile(
@@ -649,7 +676,7 @@ impl GpuTrainer {
             unsafe {
                 cuda_launch! {
                     kernel: ft_gather_interleaved_tile, stream: self.stream, module: self.module,
-                    config: partial_ft_gather_tile_config(count, width, self.gather_block),
+                    config: partial_ft_gather_tile_config(count, width, self.interleaved_block(first)),
                     args: [slice(stm_grad), slice(stm.positions), slice(stm.offsets),
                            slice(nstm_grad), slice(ws.feat_positions), slice(ws.feat_offsets),
                            slice(self.ft_w_grad), slice(ws.ft_active_rows), slice(factors),
@@ -669,6 +696,7 @@ impl GpuTrainer {
         layout: PartialGather,
     ) -> Result<(), Box<dyn std::error::Error>> {
         self.auto_interleaved_l2_bytes = None;
+        self.threat_gather_block = None;
         self.partial_gather = layout;
         self.gather_block = layout.default_block();
         self.stm_index = if layout.is_interleaved() {
@@ -2664,6 +2692,8 @@ pub(crate) struct GpuTrainer {
     partial_gather: PartialGather,
     #[cfg(feature = "native")]
     gather_block: GatherBlock,
+    #[cfg(feature = "native")]
+    threat_gather_block: Option<GatherBlock>,
     /// L2 size of the GPU if it made the automatic choice an interleaved gather.
     #[cfg(feature = "native")]
     auto_interleaved_l2_bytes: Option<usize>,
@@ -3558,6 +3588,8 @@ impl GpuTrainer {
         #[cfg(feature = "native")]
         let optimizer_rows = OptimizerRows::at_start(l2_bytes, !forward_only)?;
         #[cfg(feature = "native")]
+        let mut threat_gather_block = None;
+        #[cfg(feature = "native")]
         let (partial_gather, gather_block, cache_tile, auto_interleaved_l2_bytes) = if !forward_only
             && precision.ft_fp16_out
             && packed
@@ -3567,13 +3599,21 @@ impl GpuTrainer {
             let request =
                 std::env::var_os("TATARA_PARTIAL_GATHER").unwrap_or_else(|| "auto".into());
             let request = request.to_str().unwrap_or_default();
+            let (piece_request, threat_block) = GatherBlock::split_request(request)?;
             let (mode, block, cache_tile) =
-                PartialGather::select(request, l2_bytes, batch_size, ft_out, threat_width)?;
+                PartialGather::select(piece_request, l2_bytes, batch_size, ft_out, threat_width)?;
             let mode = mode.or_row_without_fused_optimizer(width, psqt_init.is_some());
+            if mode == PartialGather::InterleavedTile {
+                threat_gather_block = threat_block;
+            }
             let shape = match mode {
-                PartialGather::Tile | PartialGather::InterleavedTile => {
-                    format!(", block={}x{}", block.threads, block.rows)
-                }
+                PartialGather::Tile | PartialGather::InterleavedTile => match threat_gather_block {
+                    Some(t) => format!(
+                        ", piece_block={}x{}, threat_block={}x{}",
+                        block.threads, block.rows, t.threads, t.rows
+                    ),
+                    None => format!(", block={}x{}", block.threads, block.rows),
+                },
                 PartialGather::Row | PartialGather::Interleaved => String::new(),
             };
             println!(
@@ -3915,6 +3955,8 @@ impl GpuTrainer {
             partial_gather,
             #[cfg(feature = "native")]
             gather_block,
+            #[cfg(feature = "native")]
+            threat_gather_block,
             #[cfg(feature = "native")]
             auto_interleaved_l2_bytes,
             #[cfg(feature = "native")]
@@ -9983,6 +10025,36 @@ trainer_backend_impl! {
 #[cfg(all(test, feature = "native"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_interleaved_blocks() -> Result<(), &'static str> {
+        let (request, block) = GatherBlock::split_request("interleaved-tile:128x1,64x2")?;
+        assert_eq!(request, "interleaved-tile:128x1");
+        assert_eq!(
+            block,
+            Some(GatherBlock {
+                threads: 64,
+                rows: 2
+            })
+        );
+        let pieces = GatherBlock::parse("128x1").unwrap();
+        assert_eq!(pieces.for_section(0, block), pieces);
+        assert_eq!(pieces.for_section(73305, block).columns(), 64);
+        assert_eq!(pieces.for_section(73305, None), pieces);
+        for name in ["auto", "tile:128x1", "interleaved-tile:128x1"] {
+            assert_eq!(GatherBlock::split_request(name)?, (name, None));
+        }
+        for name in [
+            "auto,64x1",
+            "tile:128x1,64x2",
+            "interleaved-tile:128x1,",
+            "interleaved-tile:128x1,64x3",
+            "interleaved-tile:128x1,64x1,64x1",
+        ] {
+            assert!(GatherBlock::split_request(name).is_err(), "{name}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn gather_selection_follows_l2_and_width() -> Result<(), &'static str> {

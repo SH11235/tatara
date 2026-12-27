@@ -406,6 +406,12 @@ feature rows of a GPU block, for example `interleaved-tile:512x4`. The number of
 threads is a multiple of 32 up to 1024 and must be divisible by the number of
 rows. A block covers `2 * threads / rows` columns.
 
+With `interleaved-tile`, you can set separate block shapes for piece and Threat
+rows. For example, `TATARA_PARTIAL_GATHER=interleaved-tile:128x1,64x1` assigns
+128 threads to a piece row and 64 to a Threat row. One shape applies to both.
+Each thread handles two FP16 columns or four int8 columns. Compare with
+`interleaved-tile:128x1` on the same training data.
+
 The variable applies to native CUDA training with FP16 FT output, both widths
 divisible by four, and one of the following: a partial `--threat-width`,
 `--ft-i8-clamp`, `--ft-grad-gather-i8`, `--threat-square-factorize`,
