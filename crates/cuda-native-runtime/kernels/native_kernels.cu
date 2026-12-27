@@ -6721,18 +6721,19 @@ __device__ __forceinline__ float4 ft_gather_four(
         partial_ft_accumulate_pair(low, pair.x, scale * factor);
         partial_ft_accumulate_pair(high, pair.y, scale * factor);
     };
+    constexpr unsigned kDepth = 8;
 #pragma unroll 1
-    for (; end - begin >= 4; begin += 4) {
-        uint2 values[4];
-        float weights[4];
+    for (; end - begin >= kDepth; begin += kDepth) {
+        uint2 values[kDepth];
+        float weights[kDepth];
 #pragma unroll
-        for (unsigned k = 0; k < 4; ++k) {
+        for (unsigned k = 0; k < kDepth; ++k) {
             const unsigned p = positions[begin + k];
             values[k] = load(p);
             weights[k] = factors[p];
         }
 #pragma unroll
-        for (unsigned k = 0; k < 4; ++k) accumulate(values[k], weights[k]);
+        for (unsigned k = 0; k < kDepth; ++k) accumulate(values[k], weights[k]);
     }
     for (; begin < end; ++begin) {
         const unsigned p = positions[begin];
@@ -6762,8 +6763,8 @@ extern "C" __global__ void ft_gather_interleaved_tile(
     const unsigned i = so[f], end = so[f + 1], j = no[f], ne = no[f + 1];
     const bool add = window && ft_window_adds(window_rows, f);
     if (i == end && j == ne && (add || !active[f])) return;
-    // Only the piece launch starts at row zero. Four columns per thread need half of the grid,
-    // which is sized for column pairs.
+    // Only the piece launch starts at row zero. Keep the guard for partial blocks
+    // and callers that size the grid for column pairs.
     if (first == 0 && width == rows && rows % 4 == 0 && sampled) {
         if (c >= width / 2) return;
         const unsigned column = 2 * c;
