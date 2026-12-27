@@ -13,6 +13,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
     println!("cargo:rerun-if-env-changed=CUDA_TOOLKIT_PATH");
     println!("cargo:rerun-if-env-changed=NVCC");
+    println!("cargo:rerun-if-env-changed=NVCC_PREPEND_FLAGS");
     println!("cargo:rerun-if-env-changed=TATARA_CUDA_COMPUTE");
     println!("cargo:rerun-if-changed=kernels/native_kernels.cu");
     println!("cargo:rerun-if-changed=kernels/king_targets.cuh");

@@ -568,7 +568,7 @@ fn window_gathers_match_clearing_new_rows() -> Result<(), Box<dyn std::error::Er
 
     const BATCH: usize = 61;
     const PIECES: usize = 5;
-    const THREATS: usize = 3;
+    const THREATS: usize = 7;
     // (active, already in the window, references of each side)
     const FEATURES: [(u32, u32, [usize; 2]); PIECES + THREATS] = [
         (1, 1, [29, 14]),
@@ -577,6 +577,10 @@ fn window_gathers_match_clearing_new_rows() -> Result<(), Box<dyn std::error::Er
         (1, 0, [0, 0]),
         (0, 0, [0, 0]),
         (1, 0, [27, 0]),
+        (1, 1, [7, 8]),
+        (1, 0, [8, 8]),
+        (1, 1, [9, 16]),
+        (1, 1, [17, 9]),
         (1, 1, [0, 0]),
         (0, 1, [0, 0]),
     ];

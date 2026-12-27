@@ -2902,6 +2902,25 @@ __device__ __forceinline__ void ft_fused_optimizer_body(
         if ((flags & 4U) != 0) {
             ft_forward_load4(slow_weights + i, slow4);
         }
+#if defined(TATARA_FT_EXACT_SCALES)
+        // FT_OPT_M_SCALE and FT_OPT_V_SCALE in arch.rs have exact binary reciprocals.
+        // Round before the moment update so the multiply cannot fuse with an FMA.
+        if (half_state) {
+            if (momentum_scale == 0x1p28F && velocity_scale == 0x1p40F) {
+                #pragma unroll
+                for (unsigned lane = 0; lane < 4; ++lane) {
+                    m4[lane] = __fmul_rn(m4[lane], 0x1p-28F);
+                    v4[lane] = __fmul_rn(v4[lane], 0x1p-40F);
+                }
+            } else {
+                #pragma unroll
+                for (unsigned lane = 0; lane < 4; ++lane) {
+                    m4[lane] /= momentum_scale;
+                    v4[lane] /= velocity_scale;
+                }
+            }
+        }
+#endif
         #pragma unroll
         for (unsigned int lane = 0; lane < 4; ++lane) {
             float w = w4[lane];
@@ -2919,8 +2938,13 @@ __device__ __forceinline__ void ft_fused_optimizer_body(
             float velocity;
             float step_value = 0.0F;
             if (half_state) {
+#if defined(TATARA_FT_EXACT_SCALES)
+                const float previous_momentum = m4[lane];
+                const float previous_velocity = v4[lane];
+#else
                 const float previous_momentum = m4[lane] / momentum_scale;
                 const float previous_velocity = v4[lane] / velocity_scale;
+#endif
                 momentum = keep1 * previous_momentum + gain1 * g;
                 velocity = keep2 * previous_velocity + (1.0F - beta2) * g * g;
                 if (kWindowed) {
@@ -6185,7 +6209,12 @@ __device__ __forceinline__ void ft_i8_accumulate8(const signed char* source, uns
     #pragma unroll
     for (unsigned j = 0; j < 2; ++j) {
         packed[2*j] += words[j] & 0x00ff00ffU;
+#if defined(TATARA_FT_BYTE_PERM)
+        // Put bytes 1 and 3 in the low byte of each lane. Selector 4 reads zero.
+        packed[2*j+1] += __byte_perm(words[j], 0U, 0x4341);
+#else
         packed[2*j+1] += (words[j] >> 8) & 0x00ff00ffU;
+#endif
     }
 }
 
@@ -6578,7 +6607,7 @@ __device__ __forceinline__ float2 partial_ft_gather_fp16_pair_sum(
 
 // Sum of both perspectives for one column pair. Overlaps their loads while preserving each
 // perspective's FMA order, so the result equals adding two separate perspective sums.
-template <bool Sampled>
+template <bool Sampled, unsigned Depth = 12>
 __device__ __forceinline__ float2 gather_ft_perspectives(
     const __half* stm, const unsigned* sp, unsigned i, unsigned end,
     const __half* nstm, const unsigned* np, unsigned j, unsigned ne,
@@ -6587,15 +6616,15 @@ __device__ __forceinline__ float2 gather_ft_perspectives(
     float2 sum = {}, other = {};
     const bool has_nstm = j != ne;
 #pragma unroll 1
-    for (; end - i >= 12 && ne - j >= 12; i += 12, j += 12) {
-        FtGradientPair x[12], y[12];
+    for (; end - i >= Depth && ne - j >= Depth; i += Depth, j += Depth) {
+        FtGradientPair x[Depth], y[Depth];
 #pragma unroll
-        for (unsigned k = 0; k < 12; ++k) {
+        for (unsigned k = 0; k < Depth; ++k) {
             x[k] = load_ft_pair<Sampled>(stm, sp[i + k], rows, factors);
             y[k] = load_ft_pair<Sampled>(nstm, np[j + k], rows, factors);
         }
 #pragma unroll
-        for (unsigned k = 0; k < 12; ++k) {
+        for (unsigned k = 0; k < Depth; ++k) {
             partial_ft_accumulate_pair(sum, x[k].packed, scale * x[k].factor);
             partial_ft_accumulate_pair(other, y[k].packed, scale * y[k].factor);
         }
@@ -6712,16 +6741,48 @@ extern "C" __global__ void ft_gather_interleaved_tile(
     const unsigned i = so[f], end = so[f + 1], j = no[f], ne = no[f + 1];
     const bool add = window && ft_window_adds(window_rows, f);
     if (i == end && j == ne && (add || !active[f])) return;
+#ifdef TATARA_FT_PAIR_DEPTH
+    constexpr unsigned depth = TATARA_FT_PAIR_DEPTH;
+    static_assert(depth > 0 && depth <= 16);
+#else
+    constexpr unsigned depth = 12;
+#endif
+#if defined(TATARA_FT_STREAM_WINDOW) || defined(TATARA_FT_PREFETCH_WINDOW)
+    // Each aligned pair belongs to one thread. Only previously accumulated
+    // rows are safe to read. Keep the gradient inputs on the normal cache path.
+    auto* pair = reinterpret_cast<float2*>(result + partial_ft_row_offset(first, rows)
+        + partial_ft_row_offset(feature, width) + c);
+    float2 previous = {};
+    if (add) {
+#if defined(TATARA_FT_STREAM_WINDOW)
+        previous = __ldcs(pair);
+#else
+        previous = *pair;
+#endif
+    }
+#endif
     const unsigned col = c >= width / 2 ? c + (rows - width) / 2 : c;
     float2 sum = sampled
-        ? gather_ft_perspectives<true>(stm + col, sp, i, end, nstm + col, np, j, ne, rows, scale, factors)
+        ? gather_ft_perspectives<true, depth>(stm + col, sp, i, end, nstm + col, np, j, ne, rows, scale, factors)
         : gather_ft_perspectives<false>(stm + col, sp, i, end, nstm + col, np, j, ne, rows, scale, nullptr);
+#if defined(TATARA_FT_STREAM_WINDOW) || defined(TATARA_FT_PREFETCH_WINDOW)
+    if (add) {
+        sum.x = __fadd_rn(previous.x, sum.x);
+        sum.y = __fadd_rn(previous.y, sum.y);
+    }
+#if defined(TATARA_FT_STREAM_WINDOW)
+    __stcs(pair, sum);
+#else
+    *pair = sum;
+#endif
+#else
     float* target = result + partial_ft_row_offset(first, rows) + partial_ft_row_offset(feature, width) + c;
     if (add) {
         sum.x = __fadd_rn(target[0], sum.x);
         sum.y = __fadd_rn(target[1], sum.y);
     }
     *reinterpret_cast<float2*>(target) = sum;
+#endif
 }
 
 // Marks in `target` every row marked in `source`.
