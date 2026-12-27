@@ -1412,9 +1412,29 @@ fn threat_square_reduce_sums_member_gradients() -> Result<(), Box<dyn std::error
     let offsets = DeviceBuffer::from_host(&stream, &f.offsets)?;
     let members = DeviceBuffer::from_host(&stream, &f.members)?;
     let mask = DeviceBuffer::from_host(&stream, &active)?;
-    for masked in [false, true] {
+    for (masked, schedule) in [
+        (false, None),
+        (true, None),
+        (true, Some(false)),
+        (true, Some(true)),
+    ] {
         let grad = DeviceBuffer::from_host(&stream, &f.master)?;
-        if masked {
+        if let Some(local) = schedule {
+            let table =
+                shogi_features::threat::square_reduction_tasks(&f.offsets, &f.members, local);
+            let tasks = DeviceBuffer::from_host(&stream, table.as_flattened())?;
+            assert_eq!((f.width | f.ft_out | f.square_base) % 4, 0);
+            // SAFETY: the table names every group once and each vector fits in its row.
+            unsafe {
+                cuda_launch! {
+                    kernel: partial_ft_reduce_squares_scheduled, stream: stream, module: module,
+                    config: cfg_1d(n / 4),
+                    args: [slice_mut(grad), slice(shape), slice(tasks), slice(members),
+                           f.square_base as u64, n as u64, slice(mask)]
+                }
+            }?;
+            stream.synchronize()?;
+        } else if masked {
             // SAFETY: threads write disjoint square cells and read real Threat cells.
             unsafe {
                 cuda_launch! {

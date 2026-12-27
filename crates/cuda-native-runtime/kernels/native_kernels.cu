@@ -6976,6 +6976,35 @@ extern "C" __global__ void partial_ft_reduce_squares_active(
     partial_ft_reduce_squares_impl(grad, shape, offsets, members, square_base, n, active_rows);
 }
 
+// One task per square group, scheduled near other consumers of its real rows.
+// Task order only changes which disjoint output range a thread owns. The CSR
+// member order and the destination group ID are independent of that order.
+extern "C" __global__ void partial_ft_reduce_squares_scheduled(
+    float* grad, unsigned long long, const unsigned* shape, unsigned long long,
+    const unsigned* tasks, unsigned long long, const unsigned* members, unsigned long long,
+    unsigned long long square_base, unsigned long long n,
+    const unsigned* active_rows, unsigned long long) {
+    const auto k = (static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x) * 4;
+    if (k >= n) return;
+    const unsigned width = shape[3];
+    const unsigned* task = tasks + 3 * (k / width);
+    const unsigned group = task[0], begin = task[1], end = task[2];
+    const unsigned column = k % width;
+    const auto start = partial_ft_row_offset(shape[1], shape[0]) + column;
+    float4 sum = {};
+    for (unsigned i = begin; i < end; ++i) {
+        const unsigned f = members[i];
+        if (!active_rows[shape[1] + f]) continue;
+        const auto v = *reinterpret_cast<const float4*>(grad + start + partial_ft_row_offset(f, width));
+        sum.x = __fadd_rn(sum.x, v.x);
+        sum.y = __fadd_rn(sum.y, v.y);
+        sum.z = __fadd_rn(sum.z, v.z);
+        sum.w = __fadd_rn(sum.w, v.w);
+    }
+    const auto dst = square_base + partial_ft_row_offset(group, width) + column;
+    *reinterpret_cast<float4*>(grad + dst) = sum;
+}
+
 extern "C" __global__ void partial_ft_reduce_king_regions(
     float* grad, unsigned long long,
     const unsigned* offsets, unsigned long long, const unsigned* members, unsigned long long,

@@ -482,6 +482,7 @@ enum PartialFold {
 /// Device tables for folding real rows and reducing their gradients in reverse (CSR).
 #[cfg(feature = "native")]
 struct FtFactorTables {
+    square_tasks: Option<DeviceBuffer<u32>>,
     partners: DeviceBuffer<u32>,
     offsets: DeviceBuffer<u32>,
     members: DeviceBuffer<u32>,
@@ -3802,7 +3803,28 @@ impl GpuTrainer {
                     // Pin rows have a pair factor, but no from/to-square factors.
                     partners.resize(feature_set.threat_dims() * 3, u32::MAX);
                     let (offsets, members) = factors.members();
+                    let square_tasks = match std::env::var("TATARA_FT_SQUARE_ORDER").as_deref() {
+                        Ok(mode @ ("local" | "natural"))
+                            if ft_out.is_multiple_of(4)
+                                && feature_set.threat_width(ft_out).is_multiple_of(4) =>
+                        {
+                            let local = mode == "local";
+                            let tasks = shogi_features::threat::square_reduction_tasks(
+                                &offsets, &members, local,
+                            );
+                            Some(DeviceBuffer::from_host(&stream, tasks.as_flattened())?)
+                        }
+                        Ok("base" | "local" | "natural") | Err(std::env::VarError::NotPresent) => {
+                            None
+                        }
+                        _ => {
+                            return Err(
+                                "TATARA_FT_SQUARE_ORDER must be base, natural or local".into()
+                            );
+                        }
+                    };
                     Some(FtFactorTables {
+                        square_tasks,
                         partners: DeviceBuffer::from_host(&stream, &partners)?,
                         offsets: DeviceBuffer::from_host(&stream, &offsets)?,
                         members: DeviceBuffer::from_host(&stream, &members)?,
@@ -3827,6 +3849,7 @@ impl GpuTrainer {
                     .map(|&group| (group != u32::MAX).then_some(group)),
             );
             Some(FtFactorTables {
+                square_tasks: None,
                 partners: DeviceBuffer::from_host(&stream, &partners)?,
                 offsets: DeviceBuffer::from_host(&stream, &offsets)?,
                 members: DeviceBuffer::from_host(&stream, &members)?,
@@ -5455,6 +5478,22 @@ impl GpuTrainer {
         let n = self.feature_set.threat_square_factor_rows()
             * self.feature_set.threat_width(self.ws.ft_out);
         if active_rows_only {
+            if let Some(tasks) = &squares.square_tasks {
+                // SAFETY: tasks permute the square groups. Both row strides and
+                // the square base are multiples of four, so vectors stay in one row.
+                if square_base.is_multiple_of(4) {
+                    unsafe {
+                        cuda_launch! {
+                            kernel: partial_ft_reduce_squares_scheduled, stream: self.stream, module: self.module,
+                            config: cfg_partial_ft_1d(n / 4),
+                            args: [slice_mut(self.ft_w_grad), slice(self.partial_ft_shape),
+                                   slice(tasks), slice(squares.members), square_base, n as u64,
+                                   slice(self.ws.ft_active_rows)]
+                        }
+                    }?;
+                    return Ok(());
+                }
+            }
             // SAFETY: threads write disjoint square-factor cells and read only real Threat cells;
             // the mask covers all real features.
             unsafe {
