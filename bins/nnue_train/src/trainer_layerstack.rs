@@ -552,6 +552,24 @@ pub(crate) fn partial_ft_gather_tile_config(
     }
 }
 
+/// The sampled FP16 piece launch of ft_gather_interleaved_tile processes four columns per
+/// thread, so it needs half of the grid that the column pairs of the other launches need.
+#[cfg(feature = "native")]
+pub(crate) fn interleaved_fp16_grid(
+    first: usize,
+    count: usize,
+    rows: usize,
+    width: usize,
+    block: GatherBlock,
+    sampled: bool,
+) -> LaunchConfig {
+    let mut cfg = partial_ft_gather_tile_config(count, width, block);
+    if sampled && first == 0 && width == rows && rows.is_multiple_of(4) {
+        cfg.grid_dim.1 = cfg.grid_dim.1.div_ceil(2);
+    }
+    cfg
+}
+
 pub(crate) fn validate_initial_ft_qat(
     qa: FtQa,
     weights: &[f32],
@@ -649,7 +667,9 @@ impl GpuTrainer {
             unsafe {
                 cuda_launch! {
                     kernel: ft_gather_interleaved_tile, stream: self.stream, module: self.module,
-                    config: partial_ft_gather_tile_config(count, width, self.gather_block),
+                    config: interleaved_fp16_grid(
+                        first, count, rows, width, self.gather_block, self.sampling.is_some()
+                    ),
                     args: [slice(stm_grad), slice(stm.positions), slice(stm.offsets),
                            slice(nstm_grad), slice(ws.feat_positions), slice(ws.feat_offsets),
                            slice(self.ft_w_grad), slice(ws.ft_active_rows), slice(factors),
