@@ -2877,84 +2877,112 @@ __device__ __forceinline__ void ft_fused_optimizer_body(
         }
         float w4[4], g4[4] = {}, m4[4], v4[4], slow4[4];
         ft_forward_load4(weights + i, w4);
-        if (gradient_live) {
-            ft_forward_load4(gradient + i, g4);
-        }
-        if (!moments_live) {
-            #pragma unroll
-            for (unsigned int lane = 0; lane < 4; ++lane) {
-                m4[lane] = v4[lane] = 0.0F;
-            }
-        } else if (half_state) {
-            ft_forward_load4(static_cast<const __half*>(momentum_storage) + i, m4);
-            ft_forward_load4(static_cast<const __half*>(velocity_storage) + i, v4);
-        } else {
-            ft_forward_load4(static_cast<const float*>(momentum_storage) + i, m4);
-            ft_forward_load4(static_cast<const float*>(velocity_storage) + i, v4);
-        }
-        if constexpr (kIdleMoments) {
-            #pragma unroll
-            for (unsigned int lane = 0; lane < 4; ++lane) {
-                m4[lane] *= idle_keep1;
-                v4[lane] *= idle_keep2;
-            }
-        }
-        if ((flags & 4U) != 0) {
-            ft_forward_load4(slow_weights + i, slow4);
-        }
-        #pragma unroll
-        for (unsigned int lane = 0; lane < 4; ++lane) {
-            float w = w4[lane];
-            if ((flags & 2U) != 0) {
-                w *= norm_scale[lane];
-            }
-
-            const float g = g4[lane];
-            const float rate = kWindowed ? window.rate : learning_rate * step_size;
-            float p = w * (kWindowed ? window.weight_scale : 1.0F - decay * rate);
-            const float keep1 = kWindowed ? window.momentum_keep : beta1;
-            const float gain1 = kWindowed ? window.momentum_gain : 1.0F - beta1;
-            const float keep2 = kWindowed ? window.velocity_keep : beta2;
-            float momentum;
-            float velocity;
-            float step_value = 0.0F;
-            if (half_state) {
-                const float previous_momentum = m4[lane] / momentum_scale;
-                const float previous_velocity = v4[lane] / velocity_scale;
-                momentum = keep1 * previous_momentum + gain1 * g;
-                velocity = keep2 * previous_velocity + (1.0F - beta2) * g * g;
-                if (kWindowed) {
-                    step_value = window.step_momentum * previous_momentum + window.step_gradient * g;
-                }
-                float stored_momentum = momentum * momentum_scale;
-                stored_momentum = stored_momentum > 65504.0F
-                    ? 65504.0F : (stored_momentum < -65504.0F ? -65504.0F : stored_momentum);
-                float stored_velocity = velocity * velocity_scale;
-                stored_velocity = stored_velocity > 65504.0F ? 65504.0F : stored_velocity;
-                m4[lane] = stored_momentum;
-                v4[lane] = stored_velocity;
-            } else {
-                momentum = keep1 * m4[lane] + gain1 * g;
-                velocity = keep2 * v4[lane] + (1.0F - beta2) * g * g;
-                if (kWindowed) {
-                    step_value = window.step_momentum * m4[lane] + window.step_gradient * g;
-                }
-                m4[lane] = momentum;
-                v4[lane] = velocity;
-            }
-            float value = kWindowed ? step_value : momentum;
-            if (use_variance_denom != 0) {
-                value /= sqrtf(velocity) + epsilon;
-            }
-            p -= rate * value;
-            p = p < min_weight ? min_weight : (p > max_weight ? max_weight : p);
-
+#if defined(TATARA_FT_COLD_ROWS)
+        // The windowed Ranger path uses positive moment scales and epsilon.
+        // Below the existing idle cutoff g, m and v are all +0 and the stored
+        // moments are untouched. Keep the signed-zero step and all weight math.
+        if (kWindowed && kIdleMoments && !moments_live && epsilon > 0.0F) {
             if ((flags & 4U) != 0) {
-                p = lookahead_alpha * p + (1.0F - lookahead_alpha) * slow4[lane];
-                slow4[lane] = p;
+                ft_forward_load4(slow_weights + i, slow4);
             }
-            w4[lane] = p;
-            thread_sum_squared[lane] += p * p;
+            #pragma unroll
+            for (unsigned int lane = 0; lane < 4; ++lane) {
+                float w = w4[lane];
+                if ((flags & 2U) != 0) {
+                    w *= norm_scale[lane];
+                }
+                float p = w * window.weight_scale;
+                p -= window.rate * 0.0F;
+                p = p < min_weight ? min_weight : (p > max_weight ? max_weight : p);
+                if ((flags & 4U) != 0) {
+                    p = lookahead_alpha * p + (1.0F - lookahead_alpha) * slow4[lane];
+                    slow4[lane] = p;
+                }
+                w4[lane] = p;
+                thread_sum_squared[lane] += p * p;
+            }
+        } else
+#endif
+        {
+            if (gradient_live) {
+                ft_forward_load4(gradient + i, g4);
+            }
+            if (!moments_live) {
+                #pragma unroll
+                for (unsigned int lane = 0; lane < 4; ++lane) {
+                    m4[lane] = v4[lane] = 0.0F;
+                }
+            } else if (half_state) {
+                ft_forward_load4(static_cast<const __half*>(momentum_storage) + i, m4);
+                ft_forward_load4(static_cast<const __half*>(velocity_storage) + i, v4);
+            } else {
+                ft_forward_load4(static_cast<const float*>(momentum_storage) + i, m4);
+                ft_forward_load4(static_cast<const float*>(velocity_storage) + i, v4);
+            }
+            if constexpr (kIdleMoments) {
+                #pragma unroll
+                for (unsigned int lane = 0; lane < 4; ++lane) {
+                    m4[lane] *= idle_keep1;
+                    v4[lane] *= idle_keep2;
+                }
+            }
+            if ((flags & 4U) != 0) {
+                ft_forward_load4(slow_weights + i, slow4);
+            }
+            #pragma unroll
+            for (unsigned int lane = 0; lane < 4; ++lane) {
+                float w = w4[lane];
+                if ((flags & 2U) != 0) {
+                    w *= norm_scale[lane];
+                }
+
+                const float g = g4[lane];
+                const float rate = kWindowed ? window.rate : learning_rate * step_size;
+                float p = w * (kWindowed ? window.weight_scale : 1.0F - decay * rate);
+                const float keep1 = kWindowed ? window.momentum_keep : beta1;
+                const float gain1 = kWindowed ? window.momentum_gain : 1.0F - beta1;
+                const float keep2 = kWindowed ? window.velocity_keep : beta2;
+                float momentum;
+                float velocity;
+                float step_value = 0.0F;
+                if (half_state) {
+                    const float previous_momentum = m4[lane] / momentum_scale;
+                    const float previous_velocity = v4[lane] / velocity_scale;
+                    momentum = keep1 * previous_momentum + gain1 * g;
+                    velocity = keep2 * previous_velocity + (1.0F - beta2) * g * g;
+                    if (kWindowed) {
+                        step_value = window.step_momentum * previous_momentum + window.step_gradient * g;
+                    }
+                    float stored_momentum = momentum * momentum_scale;
+                    stored_momentum = stored_momentum > 65504.0F
+                        ? 65504.0F : (stored_momentum < -65504.0F ? -65504.0F : stored_momentum);
+                    float stored_velocity = velocity * velocity_scale;
+                    stored_velocity = stored_velocity > 65504.0F ? 65504.0F : stored_velocity;
+                    m4[lane] = stored_momentum;
+                    v4[lane] = stored_velocity;
+                } else {
+                    momentum = keep1 * m4[lane] + gain1 * g;
+                    velocity = keep2 * v4[lane] + (1.0F - beta2) * g * g;
+                    if (kWindowed) {
+                        step_value = window.step_momentum * m4[lane] + window.step_gradient * g;
+                    }
+                    m4[lane] = momentum;
+                    v4[lane] = velocity;
+                }
+                float value = kWindowed ? step_value : momentum;
+                if (use_variance_denom != 0) {
+                    value /= sqrtf(velocity) + epsilon;
+                }
+                p -= rate * value;
+                p = p < min_weight ? min_weight : (p > max_weight ? max_weight : p);
+
+                if ((flags & 4U) != 0) {
+                    p = lookahead_alpha * p + (1.0F - lookahead_alpha) * slow4[lane];
+                    slow4[lane] = p;
+                }
+                w4[lane] = p;
+                thread_sum_squared[lane] += p * p;
+            }
         }
         ft_optimizer_store4(output_weights + i, w4);
         if (kIdleMoments && !gradient_live) {

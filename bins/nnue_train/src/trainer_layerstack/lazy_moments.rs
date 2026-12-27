@@ -232,6 +232,66 @@ mod tests {
             .eq(b.iter().map(|x| x.to_bits()))
     }
 
+    // Both trainers start with zero moments. Only the age of the idle rows
+    // differs, so the full update and the expired-moment update must agree.
+    #[test]
+    fn expired_window_matches_fresh_zero_moments() -> Result<(), Box<dyn std::error::Error>> {
+        let ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(4)?;
+        let mut cold = create(&ctx, Some(3), 64, true)?;
+        let mut fresh = create(&ctx, Some(3), 64, true)?;
+        let len = cold.ft_w.len();
+        let weights = pattern(len, 7919, 0.02);
+        let slow = pattern(len, 31, 0.01);
+        let rows = cold.feature_set.ft_in();
+        for t in [&mut cold, &mut fresh] {
+            t.ft_w.copy_from_host(&t.stream, &weights)?;
+            t.ft_w_slow.copy_from_host(&t.stream, &slow)?;
+            t.norm_loss_factor = Some(1e-4);
+            t.ft_interval
+                .as_mut()
+                .unwrap()
+                .norm_products
+                .copy_from_host(&t.stream, &[0.999_f32; FT_OUT])?;
+            t.step_count = 60;
+            load_moments(t, &[vec![0.0; len], vec![0.0; len]], true)?;
+            t.step_count = 6060;
+            assert!(t.beta1().powi(6000) < 2.0_f32.powi(-30));
+        }
+        fresh.mark_ft_moment_rows(true)?;
+        for window in 0..3 {
+            let active: Vec<u32> = (0..rows)
+                .map(|row| u32::from(window == 2 || row % 3 == 0))
+                .collect();
+            let mut gradient = pattern(len, 73, 0.0001);
+            for (row, &live) in active.iter().enumerate() {
+                if live == 0 {
+                    let (i, width) = cold.feature_set.ft_row_layout(row, FT_OUT);
+                    gradient[i..i + width].fill(f32::NAN);
+                }
+            }
+            for t in [&mut cold, &mut fresh] {
+                for step in 0..3 {
+                    update(t, &active, (step == 0).then_some(gradient.as_slice()))?;
+                }
+            }
+            let a = cold.ft_w.to_host_vec(&cold.stream)?;
+            let b = fresh.ft_w.to_host_vec(&fresh.stream)?;
+            assert!(a.iter().all(|v| v.is_finite()) && same_bits(&a, &b));
+            assert!(same_bits(
+                &cold.ft_slow().to_host_vec(&cold.stream)?,
+                &fresh.ft_slow().to_host_vec(&fresh.stream)?
+            ));
+            assert_eq!(
+                cold.ft_forward_state_to_host_for_test()?.0,
+                fresh.ft_forward_state_to_host_for_test()?.0
+            );
+            for (x, y) in moments(&cold)?.iter().zip(moments(&fresh)?) {
+                assert!(same_bits(x, &y));
+            }
+        }
+        Ok(())
+    }
+
     /// Idle runs of several lengths give the weights and moments of a run that stores every
     /// row, up to FP32 rounding, and rows with a gradient on every update give the same bits.
     #[test]
