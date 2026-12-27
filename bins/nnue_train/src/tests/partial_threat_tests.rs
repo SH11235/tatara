@@ -568,7 +568,7 @@ fn window_gathers_match_clearing_new_rows() -> Result<(), Box<dyn std::error::Er
 
     const BATCH: usize = 61;
     const PIECES: usize = 5;
-    const THREATS: usize = 3;
+    const THREATS: usize = 7;
     // (active, already in the window, references of each side)
     const FEATURES: [(u32, u32, [usize; 2]); PIECES + THREATS] = [
         (1, 1, [29, 14]),
@@ -577,6 +577,10 @@ fn window_gathers_match_clearing_new_rows() -> Result<(), Box<dyn std::error::Er
         (1, 0, [0, 0]),
         (0, 0, [0, 0]),
         (1, 0, [27, 0]),
+        (1, 1, [3, 3]),
+        (1, 0, [1, 2]),
+        (1, 1, [0, 3]),
+        (1, 0, [4, 2]),
         (1, 1, [0, 0]),
         (0, 1, [0, 0]),
     ];
@@ -601,7 +605,12 @@ fn window_gathers_match_clearing_new_rows() -> Result<(), Box<dyn std::error::Er
         ))
     };
     let index = [index(0)?, index(1)?];
-    for (rows, width) in [(1536_usize, 512_usize), (1536, 1536), (520, 168)] {
+    for (rows, width) in [
+        (1536_usize, 512_usize),
+        (1536, 1536),
+        (1024, 1024),
+        (520, 168),
+    ] {
         let gradients = [0, 1].map(|side| {
             let values: Vec<f16> = (0..BATCH * rows)
                 .map(|i| (((i * 277 + side * 91) % 4099) as f32 * 0.03 - 61.0) as f16)

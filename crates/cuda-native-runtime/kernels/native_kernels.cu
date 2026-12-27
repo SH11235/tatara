@@ -2986,6 +2986,10 @@ __device__ __forceinline__ void ft_fused_optimizer_body(
                 const unsigned count = active_row_base == 0 ? 1U : 3U;
                 const auto* groups = extra_partners + (row - active_row_base) * count;
                 if (groups[0] != ~0U) {
+#if defined(TATARA_FT_UNROLL_PARTNERS)
+                    // At most three independent square-factor reads per Threat row.
+#pragma unroll 3
+#endif
                     for (unsigned j = 0; j < count; ++j) {
                         const auto offset = static_cast<unsigned long long>(groups[j]) * ft_out;
                         float extra4[4];
@@ -6400,6 +6404,21 @@ __device__ __forceinline__ void native_partial_ft_forward_post(
         ? nnz[static_cast<unsigned long long>(batch) + order_base + b] : nnz[b];
     const signed char* threat_weight = weight + partial_ft_row_offset(base, rows) + col;
     unsigned packed_a[4] = {}, packed_b[4] = {}, bias = 0;
+#if defined(TATARA_FT_CONTIGUOUS_FORWARD)
+    // Equal widths put both sets of rows in one contiguous matrix. Keep the range
+    // check because padding or virtual rows must not contribute to the bias.
+    if (width == rows) {
+#pragma unroll 2
+        for (int n = 0; n < count; ++n) {
+            const unsigned f = static_cast<unsigned>(features[n]);
+            if (f >= base + threats) continue;
+            const auto* source = weight + partial_ft_row_offset(f, rows) + col;
+            ft_i8_accumulate8(source, packed_a);
+            ft_i8_accumulate8(source + half, packed_b);
+            bias += 128;
+        }
+    } else
+#endif
     for (int n = 0; n < count; ++n) {
         const unsigned f = static_cast<unsigned>(features[n]);
         const signed char* source;
@@ -6693,6 +6712,41 @@ extern "C" __global__ void ft_sampled_gather_interleaved_window(
         stm, sp, so, result, shape, 0, scale, active_rows, nstm, np, no, factors, window_rows);
 }
 
+#if defined(TATARA_FT_WIDE_GATHER)
+// Consecutive columns share the position and factor lookup. Accumulate each
+// perspective in its original order, including the final scalar tail.
+__device__ __forceinline__ float4 ft_gather_four(
+    const __half* input, const unsigned* positions, unsigned begin, unsigned end,
+    unsigned rows, float scale, const float* factors) {
+    float2 low = {}, high = {};
+    auto load = [&](unsigned p) {
+        return *reinterpret_cast<const uint2*>(input + partial_ft_row_offset(p, rows));
+    };
+    auto accumulate = [&](uint2 pair, float factor) {
+        partial_ft_accumulate_pair(low, pair.x, scale * factor);
+        partial_ft_accumulate_pair(high, pair.y, scale * factor);
+    };
+#pragma unroll 1
+    for (; end - begin >= 4; begin += 4) {
+        uint2 values[4];
+        float weights[4];
+#pragma unroll
+        for (unsigned k = 0; k < 4; ++k) {
+            const unsigned p = positions[begin + k];
+            values[k] = load(p);
+            weights[k] = factors[p];
+        }
+#pragma unroll
+        for (unsigned k = 0; k < 4; ++k) accumulate(values[k], weights[k]);
+    }
+    for (; begin < end; ++begin) {
+        const unsigned p = positions[begin];
+        accumulate(load(p), factors[p]);
+    }
+    return make_float4(low.x, low.y, high.x, high.y);
+}
+#endif
+
 // Both perspectives in one launch, sweeping every feature of a column slab before the next slab.
 // The grid's y dimension walks the slabs and a block holds `blockDim.y` features. With `window` it
 // adds to the rows marked in `window_rows`. `factors` is read only if `sampled`.
@@ -6712,10 +6766,56 @@ extern "C" __global__ void ft_gather_interleaved_tile(
     const unsigned i = so[f], end = so[f + 1], j = no[f], ne = no[f + 1];
     const bool add = window && ft_window_adds(window_rows, f);
     if (i == end && j == ne && (add || !active[f])) return;
+#if defined(TATARA_FT_WIDE_GATHER)
+    // Only the piece launch starts at zero. The pair grid covers twice as
+    // many columns as needed here, so the upper slabs have no output.
+    if (first == 0 && width == rows && rows % 4 == 0 && sampled) {
+        if (c >= width / 2) return;
+        const unsigned column = 2 * c;
+        auto sum4 = ft_gather_four(stm + column, sp, i, end, rows, scale, factors);
+        auto add4 = [&](float4 v) {
+            sum4.x = __fadd_rn(sum4.x, v.x);
+            sum4.y = __fadd_rn(sum4.y, v.y);
+            sum4.z = __fadd_rn(sum4.z, v.z);
+            sum4.w = __fadd_rn(sum4.w, v.w);
+        };
+        if (j != ne) add4(ft_gather_four(nstm + column, np, j, ne, rows, scale, factors));
+        auto* dst = reinterpret_cast<float4*>(result + partial_ft_row_offset(f, rows) + column);
+        if (add) add4(*dst);
+        *dst = sum4;
+        return;
+    }
+#endif
     const unsigned col = c >= width / 2 ? c + (rows - width) / 2 : c;
-    float2 sum = sampled
-        ? gather_ft_perspectives<true>(stm + col, sp, i, end, nstm + col, np, j, ne, rows, scale, factors)
-        : gather_ft_perspectives<false>(stm + col, sp, i, end, nstm + col, np, j, ne, rows, scale, nullptr);
+    float2 sum;
+#if defined(TATARA_FT_SHORT_GATHER)
+    // Threat rows with few occurrences can issue both perspectives' loads
+    // together. Keep the independent FMA chains and the conditional final add.
+    if (first != 0 && sampled && end - i <= 3 && ne - j <= 3) {
+        sum = {};
+        FtGradientPair x[3], y[3];
+#pragma unroll
+        for (unsigned k = 0; k < 3; ++k) {
+            if (k < end - i) x[k] = load_ft_pair<true>(stm + col, sp[i + k], rows, factors);
+            if (k < ne - j) y[k] = load_ft_pair<true>(nstm + col, np[j + k], rows, factors);
+        }
+        float2 other = {};
+#pragma unroll
+        for (unsigned k = 0; k < 3; ++k) {
+            if (k < end - i) partial_ft_accumulate_pair(sum, x[k].packed, scale * x[k].factor);
+            if (k < ne - j) partial_ft_accumulate_pair(other, y[k].packed, scale * y[k].factor);
+        }
+        if (j != ne) {
+            sum.x = __fadd_rn(sum.x, other.x);
+            sum.y = __fadd_rn(sum.y, other.y);
+        }
+    } else
+#endif
+    {
+        sum = sampled
+            ? gather_ft_perspectives<true>(stm + col, sp, i, end, nstm + col, np, j, ne, rows, scale, factors)
+            : gather_ft_perspectives<false>(stm + col, sp, i, end, nstm + col, np, j, ne, rows, scale, nullptr);
+    }
     float* target = result + partial_ft_row_offset(first, rows) + partial_ft_row_offset(feature, width) + c;
     if (add) {
         sum.x = __fadd_rn(target[0], sum.x);
@@ -6882,6 +6982,30 @@ extern "C" __global__ void partial_ft_reduce_squares_active(
     const unsigned* offsets, unsigned long long, const unsigned* members, unsigned long long,
     unsigned long long square_base, unsigned long long n,
     const unsigned* active_rows, unsigned long long) {
+#if defined(TATARA_FT_VECTOR_SQUARES)
+    // Each thread owns four adjacent columns. The original scalar grid covers
+    // both layouts. Neither the member order nor the order of additions changes.
+    const unsigned width = shape[3];
+    if (((width | shape[0] | square_base | n) & 3ULL) == 0 && width != 0) {
+        const auto k = (static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x) * 4;
+        if (k >= n) return;
+        const unsigned group = static_cast<unsigned>(k / width);
+        const auto column = k % width;
+        const auto start = partial_ft_row_offset(shape[1], shape[0]) + column;
+        float4 sum = {};
+        for (unsigned i = offsets[group]; i < offsets[group + 1]; ++i) {
+            const unsigned f = members[i];
+            if (!active_rows[shape[1] + f]) continue;
+            const auto v = *reinterpret_cast<const float4*>(grad + start + partial_ft_row_offset(f, width));
+            sum.x = __fadd_rn(sum.x, v.x);
+            sum.y = __fadd_rn(sum.y, v.y);
+            sum.z = __fadd_rn(sum.z, v.z);
+            sum.w = __fadd_rn(sum.w, v.w);
+        }
+        *reinterpret_cast<float4*>(grad + square_base + k) = sum;
+        return;
+    }
+#endif
     partial_ft_reduce_squares_impl(grad, shape, offsets, members, square_base, n, active_rows);
 }
 
