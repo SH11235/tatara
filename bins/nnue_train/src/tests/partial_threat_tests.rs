@@ -1490,6 +1490,86 @@ fn threat_square_reduce_sums_member_gradients() -> Result<(), Box<dyn std::error
 
 #[cfg(feature = "native")]
 #[test]
+fn four_column_factor_reductions_match_scalar_bits() -> Result<(), Box<dyn std::error::Error>> {
+    let ctx = test_cuda_context()?;
+    let stream = gpu_runtime::create_compute_stream(&ctx)?;
+    let module = load_kernel_module_with_fallback(&ctx, "nnue_train")?;
+    let f = ThreatSquareFixture::new(false);
+    let real_n = f.spec.ft_weight_len(f.ft_out);
+    let pair_cells = f.spec.threat_factorize_pair_count() * f.width;
+    let square_n = f.spec.threat_square_factor_rows() * f.width;
+    let pair_base = f.square_base - pair_cells;
+    let mut master = f.master.clone();
+    master[real_n..].fill(f32::NAN);
+    let (merged_offsets, merged_members) =
+        shogi_features::threat::prepend_pair_groups(&f.pairs, &f.offsets, &f.members);
+    let tasks = shogi_features::threat::square_reduction_tasks(&merged_offsets, &merged_members);
+    let square_tasks = shogi_features::threat::square_reduction_tasks(&f.offsets, &f.members);
+    let shape = DeviceBuffer::from_host(&stream, &f.shape)?;
+    let pairs = DeviceBuffer::from_host(&stream, &f.pairs)?;
+    let offsets = DeviceBuffer::from_host(&stream, &f.offsets)?;
+    let members = DeviceBuffer::from_host(&stream, &f.members)?;
+    let merged_members = DeviceBuffer::from_host(&stream, &merged_members)?;
+    let tasks = DeviceBuffer::from_host(&stream, tasks.as_flattened())?;
+    let square_tasks = DeviceBuffer::from_host(&stream, square_tasks.as_flattened())?;
+    for period in [1, 3, 50] {
+        let active: Vec<u32> = (0..f.spec.ft_in())
+            .map(|i| u32::from(i % period == 0))
+            .collect();
+        let mask = DeviceBuffer::from_host(&stream, &active)?;
+        let expected = DeviceBuffer::from_host(&stream, &master)?;
+        // SAFETY: threads write disjoint virtual cells and read only real cells.
+        unsafe {
+            cuda_launch! {
+                kernel: partial_ft_reduce_active, stream: stream, module: module,
+                config: cfg_1d(f.square_base - real_n),
+                args: [slice_mut(expected), slice(pairs), slice(shape), slice(mask)]
+            }?;
+            cuda_launch! {
+                kernel: partial_ft_reduce_squares_active, stream: stream, module: module,
+                config: cfg_1d(square_n),
+                args: [slice_mut(expected), slice(shape), slice(offsets), slice(members),
+                       f.square_base as u64, square_n as u64, slice(mask)]
+            }?;
+        }
+        let expected = expected.to_host_vec(&stream)?;
+        for merged in [false, true] {
+            let grad = DeviceBuffer::from_host(&stream, &master)?;
+            let first_n = if merged { pair_base } else { f.square_base } - real_n;
+            let (start, n, tasks, members) = if merged {
+                (pair_base, pair_cells + square_n, &tasks, &merged_members)
+            } else {
+                (f.square_base, square_n, &square_tasks, &members)
+            };
+            // SAFETY: as above; every vector stays inside one row.
+            unsafe {
+                cuda_launch! {
+                    kernel: partial_ft_reduce_active_columns4, stream: stream, module: module,
+                    config: cfg_1d(first_n / 4),
+                    args: [slice_mut(grad), slice(pairs), slice(shape), slice(mask),
+                           first_n as u64]
+                }?;
+                cuda_launch! {
+                    kernel: partial_ft_reduce_squares_scheduled, stream: stream, module: module,
+                    config: cfg_1d(n / 4),
+                    args: [slice_mut(grad), slice(shape), slice(tasks), slice(members),
+                           start as u64, n as u64, slice(mask)]
+                }?;
+            }
+            for (k, (got, want)) in grad.to_host_vec(&stream)?.iter().zip(&expected).enumerate() {
+                assert_eq!(
+                    got.to_bits(),
+                    want.to_bits(),
+                    "merged {merged}, period {period}, cell {k}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "native")]
+#[test]
 fn threat_square_clamp_bounds_the_folded_threat_weights() -> Result<(), Box<dyn std::error::Error>>
 {
     let ctx = test_cuda_context()?;

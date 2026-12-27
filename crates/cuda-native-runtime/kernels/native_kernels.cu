@@ -6920,6 +6920,40 @@ extern "C" __global__ void partial_ft_reduce_active(
     partial_ft_reduce_impl(grad, pairs, pair_len, shape, active_rows);
 }
 
+// partial_ft_reduce_active for the first `n` virtual cells with four adjacent columns per thread.
+// Requires row widths that are multiples of four. The members are added in the same order as the
+// scalar path, so the bits match.
+extern "C" __global__ void partial_ft_reduce_active_columns4(
+    float* grad, unsigned long long, const unsigned* pairs, unsigned long long,
+    const unsigned* shape, unsigned long long,
+    const unsigned* active_rows, unsigned long long, unsigned long long n) {
+    const auto k = (static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x) * 4;
+    if (k >= n) return;
+    const unsigned rows = shape[0], base = shape[1], threats = shape[2], width = shape[3], piece = shape[5];
+    const auto base_n = partial_ft_row_offset(base, rows);
+    const auto piece_n = partial_ft_row_offset(piece, rows);
+    float4 sum = {};
+    const auto add = [&](unsigned long long cell) {
+        const auto v = *reinterpret_cast<const float4*>(grad + cell);
+        sum.x = __fadd_rn(sum.x, v.x);
+        sum.y = __fadd_rn(sum.y, v.y);
+        sum.z = __fadd_rn(sum.z, v.z);
+        sum.w = __fadd_rn(sum.w, v.w);
+    };
+    if (k < piece_n) {
+        const unsigned p = k / rows, c = k % rows;
+        for (unsigned f = p; f < base; f += piece) {
+            if (active_rows[f]) add(partial_ft_row_offset(f, rows) + c);
+        }
+    } else {
+        const unsigned pair = (k - piece_n) / width, c = (k - piece_n) % width;
+        for (unsigned f = pairs[pair]; f < pairs[pair + 1]; ++f) {
+            if (active_rows[base + f]) add(base_n + partial_ft_row_offset(f, width) + c);
+        }
+    }
+    *reinterpret_cast<float4*>(grad + base_n + partial_ft_row_offset(threats, width) + k) = sum;
+}
+
 // Gradient of each Threat square factor row: the sum over its member Threat rows
 // (`members[offsets[g]..offsets[g + 1]]`, ascending) of the real-row gradient.
 __device__ __forceinline__ void partial_ft_reduce_squares_impl(
@@ -6956,12 +6990,13 @@ extern "C" __global__ void partial_ft_reduce_squares_active(
 }
 
 // partial_ft_reduce_squares_active with four adjacent columns per thread and the groups in the
-// order of `square_reduction_tasks`. Requires row widths that are multiples of four. The members
-// are added in the same order as the scalar path, so the bits match.
+// order of `square_reduction_tasks`. The groups are consecutive factor rows from `factor_base`:
+// the square factors alone, or the pair factors followed by them. Requires row widths that are
+// multiples of four. The members are added in the same order as the scalar path, so the bits match.
 extern "C" __global__ void partial_ft_reduce_squares_scheduled(
     float* grad, unsigned long long, const unsigned* shape, unsigned long long,
     const unsigned* tasks, unsigned long long, const unsigned* members, unsigned long long,
-    unsigned long long square_base, unsigned long long n,
+    unsigned long long factor_base, unsigned long long n,
     const unsigned* active_rows, unsigned long long) {
     const auto k = (static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x) * 4;
     if (k >= n) return;
@@ -6980,7 +7015,7 @@ extern "C" __global__ void partial_ft_reduce_squares_scheduled(
         sum.z = __fadd_rn(sum.z, v.z);
         sum.w = __fadd_rn(sum.w, v.w);
     }
-    const auto dst = square_base + partial_ft_row_offset(group, width) + column;
+    const auto dst = factor_base + partial_ft_row_offset(group, width) + column;
     *reinterpret_cast<float4*>(grad + dst) = sum;
 }
 

@@ -1425,7 +1425,25 @@ impl ThreatSquareFactors {
     }
 }
 
-/// Build `[group, begin, end]` descriptors for a square-factor CSR table, ordered by the first
+/// CSR groups of the pair factors (contiguous Threat rows from `pair_starts`) followed by the
+/// square factors in `offsets` and `members`, over one member array.
+pub fn prepend_pair_groups(
+    pair_starts: &[u32],
+    offsets: &[u32],
+    members: &[u32],
+) -> (Vec<u32>, Vec<u32>) {
+    let rows = *pair_starts.last().expect("pair_starts has an end");
+    assert_eq!((pair_starts[0], offsets[0]), (0, 0));
+    let merged_offsets = pair_starts
+        .iter()
+        .copied()
+        .chain(offsets[1..].iter().map(|&end| rows + end))
+        .collect();
+    let merged_members = (0..rows).chain(members.iter().copied()).collect();
+    (merged_offsets, merged_members)
+}
+
+/// Build `[group, begin, end]` descriptors for a Threat factor CSR table, ordered by the first
 /// member. Each real row belongs to several groups, and this order reads it again while it is
 /// still in the GPU cache. The members of a group keep their order.
 pub fn square_reduction_tasks(offsets: &[u32], members: &[u32]) -> Vec<[u32; 3]> {
@@ -1907,6 +1925,39 @@ mod square_factor_tests {
             for (g, [group, begin, end]) in tasks.into_iter().enumerate() {
                 assert_eq!(group as usize, g);
                 assert_eq!([begin, end], offsets[g..g + 2]);
+            }
+        }
+    }
+
+    #[test]
+    fn prepended_pair_groups_contain_their_square_groups() {
+        let spec = FeatureSet::HalfKaHmMerged
+            .spec()
+            .with_threat_profile(ThreatProfile::Full)
+            .with_ft_factorize()
+            .with_threat_square_factorize();
+        let starts: Vec<u32> = spec
+            .threat_factorize_pair_starts()
+            .into_iter()
+            .map(|x| x as u32)
+            .collect();
+        let pairs = starts.len() - 1;
+        let (offsets, members) = ThreatSquareFactors::for_spec(spec).unwrap().members();
+        let (merged_offsets, merged) = prepend_pair_groups(&starts, &offsets, &members);
+        assert_eq!(merged_offsets.len(), pairs + offsets.len());
+        let group = |g: usize| &merged[merged_offsets[g] as usize..merged_offsets[g + 1] as usize];
+        for p in 0..pairs {
+            assert!(group(p).iter().copied().eq(starts[p]..starts[p + 1]));
+        }
+        for g in 0..offsets.len() - 1 {
+            let square = group(pairs + g);
+            assert_eq!(
+                square,
+                &members[offsets[g] as usize..offsets[g + 1] as usize]
+            );
+            if let (Some(first), Some(last)) = (square.first(), square.last()) {
+                let pair = starts.partition_point(|start| start <= first) - 1;
+                assert!(*last < starts[pair + 1]);
             }
         }
     }
