@@ -6810,6 +6810,56 @@ extern "C" __global__ void ft_expand_indices(
     }
 }
 
+#if defined(TATARA_FT_WARP_REDUCE) || defined(TATARA_FT_LOAD4_REDUCE)
+// Each lane owns one column. Members are either explicit (squares) or a
+// contiguous range (pairs). Never read stale gradients from inactive rows.
+template<bool Indexed>
+__device__ __forceinline__ float partial_ft_ordered_sum(
+    const float* column, unsigned width, const unsigned* active,
+    const unsigned* members, unsigned begin, unsigned end) {
+    float sum = 0.0F;
+#if defined(TATARA_FT_WARP_REDUCE)
+    // The caller guarantees one group per full warp. Filter 32 row IDs
+    // together, then visit set bits from low to high to preserve FP32 order.
+    const unsigned lane = threadIdx.x & 31U;
+    for (unsigned long long start = begin; start < end; start += 32) {
+        const auto i = start + lane;
+        unsigned row = 0;
+        bool live = false;
+        if (i < end) {
+            row = Indexed ? members[i] : static_cast<unsigned>(i);
+            live = active[row] != 0;
+        }
+        unsigned mask = __ballot_sync(0xffffffffU, live);
+        while (mask) {
+            const unsigned f = __shfl_sync(0xffffffffU, row, __ffs(mask) - 1);
+            sum = __fadd_rn(sum, column[partial_ft_row_offset(f, width)]);
+            mask &= mask - 1;
+        }
+    }
+#else
+    for (unsigned long long start = begin; start < end; start += 4) {
+        float value[4] = {};
+        bool live[4] = {};
+        #pragma unroll
+        for (unsigned j = 0; j < 4; ++j) {
+            const auto i = start + j;
+            if (i < end) {
+                const unsigned row = Indexed ? members[i] : static_cast<unsigned>(i);
+                live[j] = active[row] != 0;
+                if (live[j]) value[j] = column[partial_ft_row_offset(row, width)];
+            }
+        }
+        #pragma unroll
+        for (unsigned j = 0; j < 4; ++j) {
+            if (live[j]) sum = __fadd_rn(sum, value[j]);
+        }
+    }
+#endif
+    return sum;
+}
+#endif
+
 __device__ __forceinline__ void partial_ft_reduce_impl(
     float* grad, const unsigned* pairs, unsigned long long pair_len,
     const unsigned* shape, const unsigned* active_rows) {
@@ -6828,6 +6878,15 @@ __device__ __forceinline__ void partial_ft_reduce_impl(
         }
     } else {
         unsigned pair = (k - piece_n) / width, c = (k - piece_n) % width;
+#if defined(TATARA_FT_WARP_REDUCE) || defined(TATARA_FT_LOAD4_REDUCE)
+        // Both the piece prefix and each Threat group must begin on a warp boundary.
+        if (active_rows && ((piece_n | width | blockDim.x) & 31U) == 0) {
+            virtual_grad[k] = partial_ft_ordered_sum<false>(
+                real_grad + base_n + c, width, active_rows + base, nullptr,
+                pairs[pair], pairs[pair + 1]);
+            return;
+        }
+#endif
         for (unsigned f = pairs[pair]; f < pairs[pair + 1]; ++f) {
             if (!active_rows || active_rows[base + f]) {
                 sum += real_grad[base_n + partial_ft_row_offset(f, width) + c];
@@ -6860,6 +6919,14 @@ __device__ __forceinline__ void partial_ft_reduce_squares_impl(
     const unsigned rows = shape[0], base = shape[1], width = shape[3];
     const unsigned long long base_n = partial_ft_row_offset(base, rows);
     const unsigned group = static_cast<unsigned>(k / width), column = static_cast<unsigned>(k % width);
+#if defined(TATARA_FT_WARP_REDUCE) || defined(TATARA_FT_LOAD4_REDUCE)
+    if (active_rows && ((width | n | blockDim.x) & 31U) == 0) {
+        grad[square_base + k] = partial_ft_ordered_sum<true>(
+            grad + base_n + column, width, active_rows + base, members,
+            offsets[group], offsets[group + 1]);
+        return;
+    }
+#endif
     float sum = 0.0F;
     for (unsigned i = offsets[group]; i < offsets[group + 1]; ++i) {
         const unsigned f = members[i];
