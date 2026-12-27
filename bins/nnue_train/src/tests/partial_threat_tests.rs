@@ -1434,9 +1434,23 @@ fn threat_square_reduce_sums_member_gradients() -> Result<(), Box<dyn std::error
     let offsets = DeviceBuffer::from_host(&stream, &f.offsets)?;
     let members = DeviceBuffer::from_host(&stream, &f.members)?;
     let mask = DeviceBuffer::from_host(&stream, &active)?;
-    for masked in [false, true] {
+    for (masked, scheduled) in [(false, false), (true, false), (true, true)] {
         let grad = DeviceBuffer::from_host(&stream, &f.master)?;
-        if masked {
+        if scheduled {
+            let table = shogi_features::threat::square_reduction_tasks(&f.offsets, &f.members);
+            let tasks = DeviceBuffer::from_host(&stream, table.as_flattened())?;
+            assert_eq!((f.width | f.ft_out | f.square_base) % 4, 0);
+            // SAFETY: the table names every group once and each vector fits in its row.
+            unsafe {
+                cuda_launch! {
+                    kernel: partial_ft_reduce_squares_scheduled, stream: stream, module: module,
+                    config: cfg_1d(n / 4),
+                    args: [slice_mut(grad), slice(shape), slice(tasks), slice(members),
+                           f.square_base as u64, n as u64, slice(mask)]
+                }
+            }?;
+            stream.synchronize()?;
+        } else if masked {
             // SAFETY: threads write disjoint square cells and read real Threat cells.
             unsafe {
                 cuda_launch! {
@@ -1974,6 +1988,8 @@ fn ordered_active_reductions_match_scalar_bits() -> Result<(), Box<dyn std::erro
     let members: Vec<u32> = (0..count).map(|i| (i * 37 % count) as u32).collect();
     let ranges = DeviceBuffer::from_host(&stream, &offsets)?;
     let ids = DeviceBuffer::from_host(&stream, &members)?;
+    let tasks = shogi_features::threat::square_reduction_tasks(&offsets, &members);
+    let tasks = DeviceBuffer::from_host(&stream, tasks.as_flattened())?;
     for width in [18, 24, 32, 512, 1024, 1536] {
         let shape = [rows as u32, 1, count as u32, width as u32, 0, 1, 1, 0, 1];
         let shape = DeviceBuffer::from_host(&stream, &shape)?;
@@ -1995,43 +2011,57 @@ fn ordered_active_reductions_match_scalar_bits() -> Result<(), Box<dyn std::erro
                     }
                 }
             }
-            let grad = DeviceBuffer::from_host(&stream, &data)?;
-            // SAFETY: one piece row precedes the Threat rows. The two launches write
-            // disjoint virtual ranges and all member indices refer to real rows.
-            unsafe {
-                cuda_launch! {
-                    kernel: partial_ft_reduce_active, stream: stream, module: module,
-                    config: cfg_1d(rows + n),
-                    args: [slice(grad), slice(ranges), slice(shape), slice(mask)]
-                }?;
-                cuda_launch! {
-                    kernel: partial_ft_reduce_squares_active, stream: stream, module: module,
-                    config: cfg_1d(n),
-                    args: [slice_mut(grad), slice(shape), slice(ranges), slice(ids),
-                           square as u64, n as u64, slice(mask)]
-                }?;
-            }
-            let got = grad.to_host_vec(&stream)?;
-            assert_eq!(got[real..real + rows], data[..rows]);
-            for start in [real + rows, square] {
-                for k in 0..n {
-                    let g = k / width;
-                    let mut sum = 0.0_f32;
-                    for i in offsets[g]..offsets[g + 1] {
-                        let f = if start == square {
-                            members[i as usize]
-                        } else {
-                            i
-                        } as usize;
-                        if active[f + 1] != 0 {
-                            sum += data[rows + f * width + k % width];
-                        }
+            for scheduled in [false, true] {
+                if scheduled && width % 4 != 0 {
+                    continue;
+                }
+                let grad = DeviceBuffer::from_host(&stream, &data)?;
+                // SAFETY: one piece row precedes the Threat rows. The two launches write
+                // disjoint virtual ranges and all member indices refer to real rows.
+                unsafe {
+                    cuda_launch! {
+                        kernel: partial_ft_reduce_active, stream: stream, module: module,
+                        config: cfg_1d(rows + n),
+                        args: [slice(grad), slice(ranges), slice(shape), slice(mask)]
+                    }?;
+                    if scheduled {
+                        cuda_launch! {
+                            kernel: partial_ft_reduce_squares_scheduled, stream: stream, module: module,
+                            config: cfg_1d(n / 4),
+                            args: [slice_mut(grad), slice(shape), slice(tasks), slice(ids),
+                                   square as u64, n as u64, slice(mask)]
+                        }?;
+                    } else {
+                        cuda_launch! {
+                            kernel: partial_ft_reduce_squares_active, stream: stream, module: module,
+                            config: cfg_1d(n),
+                            args: [slice_mut(grad), slice(shape), slice(ranges), slice(ids),
+                                   square as u64, n as u64, slice(mask)]
+                        }?;
                     }
-                    assert_eq!(
-                        got[start + k].to_bits(),
-                        sum.to_bits(),
-                        "{width}/{period}/{start}/{k}"
-                    );
+                }
+                let got = grad.to_host_vec(&stream)?;
+                assert_eq!(got[real..real + rows], data[..rows]);
+                for start in [real + rows, square] {
+                    for k in 0..n {
+                        let g = k / width;
+                        let mut sum = 0.0_f32;
+                        for i in offsets[g]..offsets[g + 1] {
+                            let f = if start == square {
+                                members[i as usize]
+                            } else {
+                                i
+                            } as usize;
+                            if active[f + 1] != 0 {
+                                sum += data[rows + f * width + k % width];
+                            }
+                        }
+                        assert_eq!(
+                            got[start + k].to_bits(),
+                            sum.to_bits(),
+                            "{width}/{period}/{start}/{k}"
+                        );
+                    }
                 }
             }
         }

@@ -1425,6 +1425,26 @@ impl ThreatSquareFactors {
     }
 }
 
+/// Build `[group, begin, end]` descriptors for a square-factor CSR table, ordered by the first
+/// member. Each real row belongs to several groups, and this order reads it again while it is
+/// still in the GPU cache. The members of a group keep their order.
+pub fn square_reduction_tasks(offsets: &[u32], members: &[u32]) -> Vec<[u32; 3]> {
+    let mut tasks: Vec<_> = offsets
+        .windows(2)
+        .enumerate()
+        .map(|(g, range)| [g as u32, range[0], range[1]])
+        .collect();
+    tasks.sort_unstable_by_key(|&[group, begin, end]| {
+        let first = if begin < end {
+            members[begin as usize]
+        } else {
+            u32::MAX
+        };
+        (first, group)
+    });
+    tasks
+}
+
 /// Invert a per-feature factor table into CSR, with real rows in ascending order.
 pub fn factor_members<I, G>(groups: usize, partners: I) -> (Vec<u32>, Vec<u32>)
 where
@@ -1864,6 +1884,32 @@ mod square_factor_tests {
     use super::*;
     use crate::FeatureSet;
     use std::collections::HashMap;
+
+    #[test]
+    fn reduction_tasks_preserve_every_square_range() {
+        for profile in [
+            ThreatProfile::Full,
+            ThreatProfile::SameClass,
+            ThreatProfile::SameClassMajorPawn,
+            ThreatProfile::StepAttacker,
+            ThreatProfile::CompactDirect,
+            ThreatProfile::CrossSide,
+        ] {
+            let (offsets, members) = ThreatSquareFactors::shared(profile).members();
+            let mut tasks = square_reduction_tasks(&offsets, &members);
+            assert!(
+                tasks
+                    .windows(2)
+                    .all(|w| members[w[0][1] as usize] <= members[w[1][1] as usize])
+            );
+            tasks.sort_unstable();
+            assert_eq!(tasks.len() + 1, offsets.len());
+            for (g, [group, begin, end]) in tasks.into_iter().enumerate() {
+                assert_eq!(group as usize, g);
+                assert_eq!([begin, end], offsets[g..g + 2]);
+            }
+        }
+    }
 
     #[test]
     fn square_factor_rows_match_the_feature_set_constants() {
