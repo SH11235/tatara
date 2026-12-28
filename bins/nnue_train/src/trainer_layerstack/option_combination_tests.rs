@@ -59,6 +59,30 @@ fn assert_same_state(a: &FullState, b: &FullState, name: &str) {
     assert!(a.1 == b.1, "{name}: forward copy");
 }
 
+#[test]
+fn exact_index_matches_window_state() -> Result<()> {
+    let ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(6)?;
+    for shape in [FULL_THREAT, shape(FT_OUT, 16, FT_OUT / 2)] {
+        let mut states = Vec::new();
+        for mode in ["off", "exact"] {
+            let mut t = trainer(&ctx, shape, PartialGather::InterleavedTile)?;
+            t.configure_speed(SpeedOptions {
+                ft_dense_rows: None,
+                ..together()
+            })?;
+            t.configure_weighted_index(mode)?;
+            assert_eq!(t.weighted_index().is_some(), mode == "exact");
+            for i in 0..17 {
+                step(&mut t, i % 4, if i % 5 == 4 { 48 } else { BATCH })?;
+            }
+            t.finish_clamp_superbatch()?;
+            states.push(full_state(&t)?);
+        }
+        assert_same_state(&states[0], &states[1], "weighted index");
+    }
+    Ok(())
+}
+
 /// The column-slab gather gives the bits of the plain one with every other option on.
 #[test]
 fn column_slab_gather_keeps_the_bits_of_a_whole_run() -> Result<()> {

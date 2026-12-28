@@ -8177,3 +8177,154 @@ extern "C" __global__ void ft_dense_rows_add(
                               : partial_ft_row_offset(f, rows);
     result[start + c] += products[partial_ft_row_offset(row, rows) + (c < stride / 2 ? c : c + (rows - stride) / 2)];
 }
+
+// The inverse index stores the scaled sampling factor next to the gradient slot.
+// Each kept position has a factor in [1, 2^24] (the draw uses 24 bits). In the
+// narrow layout the exponent is relative to the scale's exponent. Five bits
+// suffice for the exponent difference and the remaining eleven hold the fraction.
+namespace ft_inline {
+__host__ __device__ constexpr unsigned encode(unsigned bits, unsigned base, unsigned slot) {
+    const unsigned rounded = bits + 0x7ffU + ((bits >> 12) & 1U);
+    return ((rounded - base) << 4 & 0xffff0000U) | slot;
+}
+__host__ __device__ constexpr unsigned decode(unsigned word, unsigned base) {
+    return base + ((word >> 16) << 12);
+}
+static_assert(decode(encode(0x3f800000, 0x33800000, 65535), 0x33800000) == 0x3f800000);
+
+struct Entry {
+    unsigned slot;
+    float multiplier;
+};
+__device__ __forceinline__ Entry unpack(uint2 v, unsigned) {
+    return {v.x, __uint_as_float(v.y)};
+}
+__device__ __forceinline__ Entry unpack(unsigned v, unsigned base) {
+    return {v & 65535U, __uint_as_float(decode(v, base))};
+}
+}
+
+extern "C" __global__ void scatter_weighted_slots(
+    const int* indices, unsigned long long, const int* counts, unsigned long long,
+    const unsigned* offsets, unsigned long long, unsigned* counters, unsigned long long,
+    unsigned* positions, unsigned long long, const unsigned* slots, unsigned long long,
+    const float* factors, unsigned long long, unsigned batch, unsigned max_active,
+    unsigned columns, float scale, unsigned narrow
+) {
+    visit_active_slots(counts, batch, max_active, [&](unsigned row, unsigned i) {
+        const unsigned f = static_cast<unsigned>(indices[i]);
+        if (f >= columns) return;
+        const unsigned at = offsets[f] + atomicAdd(counters + f, 1U);
+        const unsigned bits = __float_as_uint(__fmul_rn(scale, factors[row]));
+        if (narrow) {
+            positions[at] = ft_inline::encode(bits, __float_as_uint(scale) & 0xff800000U, slots[row]);
+        } else {
+            reinterpret_cast<uint2*>(positions)[at] = make_uint2(slots[row], bits);
+        }
+    });
+}
+
+namespace ft_inline {
+template<unsigned N, typename Ref>
+__device__ __forceinline__ void sum_side(
+    float (&sum)[N], const __half* input, const Ref* index, unsigned i, unsigned end,
+    unsigned rows, unsigned base
+) {
+    auto load = [&](unsigned p) {
+        if constexpr (N == 4)
+            return *reinterpret_cast<const uint2*>(input + partial_ft_row_offset(p, rows));
+        else
+            return *reinterpret_cast<const unsigned*>(input + partial_ft_row_offset(p, rows));
+    };
+    auto add = [&](auto v, float factor) {
+#pragma unroll
+        for (unsigned k = 0; k < N; ++k) {
+            unsigned word;
+            if constexpr (N == 4) word = k < 2 ? v.x : v.y;
+            else word = v;
+            const auto bits = static_cast<unsigned short>(word >> (16 * (k % 2)));
+            sum[k] = __fmaf_rn(__half2float(__ushort_as_half(bits)), factor, sum[k]);
+        }
+    };
+    constexpr unsigned depth = 8;
+#pragma unroll 1
+    for (; end - i >= depth; i += depth) {
+        Entry entries[depth];
+        decltype(load(0U)) values[depth];
+#pragma unroll
+        for (unsigned k = 0; k < depth; ++k) entries[k] = unpack(index[i + k], base);
+#pragma unroll
+        for (unsigned k = 0; k < depth; ++k) values[k] = load(entries[k].slot);
+#pragma unroll
+        for (unsigned k = 0; k < depth; ++k) add(values[k], entries[k].multiplier);
+    }
+    for (; i < end; ++i) {
+        const auto e = unpack(index[i], base);
+        add(load(e.slot), e.multiplier);
+    }
+}
+
+template<unsigned N, typename Ref>
+__device__ __forceinline__ void gather(
+    const __half* stm, const Ref* sp, const unsigned* so,
+    const __half* nstm, const Ref* np, const unsigned* no,
+    float* result, const unsigned* active, const unsigned* window_rows,
+    unsigned first, unsigned features, unsigned rows, unsigned width, float scale, unsigned window
+) {
+    const unsigned feature = blockIdx.x * blockDim.y + threadIdx.y;
+    const unsigned c = N * (blockIdx.y * blockDim.x + threadIdx.x);
+    if (feature >= features || c >= width) return;
+    const unsigned f = first + feature;
+    const unsigned i = so[f], end = so[f + 1], j = no[f], ne = no[f + 1];
+    const bool add = window && ft_window_adds(window_rows, f);
+    if (i == end && j == ne && (add || !active[f])) return;
+    const unsigned col = c >= width / 2 ? c + (rows - width) / 2 : c;
+    const unsigned base = __float_as_uint(scale) & 0xff800000U;
+    float a[N] = {}, b[N] = {};
+    sum_side(a, stm + col, sp, i, end, rows, base);
+    if (j != ne) {
+        sum_side(b, nstm + col, np, j, ne, rows, base);
+#pragma unroll
+        for (unsigned k = 0; k < N; ++k) a[k] = __fadd_rn(a[k], b[k]);
+    }
+    float* dst = result + partial_ft_row_offset(first, rows) + partial_ft_row_offset(feature, width) + c;
+    if constexpr (N == 4) {
+        auto* p = reinterpret_cast<float4*>(dst);
+        float4 v = make_float4(a[0], a[1], a[2], a[3]);
+        if (add) {
+            const auto old = __ldcs(p);
+            v = make_float4(__fadd_rn(old.x, v.x), __fadd_rn(old.y, v.y),
+                            __fadd_rn(old.z, v.z), __fadd_rn(old.w, v.w));
+        }
+        __stcs(p, v);
+    } else {
+        auto* p = reinterpret_cast<float2*>(dst);
+        float2 v = make_float2(a[0], a[1]);
+        if (add) {
+            const auto old = __ldcs(p);
+            v = make_float2(__fadd_rn(old.x, v.x), __fadd_rn(old.y, v.y));
+        }
+        __stcs(p, v);
+    }
+}
+}
+
+#define FT_INDEX_KERNEL(name, Ref) \
+extern "C" __global__ void name( \
+    const __half* stm, unsigned long long, const Ref* sp, unsigned long long, \
+    const unsigned* so, unsigned long long, const __half* nstm, unsigned long long, \
+    const Ref* np, unsigned long long, const unsigned* no, unsigned long long, \
+    float* result, unsigned long long, const unsigned* active, unsigned long long, \
+    const unsigned* window_rows, unsigned long long, unsigned first, unsigned features, \
+    unsigned rows, unsigned width, float scale, unsigned window \
+) { \
+    if (first == 0 && width == rows && rows % 4 == 0) \
+        ft_inline::gather<4>(stm, sp, so, nstm, np, no, result, active, window_rows, \
+                             first, features, rows, width, scale, window); \
+    else \
+        ft_inline::gather<2>(stm, sp, so, nstm, np, no, result, active, window_rows, \
+                             first, features, rows, width, scale, window); \
+}
+FT_INDEX_KERNEL(ft_gather_index64, uint2)
+FT_INDEX_KERNEL(ft_gather_index32, unsigned)
+#undef FT_INDEX_KERNEL

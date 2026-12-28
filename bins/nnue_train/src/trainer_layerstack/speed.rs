@@ -674,6 +674,10 @@ impl GpuTrainer {
         if !unmet.is_empty() {
             return Err(UnmetConditions(unmet).into());
         }
+        #[cfg(not(test))]
+        if let Some(mode) = std::env::var_os("TATARA_FT_INDEX") {
+            self.configure_weighted_index(mode.to_str().ok_or("invalid TATARA_FT_INDEX")?)?;
+        }
         self.mark_ft_moment_rows(true)?;
         if self.input_ring.waits_block() != options.blocking_gpu_wait {
             let ctx = self.stream.context();

@@ -664,6 +664,30 @@ impl GpuTrainer {
             if count == 0 {
                 continue;
             }
+            if let Some(index) = self.weighted_index() {
+                macro_rules! gather {
+                    ($kernel:ident) => {
+                        cuda_launch! {
+                            kernel: $kernel, stream: self.stream, module: self.module,
+                            config: interleaved_fp16_grid(first, count, rows, width, self.gather_block, true),
+                            args: [slice(stm_grad), slice(stm.positions), slice(stm.offsets),
+                                   slice(nstm_grad), slice(ws.feat_positions), slice(ws.feat_offsets),
+                                   slice(self.ft_w_grad), slice(ws.ft_active_rows), slice(window_rows),
+                                   first as u32, count as u32, rows as u32, width as u32, scale,
+                                   u32::from(window.is_some())]
+                        }
+                    };
+                }
+                // SAFETY: scatter and gather use the same layout and offsets in entries.
+                // Device allocations are aligned for uint2 and weighted_index checks capacity.
+                unsafe {
+                    match index {
+                        kept_rows::Index::Exact => gather!(ft_gather_index64),
+                        kept_rows::Index::Compact => gather!(ft_gather_index32),
+                    }
+                }?;
+                continue;
+            }
             // SAFETY: both indices address the same batch, each launch owns its section of the
             // packed real block in aligned column pairs, and the masks cover every real row.
             unsafe {
@@ -8920,7 +8944,24 @@ impl GpuTrainer {
             #[cfg(feature = "native")]
             let slots = self.kept_rows.as_ref().map(|kept| &kept.slots);
             #[cfg(feature = "native")]
-            if let Some(slots) = slots {
+            if let (Some(slots), Some(mode), Some(sampling)) = (
+                slots,
+                self.weighted_index().filter(|_| interleaved.is_some()),
+                &self.sampling,
+            ) {
+                // SAFETY: each surviving reference has a valid slot and one unique index
+                // within batch * max_active. The wide layout reserves two words per entry.
+                unsafe {
+                    cuda_launch! {
+                        kernel: scatter_weighted_slots, stream: self.stream, module: self.module,
+                        config: cfg_active_features(b, max_active),
+                        args: [slice(idx_dev), slice(counts), slice(offsets), slice(self.ws.feat_write_ctr),
+                               slice(positions), slice(slots), slice(sampling.factors),
+                               b_u32, max_active as u32, index_rows as u32, dft_inv_scale,
+                               u32::from(mode == kept_rows::Index::Compact)]
+                    }
+                }?;
+            } else if let Some(slots) = slots {
                 // SAFETY: the filtered counts leave only kept positions, which have a slot.
                 unsafe {
                     cuda_launch! {

@@ -9,7 +9,14 @@ use super::*;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Index {
+    Exact,
+    Compact,
+}
+
 pub(super) struct KeptRows {
+    index: Option<Index>,
     /// `W W^T` of each bucket, and last of the shared weights alone, for rows without a bucket.
     gram: DeviceBuffer<f32>,
     /// Row of each kept position in the FT activation gradients. The gradients have a row for
@@ -41,11 +48,59 @@ impl GpuTrainer {
         ])?;
         let (batch, l1_out) = (self.ws.len_batch, self.ws.l1_out);
         Ok(Some(KeptRows {
+            index: None,
             gram: DeviceBuffer::zeroed(&self.stream, (self.num_buckets + 1) * l1_out * l1_out)?,
             slots: DeviceBuffer::zeroed(&self.stream, batch)?,
             used: DeviceBuffer::zeroed(&self.stream, 1)?,
             factors: DeviceBuffer::zeroed(&self.stream, batch)?,
         }))
+    }
+
+    pub(super) fn configure_weighted_index(&mut self, mode: &str) -> Result<()> {
+        let index = match mode {
+            "off" => return Ok(()),
+            "exact" => Index::Exact,
+            "compact" => Index::Compact,
+            _ => return Err("TATARA_FT_INDEX must be off, exact or compact".into()),
+        };
+        let Some(kept) = self.kept_rows.as_mut() else {
+            return Err("TATARA_FT_INDEX requires --ft-grad-keep-from-l1".into());
+        };
+        if self.int8_gradient.is_some() || self.partial_gather != PartialGather::InterleavedTile {
+            return Err("TATARA_FT_INDEX requires TATARA_PARTIAL_GATHER=interleaved-tile and conflicts with --ft-grad-gather-i8".into());
+        }
+        let batch = self.ws.len_batch;
+        if index == Index::Compact && batch > 65536 {
+            return Err("TATARA_FT_INDEX=compact requires a batch of at most 65536".into());
+        }
+        if index == Index::Exact {
+            let words = 2 * batch * self.ws.max_active;
+            let stm = self
+                .stm_index
+                .as_mut()
+                .ok_or("missing interleaved FT index")?;
+            for buffer in [&mut stm.positions, &mut self.ws.feat_positions] {
+                if buffer.len() < words {
+                    *buffer = DeviceBuffer::zeroed(&self.stream, words)?;
+                }
+            }
+        }
+        kept.index = Some(index);
+        println!("[train] FT interleaved-tile index: {index:?}");
+        Ok(())
+    }
+
+    // A keep-ratio schedule may switch the gather to a non-tiled layout.
+    pub(super) fn weighted_index(&self) -> Option<Index> {
+        let mode = self.kept_rows.as_ref()?.index?;
+        let ws = &self.ws;
+        let stm = self.stm_index.as_ref()?;
+        let words = if mode == Index::Exact { 2 } else { 1 } * ws.len_batch * ws.max_active;
+        (self.partial_gather == PartialGather::InterleavedTile
+            && self.int8_gradient.is_none()
+            && stm.positions.len() >= words
+            && ws.feat_positions.len() >= words)
+            .then_some(mode)
     }
 
     /// Draws the kept positions of a batch of `b` and assigns their rows. Requires the L1 output
@@ -233,10 +288,13 @@ mod tests {
         batch: &BatchDataOwned,
         options: SpeedOptions,
         dense_capacity: Option<usize>,
+        mode: &str,
     ) -> Result<()> {
         let (rows, positions) = (t.ws.ft_out, batch.n_pos);
         let full = full_gradient(t, batch, options.clone())?;
         t.configure_speed(options)?;
+        t.configure_weighted_index(mode)?;
+        assert_eq!(t.weighted_index().is_some(), mode != "off");
         if let (Some(capacity), Some(dense)) = (dense_capacity, &mut t.dense_rows) {
             dense.capacity = capacity;
         }
@@ -358,6 +416,27 @@ mod tests {
     }
 
     #[test]
+    fn weighted_index_matches_reference_gradient() -> Result<()> {
+        let ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(6)?;
+        for width in [160, 512] {
+            let mut t = integer_trainer(&ctx, shape(512, 16, width))?;
+            t.force_gather_for_test(PartialGather::InterleavedTile)?;
+            for mode in ["exact", "compact"] {
+                for dense in [None, Some(128)] {
+                    let options = SpeedOptions {
+                        ft_grad_keep_from_l1: true,
+                        ft_dense_rows: dense,
+                        ..Default::default()
+                    };
+                    let batch = shortened(uneven_batch(&t), 48);
+                    check_step(&mut t, &batch, options, Some(8), mode)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn kept_rows_match_the_full_gradient() -> Result<()> {
         let ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(6)?;
         for (shape, gather) in [
@@ -411,7 +490,7 @@ mod tests {
             {
                 t.step_count = step;
                 assert_eq!(t.qat_active(), step > 0);
-                check_step(&mut t, batch, options.clone(), capacity)
+                check_step(&mut t, batch, options.clone(), capacity, "off")
                     .map_err(|e| format!("{shape:?} {case}: {e}"))?;
                 assert_eq!(t.u8_activation(), options.ft_u8_activation);
             }
