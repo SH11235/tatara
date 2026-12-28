@@ -674,6 +674,15 @@ impl GpuTrainer {
         if !unmet.is_empty() {
             return Err(UnmetConditions(unmet).into());
         }
+        #[cfg(not(test))]
+        if let Some(mode) = std::env::var_os("TATARA_FT_WINDOW") {
+            match mode.to_str() {
+                Some("bf16") => self.enable_bf16_window(false)?,
+                Some("bf16-hot") => self.enable_bf16_window(true)?,
+                Some("fp32") => (),
+                _ => return Err("TATARA_FT_WINDOW must be fp32, bf16 or bf16-hot".into()),
+            }
+        }
         self.mark_ft_moment_rows(true)?;
         if self.input_ring.waits_block() != options.blocking_gpu_wait {
             let ctx = self.stream.context();

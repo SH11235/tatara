@@ -9,6 +9,8 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 /// Rows chosen for the matrix product, piece rows first.
 struct ChosenRows {
+    /// When present, only entries equal to u32::MAX may be packed in the open window.
+    fp32_window: Option<DeviceBuffer<u32>>,
     pieces: usize,
     features: DeviceBuffer<u32>,
     /// Matrix column of each feature, `u32::MAX` for the rows left in the index.
@@ -23,6 +25,7 @@ pub(super) struct CompactedRows {
 }
 
 pub(super) struct DenseRows {
+    pub(super) hot_window: bool,
     count: usize,
     /// Matrix rows in use, at most as many as allocated. A kept position beyond them stays in the
     /// index.
@@ -108,6 +111,7 @@ impl GpuTrainer {
         let allocated = self.dense_matrix_rows(sampling.largest_ratio());
         let slots = batch * self.ws.max_active;
         Ok(Some(DenseRows {
+            hot_window: false,
             count,
             capacity: self.dense_matrix_rows(sampling.ratio()),
             chosen: None,
@@ -153,6 +157,14 @@ impl GpuTrainer {
         }
     }
 
+    pub(super) fn fp32_window_rows(&self) -> Option<&DeviceBuffer<u32>> {
+        self.dense_rows
+            .as_ref()?
+            .chosen
+            .as_ref()
+            .map(|chosen| chosen.fp32_window.as_ref().unwrap_or(&chosen.columns))
+    }
+
     /// Forgets the chosen rows, so that the next training batch chooses them again.
     pub(super) fn begin_dense_rows_superbatch(&mut self) {
         if let Some(dense) = &mut self.dense_rows {
@@ -185,10 +197,26 @@ impl GpuTrainer {
         for (column, &feature) in features.iter().enumerate() {
             columns[feature as usize] = column as u32;
         }
+        let device_columns = DeviceBuffer::from_host(&self.stream, &columns)?;
+        let fp32_window = if dense.hot_window {
+            // A row seen only early in a window would pay for an extra expansion
+            // at close. Classify once per superbatch so its layout stays fixed.
+            for (flag, n) in columns.iter_mut().zip(references) {
+                if n < 4 {
+                    *flag = 0;
+                }
+            }
+            let hot = columns.iter().filter(|&&c| c == u32::MAX).count();
+            println!("[train] FT BF16 window: {hot} of {rows} rows");
+            Some(DeviceBuffer::from_host(&self.stream, &columns)?)
+        } else {
+            None
+        };
         dense.chosen = Some(ChosenRows {
+            fp32_window,
             pieces,
             features: DeviceBuffer::from_host(&self.stream, &features)?,
-            columns: DeviceBuffer::from_host(&self.stream, &columns)?,
+            columns: device_columns,
         });
         Ok(())
     }

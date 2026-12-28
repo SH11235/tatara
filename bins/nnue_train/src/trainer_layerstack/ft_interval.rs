@@ -44,6 +44,7 @@ impl FtUpdateWindow {
 
 pub(super) struct FtInterval {
     interval: u64,
+    pub(super) bf16: bool,
     /// Steps whose gradients `ft_w_grad` holds.
     pub(super) steps: u32,
     rate_sums: [f32; 6],
@@ -95,6 +96,7 @@ impl GpuTrainer {
         ])?;
         Ok(Some(FtInterval {
             interval,
+            bf16: false,
             steps: 0,
             rate_sums: [0.0; 6],
             weight_scales: [1.0; 6],
@@ -102,6 +104,72 @@ impl GpuTrainer {
             norm_products: DeviceBuffer::zeroed(&self.stream, self.ws.ft_out)?,
             last_step: None,
         }))
+    }
+
+    pub(super) fn enable_bf16_window(
+        &mut self,
+        hot: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let rows = self.ws.ft_out;
+        if self.partial_gather != PartialGather::InterleavedTile
+            || self.auto_interleaved_l2_bytes.is_some()
+            || self.int8_gradient.is_some()
+            || !self.sampled_fp16_gradient_supported()
+            || !(self.gather_block.threads / self.gather_block.rows).is_multiple_of(32)
+            || !rows.is_multiple_of(128)
+            || !self.feature_set.threat_width(rows).is_multiple_of(64)
+        {
+            return Err("BF16 windows require explicit TATARA_PARTIAL_GATHER=interleaved-tile, whole warps per row, FT width divisible by 128, Threat width divisible by 64 and no --ft-grad-gather-i8".into());
+        }
+        self.ft_interval
+            .as_mut()
+            .ok_or("BF16 windows require --ft-update-interval above 1")?
+            .bf16 = true;
+        if hot {
+            self.dense_rows
+                .as_mut()
+                .ok_or("bf16-hot requires --ft-dense-rows")?
+                .hot_window = true;
+        }
+        println!("[train] FT intermediate window storage: BF16");
+        Ok(())
+    }
+
+    fn expand_bf16_window(
+        &self,
+        mask: &DeviceBuffer<u32>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let rows = self.ws.ft_out;
+        let base = self.feature_set.piece_rows();
+        let columns = self.fp32_window_rows();
+        let dense = columns.unwrap_or(mask);
+        for (first, count, width, span) in [
+            (0, base, rows, 512),
+            (
+                base,
+                self.feature_set.threat_dims(),
+                self.feature_set.threat_width(rows),
+                256,
+            ),
+        ] {
+            if count == 0 {
+                continue;
+            }
+            // SAFETY: the same warp-sized regions as in the gather cover the real rows.
+            // Only marked non-GEMM rows contain packed values.
+            unsafe {
+                cuda_launch! {
+                    kernel: ft_expand_window_bf16, stream: self.stream, module: self.module,
+                    config: LaunchConfig {
+                        grid_dim: (count as u32, width.div_ceil(span) as u32, 1),
+                        block_dim: (128,1,1), shared_mem_bytes: 0,
+                    },
+                    args: [slice(self.ft_w_grad),slice(mask),slice(dense),first as u32,
+                           rows as u32,width as u32,u32::from(columns.is_some())]
+                }
+            }?;
+        }
+        Ok(())
     }
 
     /// Uses `interval` from the next step on. With 1 the trainer takes the path of a run without
@@ -149,7 +217,7 @@ impl GpuTrainer {
     }
 
     /// Whether the optimizer updates the FT weights on step `step`.
-    fn ft_window_closes(&self, step: u64) -> bool {
+    pub(super) fn ft_window_closes(&self, step: u64) -> bool {
         self.ft_interval.as_ref().is_none_or(|w| {
             // Before the variance estimate is usable the update has no denominator, which the
             // window's constants still express, but those steps are few and large.
@@ -303,6 +371,9 @@ impl GpuTrainer {
             return Ok(());
         }
         let window = self.ft_interval.as_ref().expect("an open window");
+        if window.bf16 {
+            self.expand_bf16_window(&window.rows)?;
+        }
         let (norm_lr, step) = window.last_step.expect("an open window has a step");
         self.merge_rows(&self.ws.ft_active_rows, &window.rows)?;
         self.reduce_ft_factor_gradients(true)?;
@@ -445,6 +516,46 @@ pub(super) mod tests {
                 "{name} {i}: {x} {y}"
             );
         }
+    }
+
+    #[test]
+    fn bf16_window_restores_real_rows() -> Result<(), Box<dyn std::error::Error>> {
+        let ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(4)?;
+        for (width, dense, steps) in [
+            (64, None, 3),
+            (FT_OUT, Some(128), 3),
+            (64, Some(128), 2),
+            (FT_OUT, None, 1),
+        ] {
+            let mut results = Vec::new();
+            for packed in [false, true] {
+                let mut t = trainer(&ctx, Some(3), PartialGather::InterleavedTile, dense, width)?;
+                if packed {
+                    t.enable_bf16_window(dense.is_some() && steps == 2)?;
+                }
+                t.step_count = 9;
+                let stale = vec![f32::NAN; t.ft_w_grad.len()];
+                t.ft_w_grad.copy_from_host(&t.stream, &stale)?;
+                for seed in 20..20 + steps {
+                    t.step(&batch(t.feature_set, seed).as_ref(), LR, 0.0, LOSS)?;
+                }
+                assert_eq!(t.ft_window_is_open(), steps < 3);
+                t.finish_ft_window()?;
+                let (_, mut g) = t.ft_forward_state_to_host_for_test()?;
+                g.truncate(t.feature_set.ft_weight_len(FT_OUT));
+                results.push(g);
+            }
+            let (mut norm, mut error) = (0.0, 0.0);
+            for (&x, &y) in results[0].iter().zip(&results[1]) {
+                norm += f64::from(x).powi(2);
+                error += (f64::from(x) - f64::from(y)).powi(2);
+            }
+            assert!(
+                norm > 0.0 && (error / norm).sqrt() < 0.015,
+                "width {width}, steps {steps}, error {error}, norm {norm}"
+            );
+        }
+        Ok(())
     }
 
     /// The window's gradient is the sum of the gradients each step would produce alone, and the

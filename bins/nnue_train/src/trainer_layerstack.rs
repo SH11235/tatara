@@ -664,6 +664,28 @@ impl GpuTrainer {
             if count == 0 {
                 continue;
             }
+            if self.ft_interval.as_ref().is_some_and(|w| w.bf16) {
+                let columns = self.fp32_window_rows();
+                let dense = columns.unwrap_or(&ws.ft_active_rows);
+                let close = self.ft_window_closes(self.step_count + 1);
+                // SAFETY: both indices address the same batch, each launch owns its section of the
+                // packed real block in aligned column pairs, and the masks cover every real row.
+                unsafe {
+                    cuda_launch! {
+                        kernel: ft_gather_window_bf16, stream: self.stream, module: self.module,
+                        config: interleaved_fp16_grid(
+                            first, count, rows, width, self.gather_block, self.sampling.is_some()
+                        ),
+                        args: [slice(stm_grad), slice(stm.positions), slice(stm.offsets),
+                               slice(nstm_grad), slice(ws.feat_positions), slice(ws.feat_offsets),
+                               slice(self.ft_w_grad), slice(ws.ft_active_rows), slice(factors),
+                               slice(window_rows), first as u32, count as u32, rows as u32,
+                               width as u32, scale, u32::from(self.sampling.is_some()),
+                               u32::from(window.is_some()),slice(dense),u32::from(columns.is_some()),u32::from(close)]
+                    }
+                }?;
+                continue;
+            }
             // SAFETY: both indices address the same batch, each launch owns its section of the
             // packed real block in aligned column pairs, and the masks cover every real row.
             unsafe {

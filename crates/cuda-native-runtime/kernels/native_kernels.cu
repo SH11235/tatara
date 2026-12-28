@@ -1,5 +1,6 @@
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
+#include <cuda_bf16.h>
 
 constexpr unsigned FT_GRAD_TILE = 16;
 constexpr unsigned FT_GRAD_ACTIVE = 40;
@@ -6742,19 +6743,65 @@ __device__ __forceinline__ float4 ft_gather_four(
     return make_float4(low.x, low.y, high.x, high.y);
 }
 
+// An open window stores a warp's BF16 pairs in the first half of that warp's
+// FP32 region. The warp owns all these bytes. Before expanding in place, every
+// lane must finish reading its pair(s). Dense rows stay FP32 for the GEMM add.
+template<unsigned Pairs>
+__device__ __forceinline__ void ft_window_bf16(
+    float* dst, float2 lo, float2 hi, bool add, bool close
+) {
+    const unsigned lane = threadIdx.x & 31;
+    auto* compact = reinterpret_cast<__nv_bfloat162*>(dst - lane * Pairs);
+    if (add) {
+        const auto a = __bfloat1622float2(compact[0]);
+        lo.x = __fadd_rn(a.x, lo.x);
+        lo.y = __fadd_rn(a.y, lo.y);
+        if constexpr (Pairs == 2) {
+            const auto b = __bfloat1622float2(compact[1]);
+            hi.x = __fadd_rn(b.x, hi.x);
+            hi.y = __fadd_rn(b.y, hi.y);
+        }
+    }
+    if (close) {
+        __syncwarp();
+        if constexpr (Pairs == 2)
+            __stcs(reinterpret_cast<float4*>(dst), make_float4(lo.x, lo.y, hi.x, hi.y));
+        else
+            __stcs(reinterpret_cast<float2*>(dst), lo);
+    } else {
+        compact[0] = __float22bfloat162_rn(lo);
+        if constexpr (Pairs == 2) compact[1] = __float22bfloat162_rn(hi);
+    }
+}
+
+// A superbatch can end before the scheduled close, with no more gradients to gather.
+extern "C" __global__ void ft_expand_window_bf16(
+    float* result, unsigned long long, const unsigned* mask, unsigned long long,
+    const unsigned* dense, unsigned long long, unsigned first, unsigned rows,
+    unsigned width, unsigned has_dense
+) {
+    const unsigned f = first + blockIdx.x;
+    if (!mask[f] || (has_dense && dense[f] != ~0U)) return;
+    const unsigned c = (blockIdx.y * blockDim.x + threadIdx.x) * (first ? 2 : 4);
+    if (c >= width) return;
+    float* dst = result + partial_ft_row_offset(first, rows) +
+                 partial_ft_row_offset(blockIdx.x, width) + c;
+    if (first) ft_window_bf16<1>(dst, {}, {}, true, true);
+    else ft_window_bf16<2>(dst, {}, {}, true, true);
+}
+
 // Both perspectives in one launch, sweeping every feature of a column slab before the next slab.
 // The grid's y dimension walks the slabs and a block holds `blockDim.y` features. With `window` it
 // adds to the rows marked in `window_rows`. `factors` is read only if `sampled`.
 // Each result cell is read and written at most once per launch, so those accesses use the streaming
 // cache hint.
-extern "C" __global__ void ft_gather_interleaved_tile(
-    const __half* stm, unsigned long long, const unsigned* sp, unsigned long long,
-    const unsigned* so, unsigned long long, const __half* nstm, unsigned long long,
-    const unsigned* np, unsigned long long, const unsigned* no, unsigned long long,
-    float* result, unsigned long long, const unsigned* active, unsigned long long,
-    const float* factors, unsigned long long, const unsigned* window_rows, unsigned long long,
-    unsigned first, unsigned features, unsigned rows, unsigned width, float scale,
-    unsigned sampled, unsigned window
+template<bool Packed>
+__device__ __forceinline__ void ft_gather_tile_body(
+    const __half* stm, const unsigned* sp, const unsigned* so, const __half* nstm,
+    const unsigned* np, const unsigned* no, float* result, const unsigned* active,
+    const float* factors, const unsigned* window_rows, unsigned first, unsigned features,
+    unsigned rows, unsigned width, float scale, unsigned sampled, unsigned window,
+    const unsigned* dense, unsigned has_dense, unsigned close
 ) {
     const unsigned feature = blockIdx.x * blockDim.y + threadIdx.y;
     const unsigned c = 2 * (blockIdx.y * blockDim.x + threadIdx.x);
@@ -6762,7 +6809,8 @@ extern "C" __global__ void ft_gather_interleaved_tile(
     const unsigned f = first + feature;
     const unsigned i = so[f], end = so[f + 1], j = no[f], ne = no[f + 1];
     const bool add = window && ft_window_adds(window_rows, f);
-    if (i == end && j == ne && (add || !active[f])) return;
+    const bool compact = Packed && (!has_dense || dense[f] == ~0U);
+    if (i == end && j == ne && (add || !active[f]) && !(compact && close && add)) return;
     // Only the piece launch starts at row zero. Keep the guard for partial blocks
     // and callers that size the grid for column pairs.
     if (first == 0 && width == rows && rows % 4 == 0 && sampled) {
@@ -6775,6 +6823,11 @@ extern "C" __global__ void ft_gather_interleaved_tile(
         };
         if (j != ne) sum4 = add4(sum4, ft_gather_four(nstm + column, np, j, ne, rows, scale, factors));
         auto* dst = reinterpret_cast<float4*>(result + partial_ft_row_offset(f, rows) + column);
+        if (compact) {
+            ft_window_bf16<2>(reinterpret_cast<float*>(dst), {sum4.x, sum4.y},
+                              {sum4.z, sum4.w}, add, close);
+            return;
+        }
         if (add) sum4 = add4(__ldcs(dst), sum4);
         __stcs(dst, sum4);
         return;
@@ -6782,16 +6835,47 @@ extern "C" __global__ void ft_gather_interleaved_tile(
     auto* target = reinterpret_cast<float2*>(
         result + partial_ft_row_offset(first, rows) + partial_ft_row_offset(feature, width) + c);
     // The old sum is requested before the gradient loads.
-    const float2 previous = add ? __ldcs(target) : float2{};
+    const float2 previous = add && !compact ? __ldcs(target) : float2{};
     const unsigned col = c >= width / 2 ? c + (rows - width) / 2 : c;
     float2 sum = sampled
         ? gather_ft_perspectives<true, 8>(stm + col, sp, i, end, nstm + col, np, j, ne, rows, scale, factors)
         : gather_ft_perspectives<false>(stm + col, sp, i, end, nstm + col, np, j, ne, rows, scale, nullptr);
+    if (compact) {
+        ft_window_bf16<1>(reinterpret_cast<float*>(target), sum, {}, add, close);
+        return;
+    }
     if (add) {
         sum.x = __fadd_rn(previous.x, sum.x);
         sum.y = __fadd_rn(previous.y, sum.y);
     }
     __stcs(target, sum);
+}
+
+extern "C" __global__ void ft_gather_interleaved_tile(
+    const __half* stm, unsigned long long, const unsigned* sp, unsigned long long,
+    const unsigned* so, unsigned long long, const __half* nstm, unsigned long long,
+    const unsigned* np, unsigned long long, const unsigned* no, unsigned long long,
+    float* result, unsigned long long, const unsigned* active, unsigned long long,
+    const float* factors, unsigned long long, const unsigned* window_rows, unsigned long long,
+    unsigned first, unsigned features, unsigned rows, unsigned width, float scale,
+    unsigned sampled, unsigned window
+) {
+    ft_gather_tile_body<false>(stm, sp, so, nstm, np, no, result, active, factors, window_rows,
+                        first, features, rows, width, scale, sampled, window, nullptr, 0, 0);
+}
+
+extern "C" __global__ void ft_gather_window_bf16(
+    const __half* stm, unsigned long long, const unsigned* sp, unsigned long long,
+    const unsigned* so, unsigned long long, const __half* nstm, unsigned long long,
+    const unsigned* np, unsigned long long, const unsigned* no, unsigned long long,
+    float* result, unsigned long long, const unsigned* active, unsigned long long,
+    const float* factors, unsigned long long, const unsigned* window_rows, unsigned long long,
+    unsigned first, unsigned features, unsigned rows, unsigned width, float scale,
+    unsigned sampled, unsigned window,
+    const unsigned* dense, unsigned long long, unsigned has_dense, unsigned close
+) {
+    ft_gather_tile_body<true>(stm, sp, so, nstm, np, no, result, active, factors, window_rows,
+                        first, features, rows, width, scale, sampled, window, dense, has_dense, close);
 }
 
 // Marks in `target` every row marked in `source`.
