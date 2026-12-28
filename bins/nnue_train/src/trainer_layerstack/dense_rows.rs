@@ -23,6 +23,8 @@ pub(super) struct CompactedRows {
 }
 
 pub(super) struct DenseRows {
+    limit: usize,
+    min_per_mille: Option<u32>,
     count: usize,
     /// Matrix rows in use, at most as many as allocated. A kept position beyond them stays in the
     /// index.
@@ -59,6 +61,53 @@ fn most_frequent(references: &[u32], base: usize, count: usize) -> (Vec<u32>, us
     rows.sort_unstable();
     let pieces = rows.partition_point(|&f| (f as usize) < base);
     (rows, pieces)
+}
+
+/// Rank rows by the number of FP16 gradient cells removed from the sparse path.
+/// The same full-width GEMM runs for both row types. Admit whole tiles by
+/// average coverage of both perspectives. Keep one tile for the dense split.
+fn adaptive_rows(
+    references: &[u32],
+    base: usize,
+    limit: usize,
+    batch: usize,
+    widths: (usize, usize),
+    min_per_mille: u32,
+) -> (Vec<u32>, usize) {
+    let (full, threat) = widths;
+    let score = |f: u32| {
+        u64::from(references[f as usize]) * (if (f as usize) < base { full } else { threat }) as u64
+    };
+    let mut rows: Vec<u32> = (0..references.len() as u32).collect();
+    let key = |&f: &u32| (std::cmp::Reverse(score(f)), f);
+    if rows.len() > limit {
+        rows.select_nth_unstable_by_key(limit, key);
+        rows.truncate(limit);
+    }
+    rows.sort_unstable_by_key(key);
+    let threshold = 2 * batch as u64 * full as u64 * PRODUCT_ROWS as u64 * u64::from(min_per_mille);
+    let tiles = rows
+        .chunks_exact(PRODUCT_ROWS)
+        .take_while(|tile| 1000 * tile.iter().map(|&f| score(f)).sum::<u64>() >= threshold)
+        .count();
+    rows.truncate(tiles.max(1) * PRODUCT_ROWS);
+    rows.sort_unstable();
+    let pieces = rows.partition_point(|&f| (f as usize) < base);
+    (rows, pieces)
+}
+
+#[test]
+fn dense_tile_coverage() {
+    let mut frequencies = vec![10; 512];
+    frequencies[256..].fill(18);
+    let choose = |min| adaptive_rows(&frequencies, 256, 384, 100, (1536, 512), min);
+    assert_eq!(choose(50), ((0..256).collect(), 256));
+    assert_eq!(choose(51).0.len(), 128);
+    assert_eq!(choose(30).0.len(), 384);
+    assert_eq!(
+        adaptive_rows(&frequencies, 256, 256, 100, (1536, 1536), 0),
+        most_frequent(&frequencies, 256, 256)
+    );
 }
 
 fn warp_per_position(b: usize) -> LaunchConfig {
@@ -107,7 +156,16 @@ impl GpuTrainer {
         let (batch, stream) = (self.ws.len_batch, &self.stream);
         let allocated = self.dense_matrix_rows(sampling.largest_ratio());
         let slots = batch * self.ws.max_active;
+        let min_per_mille = std::env::var_os("TATARA_FT_DENSE_MIN_PER_MILLE")
+            .filter(|_| !cfg!(test))
+            .map(|s| s.to_string_lossy().parse::<u32>())
+            .transpose()?;
+        if min_per_mille.is_some_and(|v| v > 1000) {
+            return Err("TATARA_FT_DENSE_MIN_PER_MILLE must be in 0..=1000".into());
+        }
         Ok(Some(DenseRows {
+            limit: count,
+            min_per_mille,
             count,
             capacity: self.dense_matrix_rows(sampling.ratio()),
             chosen: None,
@@ -180,7 +238,34 @@ impl GpuTrainer {
                 }
             }
         }
-        let (features, pieces) = most_frequent(&references, base, dense.count);
+        let (features, pieces) = if let Some(min) = dense.min_per_mille {
+            let width = self.ws.ft_out;
+            let threat = self.feature_set.threat_width(width);
+            let selected = adaptive_rows(
+                &references,
+                base,
+                dense.limit,
+                batch.n_pos,
+                (width, threat),
+                min,
+            );
+            dense.count = selected.0.len();
+            let cells: u64 = selected
+                .0
+                .iter()
+                .map(|&f| {
+                    u64::from(references[f as usize])
+                        * (if (f as usize) < base { width } else { threat }) as u64
+                })
+                .sum();
+            println!(
+                "[train] FT dense rows: {} of {}, {} pieces, {} gradient cells before sampling",
+                dense.count, dense.limit, selected.1, cells
+            );
+            selected
+        } else {
+            most_frequent(&references, base, dense.limit)
+        };
         let mut columns = vec![u32::MAX; rows];
         for (column, &feature) in features.iter().enumerate() {
             columns[feature as usize] = column as u32;
@@ -575,6 +660,30 @@ pub(super) mod tests {
                     }
                     assert_eq!(t.ws.ft_active_rows.to_host_vec(&t.stream)?, marked);
                 }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn adaptive_dense_split_matches_reference() -> Result<()> {
+        let ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(4)?;
+        for width in [160, FT_OUT] {
+            let mut t = trainer(&ctx, Some(width), PartialGather::InterleavedTile)?;
+            t.configure_speed(SpeedOptions {
+                ft_dense_rows: Some(256),
+                ..Default::default()
+            })?;
+            for (min, count) in [(1000, 128), (0, 256), (1000, 128)] {
+                t.begin_dense_rows_superbatch();
+                t.dense_rows.as_mut().unwrap().min_per_mille = Some(min);
+                let input = batch(t.feature_set, 0, BATCH);
+                t.step(&input.as_ref(), 1e-3, 0.0, LOSS)?;
+                assert_eq!(t.dense_rows.as_ref().unwrap().count, count);
+                let active = t.ws.ft_active_rows.to_host_vec(&t.stream)?;
+                let actual = t.ft_w_grad.to_host_vec(&t.stream)?;
+                check(&t, &actual, &reference(&t, &input)?, &active);
+                check_index(&t, &input)?;
             }
         }
         Ok(())
