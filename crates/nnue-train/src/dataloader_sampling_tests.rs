@@ -781,16 +781,20 @@ fn parallel_blocks_match_the_serial_reader() {
                     source.filter_pool = Some(Arc::new(
                         FilterPool::new(4, Arc::clone(&source.stop)).unwrap(),
                     ));
+                    // 待たされて増えるのを当てにせず、複数の block を必ず同時に流す。
+                    source.blocks.depth = 4;
                 }
                 source
             };
             let mut serial = open(false);
             let mut parallel = open(true);
+            let mut in_flight = 0;
             for epoch in 0..3 {
                 let mut survivors = 0;
                 loop {
                     let expected = serial.next_in_epoch().unwrap();
                     let actual = parallel.next_in_epoch().unwrap();
+                    in_flight = in_flight.max(parallel.blocks.pending.len());
                     let row = |record: Option<IdentifiedRecord>| {
                         record.map(|r| {
                             let board = r.record.decode().unwrap();
@@ -825,10 +829,23 @@ fn parallel_blocks_match_the_serial_reader() {
                     };
                     assert_eq!(counts(&parallel), counts(&serial));
                     assert!(counts(&serial).iter().all(|&count| count > 0));
-                    assert!(parallel.blocks.depth > 0, "no block was awaited");
+                    assert!(in_flight > 1, "blocks were filtered one at a time");
                 }
             }
         }
+    }
+}
+
+#[test]
+fn waiting_for_a_block_doubles_the_read_ahead() {
+    let path = fixture("sample.psv");
+    let end = teacher_data_bytes(&[&path]).unwrap();
+    let mut source = PsvEpochReader::new_range(&[&path], 0, end, None, None, None).unwrap();
+    for expected in [2, 4, 8, 16, 32, 64, 64] {
+        // 結果を送らずに閉じた block は、取り出した時点で必ず届いていない。
+        source.blocks.pending.push_back(mpsc::channel().1);
+        assert!(source.receive_block().is_err());
+        assert_eq!(source.blocks.depth, expected);
     }
 }
 
