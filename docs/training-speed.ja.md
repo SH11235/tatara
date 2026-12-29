@@ -167,7 +167,7 @@ L1 の入力は変わりませんが、FT の勾配は少し変わります。�
 使用するには、1 未満の `--ft-grad-keep`、`--ft-fp16-out`、8192 以下の `--ft-out` が必要です。
 部分幅の `--threat-width` は 8 の倍数にする必要があります。
 勾配は、両視点をまとめて読み込む gather で合計します。自動で選ばれた gather が視点ごとに読み込むもの (row または tile) だった場合は、interleaved tile に切り替わります。
-`TATARA_PARTIAL_GATHER` を指定する場合は、`interleaved` か `interleaved-tile` にしてください ([gather の選び方](#gather-の選び方)を参照)。
+`TATARA_PARTIAL_GATHER` を指定する場合は、`auto`、`interleaved`、`interleaved-tile` のいずれかにしてください ([gather の選び方](#gather-の選び方)を参照)。
 `--freeze-ft`、`--psqt`、`--precision-steps` とは併用できませんが、ほかの高速化 option とは併用できます。
 
 FT の幅が広く、勾配が L2 cache に収まらない構成向けの option です。効果は GPU や幅によって異なるため、有効・無効を比較して判断してください。

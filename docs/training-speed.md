@@ -204,8 +204,9 @@ It requires `--ft-grad-keep` below 1, `--ft-fp16-out` and `--ft-out` up to 8192.
 partial `--threat-width` must be divisible by 8. The gradients are summed by a
 gather that reads both perspectives together: an automatic choice that reads each
 perspective separately (row or tile) is replaced by interleaved tile gather. If you
-set `TATARA_PARTIAL_GATHER`, use `interleaved` or `interleaved-tile` (see
-[Choosing the gather](#choosing-the-gather)). The option cannot be combined with `--freeze-ft`, `--psqt` or `--precision-steps`. It can be
+set `TATARA_PARTIAL_GATHER`, use `auto`, `interleaved` or `interleaved-tile` (see
+[Choosing the gather](#choosing-the-gather)). The option cannot be combined with
+`--freeze-ft`, `--psqt` or `--precision-steps`. It can be
 combined with the other speed options.
 
 It is meant for wide FT rows whose gradients do not fit in the L2 cache, and the
