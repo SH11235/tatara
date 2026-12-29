@@ -2865,11 +2865,38 @@ impl SplitMix64 {
     }
 }
 
+/// [`shuffle_window`] と同じ並びを、交換先を `AHEAD` 手先まで先読みしながら作る。
+/// 先に求めるのは乱数だけで、交換の順は変えない。
+#[cfg(target_arch = "x86_64")]
+fn shuffle_prefetched<T>(values: &mut [T], mut rng: SplitMix64) {
+    use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+    const AHEAD: usize = 32;
+    let mut pending = [0usize; AHEAD];
+    for i in (1..values.len()).rev() {
+        let target = (rng.next() % (i as u64 + 1)) as usize;
+        // SAFETY: target は 0..=i で、まだ交換していないマスも配列内にある。
+        unsafe { _mm_prefetch::<_MM_HINT_T0>(values.as_ptr().add(target).cast()) };
+        let slot = &mut pending[i % AHEAD];
+        if i + AHEAD < values.len() {
+            values.swap(i + AHEAD, *slot);
+        }
+        *slot = target;
+    }
+    for i in (1..values.len().min(AHEAD + 1)).rev() {
+        values.swap(i, pending[i % AHEAD]);
+    }
+}
+
 fn shuffle_window<T>(values: &mut [T], seed: u64, epoch: u64, window: u64) {
     let mut rng = SplitMix64(
         seed ^ epoch.wrapping_mul(0xd6e8_feb8_6659_fd93)
             ^ window.wrapping_mul(0xa5a3_56e4_e27f_886d),
     );
+    // 交換先の多くが cache に載っている小さい窓では、先読みで減る待ちが無い。
+    #[cfg(target_arch = "x86_64")]
+    if std::mem::size_of_val(values) >= 64 * MIB_BYTES {
+        return shuffle_prefetched(values, rng);
+    }
     for i in (1..values.len()).rev() {
         values.swap(i, (rng.next() % (i as u64 + 1)) as usize);
     }
@@ -4478,6 +4505,20 @@ mod tests {
         let _ = std::fs::remove_file(scores);
         if let Some(path) = mask {
             let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn prefetch_preserves_each_swap() {
+        for n in [0, 1, 2, 31, 32, 33, 34, 63, 64, 65, 4093] {
+            for seed in [0, 1, u64::MAX] {
+                let mut expected: Vec<_> = (0..n).collect();
+                let mut actual = expected.clone();
+                shuffle_window(&mut expected, seed, 0, 0);
+                shuffle_prefetched(&mut actual, SplitMix64(seed));
+                assert_eq!(actual, expected);
+            }
         }
     }
 
