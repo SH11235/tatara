@@ -2133,13 +2133,15 @@ fn parse_update_interval(value: &str) -> Result<SuperbatchSchedule<u64>, String>
 #[derive(Args, Debug, Clone, Default)]
 pub(crate) struct SpeedArgs {
     /// Enable every option of this list that applies to the configuration:
-    /// --l1-skip-zero-shared, --ft-grad-keep-norm-in-post, --batch-dense-optimizer,
-    /// --l1-grad-from-levels, --fuse-ft-forward-post and --fuse-layerstack-tail. The formulas and
-    /// the number of updates stay the same, but rounding can differ; the effect on playing
-    /// strength has not been tested. An option whose requirements are not met, or that would have
-    /// no effect with the other options, is left out instead of causing an error; the startup log
-    /// lists the enabled options, and the others with the reason. This is separate from
-    /// --all-optim, which lowers the numerical precision; both can be given.
+    /// --ft-u8-activation, --l1-skip-zero-shared, --ft-grad-keep-norm-in-post,
+    /// --batch-dense-optimizer, --l1-grad-from-levels, --fuse-ft-forward-post,
+    /// --fuse-layerstack-tail, --ft-dense-rows 384, --ft-lazy-moments and --ft-grad-gather-i8. The
+    /// objective, the positions used and the number of updates stay the same, but values are
+    /// rounded differently, and --ft-u8-activation and --ft-grad-gather-i8 store them in one byte;
+    /// the effect on playing strength has not been tested. An option whose requirements are not
+    /// met, or that would have no effect with the other options, is left out instead of causing an
+    /// error; the startup log lists the enabled options, and the others with the reason. This is
+    /// separate from --all-optim, which lowers the numerical precision; both can be given.
     #[arg(long)]
     pub(crate) gpu_fast_paths: bool,
 
@@ -2185,21 +2187,21 @@ pub(crate) struct SpeedArgs {
     pub(crate) fuse_layerstack_tail: bool,
 
     /// Sum the FT gradient of about the N most frequent rows with a matrix product instead of the
-    /// sparse index (a multiple of 128 up to 4096; 0 disables). The rows are chosen from the first
+    /// sparse index (a multiple of 128 up to 4096). Off by default; 0 keeps it off with
+    /// --gpu-fast-paths too. The rows are chosen from the first
     /// batch of each superbatch. Only rounding changes: the sampling factors of these rows are
     /// stored in FP16. Requires --ft-grad-keep below 1, --ft-fp16-out, and --ft-out and
     /// --threat-width divisible by 8. Conflicts with --freeze-ft, --psqt and --precision-steps.
-    #[arg(long, default_value_t = 0, value_name = "N")]
-    pub(crate) ft_dense_rows: usize,
+    #[arg(long, value_name = "N")]
+    pub(crate) ft_dense_rows: Option<usize>,
 
     /// Round the FT output gradient of each position kept by --ft-grad-keep to int8, with one scale
-    /// per position, before the sparse index sums it. Rows summed by --ft-dense-rows keep FP16.
-    /// Meant for wide rows (a wide Threat part or a wide FT), where the FP16 gradients do not fit
-    /// in the L2 cache of a large GPU. Changes the training result. Requires --ft-grad-keep below
-    /// 1, --ft-fp16-out, --ft-out up to 8192, --ft-out and --threat-width divisible by 8, and a
-    /// gather that reads both perspectives together: chosen automatically for most widths on GPUs
-    /// with at least 80 MiB of L2, or by the environment variable TATARA_PARTIAL_GATHER=interleaved
-    /// or interleaved-tile. Conflicts with --freeze-ft, --psqt and --precision-steps.
+    /// per 128 FT columns of each position, before the sparse index sums it. Rows summed by --ft-dense-rows keep FP16.
+    /// Meant for gradients that do not fit in the L2 cache of the GPU as FP16. Only rounding
+    /// changes, but int8 is coarser than FP16. Requires --ft-grad-keep below 1, --ft-fp16-out,
+    /// --ft-out up to 8192, and --ft-out and --threat-width divisible by 8. Uses a gather that reads
+    /// both perspectives together, so the environment variable TATARA_PARTIAL_GATHER must be unset,
+    /// interleaved or interleaved-tile. Conflicts with --freeze-ft, --psqt and --precision-steps.
     #[arg(long)]
     pub(crate) ft_grad_gather_i8: bool,
 
@@ -2257,6 +2259,16 @@ impl SpeedArgs {
         self.gpu_fast_paths || self.options() != Default::default()
     }
 
+    /// The paths that --gpu-fast-paths must leave out because a value turns them off.
+    #[cfg(feature = "native")]
+    pub(crate) fn turned_off(&self) -> &'static [crate::fast_paths::FastPath] {
+        if self.ft_dense_rows == Some(0) {
+            &[crate::fast_paths::FastPath::FtDenseRows]
+        } else {
+            &[]
+        }
+    }
+
     /// The individually given options, without those that --gpu-fast-paths adds.
     #[cfg(any(feature = "gpu", test))]
     pub(crate) fn options(&self) -> nnue_train::experiment::SpeedOptions {
@@ -2267,7 +2279,7 @@ impl SpeedArgs {
             l1_grad_from_levels: self.l1_grad_from_levels,
             fuse_ft_forward_post: self.fuse_ft_forward_post,
             fuse_layerstack_tail: self.fuse_layerstack_tail,
-            ft_dense_rows: (self.ft_dense_rows > 0).then_some(self.ft_dense_rows),
+            ft_dense_rows: self.ft_dense_rows.filter(|&rows| rows > 0),
             ft_grad_gather_i8: self.ft_grad_gather_i8,
             ft_lazy_moments: self.ft_lazy_moments,
             ft_update_interval: (self.ft_update_interval.constant() != Some(1))

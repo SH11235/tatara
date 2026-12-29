@@ -1641,13 +1641,19 @@ pub(crate) fn run_training(
                     speed,
                     cli.ft_weight_qat_start_sb,
                     cli.batches_per_superbatch,
+                    layerstack.speed.turned_off(),
                 );
+                let expansion = trainer.configure_fast_paths(expansion)?;
                 for line in expansion.log_lines() {
                     println!("[train] {line}");
                 }
                 speed = expansion.options;
+            } else {
+                trainer.configure_speed(speed.clone())?;
             }
-            trainer.configure_speed(speed.clone())?;
+            if let Some(note) = trainer.int8_gather_note() {
+                println!("[train] {note}");
+            }
             if cli.ft_grad_keep.constant().is_none() {
                 println!(
                     "[train] FT gradient keep ratio by superbatch: {}",
@@ -2399,9 +2405,16 @@ pub(crate) fn needs_packed_rows(
         return true;
     }
     let speed = &layerstack.speed;
+    let int8_gather_selectable = speed.gpu_fast_paths
+        && cli.ft_grad_keep.constant() != Some(1.0)
+        && (layerstack.ft_fp16_out || cli.all_optim)
+        && layerstack.ft_out.is_multiple_of(8)
+        && !layerstack.psqt
+        && cli.precision_steps.is_empty();
     cfg!(feature = "native")
         && !is_forward_only(cli)
         && (speed.ft_grad_gather_i8
+            || int8_gather_selectable
             || speed
                 .ft_update_interval
                 .values()
@@ -4320,7 +4333,7 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/../../crates/shogi-format/tests/data/sample.psv"
         );
-        for (name, options, superbatches) in [
+        for (name, options, superbatches, skips_zero_shared) in [
             (
                 "bytes",
                 &[
@@ -4329,11 +4342,14 @@ mod tests {
                     "--ft-u8-activation",
                 ][..],
                 ["3", "3"],
+                true,
             ),
             (
                 "warmup",
                 &["layerstack", "--qat-warmup-steps=2"],
                 ["1", "3"],
+                // Bytes from the first step of dense QAT skip the product already.
+                false,
             ),
         ] {
             let output = std::env::temp_dir().join(format!(
@@ -4396,8 +4412,16 @@ mod tests {
                 .into_iter()
                 .flatten()
             {
+                assert_eq!(
+                    json["params"]["l1_skip_zero_shared"] == true,
+                    skips_zero_shared,
+                    "{name}"
+                );
+                assert_eq!(json["params"]["ft_dense_rows"], 384, "{name}");
                 for option in [
-                    "l1_skip_zero_shared",
+                    "ft_u8_activation",
+                    "ft_lazy_moments",
+                    "ft_grad_gather_i8",
                     "ft_grad_keep_norm_in_post",
                     "batch_dense_optimizer",
                     "l1_grad_from_levels",

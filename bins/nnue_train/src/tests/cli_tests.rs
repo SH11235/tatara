@@ -530,6 +530,7 @@ fn only_options_that_need_packed_rows_select_them() {
     let pieces = shogi_features::FeatureSet::HalfKaHmMerged.spec();
     let threat = pieces.with_threat_profile(shogi_features::ThreatProfile::CrossSide);
     let training: &[&str] = &["--data", "train.psv"];
+    let sampling: &[&str] = &["--data", "train.psv", "--all-optim", "--ft-grad-keep=0.5"];
     let cases: &[(&[&str], &[&str], bool)] = &[
         (training, &[], false),
         (training, &["--ft-update-interval", "3"], true),
@@ -541,6 +542,14 @@ fn only_options_that_need_packed_rows_select_them() {
             false,
         ),
         (training, &["--ft-grad-gather-i8"], true),
+        (training, &["--gpu-fast-paths"], false),
+        (sampling, &["--gpu-fast-paths"], true),
+        (sampling, &["--ft-dense-rows", "512"], false),
+        (
+            &["--eval-only", "--all-optim"],
+            &["--gpu-fast-paths"],
+            false,
+        ),
         (&["--eval-only"], &["--ft-update-interval", "3"], false),
         (&["--eval-only"], &["--ft-grad-gather-i8"], false),
         (&["--data", "train.psv", "--ft-i8-clamp"], &[], true),
@@ -590,6 +599,14 @@ fn gpu_fast_paths_is_off_by_default_and_selects_no_option_by_itself() {
     assert_eq!(bundle.options(), default.options());
     let both = speed(&["--gpu-fast-paths", "--batch-dense-optimizer"]);
     assert!(both.options().batch_dense_optimizer);
+    let no_dense_rows = speed(&["--gpu-fast-paths", "--ft-dense-rows", "0"]);
+    assert_eq!(no_dense_rows.options(), default.options());
+    #[cfg(feature = "native")]
+    {
+        use crate::fast_paths::FastPath;
+        assert_eq!(no_dense_rows.turned_off(), [FastPath::FtDenseRows]);
+        assert!(bundle.turned_off().is_empty());
+    }
     assert!(parse(&["simple", "--gpu-fast-paths"]).is_err());
     assert!(parse(&["--all-optim", "layerstack", "--gpu-fast-paths"]).is_ok());
 }

@@ -10,11 +10,11 @@ LayerStack の学習時間を短くする `nnue-train` の option を、試す�
 ## 試す順番
 
 1. **`--all-optim`**: FP16 と TF32 を使って数値精度を下げ、計算を速くします。
-2. **`--gpu-fast-paths`**: GPU の高速な計算経路のうち、現在の構成で使えるものをまとめて有効にします。計算式と更新回数は変わりません。
+2. **`--gpu-fast-paths`**: GPU の高速な計算経路のうち、現在の構成で使えるものをまとめて有効にします。勾配に使う局面と更新回数は変わりませんが、丸めの結果は変わります。
 3. **学習結果が変わる option**: `--ft-grad-keep` や `--ft-update-interval` などが該当します。学習時間をさらに短くできますが、採用する前に自分の学習で棋力への影響を確認してください。
 
 学習の log で `loader_wait` が大きい場合は、教師の読み込みが追いついていないため、これらの option を使ってもあまり速くなりません。
-先に[教師の読み込みが上限になっている場合](#教師データの読み込みがボトルネックになっている場合)を参照してください。
+先に[教師データの読み込みがボトルネックになっている場合](#教師データの読み込みがボトルネックになっている場合)を参照してください。
 
 次は 1 と 2 を組み合わせた実行例です。`layerstack` の後ろに書かれている option は `layerstack` 専用のため、前に書くとエラーになります。
 一方で、`--all-optim`、`--ft-grad-keep`、`--ft-qa`、`--ft-weight-qat`、`--ft-i8-clamp` は前後どちらにも書けます。
@@ -46,7 +46,7 @@ nnue-train \
 ```
 
 使用するエンジンが FT の倍率 255 の net を読み込める場合は、`--ft-qa 255 --ft-weight-qat --ft-i8-clamp` も追加できます。
-さらに、`--ft-u8-activation` と `--ft-grad-keep-from-l1` も試せます。
+この場合、`--gpu-fast-paths` で有効になる経路も増えます。さらに、`--ft-grad-keep-from-l1` も試せます。
 
 ## option の一覧
 
@@ -57,14 +57,17 @@ FT (feature transformer) は、先頭にある最も大きな層です。
 ### 丸め以外は学習結果が変わらない option
 
 計算式と更新回数は変わりませんが、丸めの挙動が変わることがあるため、option を付けない場合と重みが完全に一致するわけではありません。
+`--ft-u8-activation` と `--ft-grad-gather-i8` は値を 1 byte に丸めて持つため、ほかの option より丸めの幅が大きくなります。
 また、`--all-optim` は計算精度も下げるため、棋力に影響が出ることがあります。
 
 | option | 効果 | 必要な条件 | 速さの目安 |
 | --- | --- | --- | --- |
 | `--all-optim` | FT の重み・活性値・optimizer の状態を FP16 で保持し、行列積に TF32 を使う | TF32 の効果を得るには Ampere 以降の GPU が必要 | [README](../README.ja.md) を参照 |
-| `--gpu-fast-paths` | [計算式を変えない option の表](#計算式を変えない高速化-option)の上から 6 つのうち、現在の構成で使えるものを有効にする | なし (使えない経路は外される) | [計測例](#計測例)を参照 |
-| `--ft-dense-rows N` | 出現回数の多い FT の行について、勾配を行列積で合計する | `--ft-grad-keep` が 1 未満、`--ft-fp16-out` | 自分の GPU で比較 |
+| `--gpu-fast-paths` | [計算式を変えない option の表](#計算式を変えない高速化-option)にある option のうち、現在の構成で使えるものを有効にする | なし (使えない経路は外される) | [計測例](#計測例)を参照 |
+| `--ft-dense-rows N` | 出現回数の多い FT の行について、勾配を行列積で合計する | `--ft-grad-keep` が 1 未満、`--ft-fp16-out` | RTX 5090 では、384 行で約 +6% |
 | `--ft-lazy-moments` | 勾配がない FT の行について、moment を次に使うときまで更新しない | ほとんどの構成で条件なし | 単独では計測のばらつき (約 2%) と区別できない |
+| `--ft-u8-activation` | FT の活性値を 1 byte で保存する | `--qat dense`、`--ft-i8-clamp` | 単独では計測のばらつき (約 2%) と区別できない |
+| `--ft-grad-gather-i8` | FT の出力勾配を int8 に丸めてから合計する | `--ft-grad-keep` が 1 未満、`--ft-fp16-out` | RTX 5090 では、FT 1536 (Threat 幅 512・全幅) で約 +3〜5%、FT 3072 (全幅) で約 +9% |
 | `--ft-pair-rows` | 特徴の組で勾配の和を共有する | 部分幅の Threat。`--ft-grad-keep` が 1 未満の場合は併用不可 | `auto` のままでよい ([FT の勾配和の共有](#ft-の勾配和の共有)) |
 | `--l1-shared-from-buckets` | L1 の共有重みの勾配を、各 bucket の勾配の和から求める | なし | 既定で有効 |
 | `--blocking-gpu-wait` | GPU の完了を待つ間、最大で CPU 1 コア分を空ける | なし | CPU が上限に達しているときに効く |
@@ -78,11 +81,9 @@ FT (feature transformer) は、先頭にある最も大きな層です。
 | `--ft-grad-keep R` | 無作為に選んだ一部の局面から FT の重みの勾配を求める | FT を固定しない学習 | [計測例](#計測例)を参照 |
 | `--ft-update-interval K` | FT の重みを K step に 1 回更新する | `--ft-grad-keep` が 1 未満、`--optimizer ranger`、FT の重みと活性値が FP16。`--init-from` とは併用不可 | 計測例を参照 |
 | `--ft-i8-clamp` | FT の重みを ±127 に収め、int8 で読み込む | `--ft-weight-qat`、`--ft-qa 255`、FT の重みと活性値が FP16 | 計測例を参照 |
-| `--ft-u8-activation` | FT の活性値を 1 byte で保存する | `--qat dense`、`--ft-i8-clamp` | 単独では計測のばらつき (約 2%) と区別できない |
 | `--ft-grad-keep-from-l1` | `--ft-grad-keep` で使う局面を、FT の勾配を計算する前に選ぶ | `--ft-grad-keep` が 1 未満、`--ft-fp16-out`、L1 の出力が 64 以下 | RTX 5090 では、Threat 幅 512・全幅ともに約 +6% |
-| `--ft-grad-gather-i8` | FT の出力勾配を int8 に丸めてから合計する | `--ft-grad-keep` が 1 未満、`--ft-fp16-out`、対応する gather | RTX 5090 では全幅の Threat で約 +7%、幅 512 では差が見られない。RTX 3080 Ti では幅 512 で約 +14%、全幅ではメモリ不足で動作しない |
 
-表の最後の 2 行の値は、`--ft-grad-keep`、`--ft-update-interval 3`、`--ft-i8-clamp` を有効にした状態に追加したときの伸び率です。
+`--ft-dense-rows`、`--ft-grad-gather-i8`、`--ft-grad-keep-from-l1` の値は、`--ft-grad-keep`、`--ft-update-interval 3`、`--ft-i8-clamp` を有効にした状態に追加したときの伸び率です。
 
 なお、表の条件にある FP16 関連の指定 (`--ft-fp16` と `--ft-fp16-out`) は、`--all-optim` に含まれています。
 
@@ -93,14 +94,11 @@ RTX 3080 Ti を用い、Threat 特徴なしの条件で option を順に追加�
 | option | 万局面/秒 |
 | --- | ---: |
 | 高速化 option なし | 262 |
-| `--ft-grad-keep 0.5` と計算式を変えない option | 370 |
+| `--ft-grad-keep 0.5` と、`--ft-i8-clamp` を前提としない経路 (`--ft-grad-gather-i8` を除く) | 370 |
 | + `--ft-update-interval 3` | 478 |
 | + `--ft-i8-clamp` とそれを前提とする option | 543 |
 | + `--ft-grad-keep-from-l1` | 594 |
-| + `--ft-grad-gather-i8` (`TATARA_PARTIAL_GATHER=interleaved-tile` を指定) | 608 |
-
-この GPU で `--ft-grad-gather-i8` を使うには、`TATARA_PARTIAL_GATHER` に `interleaved` または `interleaved-tile` を指定する必要があります。
-指定しない場合、起動時にエラーで停止します。
+| + `--ft-grad-gather-i8` | 608 |
 
 ## 数値の精度を下げる (`--all-optim`)
 
@@ -120,19 +118,25 @@ RTX 3080 Ti を用い、Threat 特徴なしの条件で option を順に追加�
 | `--l1-grad-from-levels` | 整数の L1 入力から L1 の重みの勾配を計算する | `--qat dense`、`--ft-fp16-out`、`--l1-shared-from-buckets=true` |
 | `--fuse-ft-forward-post` | FT の和と L1 入力を 1 回の処理でまとめて計算する | `--qat dense`、`--ft-i8-clamp` |
 | `--fuse-layerstack-tail` | L2、L3、loss とそれらの勾配を 1 つの kernel で計算する | `--qat dense`、`--layerstack-head dense-concat`、L1 の出力が 16・32・48・64・80 のいずれか、L2 の出力が 64 以下 |
-| `--ft-dense-rows N` | FT の勾配のうち、出現回数の多い約 N 行を行列積で合計する。N は 4096 以下の 128 の倍数で、0 (既定) なら無効 | `--ft-grad-keep` が 1 未満、`--ft-fp16-out`。部分幅の `--threat-width` は 8 の倍数。`--freeze-ft`、`--psqt`、`--precision-steps` とは併用不可 |
+| `--ft-dense-rows N` | FT の勾配のうち、出現回数の多い約 N 行を行列積で合計する。N は 4096 以下の 128 の倍数。既定では無効で、`--gpu-fast-paths` を指定すると 384 になる。0 を指定すると常に無効 | `--ft-grad-keep` が 1 未満、`--ft-fp16-out`。部分幅の `--threat-width` は 8 の倍数。`--freeze-ft`、`--psqt`、`--precision-steps` とは併用不可 |
+| `--ft-u8-activation` | FT の活性値を 1/255 刻みの 1 byte で保存する ([詳細](#--ft-u8-activation)) | `--qat dense`、`--ft-i8-clamp`。0 より大きい `--king-aux-weight` とは併用不可 |
+| `--ft-grad-gather-i8` | FT の出力勾配を int8 に丸めてから合計する ([詳細](#--ft-grad-gather-i8)) | `--ft-grad-keep` が 1 未満、`--ft-fp16-out`、8192 以下の `--ft-out`。`TATARA_PARTIAL_GATHER` に `row` または `tile` を指定した場合は使えない。部分幅の `--threat-width` は 8 の倍数。`--freeze-ft`、`--psqt`、`--precision-steps` とは併用不可 |
 | `--ft-lazy-moments` | 勾配のない FT の行では、保存されている optimizer の moment を書き換えず、次に使うときに経過した step 数分だけ減衰させる | 部分幅の `--threat-width` は 8 の倍数。`--freeze-ft`、`--psqt`、`--precision-steps` とは併用不可 |
 
 `--l1-shared-from-buckets` は既定で有効です。
 
 ### `--gpu-fast-paths`
 
-上の表の先頭 6 つの option をまとめて有効にします。条件を満たさない option や、ほかの option との組み合わせで効果がなくなる option は自動で除外されます。
+上の表の option をまとめて有効にします。条件を満たさない option や、ほかの option との組み合わせで効果がなくなる option は自動で除外されます。
 有効になった option、除外された option、およびその理由は、起動時の log に出力されます。除外された option があっても、学習はそのまま続行されます。
-どの option が選ばれるかは学習の開始位置や終了位置に左右されないため、学習を再開した場合も同じ option が有効になります。
-計算式と更新回数は変わりませんが、丸めの結果は変わることがあります。棋力への影響は確認していません。
+どの option が選ばれるかは学習の開始位置や終了位置に左右されないため、GPU メモリが足りていれば、学習を再開した場合も同じ option が有効になります。
+勾配に使う局面と更新回数は変わりませんが、丸めの結果は変わります。棋力への影響は確認していません。
 
-`--ft-dense-rows`、`--ft-lazy-moments`、`--blocking-gpu-wait`、および学習結果が変わる option は、指定した設定がそのまま使われます。
+`--ft-dense-rows` に値を指定すると、その値が使われます。0 を指定すると対象から外れます。
+`--ft-grad-gather-i8` と `--ft-dense-rows` を有効にすると、使用する GPU メモリが増えます。起動時にメモリが足りない場合は、この順に、足りるまで対象から外れます。
+個別に指定した option は外れません。空きメモリが異なる環境で再開すると選択が変わり、別の recipe として記録されることがあります。
+
+`--blocking-gpu-wait` と、学習結果が変わる option は、指定した設定がそのまま使われます。
 QAT や `--ft-grad-keep` が自動で有効になることもありません。
 有効になった option は、`experiment.json` に 1 つずつ記録されます。
 `--all-optim` とは別の option であり、両方を同時に指定できます。
@@ -144,6 +148,29 @@ QAT や `--ft-grad-keep` が自動で有効になることもありません。
 
 `--eval-only` や `--rescore-input` を指定した場合、上の表の option、`--gpu-fast-paths`、`--blocking-gpu-wait`、`--ft-update-interval`、`--ft-u8-activation`、`--ft-grad-keep-from-l1`、`--ft-grad-gather-i8` は効果がなく、その旨が log に出力されます。
 `--eval-only` や `--rescore-input` と一緒に `--ft-grad-keep` へ 1 未満の値を指定すると、エラーになります。
+
+### `--ft-u8-activation`
+
+範囲を制限した後の FT の活性値を、FP16 ではなく 1/255 刻みの 1 byte で保存します。
+これにより、FT の出力を読み書きする際のメモリ転送量が半分になります。
+L1 の入力は変わりませんが、FT の勾配は少し変わります。値がちょうど 0 または 255 の列では勾配が 0 になり、勾配に掛ける活性値には FP16 の丸めが入りません。
+使用するには `--qat dense` と `--ft-i8-clamp` が必要で、0 より大きい `--king-aux-weight` とは併用できません。
+両方の QAT が始まるまでは FP16 が使われます。
+
+### `--ft-grad-gather-i8`
+
+`--ft-grad-keep` で選んだ局面について、FT 出力の勾配を int8 に丸めてから特徴ごとに合計します。
+倍率は、局面ごとに FT の列を先頭から 128 列ずつに区切り、各区間で両視点を通じた絶対値の最大値から決めます。そのため、区間の最大値の約 1/254 より小さい値は 0 になります。
+なお、`--ft-dense-rows` で合計する行は FP16 のままです。
+また、GPU メモリを batch size × (2 × `--ft-out` + 4 × ceil(`--ft-out` / 128)) byte 多く消費します。
+
+使用するには、1 未満の `--ft-grad-keep`、`--ft-fp16-out`、8192 以下の `--ft-out` が必要です。
+部分幅の `--threat-width` は 8 の倍数にする必要があります。
+勾配は、両視点をまとめて読み込む gather で合計します。自動で選ばれた gather が視点ごとに読み込むもの (row または tile) だった場合は、interleaved tile に切り替わります。
+`TATARA_PARTIAL_GATHER` を指定する場合は、`interleaved` か `interleaved-tile` にしてください ([gather の選び方](#gather-の選び方)を参照)。
+`--freeze-ft`、`--psqt`、`--precision-steps` とは併用できませんが、ほかの高速化 option とは併用できます。
+
+FT の幅が広く、勾配が L2 cache に収まらない構成向けの option です。効果は GPU や幅によって異なるため、有効・無効を比較して判断してください。
 
 ## 学習結果が変わる option の詳細
 
@@ -200,14 +227,6 @@ FT の forward で、factorizer を畳み込んだ重みを ±127 に収めて i
 
 `--ft-qa 255` を指定すると書き出されるファイルが変わります。エンジン側が FT の倍率 255 に対応している必要があり、`--output-format yaneuraou` は使えません。
 
-### `--ft-u8-activation`
-
-範囲を制限した後の FT の活性値を、FP16 ではなく 1/255 刻みの 1 byte で保存します。
-これにより、FT の出力を読み書きする際のメモリ転送量が半分になります。
-L1 の入力は変わりませんが、FT の勾配は少し変わります。値がちょうど 0 または 255 の列では勾配が 0 になり、勾配に掛ける活性値には FP16 の丸めが入りません。
-使用するには `--qat dense` と `--ft-i8-clamp` が必要で、0 より大きい `--king-aux-weight` とは併用できません。
-両方の QAT が始まるまでは FP16 が使われます。
-
 ### `--ft-grad-keep-from-l1`
 
 `--ft-grad-keep` で使用する局面を FT の勾配計算の前に選び、選ばれた局面だけを対象に勾配を計算します。
@@ -216,21 +235,6 @@ FT の bias の勾配も、選んだ局面だけから計算します。どち�
 
 使用するには 1 未満の `--ft-grad-keep` と `--ft-fp16-out` が必要で、L1 の出力は 64 以下に限られます。
 0 より大きい `--king-aux-weight` とは併用できません。また、`--ft-grad-keep-norm-in-post` と併用した場合、`--ft-grad-keep-norm-in-post` の効果はなくなります。
-
-### `--ft-grad-gather-i8`
-
-`--ft-grad-keep` で選んだ局面について、FT 出力の勾配を int8 に丸めてから特徴ごとに合計します。
-倍率は局面ごとに、両視点を通じた絶対値の最大値から決まります。そのため、最大値の約 1/254 より小さい値は 0 になります。
-なお、`--ft-dense-rows` で合計する行は FP16 のままです。
-また、GPU メモリを約 2 × batch size × `--ft-out` byte 多く消費します。
-
-使用するには、1 未満の `--ft-grad-keep`、`--ft-fp16-out`、8192 以下の `--ft-out`、および両視点をまとめて読み込む gather が必要です。
-部分幅の `--threat-width` は 8 の倍数にする必要があります。
-L2 が 80 MiB 以上の GPU では、幅が大きく tile gather が使われる場合を除き、対応する gather が自動で選ばれます ([gather の選び方](#gather-の選び方)を参照)。
-それ以外の場合は、`TATARA_PARTIAL_GATHER` に `interleaved` または `interleaved-tile` を指定してください。
-`--freeze-ft`、`--psqt`、`--precision-steps` とは併用できませんが、この節のほかの option とは併用できます。
-
-FT の幅が広く、勾配が L2 cache に収まらない構成向けの option です。効果は GPU や幅によって異なるため、有効・無効を比較して判断してください。
 
 ## 教師データの読み込みがボトルネックになっている場合
 
@@ -317,12 +321,14 @@ gather は、FT の勾配を特徴の行ごとに合計する GPU の kernel で
 `--ft-out` と Threat の幅の合計が 5120 以上の場合は、どの GPU でも tile gather を使います (Threat 特徴がなければ、Threat の幅は 0 とみなします)。
 合計が 5120 未満で、Threat が全幅か、Threat 特徴がない場合は、L2 が 80 MiB 以上の GPU で、勾配計算に使う局面の FT 勾配全体は L2 に収まらないものの、そのうち 256 列分なら収まるときに interleaved tile gather を使います。
 
+`--ft-grad-gather-i8` を使う場合は、どちらの条件でも row や tile の代わりに interleaved tile gather を使います。
+
 gather を比べるには、`TATARA_PARTIAL_GATHER` に `row`、`interleaved`、`tile`、`interleaved-tile` のいずれかを指定します。既定値は `auto` です。
 `tile` と `interleaved-tile` では、`interleaved-tile:512x4` のように、GPU の 1 block あたりのスレッド数と特徴の行数も指定できます。
 スレッド数は 1024 以下の 32 の倍数で、行数で割り切れる値にしてください。1 block が担当する列数は `2 * スレッド数 / 行数` です。
 
 この環境変数が有効になるのは、native CUDA の学習で FT の出力を FP16 にし、両方の幅が 4 の倍数で、かつ次のいずれかを使う場合です。
-対象は、部分幅の `--threat-width`、`--ft-i8-clamp`、`--ft-grad-gather-i8`、`--threat-square-factorize`、`--king-region-factorize`、`--king-relative-factorize`、2 以上の `--ft-update-interval` です。
+対象は、部分幅の `--threat-width`、`--ft-i8-clamp`、`--ft-grad-gather-i8`、1 未満の `--ft-grad-keep` と組み合わせた `--gpu-fast-paths`、`--threat-square-factorize`、`--king-region-factorize`、`--king-relative-factorize`、2 以上の `--ft-update-interval` です。
 さらに、interleaved と interleaved tile には、Threat の幅が 8 の倍数であることと、`--psqt` を使わないことも必要です。
 `--ft-grad-keep` を使わない tile gather でも、Threat の幅が 8 の倍数である必要があります。条件を満たさない場合は row gather になります。
 起動時の log には、特徴のペアを準備する前に選ばれた gather の名前か、環境変数が効かないことが出力されます。

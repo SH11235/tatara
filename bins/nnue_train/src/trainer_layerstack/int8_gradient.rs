@@ -1,15 +1,17 @@
-//! Sums the sampled FT output gradient from an int8 copy with one scale per kept position.
-use super::speed::reject_unmet;
+//! Sums the sampled FT output gradient from an int8 copy with one scale per 128 columns of each
+//! kept position.
 use super::*;
+use crate::fast_paths::FastPath;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-const MAX_FT_OUT: usize = 8192;
+/// Columns that share a scale; must match `ft_grad_i8_compact` and `ft_gather_interleaved_i8`.
+const SLAB: usize = 128;
 
 pub(super) struct Int8Gradient {
     /// Levels of the side to move and of the other side, in the same rows as the FP16 gradient.
     levels: [DeviceBuffer<i8>; 2],
-    /// Sampling factor of each gradient row times the value of one of its levels.
+    /// Sampling factor times the level size, indexed by [column slab][position].
     factors: DeviceBuffer<f32>,
 }
 
@@ -32,29 +34,47 @@ fn pack_config(b: usize, ft_out: usize) -> LaunchConfig {
 }
 
 impl GpuTrainer {
+    /// Replaces an automatically chosen gather that reads each perspective separately while the
+    /// int8 gather is `requested` and supported, and restores it otherwise.
+    pub(super) fn fit_gather_to_int8(&mut self, requested: bool) -> Result<()> {
+        let Some(automatic) = self.auto_separate_gather else {
+            return Ok(());
+        };
+        let int8 = requested && self.reject_unmet_path(FastPath::FtGradGatherI8).is_ok();
+        let layout = if int8 {
+            PartialGather::InterleavedTile
+        } else {
+            automatic
+        };
+        if layout != self.partial_gather {
+            self.set_gather(layout)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn int8_gather_note(&self) -> Option<String> {
+        self.int8_gradient.as_ref().map(|int8| {
+            format!(
+                "FT gradient gather: int8, {:?} with {} columns per block, {} MiB of device memory",
+                self.partial_gather,
+                self.int8_gather_columns(),
+                int8.bytes() >> 20
+            )
+        })
+    }
+
     pub(super) fn new_int8_gradient(&self, requested: bool) -> Result<Option<Int8Gradient>> {
         if !requested {
             return Ok(None);
         }
-        reject_unmet(&[
-            (
-                self.sampled_fp16_gradient_supported() && self.ws.ft_out <= MAX_FT_OUT,
-                &format!(
-                    "--ft-grad-gather-i8 requires --ft-grad-keep below 1, --ft-fp16-out, --ft-out up to {MAX_FT_OUT}, and --ft-out and --threat-width divisible by 8, and conflicts with --freeze-ft, --psqt and --precision-steps"
-                ),
-            ),
-            (
-                self.partial_gather.is_interleaved(),
-                "--ft-grad-gather-i8 requires a gather that reads both perspectives together; on a GPU where it is not chosen automatically, set TATARA_PARTIAL_GATHER to interleaved or interleaved-tile",
-            ),
-        ])?;
+        self.reject_unmet_path(FastPath::FtGradGatherI8)?;
         let (batch, stream) = (self.ws.len_batch, &self.stream);
         Ok(Some(Int8Gradient {
             levels: [
                 DeviceBuffer::zeroed(stream, batch * self.ws.ft_out)?,
                 DeviceBuffer::zeroed(stream, batch * self.ws.ft_out)?,
             ],
-            factors: DeviceBuffer::zeroed(stream, batch)?,
+            factors: DeviceBuffer::zeroed(stream, batch * self.ws.ft_out.div_ceil(SLAB))?,
         }))
     }
 
@@ -91,7 +111,7 @@ impl GpuTrainer {
         let used = kept.map_or(&self.ws.ft_active_rows, |kept| &kept.used);
         // SAFETY: each warp reads one row of both perspectives, whose width is a multiple of
         // eight, and writes the levels of that row and the matrix row of its slot. At most `b`
-        // rows are in use.
+        // rows are in use. Each slab of factors has len_batch slots, including on a short batch.
         unsafe {
             cuda_launch! {
                 kernel: ft_grad_i8_compact, stream: self.stream, module: self.module,
@@ -99,7 +119,7 @@ impl GpuTrainer {
                 args: [slice(stm), slice(nstm), slice(int8.levels[0]), slice(int8.levels[1]),
                        slice(self.gradient_row_factors(sampling)), slice(int8.factors), slice(rows[0]),
                        slice(rows[1]), slice(slots), slice(used), b as u32, self.ws.ft_out as u32,
-                       u32::from(copy.is_some()), u32::from(kept.is_some())]
+                       u32::from(copy.is_some()), u32::from(kept.is_some()), self.ws.len_batch as u32]
             }
         }?;
         Ok(())
@@ -154,7 +174,7 @@ impl GpuTrainer {
                            slice(int8.levels[1]), slice(ws.feat_positions), slice(ws.feat_offsets),
                            slice(self.ft_w_grad), slice(ws.ft_active_rows), slice(int8.factors),
                            slice(window_rows), first as u32, count as u32, rows as u32,
-                           width as u32, scale, u32::from(window.is_some()), u32::from(tile)]
+                           width as u32, scale, u32::from(window.is_some()), u32::from(tile), ws.len_batch as u32]
                 }
             }?;
         }
@@ -231,25 +251,29 @@ mod tests {
             let row = p * FT_OUT..(p + 1) * FT_OUT;
             let values = || gradients.iter().flat_map(|g| &g[row.clone()]);
             let finite = values().all(|g| g.is_finite());
-            let maximum = values().fold(0.0_f32, |m, &g| m.max((g as f32).abs()));
-            let expected = if finite {
-                sampled[p] * (maximum / 127.0)
-            } else {
-                f32::NAN
-            };
-            assert_eq!(factors[p].is_nan(), !finite, "row {p}");
-            assert!(!finite || (factors[p] - expected).abs() <= 1e-6 * expected);
-            let packed = levels.iter().flat_map(|side| &side[row.clone()]);
-            for (&level, &g) in packed.zip(values()) {
-                let exact = if finite && maximum > 0.0 {
-                    f64::from(g as f32) * 127.0 / f64::from(maximum)
+            for slab in 0..FT_OUT.div_ceil(SLAB) {
+                let range = row.start + slab * SLAB..row.end.min(row.start + (slab + 1) * SLAB);
+                let values = || gradients.iter().flat_map(|g| &g[range.clone()]);
+                let maximum = values().fold(0.0_f32, |m, &g| m.max((g as f32).abs()));
+                let expected = if finite {
+                    sampled[p] * (maximum / 127.0)
                 } else {
-                    0.0
+                    f32::NAN
                 };
-                assert!(
-                    (f64::from(level) - exact).abs() <= 0.5001,
-                    "{level} {exact}"
-                );
+                assert_eq!(factors[slab * BATCH + p].is_nan(), !finite, "row {p}");
+                assert!(!finite || (factors[slab * BATCH + p] - expected).abs() <= 1e-6 * expected);
+                let packed = levels.iter().flat_map(|side| &side[range.clone()]);
+                for (&level, &g) in packed.zip(values()) {
+                    let exact = if finite && maximum > 0.0 {
+                        f64::from(g as f32) * 127.0 / f64::from(maximum)
+                    } else {
+                        0.0
+                    };
+                    assert!(
+                        (f64::from(level) - exact).abs() <= 0.5001,
+                        "{level} {exact}"
+                    );
+                }
             }
             if let Some((rows, slots)) = &matrix
                 && slots[p] != u32::MAX
@@ -286,13 +310,14 @@ mod tests {
                 let (start, width) = t.feature_set.ft_row_layout(row, FT_OUT);
                 for &p in &positions[offsets[row] as usize..offsets[row + 1] as usize] {
                     let p = p as usize;
-                    let factor = f64::from(factors[p]) * f64::from(scale);
                     for c in 0..width {
                         let shift = if c < width / 2 {
                             0
                         } else {
                             (FT_OUT - width) / 2
                         };
+                        let factor =
+                            f64::from(factors[(c + shift) / SLAB * BATCH + p]) * f64::from(scale);
                         let value = f64::from(levels[p * FT_OUT + c + shift]) * factor;
                         let cell = &mut sums[start + c];
                         *cell = [cell[0] + value, cell[1] + value.abs()];
@@ -395,7 +420,7 @@ mod tests {
                 assert_eq!(t.kept_rows.is_some(), from_l1);
                 assert_eq!(
                     t.int8_gradient.as_ref().unwrap().bytes(),
-                    2 * BATCH * FT_OUT + 4 * BATCH
+                    2 * BATCH * FT_OUT + 4 * BATCH * FT_OUT.div_ceil(SLAB)
                 );
                 for (seed, positions) in [(0, BATCH), (1, BATCH - 16)] {
                     let batch = batch(t.feature_set, seed, positions);
@@ -518,7 +543,8 @@ mod tests {
 
                 // Rows that end inside a block leave the rows after them alone.
                 let int8 = t.int8_gradient.as_mut().unwrap();
-                int8.factors.copy_from_host(&t.stream, &vec![-1.0; BATCH])?;
+                int8.factors
+                    .copy_from_host(&t.stream, &vec![-1.0; BATCH * FT_OUT.div_ceil(SLAB)])?;
                 let short = batch.n_pos - 19;
                 t.pack_int8_gradient(short)?;
                 let (.., kept) = check_levels(&t, short)?;
@@ -526,8 +552,37 @@ mod tests {
                 assert!(end < BATCH);
                 let int8 = t.int8_gradient.as_ref().unwrap();
                 let factors = int8.factors.to_host_vec(&t.stream)?;
-                assert!(factors[end..].iter().all(|&f| f == -1.0));
+                for slab in factors.chunks_exact(BATCH) {
+                    assert!(slab[end..].iter().all(|&f| f == -1.0));
+                }
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn int8_gather_replaces_an_automatic_separate_gather() -> Result<()> {
+        let ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(4)?;
+        for automatic in [PartialGather::Tile, PartialGather::Row] {
+            let mut t = trainer(&ctx, 160, automatic)?;
+            t.auto_separate_gather = Some(automatic);
+            for (int8, expected) in [
+                (true, PartialGather::InterleavedTile),
+                (false, automatic),
+                (true, PartialGather::InterleavedTile),
+            ] {
+                t.configure_speed(options(None, false, int8))?;
+                assert_eq!(t.partial_gather, expected);
+                assert_eq!(t.stm_index.is_some(), int8);
+                assert_eq!(t.int8_gather_note().is_some(), int8);
+                let batch = batch(t.feature_set, 0, BATCH);
+                assert!(t.step(&batch.as_ref(), 1e-3, 0.0, LOSS)?.is_finite());
+            }
+            // Without sampling the option is rejected and the gather stays.
+            t.configure_speed(options(None, false, false))?;
+            t.configure_ft_sampling(1.0, 7)?;
+            assert!(t.configure_speed(options(None, false, true)).is_err());
+            assert_eq!(t.partial_gather, automatic);
         }
         Ok(())
     }

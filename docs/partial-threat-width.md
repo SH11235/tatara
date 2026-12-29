@@ -10,7 +10,7 @@ nnue-train --data /path/to/train.psv --output /path/to/run layerstack --layersta
 
 Use the normal training data, output and schedule options for your run. `--threat-width` is a LayerStack option, requires a Threat profile and accepts a positive even number no larger than `--ft-out`. Omitting it uses the full FT output width. An explicit full width has the same training and artifact layout as omission. `experiment.json` records a partial width as `params.threat_width`; the field is omitted for full width.
 
-`--threat-square-factorize`, `--king-region-factorize`, `--king-relative-factorize`, `--ft-i8-clamp`, `--ft-grad-gather-i8` and `--ft-update-interval` above 1 use the [packed layout below](#weight-layout-during-training) at full width too; files are unchanged.
+`--threat-square-factorize`, `--king-region-factorize`, `--king-relative-factorize`, `--ft-i8-clamp`, `--ft-grad-gather-i8`, `--ft-update-interval` above 1, and `--gpu-fast-paths` with `--ft-grad-keep` below 1 use the [packed layout below](#weight-layout-during-training) at full width too; files are unchanged.
 
 ## Dropping mutual attacks
 
@@ -53,7 +53,7 @@ The training matrix is packed as `[piece real × L, Threat real × T, piece virt
 
 Native forward groups positions by king bucket and loads four columns together when both widths are divisible by eight, or eight columns with FP16 outputs when both are divisible by 16. The native fused optimizer updates the packed piece and Threat blocks with their respective row widths when the Threat width is divisible by eight and the FT width is divisible by four. Other widths and the cuda-oxide backend use separate optimizer kernels. FT norm reduction partitions rows across the GPU; fused updates accumulate the norms for the following step. Gradient gathering keeps the packed layout. `--precision-steps` requires full width and none of the options that select this layout.
 
-Without Threat features, `--ft-i8-clamp`, `--ft-grad-gather-i8` and `--ft-update-interval` above 1 select the same layout with only the piece blocks, all of width L. That is also the order of a run without these options, so the checkpoint and network formats are the same and either kind of run can resume the other.
+Without Threat features, `--ft-i8-clamp`, `--ft-grad-gather-i8`, `--ft-update-interval` above 1, and `--gpu-fast-paths` with `--ft-grad-keep` below 1 select the same layout with only the piece blocks, all of width L. That is also the order of a run without these options, so the checkpoint and network formats are the same and either kind of run can resume the other.
 
 ## Training speed
 

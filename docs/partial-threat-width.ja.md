@@ -14,7 +14,7 @@ nnue-train --data /path/to/train.psv --output /path/to/run layerstack --layersta
 省略すると FT の出力と同じ幅 (全幅) になります。全幅を明示的に指定した場合でも、学習時の配置と出力ファイルは省略時と同じです。
 部分幅を指定した場合は `experiment.json` の `params.threat_width` に記録されます。全幅の場合、この項目は含まれません。
 
-`--threat-square-factorize`、`--king-region-factorize`、`--king-relative-factorize`、`--ft-i8-clamp`、`--ft-grad-gather-i8` のいずれかを使う場合や、`--ft-update-interval` に 2 以上を指定する場合は、全幅でも後述の[詰めた配置](#学習時の重みの配置)が使われます。ファイルの形式は変わりません。
+`--threat-square-factorize`、`--king-region-factorize`、`--king-relative-factorize`、`--ft-i8-clamp`、`--ft-grad-gather-i8` のいずれかを使う場合、`--ft-update-interval` に 2 以上を指定する場合、`--gpu-fast-paths` と 1 未満の `--ft-grad-keep` を組み合わせる場合は、全幅でも後述の[詰めた配置](#学習時の重みの配置)が使われます。ファイルの形式は変わりません。
 
 ## 相互の利きの片方を省く
 
@@ -68,7 +68,7 @@ FT のノルムの集計は、行を分割して GPU で並列に実行します
 勾配の集計も、同じ詰めた配置のまま行います。
 なお、`--precision-steps` を使う場合は、全幅にしたうえで、この配置が選ばれる option を外す必要があります。
 
-Threat 特徴がない場合でも、`--ft-i8-clamp` や `--ft-grad-gather-i8` を使う場合、あるいは `--ft-update-interval` に 2 以上を指定する場合は、同じ配置になります。この場合は駒の行だけで構成され、幅はすべて L です。
+Threat 特徴がなくても、`--ft-i8-clamp` や `--ft-grad-gather-i8` を使う場合、`--ft-update-interval` に 2 以上を指定する場合、`--gpu-fast-paths` と 1 未満の `--ft-grad-keep` を組み合わせる場合は、同じ配置になります。この場合は駒の行だけで構成され、幅はすべて L です。
 これらの option を使わない学習とデータの並びが同じなので、checkpoint やネットワークの形式は変わりません。これらの option を使っていた学習を使わずに再開することも、その逆もできます。
 
 ## 学習の高速化

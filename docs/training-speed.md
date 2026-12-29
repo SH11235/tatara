@@ -12,7 +12,8 @@ options for LayerStack training on the native CUDA backend.
 
 1. **`--all-optim`** lowers the numerical precision (FP16 and TF32).
 2. **`--gpu-fast-paths`** enables the faster GPU code paths that your
-   configuration supports. The formulas and the number of updates stay the same.
+   configuration supports. The positions used for the gradients and the number of
+   updates stay the same, but values are rounded differently.
 3. **Options that change the training result**, such as `--ft-grad-keep` and
    `--ft-update-interval`. They can shorten training further. Check their effect
    on playing strength with your own training before adopting them.
@@ -55,8 +56,8 @@ nnue-train \
 ```
 
 If your engine can read networks with an FT scale of 255, you can also add
-`--ft-qa 255 --ft-weight-qat --ft-i8-clamp`, and then `--ft-u8-activation` and
-`--ft-grad-keep-from-l1`.
+`--ft-qa 255 --ft-weight-qat --ft-i8-clamp`, which also lets `--gpu-fast-paths`
+enable more paths, and then `--ft-grad-keep-from-l1`.
 
 ## Options at a glance
 
@@ -69,15 +70,18 @@ options do not add up.
 
 These options do not change the training formulas or the number of updates. The
 rounding can differ, so the weights are not identical to those of a run without
-them. `--all-optim` also lowers the precision of the calculations, which can
-affect playing strength.
+them. `--ft-u8-activation` and `--ft-grad-gather-i8` round values to one byte,
+which is coarser than the rounding of the others. `--all-optim` also lowers the
+precision of the calculations, which can affect playing strength.
 
 | Option | Effect | Requirements | Speed |
 | --- | --- | --- | --- |
 | `--all-optim` | Uses FP16 for the FT weights, the FT activations and the FT optimizer state, and TF32 for matrix products | An Ampere or newer GPU for the TF32 part to help | See the [README](../README.md) |
-| `--gpu-fast-paths` | Enables the first six options of [this table](#faster-training-with-the-same-objective) that apply to your configuration | None; paths that do not apply are left out | See the [measured example](#measured-example) |
-| `--ft-dense-rows N` | Sums the FT gradient of the most frequent rows with a matrix product | `--ft-grad-keep` below 1, `--ft-fp16-out` | Compare on your GPU |
+| `--gpu-fast-paths` | Enables the options of [this table](#faster-training-with-the-same-objective) that apply to your configuration | None; paths that do not apply are left out | See the [measured example](#measured-example) |
+| `--ft-dense-rows N` | Sums the FT gradient of the most frequent rows with a matrix product | `--ft-grad-keep` below 1, `--ft-fp16-out` | RTX 5090: about +6% with 384 rows |
 | `--ft-lazy-moments` | Skips the optimizer moments of FT rows without a gradient until they are used again | None for most configurations | Alone, within measurement noise (about 2%) |
+| `--ft-u8-activation` | Stores the FT activations as bytes | `--qat dense`, `--ft-i8-clamp` | Alone, within measurement noise (about 2%) |
+| `--ft-grad-gather-i8` | Rounds the FT output gradient to int8 before summing it | `--ft-grad-keep` below 1, `--ft-fp16-out` | RTX 5090: about +3 to +5% with FT 1536 (Threat width 512 and full width), about +9% with FT 3072 (full width) |
 | `--ft-pair-rows` | Shares gradient sums between pairs of features | Partial-width Threat and no `--ft-grad-keep` below 1 | Leave at `auto`; see [Sharing FT gradient sums](#sharing-ft-gradient-sums) |
 | `--l1-shared-from-buckets` | Sums the shared L1 gradient from the bucket gradients | None | On by default |
 | `--blocking-gpu-wait` | Frees up to one CPU core while waiting for the GPU | None | Helps when the CPU is the limit |
@@ -92,12 +96,11 @@ training.
 | `--ft-grad-keep R` | Computes the FT weight gradient from a random subset of the positions | Trainable FT weights | See the [measured example](#measured-example) |
 | `--ft-update-interval K` | Updates the FT weights once per K steps | `--ft-grad-keep` below 1, `--optimizer ranger`, FP16 FT weights and activations, no `--init-from` | See the measured example |
 | `--ft-i8-clamp` | Reads the FT weights as int8, clipped to ±127 | `--ft-weight-qat`, `--ft-qa 255`, FP16 FT weights and activations | See the measured example |
-| `--ft-u8-activation` | Stores the FT activations as bytes | `--qat dense`, `--ft-i8-clamp` | Alone, within measurement noise (about 2%) |
 | `--ft-grad-keep-from-l1` | Chooses the positions of `--ft-grad-keep` before the FT gradient is computed | `--ft-grad-keep` below 1, `--ft-fp16-out`, at most 64 L1 outputs | RTX 5090: about +6% with Threat width 512 and with full width |
-| `--ft-grad-gather-i8` | Rounds the FT output gradient to int8 before summing it | `--ft-grad-keep` below 1, `--ft-fp16-out`, a suitable gather | RTX 5090: about +7% with full-width Threat, no visible difference with width 512. RTX 3080 Ti: about +14% with width 512, out of memory with full width |
 
-The figures of the last two options were measured on top of a configuration that
-already used `--ft-grad-keep`, `--ft-update-interval 3` and `--ft-i8-clamp`.
+The figures of `--ft-dense-rows`, `--ft-grad-gather-i8` and
+`--ft-grad-keep-from-l1` were measured on top of a configuration that already used
+`--ft-grad-keep`, `--ft-update-interval 3` and `--ft-i8-clamp`.
 
 `--all-optim` includes the FP16 options that the tables ask for (`--ft-fp16` and
 `--ft-fp16-out`).
@@ -110,14 +113,11 @@ row uses `--all-optim` and `--qat dense`:
 | Options | Million positions/s |
 | --- | ---: |
 | No speed options | 2.62 |
-| `--ft-grad-keep 0.5` and the options that keep the formulas | 3.70 |
+| `--ft-grad-keep 0.5` and the paths that do not need `--ft-i8-clamp`, except `--ft-grad-gather-i8` | 3.70 |
 | + `--ft-update-interval 3` | 4.78 |
 | + `--ft-i8-clamp` and the options that need it | 5.43 |
 | + `--ft-grad-keep-from-l1` | 5.94 |
-| + `--ft-grad-gather-i8` with `TATARA_PARTIAL_GATHER=interleaved-tile` | 6.08 |
-
-On this GPU, `--ft-grad-gather-i8` stops with an error at startup unless
-`TATARA_PARTIAL_GATHER` is set to `interleaved` or `interleaved-tile`.
+| + `--ft-grad-gather-i8` | 6.08 |
 
 ## Lower numerical precision (`--all-optim`)
 
@@ -139,25 +139,35 @@ each are met.
 | `--l1-grad-from-levels` | Computes the L1 weight gradient from the integer L1 inputs | `--qat dense`, `--ft-fp16-out`, `--l1-shared-from-buckets=true` |
 | `--fuse-ft-forward-post` | Computes the FT sums and the L1 inputs in one pass | `--qat dense`, `--ft-i8-clamp` |
 | `--fuse-layerstack-tail` | Computes L2, L3, the loss and their gradients in one kernel | `--qat dense`, `--layerstack-head dense-concat`, 16, 32, 48, 64 or 80 L1 outputs, at most 64 L2 outputs |
-| `--ft-dense-rows N` | Sums the FT gradient of about the N most frequent rows with a matrix product; N is a multiple of 128 up to 4096, and 0 (the default) disables it | `--ft-grad-keep` below 1, `--ft-fp16-out`; a partial `--threat-width` must be divisible by 8; conflicts with `--freeze-ft`, `--psqt` and `--precision-steps` |
+| `--ft-dense-rows N` | Sums the FT gradient of about the N most frequent rows with a matrix product; N is a multiple of 128 up to 4096. Off by default, 384 with `--gpu-fast-paths`, and always off with 0 | `--ft-grad-keep` below 1, `--ft-fp16-out`; a partial `--threat-width` must be divisible by 8; conflicts with `--freeze-ft`, `--psqt` and `--precision-steps` |
+| `--ft-u8-activation` | Stores the FT activations as bytes in units of 1/255 ([details](#--ft-u8-activation)) | `--qat dense`, `--ft-i8-clamp`; conflicts with `--king-aux-weight` above 0 |
+| `--ft-grad-gather-i8` | Rounds the FT output gradient to int8 before summing it ([details](#--ft-grad-gather-i8)) | `--ft-grad-keep` below 1, `--ft-fp16-out`, `--ft-out` up to 8192; not available with `TATARA_PARTIAL_GATHER` set to `row` or `tile`; a partial `--threat-width` must be divisible by 8; conflicts with `--freeze-ft`, `--psqt` and `--precision-steps` |
 | `--ft-lazy-moments` | Leaves the stored optimizer moments of FT rows without a gradient as they are and decays them by the elapsed steps at their next use | A partial `--threat-width` must be divisible by 8; conflicts with `--freeze-ft`, `--psqt` and `--precision-steps` |
 
 `--l1-shared-from-buckets` is on by default.
 
 ### `--gpu-fast-paths`
 
-`--gpu-fast-paths` enables the first six options of the table, except those whose
+`--gpu-fast-paths` enables the options of the table, except those whose
 requirements are not met or that would have no effect with your other options.
 The startup log lists the enabled options, and each one left out with the
 reason; training continues either way. The choice does not depend on where a run
-starts or ends, so a resumed run enables the same options. It does not change
-the formulas or the number of updates, but rounding can differ, and its effect
-on playing strength has not been tested.
+starts or ends, so a resumed run enables the same options as long as GPU memory
+suffices. The bundle does not change the positions used for the gradients or the
+number of updates, but values are rounded differently, and its effect on playing
+strength has not been tested.
 
-`--ft-dense-rows`, `--ft-lazy-moments`, `--blocking-gpu-wait` and the options
-that change the training result stay as you set them. `--gpu-fast-paths` turns on
-neither QAT nor `--ft-grad-keep`. `experiment.json` records the enabled options
-one by one. `--all-optim` is a separate bundle, and both can be given together.
+A number given with `--ft-dense-rows` is used as it is, and 0 leaves the option
+out. `--ft-grad-gather-i8` and `--ft-dense-rows` use additional GPU memory. If it
+runs out at startup, the bundle leaves them out in that order until the rest fits;
+options that you give individually stay. A run resumed with a different amount of
+free memory can therefore get another choice and be recorded as a different
+recipe.
+
+`--blocking-gpu-wait` and the options that change the training result stay as you
+set them. `--gpu-fast-paths` turns on neither QAT nor `--ft-grad-keep`.
+`experiment.json` records the enabled options one by one. `--all-optim` is a
+separate bundle, and both can be given together.
 
 ### Requirements and the startup log
 
@@ -169,6 +179,35 @@ With `--eval-only` or `--rescore-input`, the options of the table above,
 `--gpu-fast-paths`, `--blocking-gpu-wait`, `--ft-update-interval`,
 `--ft-u8-activation`, `--ft-grad-keep-from-l1` and `--ft-grad-gather-i8` have no
 effect, and the log says so. `--ft-grad-keep` below 1 is an error there.
+
+### `--ft-u8-activation`
+
+`--ft-u8-activation` stores the clamped FT activations as bytes in units of 1/255
+instead of FP16, which halves the memory traffic of the FT outputs. The L1 inputs
+stay the same. The FT gradient changes slightly: it is zero for columns exactly
+at the levels 0 and 255, and the activations it is multiplied by have no FP16
+rounding. It requires `--qat dense` and `--ft-i8-clamp`, and cannot be combined
+with a positive `--king-aux-weight`. Steps before both QATs start keep FP16.
+
+### `--ft-grad-gather-i8`
+
+`--ft-grad-gather-i8` rounds the FT output gradient of each position kept by
+`--ft-grad-keep` to int8 before the sparse index sums it. Each group of 128
+consecutive FT columns of a position has its own scale, taken from the largest
+magnitude over both perspectives in the group, so values below about 1/254 of that
+become zero. Rows summed by `--ft-dense-rows` keep FP16. It adds
+batch size × (2 × `--ft-out` + 4 × ceil(`--ft-out` / 128)) bytes of GPU memory.
+
+It requires `--ft-grad-keep` below 1, `--ft-fp16-out` and `--ft-out` up to 8192. A
+partial `--threat-width` must be divisible by 8. The gradients are summed by a
+gather that reads both perspectives together: an automatic choice that reads each
+perspective separately (row or tile) is replaced by interleaved tile gather. If you
+set `TATARA_PARTIAL_GATHER`, use `interleaved` or `interleaved-tile` (see
+[Choosing the gather](#choosing-the-gather)). The option cannot be combined with `--freeze-ft`, `--psqt` or `--precision-steps`. It can be
+combined with the other speed options.
+
+It is meant for wide FT rows whose gradients do not fit in the L2 cache, and the
+gain varies with the GPU and the width. Compare it with and without the option.
 
 ## Options that change the training result in detail
 
@@ -240,15 +279,6 @@ cannot be combined with `--precision-steps`.
 `--ft-qa 255` changes the exported file: the engine has to support an FT scale of
 255, and `--output-format yaneuraou` cannot be used.
 
-### `--ft-u8-activation`
-
-`--ft-u8-activation` stores the clamped FT activations as bytes in units of 1/255
-instead of FP16, which halves the memory traffic of the FT outputs. The L1 inputs
-stay the same. The FT gradient changes slightly: it is zero for columns exactly
-at the levels 0 and 255, and the activations it is multiplied by have no FP16
-rounding. It requires `--qat dense` and `--ft-i8-clamp`, and cannot be combined
-with a positive `--king-aux-weight`. Steps before both QATs start keep FP16.
-
 ### `--ft-grad-keep-from-l1`
 
 `--ft-grad-keep-from-l1` chooses the positions of `--ft-grad-keep` before the FT
@@ -261,26 +291,6 @@ positions. Both gradients are still unchanged on average.
 It requires `--ft-grad-keep` below 1, `--ft-fp16-out` and at most 64 L1 outputs,
 and cannot be combined with a positive `--king-aux-weight`.
 `--ft-grad-keep-norm-in-post` has no effect with it.
-
-### `--ft-grad-gather-i8`
-
-`--ft-grad-gather-i8` rounds the FT output gradient of each position kept by
-`--ft-grad-keep` to int8 before the sparse index sums it. Each position has its
-own scale, set by its largest value over both perspectives, so values below about
-1/254 of that become zero. Rows summed by `--ft-dense-rows` keep FP16. It adds
-about 2 × batch size × `--ft-out` bytes of GPU memory.
-
-It requires `--ft-grad-keep` below 1, `--ft-fp16-out`, `--ft-out` up to 8192, and
-a gather that reads both perspectives together. A partial `--threat-width` must be
-divisible by 8. Automatic selection uses such a gather on GPUs with at least
-80 MiB of L2, unless the widths are so large that it uses tile gather (see
-[Choosing the gather](#choosing-the-gather)). In all other cases, set
-`TATARA_PARTIAL_GATHER` to `interleaved` or `interleaved-tile`. The option cannot
-be combined with `--freeze-ft`, `--psqt` or `--precision-steps`. It can be
-combined with the other options of this section.
-
-It is meant for wide FT rows whose gradients do not fit in the L2 cache, and the
-gain varies with the GPU and the width. Compare it with and without the option.
 
 ## When reading the training data is the limit
 
@@ -398,7 +408,9 @@ trainer chooses one from the L2 cache size, the batch size and the widths. When
 `--ft-out` plus the Threat width (0 without Threat features) is 5120 or more, it
 uses tile gather on every GPU. Below that, with full-width Threat or without
 Threat features, a GPU with at least 80 MiB of L2 uses interleaved tile gather
-when the kept FT gradients exceed L2 but 256 columns of them fit.
+when the kept FT gradients exceed L2 but 256 columns of them fit. With
+`--ft-grad-gather-i8`, interleaved tile gather replaces an automatic row or tile
+gather.
 
 To compare gathers, set `TATARA_PARTIAL_GATHER` to `row`, `interleaved`, `tile`
 or `interleaved-tile`; the default is `auto`. The last two accept the threads and
@@ -409,9 +421,9 @@ rows. A block covers `2 * threads / rows` columns.
 The variable applies to native CUDA training with FP16 FT output, both widths
 divisible by four, and one of the following: a partial `--threat-width`,
 `--ft-i8-clamp`, `--ft-grad-gather-i8`, `--threat-square-factorize`,
-`--king-region-factorize`, `--king-relative-factorize` or `--ft-update-interval`
-above 1. The interleaved gathers also need a Threat width divisible by eight and
-no `--psqt`, and tile gather without `--ft-grad-keep` needs a Threat width
+`--king-region-factorize`, `--king-relative-factorize`, `--ft-update-interval`
+above 1, or `--gpu-fast-paths` together with `--ft-grad-keep` below 1. The
+interleaved gathers also need a Threat width divisible by eight and no `--psqt`, and tile gather without `--ft-grad-keep` needs a Threat width
 divisible by eight; otherwise row gather runs. The startup log names the gather
 chosen before feature pairing is set up, or says that the variable has no effect.
 
