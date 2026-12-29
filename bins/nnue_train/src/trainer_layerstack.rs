@@ -482,10 +482,19 @@ enum PartialFold {
 /// Device tables for folding real rows and reducing their gradients in reverse (CSR).
 #[cfg(feature = "native")]
 struct FtFactorTables {
-    /// `square_reduction_tasks` when every row is a whole number of four-column vectors.
-    square_tasks: Option<DeviceBuffer<u32>>,
+    /// Tasks and members of the scheduled reduction, when every row is a whole number of
+    /// four-column vectors.
+    scheduled: Option<ScheduledReduction>,
     partners: DeviceBuffer<u32>,
     offsets: DeviceBuffer<u32>,
+    members: DeviceBuffer<u32>,
+}
+
+/// `square_reduction_tasks` over the pair factors followed by the square factors, whose rows are
+/// adjacent. A square group lies inside one pair, so both read the same rows close together.
+#[cfg(feature = "native")]
+struct ScheduledReduction {
+    tasks: DeviceBuffer<u32>,
     members: DeviceBuffer<u32>,
 }
 
@@ -3824,17 +3833,25 @@ impl GpuTrainer {
                     // Pin rows have a pair factor, but no from/to-square factors.
                     partners.resize(feature_set.threat_dims() * 3, u32::MAX);
                     let (offsets, members) = factors.members();
-                    let square_tasks = if ft_out.is_multiple_of(4)
+                    let scheduled = if ft_out.is_multiple_of(4)
                         && feature_set.threat_width(ft_out).is_multiple_of(4)
                     {
+                        let (offsets, members) = shogi_features::threat::prepend_pair_groups(
+                            &threat_pair_starts_host,
+                            &offsets,
+                            &members,
+                        );
                         let tasks =
                             shogi_features::threat::square_reduction_tasks(&offsets, &members);
-                        Some(DeviceBuffer::from_host(&stream, tasks.as_flattened())?)
+                        Some(ScheduledReduction {
+                            tasks: DeviceBuffer::from_host(&stream, tasks.as_flattened())?,
+                            members: DeviceBuffer::from_host(&stream, &members)?,
+                        })
                     } else {
                         None
                     };
                     Some(FtFactorTables {
-                        square_tasks,
+                        scheduled,
                         partners: DeviceBuffer::from_host(&stream, &partners)?,
                         offsets: DeviceBuffer::from_host(&stream, &offsets)?,
                         members: DeviceBuffer::from_host(&stream, &members)?,
@@ -3859,7 +3876,7 @@ impl GpuTrainer {
                     .map(|&group| (group != u32::MAX).then_some(group)),
             );
             Some(FtFactorTables {
-                square_tasks: None,
+                scheduled: None,
                 partners: DeviceBuffer::from_host(&stream, &partners)?,
                 offsets: DeviceBuffer::from_host(&stream, &offsets)?,
                 members: DeviceBuffer::from_host(&stream, &members)?,
@@ -5488,16 +5505,19 @@ impl GpuTrainer {
         let n = self.feature_set.threat_square_factor_rows()
             * self.feature_set.threat_width(self.ws.ft_out);
         if active_rows_only {
-            if let Some(tasks) = &squares.square_tasks {
-                // SAFETY: tasks permute the square groups, so threads write disjoint cells. Both
+            if let Some(scheduled) = &squares.scheduled {
+                let pair_cells = self.feature_set.threat_factorize_pair_count()
+                    * self.feature_set.threat_width(self.ws.ft_out);
+                let (first, n) = (square_base - pair_cells as u64, n + pair_cells);
+                // SAFETY: tasks permute the factor groups, so threads write disjoint cells. Both
                 // row strides are multiples of four, so are the row starts, and vectors stay in
-                // one row.
+                // one row. The pair rows directly precede the square rows.
                 unsafe {
                     cuda_launch! {
                         kernel: partial_ft_reduce_squares_scheduled, stream: self.stream, module: self.module,
                         config: cfg_partial_ft_1d(n / 4),
                         args: [slice_mut(self.ft_w_grad), slice(self.partial_ft_shape),
-                               slice(tasks), slice(squares.members), square_base, n as u64,
+                               slice(scheduled.tasks), slice(scheduled.members), first, n as u64,
                                slice(self.ws.ft_active_rows)]
                     }
                 }?;
@@ -9171,7 +9191,36 @@ impl GpuTrainer {
                 let n = self.feature_set.train_ft_weight_len(ft_out)
                     - self.feature_set.ft_weight_len(ft_out);
                 #[cfg(feature = "native")]
-                if active_rows_only {
+                let columns4 = ft_out.is_multiple_of(4)
+                    && self.feature_set.threat_width(ft_out).is_multiple_of(4);
+                #[cfg(feature = "native")]
+                if active_rows_only && columns4 {
+                    // The scheduled reduction also sums the pair rows.
+                    let pairs_scheduled = self
+                        .threat_squares
+                        .as_ref()
+                        .is_some_and(|squares| squares.scheduled.is_some());
+                    let pairs = self.feature_set.threat_factorize_pair_count();
+                    let piece_rows = self.feature_set.ft_factorize_virtual_rows() - pairs;
+                    let n = piece_rows * ft_out
+                        + if pairs_scheduled {
+                            0
+                        } else {
+                            pairs * self.feature_set.threat_width(ft_out)
+                        };
+                    // SAFETY: threads write disjoint virtual cells and the mask covers all real
+                    // features. Both row strides are multiples of four, so vectors stay in one row.
+                    unsafe {
+                        cuda_launch! {
+                            kernel: partial_ft_reduce_active_columns4, stream: self.stream, module: self.module,
+                            config: cfg_partial_ft_1d(n / 4),
+                            args: [slice_mut(self.ft_w_grad), slice(self.threat_pair_starts),
+                                   slice(self.partial_ft_shape), slice(self.ws.ft_active_rows), n as u64]
+                        }
+                    }?;
+                }
+                #[cfg(feature = "native")]
+                if active_rows_only && !columns4 {
                     // SAFETY: threads write disjoint virtual cells and the mask covers all real features.
                     unsafe {
                         cuda_launch! {
@@ -10609,6 +10658,18 @@ mod tests {
         let square_offset = trainer.threat_square_base() + square as usize * threat_width + 2;
         assert!((weight_gradient[square_offset] - contributors as f32 * delta).abs() < 1.0e-8);
         assert!(weights[square_offset] > 0.0);
+
+        let pair_starts = spec.threat_factorize_pair_starts();
+        let pair = pair_starts.partition_point(|&start| start <= threat) - 1;
+        let contributors = stm_threats
+            .iter()
+            .filter(|&&row| (pair_starts[pair]..pair_starts[pair + 1]).contains(&row))
+            .count();
+        let pair_base =
+            trainer.threat_square_base() - spec.threat_factorize_pair_count() * threat_width;
+        let pair_offset = pair_base + pair * threat_width + 2;
+        assert!((weight_gradient[pair_offset] - contributors as f32 * delta).abs() < 1.0e-8);
+        assert!(weights[pair_offset] > 0.0);
 
         let rows = &batch.stm_indices[..batch.nnz[0] as usize];
         let partner = rows
