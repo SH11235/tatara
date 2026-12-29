@@ -8100,8 +8100,8 @@ __device__ __forceinline__ void add_rest(
 // rows to `slots` from the same read. With `compact` the kept positions fill the gradient rows
 // below `*used`, and the later rows and factors are stale. `level_factors` holds
 // `pitch` positions per slab of 128 columns, and gets the sampling factor times the value of one
-// level of the slab in both perspectives: zero for an all-zero slab, and NaN for one with a
-// non-finite value, so that these columns turn NaN in every row that uses the position. The rows of
+// level of the slab in both perspectives: zero for an all-zero slab, and NaN for every slab of a
+// position with a non-finite value, so that all rows that use the position turn NaN. The rows of
 // dropped positions keep old levels; no index refers to them. The dynamic shared memory holds both
 // rows of each warp's position.
 extern "C" __global__ void ft_grad_i8_compact(

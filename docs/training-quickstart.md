@@ -273,11 +273,10 @@ decides from the GPU and the configuration whether to share FT gradient sums
 recommendations, overrides and a short test on your GPU.
 
 `--gpu-fast-paths` (`layerstack`) enables the faster GPU code paths that your
-configuration supports. The positions used for the gradients and the number of
-updates stay the same, but values are rounded differently, and the effect on playing
-strength has not been tested. It is
-separate from `--all-optim`, which lowers the numerical precision (FP16 and TF32);
-both can be given. See
+configuration supports. How positions are chosen for the gradients and the number
+of updates stay the same, but values are rounded differently, and the effect on
+playing strength has not been tested. It is separate from `--all-optim`, which
+lowers the numerical precision (FP16 and TF32); both can be given. See
 [Faster training with the same objective](training-speed.md#faster-training-with-the-same-objective).
 
 ## Key options

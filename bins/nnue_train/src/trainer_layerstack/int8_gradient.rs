@@ -54,11 +54,17 @@ impl GpuTrainer {
 
     pub(crate) fn int8_gather_note(&self) -> Option<String> {
         self.int8_gradient.as_ref().map(|int8| {
+            // The automatic choice that this gather replaces needs no second index.
+            let index = self
+                .stm_index
+                .as_ref()
+                .filter(|_| self.auto_separate_gather.is_some())
+                .map_or(0, |index| 4 * (index.offsets.len() + index.positions.len()));
             format!(
                 "FT gradient gather: int8, {:?} with {} columns per block, {} MiB of device memory",
                 self.partial_gather,
                 self.int8_gather_columns(),
-                int8.bytes() >> 20
+                (int8.bytes() + index) >> 20
             )
         })
     }
@@ -584,6 +590,26 @@ mod tests {
             assert!(t.configure_speed(options(None, false, true)).is_err());
             assert_eq!(t.partial_gather, automatic);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_gather_switch_can_be_retried() -> Result<()> {
+        let ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(4)?;
+        let mut t = trainer(&ctx, 160, PartialGather::Tile)?;
+        t.auto_separate_gather = Some(PartialGather::Tile);
+        let max_active = std::mem::replace(&mut t.ws.max_active, 1 << 34);
+        let error = t.configure_speed(options(None, false, true)).unwrap_err();
+        assert!(gpu_runtime::is_out_of_memory(error.as_ref()), "{error}");
+        assert_eq!(t.partial_gather, PartialGather::Tile);
+        assert!(t.stm_index.is_none() && t.int8_gather_note().is_none());
+
+        t.ws.max_active = max_active;
+        t.configure_speed(options(None, false, true))?;
+        assert_eq!(t.partial_gather, PartialGather::InterleavedTile);
+        assert!(t.stm_index.is_some() && t.int8_gather_note().is_some());
+        let batch = batch(t.feature_set, 0, BATCH);
+        assert!(t.step(&batch.as_ref(), 1e-3, 0.0, LOSS)?.is_finite());
         Ok(())
     }
 

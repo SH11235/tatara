@@ -704,12 +704,10 @@ impl GpuTrainer {
         self.set_gather(layout)
     }
 
-    /// Switches to `layout` with its default block, and allocates or frees the second index.
+    /// Switches to `layout` with its default block, and allocates or frees the second index. An
+    /// error leaves the gather as it was.
     fn set_gather(&mut self, layout: PartialGather) -> Result<(), Box<dyn std::error::Error>> {
-        self.partial_gather = layout;
-        self.gather_block = layout.default_block();
-        self.stm_index = None;
-        self.stm_index = if layout.is_interleaved() {
+        let stm_index = if layout.is_interleaved() {
             let slots = self.ws.len_batch * self.ws.max_active;
             Some(StmInverseIndex {
                 offsets: DeviceBuffer::zeroed(&self.stream, self.ws.ft_in + 1)?,
@@ -718,6 +716,9 @@ impl GpuTrainer {
         } else {
             None
         };
+        self.stm_index = stm_index;
+        self.partial_gather = layout;
+        self.gather_block = layout.default_block();
         Ok(())
     }
 

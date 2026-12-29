@@ -2136,7 +2136,7 @@ pub(crate) struct SpeedArgs {
     /// --ft-u8-activation, --l1-skip-zero-shared, --ft-grad-keep-norm-in-post,
     /// --batch-dense-optimizer, --l1-grad-from-levels, --fuse-ft-forward-post,
     /// --fuse-layerstack-tail, --ft-dense-rows 384, --ft-lazy-moments and --ft-grad-gather-i8. The
-    /// objective, the positions used and the number of updates stay the same, but values are
+    /// objective, how positions are chosen and the number of updates stay the same, but values are
     /// rounded differently, and --ft-u8-activation and --ft-grad-gather-i8 store them in one byte;
     /// the effect on playing strength has not been tested. An option whose requirements are not
     /// met, or that would have no effect with the other options, is left out instead of causing an
@@ -2200,7 +2200,7 @@ pub(crate) struct SpeedArgs {
     /// Meant for gradients that do not fit in the L2 cache of the GPU as FP16. Only rounding
     /// changes, but int8 is coarser than FP16. Requires --ft-grad-keep below 1, --ft-fp16-out,
     /// --ft-out up to 8192, and --ft-out and --threat-width divisible by 8. Uses a gather that reads
-    /// both perspectives together, so the environment variable TATARA_PARTIAL_GATHER must be unset,
+    /// both perspectives together, so the environment variable TATARA_PARTIAL_GATHER must be unset, auto,
     /// interleaved or interleaved-tile. Conflicts with --freeze-ft, --psqt and --precision-steps.
     #[arg(long)]
     pub(crate) ft_grad_gather_i8: bool,

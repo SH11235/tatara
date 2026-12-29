@@ -12,8 +12,8 @@ options for LayerStack training on the native CUDA backend.
 
 1. **`--all-optim`** lowers the numerical precision (FP16 and TF32).
 2. **`--gpu-fast-paths`** enables the faster GPU code paths that your
-   configuration supports. The positions used for the gradients and the number of
-   updates stay the same, but values are rounded differently.
+   configuration supports. How positions are chosen for the gradients and the number
+   of updates stay the same, but values are rounded differently.
 3. **Options that change the training result**, such as `--ft-grad-keep` and
    `--ft-update-interval`. They can shorten training further. Check their effect
    on playing strength with your own training before adopting them.
@@ -153,9 +153,9 @@ requirements are not met or that would have no effect with your other options.
 The startup log lists the enabled options, and each one left out with the
 reason; training continues either way. The choice does not depend on where a run
 starts or ends, so a resumed run enables the same options as long as GPU memory
-suffices. The bundle does not change the positions used for the gradients or the
-number of updates, but values are rounded differently, and its effect on playing
-strength has not been tested.
+suffices. The bundle does not change how positions are chosen for the gradients or
+the number of updates, but values are rounded differently, so `--ft-grad-keep` can
+keep a few other positions. Its effect on playing strength has not been tested.
 
 A number given with `--ft-dense-rows` is used as it is, and 0 leaves the option
 out. `--ft-grad-gather-i8` and `--ft-dense-rows` use additional GPU memory. If it
@@ -196,7 +196,9 @@ with a positive `--king-aux-weight`. Steps before both QATs start keep FP16.
 consecutive FT columns of a position has its own scale, taken from the largest
 magnitude over both perspectives in the group, so values below about 1/254 of that
 become zero. Rows summed by `--ft-dense-rows` keep FP16. It adds
-batch size × (2 × `--ft-out` + 4 × ceil(`--ft-out` / 128)) bytes of GPU memory.
+batch size × (2 × `--ft-out` + 4 × ceil(`--ft-out` / 128)) bytes of GPU memory, and
+another 4 × (FT input features + 1 + batch size × the maximum number of active
+features per perspective) bytes when it replaces the gather as described below.
 
 It requires `--ft-grad-keep` below 1, `--ft-fp16-out` and `--ft-out` up to 8192. A
 partial `--threat-width` must be divisible by 8. The gradients are summed by a
@@ -416,7 +418,8 @@ To compare gathers, set `TATARA_PARTIAL_GATHER` to `row`, `interleaved`, `tile`
 or `interleaved-tile`; the default is `auto`. The last two accept the threads and
 feature rows of a GPU block, for example `interleaved-tile:512x4`. The number of
 threads is a multiple of 32 up to 1024 and must be divisible by the number of
-rows. A block covers `2 * threads / rows` columns.
+rows. A block covers `2 * threads / rows` columns, or twice as many with
+`--ft-grad-gather-i8`.
 
 The variable applies to native CUDA training with FP16 FT output, both widths
 divisible by four, and one of the following: a partial `--threat-width`,

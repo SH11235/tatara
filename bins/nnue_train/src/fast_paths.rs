@@ -174,7 +174,7 @@ impl FastPath {
             Self::FtDenseRows => (s.sampled_fp16_gradient, SAMPLED_FP16_GRADIENT.into()),
             Self::FtLazyMoments => (
                 s.fused_ft_optimizer,
-                "a partial --threat-width divisible by 8, without --freeze-ft, --psqt or --precision-steps".into(),
+                "that --freeze-ft, --psqt and --precision-steps are not used, and that a partial --threat-width is divisible by 8".into(),
             ),
             Self::FtGradGatherI8
                 if !s.sampled_fp16_gradient || s.ft_out > INT8_GATHER_MAX_FT_OUT =>
@@ -446,7 +446,7 @@ mod tests {
                 "separate FT update",
                 |s, _, _| (s.fused_ft_optimizer, s.sampled_fp16_gradient) = (false, false),
                 &[FtDenseRows, FtLazyMoments, FtGradGatherI8],
-                "without --freeze-ft, --psqt or --precision-steps",
+                "--freeze-ft, --psqt",
             ),
             (
                 "separate gathers",
