@@ -700,9 +700,14 @@ impl GpuTrainer {
         layout: PartialGather,
     ) -> Result<(), Box<dyn std::error::Error>> {
         self.auto_interleaved_l2_bytes = None;
-        self.partial_gather = layout;
-        self.gather_block = layout.default_block();
-        self.stm_index = if layout.is_interleaved() {
+        self.auto_separate_gather = None;
+        self.set_gather(layout)
+    }
+
+    /// Switches to `layout` with its default block, and allocates or frees the second index. An
+    /// error leaves the gather as it was.
+    fn set_gather(&mut self, layout: PartialGather) -> Result<(), Box<dyn std::error::Error>> {
+        let stm_index = if layout.is_interleaved() {
             let slots = self.ws.len_batch * self.ws.max_active;
             Some(StmInverseIndex {
                 offsets: DeviceBuffer::zeroed(&self.stream, self.ws.ft_in + 1)?,
@@ -711,6 +716,9 @@ impl GpuTrainer {
         } else {
             None
         };
+        self.stm_index = stm_index;
+        self.partial_gather = layout;
+        self.gather_block = layout.default_block();
         Ok(())
     }
 
@@ -2698,6 +2706,9 @@ pub(crate) struct GpuTrainer {
     /// L2 size of the GPU if it made the automatic choice an interleaved gather.
     #[cfg(feature = "native")]
     auto_interleaved_l2_bytes: Option<usize>,
+    /// The automatic choice if it reads each perspective separately. The int8 gather replaces it.
+    #[cfg(feature = "native")]
+    auto_separate_gather: Option<PartialGather>,
     #[cfg(feature = "native")]
     optimizer_rows: OptimizerRows,
     #[cfg(feature = "native")]
@@ -3589,7 +3600,7 @@ impl GpuTrainer {
         #[cfg(feature = "native")]
         let optimizer_rows = OptimizerRows::at_start(l2_bytes, !forward_only)?;
         #[cfg(feature = "native")]
-        let (partial_gather, gather_block, cache_tile, auto_interleaved_l2_bytes) = if !forward_only
+        let (partial_gather, gather_block, cache_tile, automatic) = if !forward_only
             && precision.ft_fp16_out
             && packed
             && ft_out.is_multiple_of(4)
@@ -3613,13 +3624,12 @@ impl GpuTrainer {
                 PartialGather::tile_bytes(batch_size),
                 ft_out + threat_width.unwrap_or(0)
             );
-            let automatic = request == "auto" && mode.is_interleaved();
-            (mode, block, cache_tile, automatic.then_some(l2_bytes))
+            (mode, block, cache_tile, request == "auto")
         } else {
             if !forward_only && std::env::var_os("TATARA_PARTIAL_GATHER").is_some() {
                 println!("[threat] TATARA_PARTIAL_GATHER has no effect with these options");
             }
-            (PartialGather::Row, PartialGather::TILE_BLOCK, false, None)
+            (PartialGather::Row, PartialGather::TILE_BLOCK, false, false)
         };
         #[cfg(feature = "native")]
         let partial_fold =
@@ -3966,7 +3976,11 @@ impl GpuTrainer {
             #[cfg(feature = "native")]
             gather_block,
             #[cfg(feature = "native")]
-            auto_interleaved_l2_bytes,
+            auto_interleaved_l2_bytes: (automatic && partial_gather.is_interleaved())
+                .then_some(l2_bytes),
+            #[cfg(feature = "native")]
+            auto_separate_gather: (automatic && !partial_gather.is_interleaved())
+                .then_some(partial_gather),
             #[cfg(feature = "native")]
             optimizer_rows,
             #[cfg(feature = "native")]

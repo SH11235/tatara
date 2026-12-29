@@ -4,6 +4,7 @@
 //! stored moments belong to, and the FT update decays them by the steps since then when it reads
 //! them. The factorizer rows collect the gradients of many real rows and are stored on every update.
 use super::*;
+use crate::fast_paths::FastPath;
 
 /// Kernel parameter; must match `FtIdleMoments` in `native_kernels.cu`.
 #[repr(C)]
@@ -31,11 +32,7 @@ impl GpuTrainer {
         if !requested {
             return Ok(None);
         }
-        speed::reject_unmet(&[(
-            self.precision_diagnostic.is_none()
-                && self.ft_fused_optimizer_applies(self.step_count + 1),
-            "--ft-lazy-moments conflicts with --freeze-ft, --psqt and --precision-steps, and a partial --threat-width must be divisible by 8",
-        )])?;
+        self.reject_unmet_path(FastPath::FtLazyMoments)?;
         Ok(Some(FtLazyMoments {
             row_steps: DeviceBuffer::zeroed(&self.stream, self.ws.ft_in)?,
         }))
@@ -511,7 +508,7 @@ mod tests {
                 .new_ft_lazy_moments(true)
                 .err()
                 .expect("frozen FT weights");
-            assert!(error.to_string().contains("--ft-lazy-moments conflicts"));
+            assert!(error.to_string().contains("--ft-lazy-moments requires"));
         }
         Ok(())
     }

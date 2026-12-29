@@ -582,24 +582,48 @@ impl GpuTrainer {
             head: self.ws.head,
             l1_out: self.ws.l1_out,
             l2_out: self.ws.l2_out,
+            ft_out: self.ws.ft_out,
+            sampled_fp16_gradient: self.sampled_fp16_gradient_supported(),
+            fused_ft_optimizer: self.precision_diagnostic.is_none()
+                && self.ft_fused_optimizer_applies(self.step_count + 1),
+            interleaved_gather: self.partial_gather.is_interleaved()
+                || self.auto_separate_gather.is_some(),
+        }
+    }
+
+    /// The error message of an unmet requirement of a requested fast path.
+    fn unmet_message(path: FastPath, settings: &FastPathSettings) -> Option<String> {
+        let requirement = path.unmet_requirement(settings)?;
+        Some(format!("{} requires {requirement}", path.flag()))
+    }
+
+    /// Fails with the unmet requirement of `path`, if there is one.
+    pub(super) fn reject_unmet_path(
+        &self,
+        path: FastPath,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        match Self::unmet_message(path, &self.fast_path_settings()) {
+            Some(message) => Err(UnmetConditions(vec![message]).into()),
+            None => Ok(()),
         }
     }
 
     /// Adds the fast paths of `--gpu-fast-paths` that apply to this configuration to `options`.
     /// Call in the same place as [`Self::configure_speed`]. `ft_qat_start` is the superbatch of
-    /// `--ft-weight-qat-start-sb`.
+    /// `--ft-weight-qat-start-sb`, and `turned_off` the paths that the command line turns off.
     pub(crate) fn expand_fast_paths(
         &self,
         options: SpeedOptions,
         ft_qat_start: Option<u64>,
         batches_per_superbatch: usize,
+        turned_off: &[FastPath],
     ) -> fast_paths::Expansion {
         let qat_starts = fast_paths::QatStarts {
             dense_warmup: self.qat_warmup_steps,
             ft_superbatch: ft_qat_start,
             batches_per_superbatch: batches_per_superbatch as u64,
         };
-        fast_paths::expand(options, &self.fast_path_settings(), qat_starts)
+        fast_paths::expand(options, &self.fast_path_settings(), qat_starts, turned_off)
     }
 
     /// Enables the training speed options. Call after QAT, FT sampling, the integer FT forward,
@@ -615,10 +639,7 @@ impl GpuTrainer {
             paths
                 .iter()
                 .filter(|path| path.requested(&options))
-                .filter_map(|path| {
-                    let requirement = path.unmet_requirement(&settings)?;
-                    Some(format!("{} requires {requirement}", path.flag()))
-                })
+                .filter_map(|path| Self::unmet_message(*path, &settings))
                 .collect()
         };
         let mut unmet = unmet_paths(&[
@@ -626,16 +647,16 @@ impl GpuTrainer {
             FastPath::FtGradKeepNormInPost,
             FastPath::BatchDenseOptimizer,
             FastPath::FuseFtForwardPost,
-        ]);
-        if options.ft_u8_activation
-            && !(settings.dense_qat && self.ft_i8_clamp && self.king_aux_weight == 0.0)
-        {
-            unmet.push("--ft-u8-activation requires --qat dense and --ft-i8-clamp, and conflicts with --king-aux-weight above 0".into());
-        }
-        unmet.extend(unmet_paths(&[
+            FastPath::FtU8Activation,
             FastPath::L1GradFromLevels,
             FastPath::FuseLayerstackTail,
-        ]));
+        ]);
+        // Free the buffers of an earlier configuration before allocating new ones.
+        self.kept_rows = None;
+        self.ft_norm_parts = None;
+        self.dense_rows = None;
+        self.int8_gradient = None;
+        self.lazy_moments = None;
         self.dense_optimizer = options
             .batch_dense_optimizer
             .then(|| {
@@ -658,6 +679,7 @@ impl GpuTrainer {
             &mut unmet,
             self.new_dense_rows(options.ft_dense_rows.unwrap_or(0)),
         )?;
+        self.fit_gather_to_int8(options.ft_grad_gather_i8)?;
         self.int8_gradient = collect_unmet(
             &mut unmet,
             self.new_int8_gradient(options.ft_grad_gather_i8),
@@ -685,16 +707,32 @@ impl GpuTrainer {
         if let Some(schedule) = &options.ft_update_interval {
             self.set_ft_interval(schedule.at(1));
         }
-        if let Some(int8) = &self.int8_gradient {
-            println!(
-                "[train] FT gradient gather: int8, {:?} with {} columns per block, {} MiB of device memory",
-                self.partial_gather,
-                self.int8_gather_columns(),
-                int8.bytes() >> 20
-            );
-        }
         self.speed = options;
         Ok(())
+    }
+
+    /// Enables the options of `expansion`. If GPU memory runs out, leaves out the fast paths that
+    /// need the most of it, one after another, and returns what is left.
+    pub(crate) fn configure_fast_paths(
+        &mut self,
+        mut expansion: fast_paths::Expansion,
+    ) -> Result<fast_paths::Expansion, Box<dyn std::error::Error>> {
+        /// Room for what training allocates later, such as the workspace of cuBLAS.
+        const SPARE_BYTES: usize = 256 << 20;
+        loop {
+            let configured = self
+                .configure_speed(expansion.options.clone())
+                .and_then(|()| {
+                    if expansion.can_save_memory() {
+                        DeviceBuffer::<u8>::zeroed(&self.stream, SPARE_BYTES)?;
+                    }
+                    Ok(())
+                });
+            match configured {
+                Err(e) if gpu_runtime::is_out_of_memory(e.as_ref()) && expansion.save_memory() => {}
+                result => return result.map(|()| expansion),
+            }
+        }
     }
 
     /// Notes on requested options that do not act on every step of a run of `steps` optimizer
@@ -2234,21 +2272,28 @@ pub(super) mod tests {
         let ctx = crate::tests::gpu_test_context::test_cuda_context_reserving_gib(3)?;
         let requested = |t: &GpuTrainer| FastPath::ALL.map(|path| path.requested(&t.speed));
         let enable = |t: &mut GpuTrainer, ft_start| -> Result<(), Box<dyn std::error::Error>> {
-            let expansion = t.expand_fast_paths(SpeedOptions::default(), ft_start, 100);
+            let expansion = t.expand_fast_paths(SpeedOptions::default(), ft_start, 100, &[]);
             t.configure_speed(expansion.options)
         };
-        for (shape, expected) in [
-            (shape(FT_OUT, 16, 64), [true; 6]),
-            (piece_shape(FT_OUT, 16), [true; 6]),
-            (shape(FT_OUT, 24, 64), [true, true, true, true, true, false]),
-            (
-                shape(FT_OUT, 80, 64),
-                [false, false, true, true, true, true],
-            ),
-        ] {
+        for (shape, left_out, gather) in [
+            (shape(FT_OUT, 16, 64), &[][..]),
+            (piece_shape(FT_OUT, 16), &[]),
+            (shape(FT_OUT, 24, 64), &[FastPath::FuseLayerstackTail]),
+            (shape(FT_OUT, 80, 64), &[FastPath::FtGradKeepNormInPost]),
+        ]
+        .into_iter()
+        .flat_map(|(shape, left_out)| {
+            [PartialGather::Tile, PartialGather::Interleaved].map(|g| (shape, left_out, g))
+        }) {
             let mut t = integer_trainer(&ctx, shape)?;
+            t.force_gather_for_test(gather)?;
             enable(&mut t, None)?;
-            assert_eq!(requested(&t), expected, "{shape:?}");
+            let expected = FastPath::ALL.map(|path| {
+                path != FastPath::L1SkipZeroShared
+                    && (path != FastPath::FtGradGatherI8 || gather.is_interleaved())
+                    && !left_out.contains(&path)
+            });
+            assert_eq!(requested(&t), expected, "{shape:?} {gather:?}");
             assert!(t.speed_option_notes(1, 10).is_empty(), "{shape:?}");
             let batch = batch(&t);
             assert!(t.step(&batch.as_ref(), 1e-3, 0.0, LOSS)?.is_finite());
@@ -2259,7 +2304,13 @@ pub(super) mod tests {
             &LayerStackInit::default_uniform(),
         )?;
         enable(&mut t, None)?;
-        assert_eq!(requested(&t), [false, false, true, false, false, false]);
+        assert_eq!(
+            requested(&t),
+            FastPath::ALL.map(|path| matches!(
+                path,
+                FastPath::BatchDenseOptimizer | FastPath::FtLazyMoments
+            ))
+        );
         let error = t
             .configure_speed(SpeedOptions {
                 l1_skip_zero_shared: true,
@@ -2291,12 +2342,10 @@ pub(super) mod tests {
 
         let mut t = dense_qat_trainer(&ctx, shape(FT_OUT, 16, 64), FtQa::Qa255)?;
         t.configure_ft_i8(true)?;
-        let bytes = SpeedOptions {
-            ft_u8_activation: true,
-            ..Default::default()
-        };
         for (ft_start, skips) in [(None, false), (Some(1), false), (Some(2), true)] {
-            let options = t.expand_fast_paths(bytes.clone(), ft_start, 100).options;
+            let options = t
+                .expand_fast_paths(SpeedOptions::default(), ft_start, 100, &[])
+                .options;
             assert_eq!(options.l1_skip_zero_shared, skips, "{ft_start:?}");
             assert!(options.fuse_ft_forward_post && options.ft_u8_activation);
         }

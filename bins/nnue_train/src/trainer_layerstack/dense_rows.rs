@@ -2,6 +2,7 @@
 //! positions instead of the sparse index.
 use super::speed::reject_unmet;
 use super::*;
+use crate::fast_paths::FastPath;
 use crate::trainer_common::HalfGemm;
 use nnue_train::packed_indices::active_rows;
 
@@ -92,17 +93,12 @@ impl GpuTrainer {
         if count == 0 {
             return Ok(None);
         }
-        reject_unmet(&[
-            (
-                self.sampled_fp16_gradient_supported(),
-                "--ft-dense-rows requires --ft-grad-keep below 1, --ft-fp16-out, and --ft-out and --threat-width divisible by 8, and conflicts with --freeze-ft, --psqt and --precision-steps",
-            ),
-            // Every feature set has at least this many rows.
-            (
-                count <= 4096 && count.is_multiple_of(PRODUCT_ROWS),
-                &format!("--ft-dense-rows must be a multiple of {PRODUCT_ROWS} up to 4096"),
-            ),
-        ])?;
+        self.reject_unmet_path(FastPath::FtDenseRows)?;
+        // Every feature set has at least this many rows.
+        reject_unmet(&[(
+            count <= 4096 && count.is_multiple_of(PRODUCT_ROWS),
+            &format!("--ft-dense-rows must be a multiple of {PRODUCT_ROWS} up to 4096"),
+        )])?;
         let sampling = self.sampling.as_ref().expect("sampling is supported");
         let (batch, stream) = (self.ws.len_batch, &self.stream);
         let allocated = self.dense_matrix_rows(sampling.largest_ratio());

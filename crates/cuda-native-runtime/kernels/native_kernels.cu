@@ -8041,7 +8041,7 @@ extern "C" __global__ void ft_dense_rows_compact(
     }
 }
 
-// Int8 copy of the sampled FT gradient, with one scale per position over both perspectives.
+// Int8 copy of the sampled FT gradient, with one scale per 128 columns over both perspectives.
 namespace ft_grad_i8 {
 // Two FP16 magnitudes as integers. They order like the values, with infinity and NaN on top.
 __device__ __forceinline__ unsigned larger_magnitude(unsigned pair) {
@@ -8098,17 +8098,19 @@ __device__ __forceinline__ void add_rest(
 
 // Rounds the kept positions of both perspectives to `levels`, and with `dense` copies their FP16
 // rows to `slots` from the same read. With `compact` the kept positions fill the gradient rows
-// below `*used`, and the later rows and factors are stale. `level_factors` gets the sampling factor
-// times the value of one level: zero for an all-zero position, and NaN for one with a non-finite
-// value, so that every row that uses the position turns NaN. The rows of dropped positions keep old
-// levels; no index refers to them. The dynamic shared memory holds both rows of each warp's position.
+// below `*used`, and the later rows and factors are stale. `level_factors` holds
+// `pitch` positions per slab of 128 columns, and gets the sampling factor times the value of one
+// level of the slab in both perspectives: zero for an all-zero slab, and NaN for every slab of a
+// position with a non-finite value, so that all rows that use the position turn NaN. The rows of
+// dropped positions keep old levels; no index refers to them. The dynamic shared memory holds both
+// rows of each warp's position.
 extern "C" __global__ void ft_grad_i8_compact(
     const __half* stm, unsigned long long, const __half* nstm, unsigned long long,
     signed char* stm_levels, unsigned long long, signed char* nstm_levels, unsigned long long,
     const float* factors, unsigned long long, float* level_factors, unsigned long long,
     __half* stm_rows, unsigned long long, __half* nstm_rows, unsigned long long,
     const unsigned* slots, unsigned long long, const unsigned* used, unsigned long long,
-    unsigned batch, unsigned rows, unsigned dense, unsigned compact) {
+    unsigned batch, unsigned rows, unsigned dense, unsigned compact, unsigned pitch) {
     extern __shared__ uint2 staged[];
     const unsigned warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     const unsigned i = blockIdx.x * (blockDim.x / 32) + warp;
@@ -8131,18 +8133,35 @@ extern "C" __global__ void ft_grad_i8_compact(
 #pragma unroll
     for (int d = 16; d; d /= 2) largest = max(largest, __shfl_xor_sync(0xffffffffU, largest, d));
     const bool finite = largest < 0x7c00U;
-    const float maximum = __half2float(__ushort_as_half(static_cast<unsigned short>(largest)));
-    const float scale = finite && largest ? 127.f / maximum : 0.f;
+    // Keep non-finite propagation position-wide. Each lane owns the same four
+    // columns in both perspectives, including in the last, possibly short slab.
+    const auto base = partial_ft_row_offset(i, rows);
+    for (unsigned start = 0; start < words; start += 32) {
+        const unsigned w = start + lane;
+        const uint2 x = w < words ? staged[2 * warp * words + w] : uint2{};
+        const uint2 y = w < words ? staged[(2 * warp + 1) * words + w] : uint2{};
+        auto magnitude = [](uint2 pair) {
+            return max(ft_grad_i8::larger_magnitude(pair.x), ft_grad_i8::larger_magnitude(pair.y));
+        };
+        unsigned peak = max(magnitude(x), magnitude(y));
+#if __CUDA_ARCH__ >= 800
+        peak = __reduce_max_sync(0xffffffffU, peak);
+#else
 #pragma unroll
-    for (unsigned side = 0; side < 2; ++side) {
-        const auto to = reinterpret_cast<unsigned*>((side ? nstm_levels : stm_levels) + partial_ft_row_offset(i, rows));
-        const uint2* stage = staged + (2 * warp + side) * words;
-        for (unsigned w = lane; w < words; w += 32) {
-            const uint2 x = stage[w];
-            to[w] = finite ? ft_grad_i8::two_levels(x.x, scale) | ft_grad_i8::two_levels(x.y, scale) << 16 : 0U;
+        for (int d = 16; d; d /= 2) peak = max(peak, __shfl_xor_sync(0xffffffffU, peak, d));
+#endif
+        const float maximum = __half2float(__ushort_as_half(static_cast<unsigned short>(peak)));
+        const float scale = finite && peak ? 127.f / maximum : 0.f;
+        auto pack = [&](uint2 v) {
+            return finite ? ft_grad_i8::two_levels(v.x, scale) | ft_grad_i8::two_levels(v.y, scale) << 16 : 0U;
+        };
+        if (w < words) {
+            reinterpret_cast<unsigned*>(stm_levels + base)[w] = pack(x);
+            reinterpret_cast<unsigned*>(nstm_levels + base)[w] = pack(y);
         }
+        if (lane == 0) level_factors[(start / 32) * static_cast<unsigned long long>(pitch) + i] =
+            finite ? factors[i] * (maximum / 127.f) : __uint_as_float(0x7fc00000U);
     }
-    if (lane == 0) level_factors[i] = finite ? factors[i] * (maximum / 127.f) : __uint_as_float(0x7fc00000U);
 }
 
 // `ft_gather_interleaved_tile` for the levels of `ft_grad_i8_compact`; a thread handles four
@@ -8155,7 +8174,7 @@ extern "C" __global__ void ft_gather_interleaved_i8(
     float* result, unsigned long long, const unsigned* active, unsigned long long,
     const float* level_factors, unsigned long long, const unsigned* window_rows, unsigned long long,
     unsigned first, unsigned features, unsigned rows, unsigned width, float scale,
-    unsigned window, unsigned tile
+    unsigned window, unsigned tile, unsigned pitch
 ) {
     const unsigned span = 4 * blockDim.x;
     const unsigned tiles = (width + span - 1) / span;
@@ -8164,6 +8183,9 @@ extern "C" __global__ void ft_gather_interleaved_i8(
     if (feature >= features || c >= width) return;
     const unsigned f = first + feature;
     const unsigned col = c >= width / 2 ? c + (rows - width) / 2 : c;
+    // Partial Threat rows skip columns between their two halves. Index the slab
+    // by the source column, with a fixed stride even for a short final batch.
+    level_factors += (col / 128U) * static_cast<unsigned long long>(pitch);
     ft_grad_i8::Columns x{stm + col, sp, so[f], so[f + 1]}, y{nstm + col, np, no[f], no[f + 1]};
     const bool add = window && ft_window_adds(window_rows, f);
     if (x.next == x.end && y.next == y.end && (add || !active[f])) return;
