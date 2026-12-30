@@ -34,6 +34,7 @@ use std::time::Duration;
 use crate::packed_indices::{IndexAllocator, PackedIndices, PageableIndices, active_rows};
 use shogi_features::progress_kpabs::ShogiProgressKPAbs;
 use shogi_features::{FeatureSetSpec, kingrank9_bucket_board};
+use shogi_format::packed_sfen::FeatureBoard;
 use shogi_format::{HCPE_RECORD_BYTES, HuffmanCodedPosAndEval, PackedSfenValue, ShogiBoard};
 
 /// PSV record size in bytes (`shogi_format::PackedSfenValue` is a fixed
@@ -1320,6 +1321,14 @@ impl Batch {
         board: &ShogiBoard,
         active_hist: Option<&mut [u64]>,
     ) -> io::Result<bool> {
+        self.push_features(board.feature_board(), active_hist)
+    }
+
+    fn push_features(
+        &mut self,
+        input: FeatureBoard<'_>,
+        active_hist: Option<&mut [u64]>,
+    ) -> io::Result<bool> {
         if self.n_positions >= self.batch_size {
             return Ok(false);
         }
@@ -1342,7 +1351,7 @@ impl Batch {
             score: &mut self.score[bi],
             wdl: &mut self.wdl[bi],
         }
-        .write(self.feature_set, board)?;
+        .write_features(self.feature_set, input)?;
         if let Some(packed) = &mut self.packed {
             packed.commit_row(bi, written)?;
         }
@@ -1434,10 +1443,16 @@ impl BatchRow<'_> {
     /// 特徴・score・wdl を書き、実 active 数を返す。`max_active` を超えたら `Err`。
     #[inline(always)]
     pub(crate) fn write(self, spec: FeatureSetSpec, board: &ShogiBoard) -> io::Result<usize> {
+        self.write_features(spec, board.feature_board())
+    }
+
+    #[inline(always)]
+    fn write_features(self, spec: FeatureSetSpec, input: FeatureBoard<'_>) -> io::Result<usize> {
+        let board = input.board();
         let max_active = self.stm_indices.len();
         // `extract_active_features` は **実 active 数** を返す (cap 越えは書き込み
         // しないが戻り値には反映)。
-        let written = spec.extract_active_features(board, self.stm_indices, self.nstm_indices);
+        let written = spec.extract_feature_board(input, self.stm_indices, self.nstm_indices);
         if written > max_active {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -4006,30 +4021,39 @@ impl BucketedPrefetchedLoader {
                                 )
                             })
                         };
-                        let board = if independent_sampling {
-                            match BucketSampling::sample_independent_and_decode(
-                                &bucket_samplings,
-                                &record,
-                                decode,
-                            ) {
-                                Ok(Some(board)) => board,
-                                Ok(None) => continue,
-                                Err(e) => {
-                                    failure = Some(e);
-                                    break;
-                                }
-                            }
+                        let (indexed, plain);
+                        let input = if let TeacherRecord::Psv(psv) = &record.record.record
+                            && !independent_sampling
+                        {
+                            indexed = psv.decode_indexed();
+                            indexed.features()
                         } else {
-                            match decode() {
-                                Ok(board) => board,
-                                Err(e) => {
-                                    failure = Some(e);
-                                    break;
+                            plain = if independent_sampling {
+                                match BucketSampling::sample_independent_and_decode(
+                                    &bucket_samplings,
+                                    &record,
+                                    decode,
+                                ) {
+                                    Ok(Some(board)) => board,
+                                    Ok(None) => continue,
+                                    Err(e) => {
+                                        failure = Some(e);
+                                        break;
+                                    }
                                 }
-                            }
+                            } else {
+                                match decode() {
+                                    Ok(board) => board,
+                                    Err(e) => {
+                                        failure = Some(e);
+                                        break;
+                                    }
+                                }
+                            };
+                            plain.feature_board()
                         };
-                        let bucket =
-                            compute_bucket.then(|| bucket_mode.bucket_board(&board, num_buckets));
+                        let bucket = compute_bucket
+                            .then(|| bucket_mode.bucket_board(input.board(), num_buckets));
                         if bucket_filter && !independent_sampling {
                             match BucketSampling::finish_candidate(
                                 &bucket_samplings,
@@ -4044,7 +4068,7 @@ impl BucketedPrefetchedLoader {
                                 }
                             }
                         }
-                        match batch.push_decoded_counting(&board, local_hist.as_deref_mut()) {
+                        match batch.push_features(input, local_hist.as_deref_mut()) {
                             Ok(pushed) => {
                                 debug_assert!(
                                     pushed,

@@ -82,7 +82,7 @@ const fn build_lut<const N: usize>(hand: bool) -> [Entry; N] {
 static BOARD: [Entry; 256] = build_lut(false);
 const HAND: [Entry; 128] = build_lut(true);
 
-const RUN_BITS: u32 = 12;
+const RUN_BITS: u32 = 10;
 const RUN_SQUARES: usize = 4;
 
 /// `RUN_BITS` bit に収まる連続したマス。次の読み位置が駒の読み込みを待たずに決まるよう、
@@ -117,6 +117,95 @@ static BOARD_RUNS: Runs = {
     }
     table
 };
+
+// 駒種と色の組の順位。玉は最後に置いて数から除く。
+const GROUPS: usize = BOARD_PIECE_TYPES.len() * 2;
+const _: () = assert!(GROUPS + 2 <= 32);
+const GROUP: [[u8; 2]; 16] = {
+    let mut table = [[GROUPS as u8; 2]; 16];
+    let mut i = 0;
+    while i < BOARD_PIECE_TYPES.len() {
+        table[BOARD_PIECE_TYPES[i] as usize] = [i as u8 * 2, i as u8 * 2 + 1];
+        i += 1;
+    }
+    table
+};
+
+// 先頭位置は「自分より前の組の駒の数」。1 駒の寄与はそれ以降の
+// 全ての組に +1。各 byte の合計は最大 81 で隣へ桁上がりしない。
+const fn contribution(piece: Piece) -> [u64; 4] {
+    let group = GROUP[piece.piece_type as usize][piece.color as usize] as usize;
+    let mut result = [0; 4];
+    let mut i = group + 1;
+    while i <= GROUPS {
+        result[i / 8] |= 1u64 << (8 * (i % 8));
+        i += 1;
+    }
+    result
+}
+
+#[inline(always)]
+const fn add_offsets(dst: &mut [u64; 4], src: &[u64; 4]) {
+    let mut i = 0;
+    while i < 4 {
+        dst[i] = dst[i].wrapping_add(src[i]);
+        i += 1;
+    }
+}
+
+// 10 bit ごとの表を 32 KiB に収める。玉は PSV で別に符号化され、
+// 盤の復号後に挿入しても他の駒の相対順は変わらない。
+static RUN_OFFSETS: [[u64; 4]; 1 << RUN_BITS] = {
+    let mut offsets = [[0; 4]; 1 << RUN_BITS];
+    let mut i = 0;
+    while i < offsets.len() {
+        let mut j = 0;
+        while j < (BOARD_RUNS.lengths[i] >> 4) as usize {
+            add_offsets(&mut offsets[i], &contribution(BOARD_RUNS.pieces[i][j]));
+            j += 1;
+        }
+        i += 1;
+    }
+    offsets
+};
+
+static LAST_OFFSETS: [[u64; 4]; 256] = {
+    let mut table = [[0; 4]; 256];
+    let mut i = 0;
+    while i < 256 {
+        table[i] = contribution(BOARD[i].piece);
+        i += 1;
+    }
+    table
+};
+
+/// 復号した盤と、その盤だけに有効な特徴順の先頭位置。
+pub struct IndexedBoard {
+    board: ShogiBoard,
+    offsets: [u8; 32],
+}
+
+/// 特徴を列挙する間は盤を変更できない。
+#[derive(Clone, Copy)]
+pub struct FeatureBoard<'a> {
+    board: &'a ShogiBoard,
+    offsets: Option<&'a [u8; 32]>,
+}
+
+impl IndexedBoard {
+    pub fn features(&self) -> FeatureBoard<'_> {
+        FeatureBoard {
+            board: &self.board,
+            offsets: Some(&self.offsets),
+        }
+    }
+}
+
+impl<'a> FeatureBoard<'a> {
+    pub fn board(self) -> &'a ShogiBoard {
+        self.board
+    }
+}
 
 /// 手駒の符号。`slot` は 色 × 7 + 駒種で、駒箱の駒は `count` が 0。
 #[derive(Clone, Copy)]
@@ -372,9 +461,32 @@ impl PackedSfenValue {
         ShogiBoard::from_packed_sfen(self)
     }
 
+    /// 盤駒の特徴を並べるための先頭位置も復号と同時に求める。
+    pub fn decode_indexed(&self) -> IndexedBoard {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: 実行 CPU が AVX2 をサポートすることを確認した。
+            return unsafe { self.decode_indexed_avx2() };
+        }
+        self.decode_indexed_inner()
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    fn decode_indexed_avx2(&self) -> IndexedBoard {
+        self.decode_indexed_inner()
+    }
+
+    #[inline(always)]
+    fn decode_indexed_inner(&self) -> IndexedBoard {
+        let mut offsets = [0; 32];
+        let board = ShogiBoard::unpack::<true, true>(self, &mut offsets);
+        IndexedBoard { board, offsets }
+    }
+
     /// 手駒を空のままにして、盤面・玉・手番などだけをデコードする
     pub fn decode_without_hands(&self) -> ShogiBoard {
-        ShogiBoard::unpack::<false>(self)
+        ShogiBoard::unpack::<false, false>(self, &mut [0; 32])
     }
 }
 
@@ -427,10 +539,14 @@ impl Default for ShogiBoard {
 impl ShogiBoard {
     /// PackedSfenValue からデコード
     pub fn from_packed_sfen(psv: &PackedSfenValue) -> Self {
-        Self::unpack::<true>(psv)
+        Self::unpack::<true, false>(psv, &mut [0; 32])
     }
 
-    fn unpack<const HANDS: bool>(psv: &PackedSfenValue) -> Self {
+    #[inline(always)]
+    fn unpack<const HANDS: bool, const INDEX: bool>(
+        psv: &PackedSfenValue,
+        offsets: &mut [u8; 32],
+    ) -> Self {
         let mut board = ShogiBoard {
             score: psv.score(),
             result: psv.game_result(),
@@ -456,12 +572,16 @@ impl ShogiBoard {
             usize::from(first_king < 81) + usize::from(last_king < 81 && last_king != first_king);
         let mut bits = PackedBits::new(psv.sfen(), 15);
         let mut sq = kings;
+        let mut totals = [0u64; 4];
         const RUNS_PER_WINDOW: usize = (PackedBits::WINDOW / RUN_BITS) as usize;
         while sq + RUNS_PER_WINDOW * RUN_SQUARES <= 81 {
             let mut window = bits.window();
             for _ in 0..RUNS_PER_WINDOW {
                 let index = (window as usize) & ((1 << RUN_BITS) - 1);
                 let lengths = BOARD_RUNS.lengths[index];
+                if INDEX {
+                    add_offsets(&mut totals, &RUN_OFFSETS[index]);
+                }
                 board.board[sq..sq + RUN_SQUARES].copy_from_slice(&BOARD_RUNS.pieces[index]);
                 window >>= lengths & 15;
                 bits.cursor += usize::from(lengths & 15);
@@ -471,16 +591,29 @@ impl ShogiBoard {
         while sq + RUN_SQUARES <= 81 {
             let index = (bits.window() as usize) & ((1 << RUN_BITS) - 1);
             let lengths = BOARD_RUNS.lengths[index];
+            if INDEX {
+                add_offsets(&mut totals, &RUN_OFFSETS[index]);
+            }
             board.board[sq..sq + RUN_SQUARES].copy_from_slice(&BOARD_RUNS.pieces[index]);
             bits.cursor += usize::from(lengths & 15);
             sq += usize::from(lengths >> 4);
         }
         // 続く手駒の符号を盤のマスとして読まないよう、残りは 1 マスずつ読む。
         while sq < 81 {
-            let entry = &BOARD[(bits.window() as usize) & 255];
+            let index = (bits.window() as usize) & 255;
+            let entry = &BOARD[index];
             board.board[sq] = entry.piece;
+            if INDEX {
+                add_offsets(&mut totals, &LAST_OFFSETS[index]);
+            }
             bits.cursor += usize::from(entry.bits);
             sq += 1;
+        }
+        // 各 byte の合計は 81 以下なので隣の組への桁上がりはない。
+        if INDEX {
+            for (out, word) in offsets.as_chunks_mut::<8>().0.iter_mut().zip(totals) {
+                *out = word.to_le_bytes();
+            }
         }
         if kings > 0 {
             board.board.copy_within(kings..first_king + kings, 0);
@@ -595,39 +728,45 @@ impl ShogiBoard {
     /// `f(何番目か, 駒, マス)` へ渡し、駒の数を返す。`f` の呼び出しはマスの昇順で、
     /// 並びは「何番目か」が表す。
     #[inline(always)]
-    pub fn place_board_pieces<F: FnMut(usize, Piece, Square)>(&self, mut f: F) -> usize {
-        // 駒種と色の組の順位。玉は最後に置いて数から除く。
-        const GROUPS: usize = BOARD_PIECE_TYPES.len() * 2;
-        const GROUP: [[u8; 2]; 16] = {
-            let mut table = [[GROUPS as u8; 2]; 16];
-            let mut i = 0;
-            while i < BOARD_PIECE_TYPES.len() {
-                table[BOARD_PIECE_TYPES[i] as usize] = [i as u8 * 2, i as u8 * 2 + 1];
-                i += 1;
-            }
-            table
-        };
+    pub fn place_board_pieces<F: FnMut(usize, Piece, Square)>(&self, f: F) -> usize {
+        self.feature_board().place_board_pieces(f)
+    }
+
+    pub fn feature_board(&self) -> FeatureBoard<'_> {
+        FeatureBoard {
+            board: self,
+            offsets: None,
+        }
+    }
+}
+
+impl FeatureBoard<'_> {
+    /// 盤面の復号時に先頭位置を求めたときは、駒の数を調べる走査を省く。
+    #[inline(always)]
+    pub fn place_board_pieces(self, mut f: impl FnMut(usize, Piece, Square)) -> usize {
+        let board = self.board;
         let group =
             |piece: Piece| usize::from(GROUP[piece.piece_type as usize & 15][piece.color as usize]);
-        let occupied = self.occupied_squares();
-        // 番号の大きい組へ 1 つずらして数え、累積すると各組の先頭になる。
-        const {
-            assert!(GROUPS + 2 <= 32);
-        }
-        let mut starts = [0u8; 32];
-        for_each_bit(occupied, |sq| starts[group(self.board[sq]) + 1] += 1);
-        // 各 byte の累積和は最大 81。桁上がりがないので、下位から
-        // 8 組ずつ同時に足し、最後の byte だけを次の組へ繰り越せる。
-        let mut carry = 0u64;
-        for group in starts.as_chunks_mut::<8>().0 {
-            let counts = u64::from_le_bytes(*group);
-            let prefix = (counts + carry).wrapping_mul(0x0101_0101_0101_0101);
-            *group = prefix.to_le_bytes();
-            carry = prefix >> 56;
-        }
+        let occupied = board.occupied_squares();
+        let mut starts = if let Some(offsets) = self.offsets {
+            *offsets
+        } else {
+            let mut starts = [0u8; 32];
+            for_each_bit(occupied, |sq| starts[group(board.board[sq]) + 1] += 1);
+            // 各 byte の累積和は最大 81。桁上がりがないので、下位から
+            // 8 組ずつ同時に足し、最後の byte だけを次の組へ繰り越せる。
+            let mut carry = 0u64;
+            for group in starts.as_chunks_mut::<8>().0 {
+                let counts = u64::from_le_bytes(*group);
+                let prefix = (counts + carry).wrapping_mul(0x0101_0101_0101_0101);
+                *group = prefix.to_le_bytes();
+                carry = prefix >> 56;
+            }
+            starts
+        };
         let pieces = usize::from(starts[GROUPS]);
         for_each_bit(occupied, |sq| {
-            let piece = self.board[sq];
+            let piece = board.board[sq];
             let group = group(piece);
             if group < GROUPS {
                 f(usize::from(starts[group]), piece, Square(sq as u8));
@@ -636,7 +775,9 @@ impl ShogiBoard {
         });
         pieces
     }
+}
 
+impl ShogiBoard {
     /// 盤上の駒 (玉以外) を `BOARD_PIECE_TYPES` の順 × 先手・後手 × マスの昇順で
     /// `f(駒, マス)` へ渡す。`pieces(color, pt)` を同じ順に 26 回呼ぶのと同じ列になる。
     #[inline]
@@ -774,6 +915,19 @@ mod tests {
 
     fn assert_decode_matches_reference(psv: &PackedSfenValue) {
         let fast = psv.decode();
+        let decoded = psv.decode_indexed();
+        let portable = psv.decode_indexed_inner();
+        assert_eq!(decoded.offsets, portable.offsets);
+        assert_eq!(decoded.board.board, portable.board.board);
+        let prepared = decoded.features();
+        assert_eq!(fast.board, prepared.board().board);
+        assert_eq!(fast.black_hand.counts, prepared.board().black_hand.counts);
+        assert_eq!(fast.white_hand.counts, prepared.board().white_hand.counts);
+        let mut a = Vec::new();
+        let mut b = Vec::new();
+        let n = fast.place_board_pieces(|i, p, s| a.push((i, p, s)));
+        assert_eq!(n, prepared.place_board_pieces(|i, p, s| b.push((i, p, s))));
+        assert_eq!(a, b);
         let slow = legacy_from_packed_sfen(psv);
         assert_eq!(fast.board, slow.board);
         assert_eq!(fast.black_hand.counts, slow.black_hand.counts);
