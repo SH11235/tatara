@@ -1307,6 +1307,45 @@ impl ThreatIndexer {
         board: &ShogiBoard,
         stm: Color,
         nstm: Color,
+        f: F,
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx512vbmi")
+            && std::is_x86_feature_detected!("avx512vl")
+            && std::is_x86_feature_detected!("avx512bw")
+            && std::is_x86_feature_detected!("popcnt")
+        {
+            // SAFETY: 上で必要な命令セットを確認済み。
+            return unsafe { self.vector_pairs::<DEFENDED, F>(board, stm, nstm, f) };
+        }
+        // SAFETY: SIMD の分岐を含まない。
+        unsafe { self.candidate_pairs::<DEFENDED, false, F>(board, stm, nstm, f) }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx512vbmi,avx512vl,avx512bw,popcnt")]
+    fn vector_pairs<const DEFENDED: bool, F: FnMut(bool, usize, usize)>(
+        &self,
+        board: &ShogiBoard,
+        stm: Color,
+        nstm: Color,
+        f: F,
+    ) {
+        // SAFETY: この関数の target_feature が SIMD の前提を満たす。
+        unsafe { self.candidate_pairs::<DEFENDED, true, F>(board, stm, nstm, f) }
+    }
+
+    /// SAFETY: VECTOR のときは vector_pairs の命令セットが必要。
+    #[inline(always)]
+    unsafe fn candidate_pairs<
+        const DEFENDED: bool,
+        const VECTOR: bool,
+        F: FnMut(bool, usize, usize),
+    >(
+        &self,
+        board: &ShogiBoard,
+        stm: Color,
+        nstm: Color,
         mut f: F,
     ) {
         let stm_king = board.king_square(stm);
@@ -1332,6 +1371,18 @@ impl ThreatIndexer {
         }
 
         let (codes, occupied, candidates) = attack_board(board);
+        #[cfg(target_arch = "x86_64")]
+        use std::arch::x86_64::*;
+        #[cfg(target_arch = "x86_64")]
+        let tables = VECTOR.then(|| {
+            // SAFETY: codes の前半と後半を 64 byte ずつ読む。
+            unsafe {
+                (
+                    _mm512_loadu_si512(codes.as_ptr().cast()),
+                    _mm512_loadu_si512(codes.as_ptr().add(64).cast()),
+                )
+            }
+        });
         let occupied = [occupied, occupied.reverse_bits()];
         let code_at = |sq: usize| usize::from(codes[sq & 127]);
         let lists = &*ATTACK_LISTS;
@@ -1350,6 +1401,44 @@ impl ThreatIndexer {
                 } = lists.ranges[code][from];
                 // 相手のいない方向は次の書き込みで上書きし、分岐を避ける。
                 if !is_slider(code) {
+                    #[cfg(target_arch = "x86_64")]
+                    if let Some((lo, hi)) = tables {
+                        // 駒番号表から 6 方向を同時に引き、駒のある方向を元の順で詰める。
+                        // SAFETY: VECTOR の命令セットを確認済み。8 組の領域を確保し、
+                        // 未使用分は次の駒で上書きする。x86 の下位 16 bit が駒番号。
+                        let dest = &mut edges[count..count + 8];
+                        unsafe {
+                            let [a, b, c, d, e, f] = destinations;
+                            let idx =
+                                _mm_cvtsi64_si128(i64::from_le_bytes([a, b, c, d, e, f, 0, 0]));
+                            let pieces =
+                                _mm512_permutex2var_epi8(lo, _mm512_castsi128_si512(idx), hi);
+                            let mask = (_mm_cmpgt_epi8_mask(
+                                _mm512_castsi512_si128(pieces),
+                                _mm_setzero_si128(),
+                            ) & 63) as u8;
+                            let base = _mm256_set1_epi32((i32::from(start) << 16) | code as i32);
+                            let indices = _mm256_add_epi32(
+                                base,
+                                _mm256_setr_epi32(
+                                    0,
+                                    1 << 16,
+                                    2 << 16,
+                                    3 << 16,
+                                    4 << 16,
+                                    5 << 16,
+                                    0,
+                                    0,
+                                ),
+                            );
+                            _mm256_storeu_si256(
+                                dest.as_mut_ptr().cast(),
+                                _mm256_maskz_compress_epi32(mask, indices),
+                            );
+                            count += mask.count_ones() as usize;
+                        }
+                        continue;
+                    }
                     for (i, to) in destinations.into_iter().enumerate() {
                         edges[count].write([code as u16, start + i as u16]);
                         count += usize::from(code_at(usize::from(to)) != 0);
@@ -1950,6 +2039,36 @@ mod tests {
                     "{profile:?} {stm:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn candidate_order_matches_scalar_including_inactive_edges() {
+        fn compare<const DEFENDED: bool>(indexer: &ThreatIndexer, board: &ShogiBoard) {
+            let stm = board.side_to_move;
+            let mut expected = Vec::new();
+            let mut actual = Vec::new();
+            // SAFETY: VECTOR=false では拡張命令を使わない。
+            unsafe {
+                indexer.candidate_pairs::<DEFENDED, false, _>(
+                    board,
+                    stm,
+                    stm.opponent(),
+                    |active, s, n| expected.push((active, s, n)),
+                );
+            }
+            indexer.for_each_candidate_pair::<DEFENDED, _>(
+                board,
+                stm,
+                stm.opponent(),
+                |active, s, n| actual.push((active, s, n)),
+            );
+            assert_eq!(actual, expected);
+        }
+        let indexer = ThreatIndexer::shared(ThreatProfile::CenterSymDedup);
+        for board in random_boards().take(4096) {
+            compare::<false>(indexer, &board);
+            compare::<true>(indexer, &board);
         }
     }
 
