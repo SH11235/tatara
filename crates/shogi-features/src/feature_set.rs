@@ -961,6 +961,17 @@ impl FeatureSetSpec {
         stm_out: &mut [i32],
         nstm_out: &mut [i32],
     ) -> usize {
+        self.extract_feature_board(board.feature_board(), stm_out, nstm_out)
+    }
+
+    /// PSV の復号時に求めた盤駒の先頭位置があれば再利用する。
+    pub fn extract_feature_board(
+        &self,
+        input: shogi_format::packed_sfen::FeatureBoard<'_>,
+        stm_out: &mut [i32],
+        nstm_out: &mut [i32],
+    ) -> usize {
+        let board = input.board();
         debug_assert_eq!(stm_out.len(), nstm_out.len());
 
         if let Some(config) = self.effect_bucket_config {
@@ -996,7 +1007,7 @@ impl FeatureSetSpec {
             (base, &BOARD_PLANES[perspective as usize], squares)
         });
         if board.occupied_squares().count_ones() as usize <= cap {
-            count = board.place_board_pieces(|at, piece, sq| {
+            count = input.place_board_pieces(|at, piece, sq| {
                 let [stm_row, nstm_row] = rows.map(|(base, planes, squares)| {
                     let plane = planes[piece.piece_type as usize][piece.color as usize];
                     base + i32::from(plane) + i32::from(squares[sq.index()])

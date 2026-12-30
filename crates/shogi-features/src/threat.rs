@@ -797,9 +797,10 @@ fn piece_code(piece: Piece) -> usize {
     piece.piece_type as usize * 2 + piece.color as usize
 }
 
-/// 駒の番号 ([`piece_code`]) と占有マスクを同じ走査で作る。81 以降の駒番号は 0。
+/// 駒の番号 ([`piece_code`])、占有マスク、攻め駒の候補を同じ走査で作る。81 以降の駒番号は 0。
+/// 候補は、利き先に駒がある玉以外の駒を必ず含む。利き先に駒の無い駒も混ざる。
 #[inline(always)]
-fn attack_board(board: &ShogiBoard) -> ([u8; 128], u128) {
+fn attack_board(board: &ShogiBoard) -> ([u8; 128], u128, u128) {
     let mut codes = [0u8; 128];
     #[cfg(target_arch = "x86_64")]
     {
@@ -810,6 +811,9 @@ fn attack_board(board: &ShogiBoard) -> ([u8; 128], u128) {
             assert!(std::mem::offset_of!(Piece, color) == 1);
         }
         let mut occupied = 0u128;
+        let mut black = 0u128;
+        let mut white = 0u128;
+        let mut kings = 0u128;
         // SAFETY: x86_64 の SSE2。16 マスずつ先頭 80 マスだけを読み書きする。
         // 各 16 bit の上位 byte に 2 * 駒種 + 色を作り、16 マスをまとめて詰める。
         unsafe {
@@ -822,18 +826,39 @@ fn attack_board(board: &ShogiBoard) -> ([u8; 128], u128) {
                 _mm_storeu_si128(codes.as_mut_ptr().add(i).cast(), packed);
                 let active = _mm_cmpgt_epi8(packed, _mm_set1_epi8(1));
                 occupied |= (_mm_movemask_epi8(active) as u128) << i;
+                let at = |code: u8| {
+                    (_mm_movemask_epi8(_mm_cmpeq_epi8(packed, _mm_set1_epi8(code as i8))) as u128)
+                        << i
+                };
+                black |= at(PieceType::Pawn as u8 * 2);
+                white |= at(PieceType::Pawn as u8 * 2 + 1);
+                let kind = _mm_and_si128(packed, _mm_set1_epi8(-2));
+                kings |= (_mm_movemask_epi8(_mm_cmpeq_epi8(
+                    kind,
+                    _mm_set1_epi8(PieceType::King as i8 * 2),
+                )) as u128)
+                    << i;
             }
         }
         codes[80] = piece_code(board.board[80]) as u8;
         occupied |= u128::from(board.board[80].is_some()) << 80;
-        (codes, occupied)
+        black |= u128::from(codes[80] == PieceType::Pawn as u8 * 2) << 80;
+        white |= u128::from(codes[80] == PieceType::Pawn as u8 * 2 + 1) << 80;
+        kings |= u128::from(board.board[80].piece_type == PieceType::King) << 80;
+        // 玉は遮蔽物に残す。歩は前に駒があるものだけを攻め駒の走査に回す。
+        const TOP: u128 = ((1u128 << 81) - 1) / 511;
+        let attacks = (occupied & !(black | white | kings))
+            | (black & (occupied << 1) & !TOP)
+            | (white & (occupied >> 1) & !(TOP << 8));
+        (codes, occupied, attacks)
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
         for (code, &piece) in codes.iter_mut().zip(&board.board) {
             *code = piece_code(piece) as u8;
         }
-        (codes, board.occupied_squares())
+        let occupied = board.occupied_squares();
+        (codes, occupied, occupied)
     }
 }
 
@@ -1306,7 +1331,7 @@ impl ThreatIndexer {
             }
         }
 
-        let (codes, occupied) = attack_board(board);
+        let (codes, occupied, candidates) = attack_board(board);
         let occupied = [occupied, occupied.reverse_bits()];
         let code_at = |sq: usize| usize::from(codes[sq & 127]);
         let lists = &*ATTACK_LISTS;
@@ -1314,7 +1339,7 @@ impl ThreatIndexer {
         // 1 マスにつき利きは最大 8 方向。
         let mut edges = [std::mem::MaybeUninit::<[u16; 2]>::uninit(); 81 * 8 + 1];
         let mut count = 0;
-        for (mut attackers, offset) in [(occupied[0] as u64, 0), ((occupied[0] >> 64) as u64, 64)] {
+        for (mut attackers, offset) in [(candidates as u64, 0), ((candidates >> 64) as u64, 64)] {
             while attackers != 0 {
                 let from = offset + attackers.trailing_zeros() as usize;
                 attackers &= attackers - 1;
@@ -1594,7 +1619,20 @@ mod tests {
     #[test]
     fn attack_board_matches_piece_codes() {
         for board in random_boards().take(1000) {
-            let (codes, mask) = attack_board(&board);
+            let (codes, mask, candidates) = attack_board(&board);
+            for (i, p) in board.board.iter().enumerate() {
+                if !p.is_none() && (candidates >> i) & 1 == 0 {
+                    let mut hit = false;
+                    walk_attacks::<false, _, _>(
+                        p.piece_type,
+                        p.color,
+                        Square(i as u8),
+                        &mut |to| hit |= board.board[to.index()].is_some(),
+                        |_| false,
+                    );
+                    assert!(!hit);
+                }
+            }
             assert_eq!(mask, board.occupied_squares());
             for (&piece, &code) in board.board.iter().zip(&codes) {
                 assert_eq!(piece_code(piece), usize::from(code));
