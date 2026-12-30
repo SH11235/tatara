@@ -747,10 +747,18 @@ const REVERSED_SQUARE: u8 = 127;
 
 const RAY_STEP_SHIFT: u32 = 12;
 
+#[derive(Clone, Copy)]
+struct AttackSpan {
+    /// [`is_slider`] の駒なら `rays`、他の駒なら `targets` の先頭。
+    start: u16,
+    /// [`is_slider`] の駒は先頭の要素に `rays` の本数を持つ。他の駒の利き先は最大 6 マスで、
+    /// 余りの 127 は [`attack_board`] の駒番号が常に 0 の位置を指す。
+    destinations: [u8; 6],
+}
+
 struct AttackLists {
-    /// 駒の番号 ([`piece_code`]) とマスから、[`is_slider`] の駒なら `rays`、他の駒なら
-    /// `targets` の範囲を引く。玉と空マスは空の範囲。
-    ranges: [[[u16; 2]; 81]; NUM_PIECE_CODES],
+    /// 駒の番号 ([`piece_code`]) とマスから利きの範囲を引く。玉と空マスは空の範囲。
+    ranges: Box<[[AttackSpan; 81]]>,
     rays: Vec<AttackRay>,
     targets: Vec<AttackTarget>,
 }
@@ -787,6 +795,46 @@ fn piece_of_code(code: usize) -> Piece {
 #[inline]
 fn piece_code(piece: Piece) -> usize {
     piece.piece_type as usize * 2 + piece.color as usize
+}
+
+/// 駒の番号 ([`piece_code`]) と占有マスクを同じ走査で作る。81 以降の駒番号は 0。
+#[inline(always)]
+fn attack_board(board: &ShogiBoard) -> ([u8; 128], u128) {
+    let mut codes = [0u8; 128];
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::*;
+        const {
+            assert!(size_of::<Piece>() == 2);
+            assert!(std::mem::offset_of!(Piece, piece_type) == 0);
+            assert!(std::mem::offset_of!(Piece, color) == 1);
+        }
+        let mut occupied = 0u128;
+        // SAFETY: x86_64 の SSE2。16 マスずつ先頭 80 マスだけを読み書きする。
+        // 各 16 bit の上位 byte に 2 * 駒種 + 色を作り、16 マスをまとめて詰める。
+        unsafe {
+            let load = |i| {
+                let raw = _mm_loadu_si128(board.board.as_ptr().add(i).cast());
+                _mm_srli_epi16::<8>(_mm_mullo_epi16(raw, _mm_set1_epi16(0x201)))
+            };
+            for i in (0..80).step_by(16) {
+                let packed = _mm_packus_epi16(load(i), load(i + 8));
+                _mm_storeu_si128(codes.as_mut_ptr().add(i).cast(), packed);
+                let active = _mm_cmpgt_epi8(packed, _mm_set1_epi8(1));
+                occupied |= (_mm_movemask_epi8(active) as u128) << i;
+            }
+        }
+        codes[80] = piece_code(board.board[80]) as u8;
+        occupied |= u128::from(board.board[80].is_some()) << 80;
+        (codes, occupied)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        for (code, &piece) in codes.iter_mut().zip(&board.board) {
+            *code = piece_code(piece) as u8;
+        }
+        (codes, board.occupied_squares())
+    }
 }
 
 static ATTACK_LISTS: LazyLock<AttackLists> = LazyLock::new(|| {
@@ -870,12 +918,29 @@ static ATTACK_LISTS: LazyLock<AttackLists> = LazyLock::new(|| {
             [start, end].map(|at| u16::try_from(at).unwrap())
         })
     });
-    let ranges = std::array::from_fn(|code| {
-        let piece = piece_of_code(code);
-        ThreatClass::from_piece_type(piece.piece_type).map_or([[0; 2]; 81], |class| {
-            pattern_ranges[attack_pattern_id(class, piece.color)]
+    let ranges = (0..NUM_PIECE_CODES)
+        .map(|code| {
+            let piece = piece_of_code(code);
+            let range = ThreatClass::from_piece_type(piece.piece_type)
+                .map_or([[0; 2]; 81], |class| {
+                    pattern_ranges[attack_pattern_id(class, piece.color)]
+                });
+            range.map(|[start, end]| {
+                let mut destinations = [127; 6];
+                if is_slider(code) {
+                    destinations[0] = u8::try_from(end - start).unwrap();
+                } else {
+                    for (i, entry) in targets[start as usize..end as usize].iter().enumerate() {
+                        destinations[i] = entry.to.0;
+                    }
+                }
+                AttackSpan {
+                    start,
+                    destinations,
+                }
+            })
         })
-    });
+        .collect();
     AttackLists {
         ranges,
         rays,
@@ -1241,50 +1306,51 @@ impl ThreatIndexer {
             }
         }
 
-        let occupied = board.occupied_squares();
+        let (codes, occupied) = attack_board(board);
         let occupied = [occupied, occupied.reverse_bits()];
-        let mut codes = [0u8; 128];
-        for (code, &piece) in codes.iter_mut().zip(&board.board) {
-            *code = piece_code(piece) as u8;
-        }
         let code_at = |sq: usize| usize::from(codes[sq & 127]);
         let lists = &*ATTACK_LISTS;
         let (rays, targets) = (&*lists.rays, &*lists.targets);
         // 1 マスにつき利きは最大 8 方向。
         let mut edges = [std::mem::MaybeUninit::<[u16; 2]>::uninit(); 81 * 8 + 1];
         let mut count = 0;
-        let mut attackers = occupied[0];
-        while attackers != 0 {
-            let from = attackers.trailing_zeros() as usize;
-            attackers &= attackers - 1;
-            let code = code_at(from);
-            let [start, end] = lists.ranges[code][from];
-            // 相手のいない方向は次の書き込みで上書きし、分岐を避ける。
-            if !is_slider(code) {
-                for (target, entry) in (start..).zip(&targets[start as usize..end as usize]) {
-                    edges[count].write([from as u16, target]);
-                    count += usize::from(code_at(entry.to.index()) != 0);
+        for (mut attackers, offset) in [(occupied[0] as u64, 0), ((occupied[0] >> 64) as u64, 64)] {
+            while attackers != 0 {
+                let from = offset + attackers.trailing_zeros() as usize;
+                attackers &= attackers - 1;
+                let code = code_at(from);
+                let AttackSpan {
+                    start,
+                    destinations,
+                } = lists.ranges[code][from];
+                // 相手のいない方向は次の書き込みで上書きし、分岐を避ける。
+                if !is_slider(code) {
+                    for (i, to) in destinations.into_iter().enumerate() {
+                        edges[count].write([code as u16, start + i as u16]);
+                        count += usize::from(code_at(usize::from(to)) != 0);
+                    }
+                    continue;
                 }
-                continue;
-            }
-            for ray in &rays[start as usize..end as usize] {
-                let hits = (ray.masks[0] & occupied[0]) | (ray.masks[1] & occupied[1]);
-                let distance = (hits.trailing_zeros().wrapping_sub(u32::from(ray.origin)))
-                    .wrapping_mul(u32::from(ray.step_reciprocal))
-                    >> RAY_STEP_SHIFT;
-                let target = u32::from(ray.first_target).wrapping_add(distance.wrapping_sub(1));
-                edges[count].write([from as u16, target as u16]);
-                count += usize::from(hits != 0);
+                let end = start + u16::from(destinations[0]);
+                for ray in &rays[start as usize..end as usize] {
+                    let hits = (ray.masks[0] & occupied[0]) | (ray.masks[1] & occupied[1]);
+                    let distance = (hits.trailing_zeros().wrapping_sub(u32::from(ray.origin)))
+                        .wrapping_mul(u32::from(ray.step_reciprocal))
+                        >> RAY_STEP_SHIFT;
+                    let target = u32::from(ray.first_target).wrapping_add(distance.wrapping_sub(1));
+                    edges[count].write([code as u16, target as u16]);
+                    count += usize::from(hits != 0);
+                }
             }
         }
         let (stm_side, nstm_side) = (stm as usize, nstm as usize);
         let (stm_hm, nstm_hm) = (usize::from(stm_hm), usize::from(nstm_hm));
         for edge in &edges[..count] {
             // SAFETY: the first `count` entries were written above.
-            let [from, target] = unsafe { edge.assume_init() };
+            let [code, target] = unsafe { edge.assume_init() };
             let entry = &targets[target as usize];
             let to = entry.to.index();
-            let pair = &self.piece_pairs[code_at(from as usize)][code_at(to)];
+            let pair = &self.piece_pairs[code as usize][code_at(to)];
             let offset = if DEFENDED && attacks[board.board[to].color as usize] & (1u128 << to) != 0
             {
                 self.threat_dims
@@ -1526,6 +1592,18 @@ mod tests {
     }
 
     #[test]
+    fn attack_board_matches_piece_codes() {
+        for board in random_boards().take(1000) {
+            let (codes, mask) = attack_board(&board);
+            assert_eq!(mask, board.occupied_squares());
+            for (&piece, &code) in board.board.iter().zip(&codes) {
+                assert_eq!(piece_code(piece), usize::from(code));
+            }
+            assert_eq!(codes[127], 0);
+        }
+    }
+
+    #[test]
     fn check_detection_matches_reference_on_random_boards() {
         for (sample, mut board) in random_boards().take(4_000).enumerate() {
             for side in [Color::Black, Color::White] {
@@ -1757,7 +1835,26 @@ mod tests {
                 for attacker_color in [Color::Black, Color::White] {
                     let attacker = piece_code(Piece::new(attacker_color, piece_type_for_walk(ac)));
                     for (sq, range) in lists.ranges[attacker].iter().enumerate() {
-                        let range = range[0] as usize..range[1] as usize;
+                        let start = usize::from(range.start);
+                        let n = if is_slider(attacker) {
+                            usize::from(range.destinations[0])
+                        } else {
+                            let mut expected = [127; 6];
+                            let mut count = 0;
+                            walk_attacks::<false, _, _>(
+                                piece_type_for_walk(ac),
+                                attacker_color,
+                                Square(sq as u8),
+                                &mut |to| {
+                                    expected[count] = to.0;
+                                    count += 1;
+                                },
+                                |_| false,
+                            );
+                            assert_eq!(range.destinations, expected);
+                            count
+                        };
+                        let range = start..start + n;
                         let targets: Vec<_> = if is_slider(attacker) {
                             let rays = lists.rays[range].iter();
                             rays.flat_map(|ray| {

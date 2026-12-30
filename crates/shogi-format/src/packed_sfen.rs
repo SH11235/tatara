@@ -85,33 +85,34 @@ const HAND: [Entry; 128] = build_lut(true);
 const RUN_BITS: u32 = 12;
 const RUN_SQUARES: usize = 4;
 
-/// `RUN_BITS` bit に収まる連続したマス。
-#[derive(Clone, Copy)]
-struct Run {
-    pieces: [Piece; RUN_SQUARES],
-    squares: u8,
-    bits: u8,
+/// `RUN_BITS` bit に収まる連続したマス。次の読み位置が駒の読み込みを待たずに決まるよう、
+/// 長さを駒と別の表に置く。`lengths` は上位 4 bit がマス数、下位 4 bit が符号の bit 数。
+struct Runs {
+    pieces: [[Piece; RUN_SQUARES]; 1 << RUN_BITS],
+    lengths: [u8; 1 << RUN_BITS],
 }
 
-static BOARD_RUNS: [Run; 1 << RUN_BITS] = {
-    let mut table = [Run {
-        pieces: [Piece::NONE; RUN_SQUARES],
-        squares: 0,
-        bits: 0,
-    }; 1 << RUN_BITS];
+static BOARD_RUNS: Runs = {
+    assert!(RUN_BITS < 16 && RUN_SQUARES < 16);
+    let mut table = Runs {
+        pieces: [[Piece::NONE; RUN_SQUARES]; 1 << RUN_BITS],
+        lengths: [0; 1 << RUN_BITS],
+    };
     let mut v = 0;
-    while v < table.len() {
-        let run = &mut table[v];
-        while (run.squares as usize) < RUN_SQUARES {
-            let entry = BOARD[(v >> run.bits) & 255];
+    while v < table.lengths.len() {
+        let mut bits = 0u8;
+        let mut count = 0;
+        while count < RUN_SQUARES {
+            let entry = BOARD[(v >> bits) & 255];
             // 符号の途中で切れたマスは次の参照で読む。
-            if (run.bits + entry.bits) as u32 > RUN_BITS {
+            if (bits + entry.bits) as u32 > RUN_BITS {
                 break;
             }
-            run.pieces[run.squares as usize] = entry.piece;
-            run.squares += 1;
-            run.bits += entry.bits;
+            table.pieces[v][count] = entry.piece;
+            count += 1;
+            bits += entry.bits;
         }
+        table.lengths[v] = (count as u8) << 4 | bits;
         v += 1;
     }
     table
@@ -459,18 +460,20 @@ impl ShogiBoard {
         while sq + RUNS_PER_WINDOW * RUN_SQUARES <= 81 {
             let mut window = bits.window();
             for _ in 0..RUNS_PER_WINDOW {
-                let run = &BOARD_RUNS[(window as usize) & ((1 << RUN_BITS) - 1)];
-                board.board[sq..sq + RUN_SQUARES].copy_from_slice(&run.pieces);
-                window >>= run.bits;
-                bits.cursor += usize::from(run.bits);
-                sq += usize::from(run.squares);
+                let index = (window as usize) & ((1 << RUN_BITS) - 1);
+                let lengths = BOARD_RUNS.lengths[index];
+                board.board[sq..sq + RUN_SQUARES].copy_from_slice(&BOARD_RUNS.pieces[index]);
+                window >>= lengths & 15;
+                bits.cursor += usize::from(lengths & 15);
+                sq += usize::from(lengths >> 4);
             }
         }
         while sq + RUN_SQUARES <= 81 {
-            let run = &BOARD_RUNS[(bits.window() as usize) & ((1 << RUN_BITS) - 1)];
-            board.board[sq..sq + RUN_SQUARES].copy_from_slice(&run.pieces);
-            bits.cursor += usize::from(run.bits);
-            sq += usize::from(run.squares);
+            let index = (bits.window() as usize) & ((1 << RUN_BITS) - 1);
+            let lengths = BOARD_RUNS.lengths[index];
+            board.board[sq..sq + RUN_SQUARES].copy_from_slice(&BOARD_RUNS.pieces[index]);
+            bits.cursor += usize::from(lengths & 15);
+            sq += usize::from(lengths >> 4);
         }
         // 続く手駒の符号を盤のマスとして読まないよう、残りは 1 マスずつ読む。
         while sq < 81 {
@@ -608,12 +611,19 @@ impl ShogiBoard {
             |piece: Piece| usize::from(GROUP[piece.piece_type as usize & 15][piece.color as usize]);
         let occupied = self.occupied_squares();
         // 番号の大きい組へ 1 つずらして数え、累積すると各組の先頭になる。
-        let mut starts = [0u8; GROUPS + 2];
+        const {
+            assert!(GROUPS + 2 <= 32);
+        }
+        let mut starts = [0u8; 32];
         for_each_bit(occupied, |sq| starts[group(self.board[sq]) + 1] += 1);
-        let mut total = 0;
-        for start in &mut starts {
-            total += *start;
-            *start = total;
+        // 各 byte の累積和は最大 81。桁上がりがないので、下位から
+        // 8 組ずつ同時に足し、最後の byte だけを次の組へ繰り越せる。
+        let mut carry = 0u64;
+        for group in starts.as_chunks_mut::<8>().0 {
+            let counts = u64::from_le_bytes(*group);
+            let prefix = (counts + carry).wrapping_mul(0x0101_0101_0101_0101);
+            *group = prefix.to_le_bytes();
+            carry = prefix >> 56;
         }
         let pieces = usize::from(starts[GROUPS]);
         for_each_bit(occupied, |sq| {
