@@ -749,6 +749,10 @@ const RAY_STEP_SHIFT: u32 = 12;
 
 #[derive(Clone, Copy)]
 struct AttackSpan {
+    // 短距離の利き先は最大 6 マス。最小のマスからの相対位置で表す。
+    mask: u32,
+    lut: u16,
+    shift: u8,
     /// [`is_slider`] の駒なら `rays`、他の駒なら `targets` の先頭。
     start: u16,
     /// [`is_slider`] の駒は先頭の要素に `rays` の本数を持つ。他の駒の利き先は最大 6 マスで、
@@ -757,6 +761,7 @@ struct AttackSpan {
 }
 
 struct AttackLists {
+    compact: Vec<[u16; 8]>,
     /// 駒の番号 ([`piece_code`]) とマスから利きの範囲を引く。玉と空マスは空の範囲。
     ranges: Box<[[AttackSpan; 81]]>,
     rays: Vec<AttackRay>,
@@ -943,6 +948,8 @@ static ATTACK_LISTS: LazyLock<AttackLists> = LazyLock::new(|| {
             [start, end].map(|at| u16::try_from(at).unwrap())
         })
     });
+    let mut compact = Vec::new();
+    let mut patterns = std::collections::HashMap::new();
     let ranges = (0..NUM_PIECE_CODES)
         .map(|code| {
             let piece = piece_of_code(code);
@@ -959,7 +966,42 @@ static ATTACK_LISTS: LazyLock<AttackLists> = LazyLock::new(|| {
                         destinations[i] = entry.to.0;
                     }
                 }
+                let shift = (*destinations.iter().min().unwrap()).min(80);
+                let mut mask = 0u32;
+                let mut order = [255u8; 6];
+                if !is_slider(code) {
+                    for &x in &destinations {
+                        if x != 127 {
+                            assert!(x - shift < 32);
+                            mask |= 1u32 << (x - shift);
+                        }
+                    }
+                    for (i, &x) in destinations.iter().enumerate() {
+                        if x != 127 {
+                            order[i] = (mask & ((1u32 << (x - shift)) - 1)).count_ones() as u8;
+                        }
+                    }
+                }
+                // PEXT のマス番号順から元の列挙順に戻す。順列が同じ駒とマスは表を共有する。
+                let lut = *patterns.entry(order).or_insert_with(|| {
+                    let at = u16::try_from(compact.len()).unwrap();
+                    for bits in 0..(1 << mask.count_ones()) {
+                        let mut row = [0u16; 8];
+                        let mut n = 0;
+                        for (i, &x) in order.iter().enumerate() {
+                            if x < 6 && bits & (1 << x) != 0 {
+                                row[n] = i as u16;
+                                n += 1;
+                            }
+                        }
+                        compact.push(row);
+                    }
+                    at
+                });
                 AttackSpan {
+                    mask,
+                    shift,
+                    lut,
                     start,
                     destinations,
                 }
@@ -967,6 +1009,7 @@ static ATTACK_LISTS: LazyLock<AttackLists> = LazyLock::new(|| {
         })
         .collect();
     AttackLists {
+        compact,
         ranges,
         rays,
         targets,
@@ -1338,6 +1381,8 @@ impl ThreatIndexer {
         let (rays, targets) = (&*lists.rays, &*lists.targets);
         // 1 マスにつき利きは最大 8 方向。
         let mut edges = [std::mem::MaybeUninit::<[u16; 2]>::uninit(); 81 * 8 + 1];
+        #[cfg(target_arch = "x86_64")]
+        let use_mask = std::is_x86_feature_detected!("bmi2");
         let mut count = 0;
         for (mut attackers, offset) in [(candidates as u64, 0), ((candidates >> 64) as u64, 64)] {
             while attackers != 0 {
@@ -1345,11 +1390,28 @@ impl ThreatIndexer {
                 attackers &= attackers - 1;
                 let code = code_at(from);
                 let AttackSpan {
+                    mask,
+                    shift,
+                    lut,
                     start,
                     destinations,
                 } = lists.ranges[code][from];
                 // 相手のいない方向は次の書き込みで上書きし、分岐を避ける。
                 if !is_slider(code) {
+                    #[cfg(target_arch = "x86_64")]
+                    if use_mask {
+                        let region = (occupied[0] >> shift) as u32;
+                        // SAFETY: ループの前に BMI2 を確認した。
+                        let bits = unsafe { std::arch::x86_64::_pext_u32(region, mask) };
+                        let indices = lists.compact[lut as usize + bits as usize];
+                        let out =
+                            indices.map(|d| std::mem::MaybeUninit::new([code as u16, start + d]));
+                        edges[count..count + 8].copy_from_slice(&out);
+                        count += bits.count_ones() as usize;
+                        continue;
+                    }
+                    #[cfg(not(target_arch = "x86_64"))]
+                    let _ = (mask, shift, lut, &lists.compact);
                     for (i, to) in destinations.into_iter().enumerate() {
                         edges[count].write([code as u16, start + i as u16]);
                         count += usize::from(code_at(usize::from(to)) != 0);
@@ -2203,6 +2265,37 @@ mod square_factor_tests {
             assert!(!rows.is_empty() && rows.windows(2).all(|w| w[0] < w[1]));
             for &row in rows {
                 assert!(factors.partners[row as usize].contains(&(group as u32)));
+            }
+        }
+    }
+}
+
+#[test]
+fn compact_steps_keep_target_order() {
+    let lists = &*ATTACK_LISTS;
+    for (code, row) in lists.ranges.iter().enumerate() {
+        if is_slider(code) {
+            continue;
+        }
+        for span in row {
+            for bits in 0..(1u32 << span.mask.count_ones()) {
+                let mut mask = span.mask;
+                let mut occupied = 0u128;
+                for i in 0..span.mask.count_ones() {
+                    if bits & (1 << i) != 0 {
+                        occupied |= 1u128 << (u32::from(span.shift) + mask.trailing_zeros());
+                    }
+                    mask &= mask - 1;
+                }
+                let expected: Vec<_> = span
+                    .destinations
+                    .iter()
+                    .enumerate()
+                    .filter(|&(_, &sq)| occupied & (1u128 << sq) != 0)
+                    .map(|(i, _)| i as u16)
+                    .collect();
+                let actual = &lists.compact[span.lut as usize + bits as usize];
+                assert_eq!(&actual[..bits.count_ones() as usize], expected);
             }
         }
     }
