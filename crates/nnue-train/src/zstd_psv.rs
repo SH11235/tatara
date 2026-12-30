@@ -1,3 +1,7 @@
+//! The optional `.psvf` layout has its own footer magic and requires this reader.
+//! Restore a plain PSV stream using `psv-zstd restore`. The Zstandard format
+//! description below applies to ordinary `.zst` files only.
+//!
 //! Seekable Zstandard container for PSV teacher files (`*.psv.zst`).
 //!
 //! The file uses the Zstandard seekable format (zstd `contrib/seekable_format`): a sequence
@@ -54,21 +58,90 @@ pub fn decode_threads() -> usize {
     DECODE_THREADS.load(Ordering::Relaxed)
 }
 
-/// `true` when the file name ends in `.zst` (any case): the file is read as a seekable
-/// Zstandard PSV container.
-pub fn is_zstd_path(path: &Path) -> bool {
+const CUSTOM_MAGIC: u32 = u32::from_le_bytes(*b"PVF1");
+
+fn custom_path(path: &Path) -> bool {
     path.extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("zst"))
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("psvf"))
+}
+
+/// Whether to use the indexed teacher reader instead of raw PSV byte offsets.
+pub fn is_zstd_path(path: &Path) -> bool {
+    custom_path(path)
+        || path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("zst"))
+}
+
+// Preserve every byte. Width is derived from the frame's two sizes.
+// A common suffix encodes a 12-bit ply, 2-bit result and 2 flag bits.
+// Keep the entire suffix when a field cannot be represented.
+fn encode_custom(rows: &[u8], _: &mut zstd::bulk::Compressor<'_>) -> io::Result<Vec<u8>> {
+    let mut width = 36;
+    for row in rows.chunks_exact(40) {
+        if row[37] >= 16 || row[39] > 3 || !matches!(row[38], 0 | 1 | 255 | 128) {
+            width = width.max(if row[39] == 0 { 39 } else { 40 });
+        }
+        if row[34] != 0 || row[35] != 0 {
+            width = width.max(38);
+        }
+    }
+    if width == 39 && rows.chunks_exact(40).any(|row| row[39] != 0) {
+        width = 40;
+    }
+    let mut data = Vec::with_capacity(rows.len() / 40 * width);
+    for row in rows.chunks_exact(40) {
+        if width >= 39 {
+            data.extend_from_slice(&row[..width]);
+            continue;
+        }
+        let result = match row[38] {
+            0 => 0,
+            1 => 1,
+            255 => 2,
+            _ => 3,
+        };
+        data.extend_from_slice(&row[..width - 2]);
+        data.extend_from_slice(&[row[36], row[37] | result << 4 | row[39] << 6]);
+    }
+    Ok(data)
+}
+
+fn decode_custom(
+    data: &[u8],
+    out: &mut Vec<u8>,
+    expected: usize,
+    _: &mut zstd::bulk::Decompressor<'_>,
+) -> io::Result<()> {
+    let records = expected / 40;
+    let width = data.len() / records;
+    if !matches!(width, 36 | 38 | 39 | 40) || data.len() != records * width {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid fixed PSV frame size",
+        ));
+    }
+    out.resize(expected, 0);
+    for (src, row) in data.chunks_exact(width).zip(out.chunks_exact_mut(40)) {
+        match width {
+            36 | 38 => {
+                row[..width - 2].copy_from_slice(&src[..width - 2]);
+                let high = src[width - 1];
+                row[36] = src[width - 2];
+                row[37] = high & 15;
+                row[38] = [0, 1, 255, 128][usize::from(high >> 4 & 3)];
+                row[39] = high >> 6;
+            }
+            _ => row[..width].copy_from_slice(src),
+        }
+    }
+    Ok(())
 }
 
 fn invalid(path: &Path, detail: impl std::fmt::Display) -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
-        format!(
-            "{} is not a seekable Zstandard PSV file: {detail}",
-            path.display()
-        ),
+        format!("{} is not a seekable PSV file: {detail}", path.display()),
     )
 }
 
@@ -84,6 +157,7 @@ struct Frame {
 /// The seek table of one compressed PSV file.
 #[derive(Debug)]
 pub struct SeekTable {
+    custom: bool,
     frames: Vec<Frame>,
     total_records: u64,
 }
@@ -102,7 +176,9 @@ impl SeekTable {
         let mut footer = [0_u8; FOOTER_BYTES as usize];
         file.seek(SeekFrom::Start(file_size - FOOTER_BYTES))?;
         file.read_exact(&mut footer)?;
-        if u32::from_le_bytes(footer[5..9].try_into().unwrap()) != SEEKABLE_MAGIC {
+        let magic = u32::from_le_bytes(footer[5..9].try_into().unwrap());
+        let custom = magic == CUSTOM_MAGIC;
+        if !custom && magic != SEEKABLE_MAGIC {
             return Err(invalid(
                 path,
                 "no seek table at the end of the file (a plain zstd stream cannot be read \
@@ -115,6 +191,9 @@ impl SeekTable {
             return Err(invalid(path, "seek table uses reserved descriptor bits"));
         }
         let has_checksum = descriptor & CHECKSUM_FLAG != 0;
+        if custom && (!has_checksum || descriptor != CHECKSUM_FLAG || frame_count == 0) {
+            return Err(invalid(path, "invalid psvf descriptor or empty index"));
+        }
         let entry_bytes: u64 = if has_checksum { 12 } else { 8 };
         let table_bytes = frame_count * entry_bytes + FOOTER_BYTES;
         if table_bytes + SKIPPABLE_HEADER_BYTES > file_size {
@@ -163,6 +242,17 @@ impl SeekTable {
             offset += u64::from(compressed);
             total_records += u64::from(records);
         }
+        // Custom files have an odd length so even a raw PSV/HCPE reader
+        // will reject them. An optional single pad byte precedes the index.
+        if custom && !offset.is_multiple_of(2) {
+            file.seek(SeekFrom::Start(offset))?;
+            let mut pad = [0u8];
+            file.read_exact(&mut pad)?;
+            if pad != [0] {
+                return Err(invalid(path, "invalid padding"));
+            }
+            offset += 1;
+        }
         if offset != data_end {
             return Err(invalid(
                 path,
@@ -173,6 +263,7 @@ impl SeekTable {
             ));
         }
         Ok(Self {
+            custom,
             frames,
             total_records,
         })
@@ -471,16 +562,21 @@ fn decode_frame(
     let expected = frame.records as usize * PSV_RECORD_BYTES as usize;
     buffer.clear();
     buffer.reserve_exact(expected);
-    let written = decompressor
-        .decompress_to_buffer(compressed.as_slice(), buffer)
-        .map_err(context)?;
+    let written = if job.table.custom {
+        decode_custom(compressed, buffer, expected, decompressor).map_err(context)?;
+        buffer.len()
+    } else {
+        decompressor
+            .decompress_to_buffer(compressed.as_slice(), buffer)
+            .map_err(context)?
+    };
     if written != expected {
         return Err(context(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("decompressed {written} bytes, seek table says {expected}"),
         )));
     }
-    if job.verify_checksums
+    if (job.verify_checksums || job.table.custom)
         && let Some(checksum) = frame.checksum
         && xxh64(buffer, 0) as u32 != checksum
     {
@@ -490,6 +586,75 @@ fn decode_frame(
         )));
     }
     Ok(())
+}
+
+/// Size of a custom container without creating output. The sample is a
+/// prefix of whole frames. Only an exhaustive measurement is exact.
+#[derive(Debug)]
+pub struct SizeEstimate {
+    pub input_bytes: u64,
+    pub sampled_bytes: u64,
+    pub sampled_payload: u64,
+    pub projected_bytes: u64,
+}
+
+/// Measure the same frame encoding as the psvf writer. Zero means all frames.
+pub fn estimate_custom(
+    input: &Path,
+    level: i32,
+    records_per_frame: u32,
+    limit: u64,
+) -> io::Result<SizeEstimate> {
+    if is_zstd_path(input) || TeacherFormat::for_path(input)? != TeacherFormat::Psv {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "plain PSV required",
+        ));
+    }
+    let mut file = File::open(input)?;
+    let input_bytes = file.metadata()?.len();
+    let frame = u64::from(records_per_frame) * PSV_RECORD_BYTES;
+    if frame == 0
+        || frame > u64::from(u32::MAX)
+        || input_bytes == 0
+        || !input_bytes.is_multiple_of(PSV_RECORD_BYTES)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid frame size or PSV length",
+        ));
+    }
+    let frames = input_bytes.div_ceil(frame);
+    let table = frames * SEEK_ENTRY_BYTES + FOOTER_BYTES;
+    if table > u64::from(u32::MAX) {
+        return Err(io::Error::other("seek table exceeds 4 GiB"));
+    }
+    let sampled_bytes = if limit == 0 {
+        input_bytes
+    } else {
+        input_bytes.min(frame.saturating_mul(limit))
+    };
+    let mut remaining = sampled_bytes;
+    let mut sampled_payload = 0u64;
+    let mut compressor = zstd::bulk::Compressor::new(level)?;
+    let mut buf = vec![0; frame.min(remaining) as usize];
+    while remaining > 0 {
+        let chunk = &mut buf[..frame.min(remaining) as usize];
+        file.read_exact(chunk)?;
+        sampled_payload += encode_custom(chunk, &mut compressor)?.len() as u64;
+        remaining -= chunk.len() as u64;
+    }
+    let payload = u64::try_from(
+        (u128::from(sampled_payload) * u128::from(input_bytes)).div_ceil(u128::from(sampled_bytes)),
+    )
+    .map_err(|_| io::Error::other("container too large"))?;
+    let projected_bytes = payload + payload % 2 + table + SKIPPABLE_HEADER_BYTES;
+    Ok(SizeEstimate {
+        input_bytes,
+        sampled_bytes,
+        sampled_payload,
+        projected_bytes,
+    })
 }
 
 /// Settings for [`compress_psv`].
@@ -546,7 +711,7 @@ pub fn compress_psv(
     if !is_zstd_path(output) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("output {} must end in .zst", output.display()),
+            format!("output {} must end in .zst or .psvf", output.display()),
         ));
     }
     TeacherFormat::for_path(output)?;
@@ -615,6 +780,7 @@ pub fn compress_psv(
         psv_bytes,
         partial.as_file().try_clone()?,
         options,
+        custom_path(output),
     )?;
     let compress_seconds = started.elapsed().as_secs_f64();
 
@@ -710,6 +876,7 @@ fn write_container(
     psv_bytes: u64,
     output: File,
     options: &CompressOptions,
+    custom: bool,
 ) -> io::Result<(u64, u64, usize)> {
     let frame_bytes = u64::from(options.records_per_frame) * PSV_RECORD_BYTES;
     let frame_count = psv_bytes.div_ceil(frame_bytes) as usize;
@@ -732,7 +899,12 @@ fn write_container(
                 }
             };
             for chunk in chunk_rx {
-                let result = compressor.compress(&chunk).map(|data| CompressedFrame {
+                let result = if custom {
+                    encode_custom(&chunk, &mut compressor)
+                } else {
+                    compressor.compress(&chunk)
+                }
+                .map(|data| CompressedFrame {
                     data,
                     decompressed: chunk.len() as u32,
                     checksum: xxh64(&chunk, 0) as u32,
@@ -781,6 +953,18 @@ fn write_container(
         let written = received.and_then(|frame| {
             let compressed = u32::try_from(frame.data.len())
                 .map_err(|_| io::Error::other("compressed frame exceeds 4 GiB"))?;
+            if custom
+                && compressed_total
+                    + u64::from(compressed)
+                    + frame_count as u64 * SEEK_ENTRY_BYTES
+                    + SKIPPABLE_HEADER_BYTES
+                    + FOOTER_BYTES
+                    >= psv_bytes
+            {
+                return Err(io::Error::other(
+                    "psvf would not shrink this input including the index; keep the original PSV",
+                ));
+            }
             output.write_all(&frame.data)?;
             entries.extend_from_slice(&compressed.to_le_bytes());
             entries.extend_from_slice(&frame.decompressed.to_le_bytes());
@@ -812,12 +996,17 @@ fn write_container(
         .map_err(|_| io::Error::other("seek table exceeds 4 GiB; use larger frames"))?;
     let frames_u32 = u32::try_from(frame_count)
         .map_err(|_| io::Error::other("too many frames; use larger frames"))?;
+    if custom && !compressed_total.is_multiple_of(2) {
+        output.write_all(&[0])?;
+        compressed_total += 1;
+    }
     output.write_all(&SKIPPABLE_MAGIC.to_le_bytes())?;
     output.write_all(&table_bytes.to_le_bytes())?;
     output.write_all(&entries)?;
     output.write_all(&frames_u32.to_le_bytes())?;
     output.write_all(&[CHECKSUM_FLAG])?;
-    output.write_all(&SEEKABLE_MAGIC.to_le_bytes())?;
+    let magic = if custom { CUSTOM_MAGIC } else { SEEKABLE_MAGIC };
+    output.write_all(&magic.to_le_bytes())?;
     let file = output.into_inner().map_err(|error| error.into_error())?;
     file.sync_all()?;
     let total = compressed_total + SKIPPABLE_HEADER_BYTES + u64::from(table_bytes);
@@ -1050,5 +1239,95 @@ mod tests {
         let mut record = [0_u8; PSV_RECORD_BYTES as usize];
         reader.read_exact(&mut record).unwrap();
         drop(reader);
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+    #[test]
+    fn indexed_round_trip_and_no_growth() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("rows.psv");
+        let c = dir.path().join("rows.psvf");
+        let mut bytes = include_bytes!("../../shogi-format/tests/data/sample.psv").repeat(10);
+        bytes[37] = 255;
+        bytes[39] = 241;
+        std::fs::write(&p, &bytes).unwrap();
+        let opts = CompressOptions {
+            threads: 2,
+            records_per_frame: 123,
+            ..Default::default()
+        };
+        let report = compress_psv(&p, &c, &opts).unwrap();
+        assert!(report.compressed_bytes < report.psv_bytes);
+        let estimate = estimate_custom(&p, opts.level, opts.records_per_frame, 0).unwrap();
+        assert_eq!(estimate.projected_bytes, report.compressed_bytes);
+        assert_eq!(estimate.sampled_bytes, report.psv_bytes);
+        assert_eq!(
+            estimate_custom(&p, opts.level, opts.records_per_frame, 2)
+                .unwrap()
+                .sampled_bytes,
+            2 * 123 * 40
+        );
+        assert_eq!(report.compressed_bytes % 2, 1);
+        for (a, b) in [(0, 1000), (3, 124), (123, 947), (999, 1000), (1000, 1000)] {
+            let mut read = Vec::new();
+            ZstdPsvReader::open(&c, a, b)
+                .unwrap()
+                .read_to_end(&mut read)
+                .unwrap();
+            assert_eq!(read, bytes[a as usize * 40..b as usize * 40]);
+        }
+        let small = dir.path().join("small.psvf");
+        std::fs::write(&p, [0x7f; 40]).unwrap();
+        assert!(compress_psv(&p, &small, &opts).is_err());
+        assert!(!small.exists());
+        let mut bad = std::fs::read(&c).unwrap();
+        bad[5] ^= 1;
+        std::fs::write(&c, bad).unwrap();
+        assert!(verify_psv(&c, 1).is_err());
+        assert!(
+            ZstdPsvReader::open(&c, 0, 1)
+                .unwrap()
+                .read_to_end(&mut Vec::new())
+                .is_err()
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn packed_suffix_preserves_flags_and_fallback_widths() {
+    let mut compressor = zstd::bulk::Compressor::new(1).unwrap();
+    let mut decompressor = zstd::bulk::Decompressor::new().unwrap();
+    let mut bytes = Vec::new();
+    for ply in [0u16, 255, 256, 4095] {
+        for result in [0, 1, 128, 255] {
+            for flags in 0..4 {
+                let mut row = [0u8; 40];
+                row[36..38].copy_from_slice(&ply.to_le_bytes());
+                row[38] = result;
+                row[39] = flags;
+                bytes.extend_from_slice(&row);
+            }
+        }
+    }
+    for width in [36, 38, 40, 39] {
+        match width {
+            38 => bytes[35] = 221,
+            40 => bytes[37] = 255,
+            39 => {
+                for r in bytes.chunks_exact_mut(40) {
+                    r[39] = 0;
+                }
+            }
+            _ => {}
+        }
+        let data = encode_custom(&bytes, &mut compressor).unwrap();
+        assert_eq!(data.len(), bytes.len() / 40 * width);
+        let mut decoded = Vec::new();
+        decode_custom(&data, &mut decoded, bytes.len(), &mut decompressor).unwrap();
+        assert_eq!(decoded, bytes);
     }
 }

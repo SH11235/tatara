@@ -7,6 +7,23 @@ decompressing them to disk. Compression saves disk space at the cost of CPU time
 during training. Keep the uncompressed PSV for runs where the dataloader limits
 training speed.
 
+## Check the size before creating a `.psvf` teacher
+
+Each frame retains the 32 board bytes, packs the ply, result and flags, and omits the move field only if it is zero throughout. Frames use 36 or 38 bytes per row when possible, falling back to 39 or 40 to preserve all values. Pass `--data teacher.psvf` to read it directly. Training checks the checksum of every restored frame. The format-specific instructions below apply to ordinary `.zst` files.
+
+```sh
+cargo build --release --locked -p psv-zstd
+target/release/psv-zstd estimate teacher.psv
+target/release/psv-zstd estimate teacher.psv --frames 0
+target/release/psv-zstd compress teacher.psv -o teacher.psvf
+target/release/psv-zstd verify teacher.psvf --against teacher.psv
+target/release/psv-zstd restore teacher.psvf | cmp - teacher.psv
+```
+
+`estimate` writes no files. It projects the total size including the index from the first eight frames by default. Use `--frames 0` for a complete scan. Only `exact=true` gives an exact count for unchanged input and settings. A nonrepresentative prefix can skew the projection.
+
+Keep a compatible `psv-zstd` binary. This custom format requires `psv-zstd restore` for binary PSV output to stdout. Discard partial output on failure. Conversion leaves the original untouched and needs space for one output file on the destination volume. Only files strictly smaller than the original including the index are published. For limited space, convert existing shards one at a time.
+
 ## Converting a PSV
 
 ```bash
