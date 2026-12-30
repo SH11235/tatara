@@ -278,3 +278,27 @@ fn compressed_dual_label_heldout_and_ranges_match_uncompressed() {
     assert!(PsvFileLoader::new_range(&compressed, 0, 40 * 101).is_err());
     assert!(PsvFileLoader::new_range(&compressed, 20, 40).is_err());
 }
+
+#[test]
+fn custom_layout_preserves_sampling_shuffle_and_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    let plain = dir.path().join("train.psv");
+    let custom = dir.path().join("train.psvc");
+    let bytes = numbered_sample().repeat(5);
+    fs::write(&plain, &bytes).unwrap();
+    compress_psv(
+        &plain,
+        &custom,
+        &CompressOptions {
+            level: 1,
+            records_per_frame: 79,
+            threads: 2,
+        },
+    )
+    .unwrap();
+    for window in [0, 1] {
+        let a = setup(vec![&plain], vec![], None, window, 2, bytes.len() as u64);
+        let b = setup(vec![&custom], vec![], None, window, 2, bytes.len() as u64);
+        assert_equivalent(&a, &b);
+    }
+}

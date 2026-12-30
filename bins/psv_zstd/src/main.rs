@@ -30,7 +30,7 @@ enum Command {
     Compress {
         /// Uncompressed PSV file (40 bytes per position). HCPE (`.hcpe`) is rejected.
         input: PathBuf,
-        /// Output path; must end in `.zst` and must not exist. Defaults to INPUT with `.zst`
+        /// Output path; must end in `.zst` or the custom `.psvc` and must not exist. Defaults to INPUT with `.zst`
         /// appended.
         #[arg(short, long)]
         output: Option<PathBuf>,
@@ -49,6 +49,19 @@ enum Command {
             value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..=256))]
         threads: usize,
     },
+    /// Estimate .psvc bytes from a prefix of plain PSV without writing any files.
+    Estimate {
+        input: PathBuf,
+        /// Maximum frames to measure. Use 0 for an exact full scan.
+        #[arg(long, default_value_t = 8)]
+        frames: u64,
+        #[arg(long,default_value_t=zstd_psv::DEFAULT_RECORDS_PER_FRAME,value_parser=clap::value_parser!(u32).range(1..=107_374_182))]
+        records_per_frame: u32,
+        #[arg(long,default_value_t=1,value_parser=clap::value_parser!(i32).range(-7..=22))]
+        level: i32,
+    },
+    /// Stream a PSV to standard output (binary). Discard output on failure.
+    Restore { file: PathBuf },
     /// Decompress every frame of a `.psv.zst` file and check it against the seek table.
     Verify {
         file: PathBuf,
@@ -108,6 +121,28 @@ fn plain_xxh64(path: &Path) -> std::io::Result<(u64, u64)> {
 
 fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     match cli.command {
+        Command::Estimate {
+            input,
+            frames,
+            records_per_frame,
+            level,
+        } => {
+            let e = zstd_psv::estimate_custom(&input, level, records_per_frame, frames)?;
+            println!("format=psvc");
+            println!("input_bytes={}", e.input_bytes);
+            println!("sampled_bytes={}", e.sampled_bytes);
+            println!("sampled_payload_bytes={}", e.sampled_payload);
+            println!("projected_bytes_including_index={}", e.projected_bytes);
+            println!("exact={}", e.input_bytes == e.sampled_bytes);
+        }
+        Command::Restore { file } => {
+            let table = std::sync::Arc::new(zstd_psv::SeekTable::open(&file)?);
+            let records = table.total_records();
+            let mut reader = zstd_psv::ZstdPsvReader::with_table(&file, table, 0, records)?;
+            let mut output = std::io::stdout().lock();
+            std::io::copy(&mut reader, &mut output)?;
+            std::io::Write::flush(&mut output)?;
+        }
         Command::Compress {
             input,
             output,

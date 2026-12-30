@@ -4,6 +4,23 @@
 
 `nnue-train` は、Zstandard で圧縮した PSV 教師データを、ディスクに展開せずそのまま読み込めます。ディスク使用量を抑えられる一方、学習中に展開のための CPU 時間がかかります。dataloader の処理速度が学習速度のボトルネックになっている場合は、非圧縮の PSV を使用してください。
 
+## 容量を確認してから `.psvc` に変換する
+
+ブロック内の各局面の盤面32バイトを順に並べ、残りの8バイトを列ごとにまとめてから Zstandard で圧縮します。 変換後は `--data teacher.psvc` で直接読めます。各ブロックの復元時にチェックサムを確認します。これ以降の形式固有の説明は通常の `.zst` に関するものです。
+
+```sh
+cargo build --release --locked -p psv-zstd
+target/release/psv-zstd estimate teacher.psv
+target/release/psv-zstd estimate teacher.psv --frames 0
+target/release/psv-zstd compress teacher.psv -o teacher.psvc
+target/release/psv-zstd verify teacher.psvc --against teacher.psv
+target/release/psv-zstd restore teacher.psvc | cmp - teacher.psv
+```
+
+`estimate` はファイルを作らず、既定で先頭8ブロックから索引を含む全体のサイズを推定します。`--frames 0` は全件を処理します。同一入力・同一設定で `exact=true` の場合に限り確定値です。入力の傾向が途中で変わると推定は外れます。
+
+専用形式なので通常の `zstd -d` は使えません。対応する `psv-zstd restore` が元の PSV を標準出力に書きます。失敗時は途中の出力を破棄してください。変換は原本を変更せず、出力先に変換後のファイル1個分の空き容量が必要です。索引込みで原本より小さくなる場合だけ公開します。空きが少なければ既存の分割ファイルごとに変換してください。
+
 ## PSV の変換
 
 ```bash
