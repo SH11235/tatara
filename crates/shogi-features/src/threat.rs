@@ -2207,3 +2207,6 @@ mod square_factor_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod warp_probe;
