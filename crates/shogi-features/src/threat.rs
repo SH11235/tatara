@@ -732,15 +732,22 @@ struct AttackTarget {
 
 /// 走る駒の 1 方向の利き。最初の遮蔽駒だけが利きの相手になる。単発の利きは長さ 1 の列とみなす。
 struct AttackRay {
-    /// 列のマス。番号の減る方向の列は、番号を [`REVERSED_SQUARE`] で反転した座標で 2 番目に
-    /// 持つ。どちらの向きでも最初の遮蔽駒が最下位の bit になる。使わない側は 0。
-    masks: [u128; 2],
+    /// 番号が減る射線は反転した盤の占有と照合する。u64 2 個でアラインメントを 8 に保つ。
+    mask: [u64; 2],
+    reversed: bool,
     /// 上の座標での `from`。
     origin: u8,
     /// `targets` 内の先頭。以降は `from` に近い順に並ぶ。
     first_target: u16,
     /// 隣のマスとの番号の差の逆数 (`RAY_STEP_SHIFT` bit の固定小数)。
     step_reciprocal: u16,
+}
+
+impl AttackRay {
+    #[inline]
+    fn squares(&self) -> u128 {
+        u128::from(self.mask[0]) | (u128::from(self.mask[1]) << 64)
+    }
 }
 
 const REVERSED_SQUARE: u8 = 127;
@@ -919,7 +926,8 @@ static ATTACK_LISTS: LazyLock<AttackLists> = LazyLock::new(|| {
                         let step = u16::from(to.0.abs_diff(from.0));
                         let reversed = to.0 < from.0;
                         rays.push(AttackRay {
-                            masks: [0; 2],
+                            mask: [0; 2],
+                            reversed,
                             origin: from.0 ^ if reversed { REVERSED_SQUARE } else { 0 },
                             first_target: u16::try_from(targets.len()).unwrap(),
                             step_reciprocal: (1u16 << RAY_STEP_SHIFT).div_ceil(step),
@@ -929,7 +937,7 @@ static ATTACK_LISTS: LazyLock<AttackLists> = LazyLock::new(|| {
                         let ray = rays.last_mut().unwrap();
                         let reversed = to.0 < from.0;
                         let bit = to.0 ^ if reversed { REVERSED_SQUARE } else { 0 };
-                        ray.masks[usize::from(reversed)] |= 1 << bit;
+                        ray.mask[usize::from(bit / 64)] |= 1 << (bit % 64);
                     }
                     targets.push(AttackTarget {
                         drop_mask,
@@ -1336,7 +1344,12 @@ impl ThreatIndexer {
         let code_at = |sq: usize| usize::from(codes[sq & 127]);
         let lists = &*ATTACK_LISTS;
         let (rays, targets) = (&*lists.rays, &*lists.targets);
-        // 1 マスにつき利きは最大 8 方向。
+        // 1 マスにつき利きは最大 8 方向。列挙時に駒の組を確定し、後段で
+        // 駒の組と利き先の表を独立に引けるようにする。
+        const {
+            assert!(NUM_PIECE_CODES * NUM_PIECE_CODES <= u16::MAX as usize);
+        }
+
         let mut edges = [std::mem::MaybeUninit::<[u16; 2]>::uninit(); 81 * 8 + 1];
         let mut count = 0;
         for (mut attackers, offset) in [(candidates as u64, 0), ((candidates >> 64) as u64, 64)] {
@@ -1351,31 +1364,56 @@ impl ThreatIndexer {
                 // 相手のいない方向は次の書き込みで上書きし、分岐を避ける。
                 if !is_slider(code) {
                     for (i, to) in destinations.into_iter().enumerate() {
-                        edges[count].write([code as u16, start + i as u16]);
-                        count += usize::from(code_at(usize::from(to)) != 0);
+                        let target = code_at(usize::from(to));
+                        edges[count]
+                            .write([(code * NUM_PIECE_CODES + target) as u16, start + i as u16]);
+                        count += usize::from(target != 0);
                     }
                     continue;
                 }
                 let end = start + u16::from(destinations[0]);
                 for ray in &rays[start as usize..end as usize] {
-                    let hits = (ray.masks[0] & occupied[0]) | (ray.masks[1] & occupied[1]);
+                    let mask = ray.squares();
+                    let hits = mask & occupied[usize::from(ray.reversed)];
                     let distance = (hits.trailing_zeros().wrapping_sub(u32::from(ray.origin)))
                         .wrapping_mul(u32::from(ray.step_reciprocal))
                         >> RAY_STEP_SHIFT;
                     let target = u32::from(ray.first_target).wrapping_add(distance.wrapping_sub(1));
-                    edges[count].write([code as u16, target as u16]);
+                    // origin と from の XOR は順方向で 0、逆方向で 127。
+                    // 空の射線で得るダミー値も code_at が表内に収め、count は進めない。
+                    let hit = hits.trailing_zeros() as u8 ^ (ray.origin ^ from as u8);
+                    let defender = code_at(usize::from(hit));
+                    edges[count].write([(code * NUM_PIECE_CODES + defender) as u16, target as u16]);
                     count += usize::from(hits != 0);
                 }
             }
         }
         let (stm_side, nstm_side) = (stm as usize, nstm as usize);
         let (stm_hm, nstm_hm) = (usize::from(stm_hm), usize::from(nstm_hm));
+        // Full は対称な組を除外しない。駒の組の base だけで採否が決まる。
+        if !DEFENDED && self.profile == ThreatProfile::Full {
+            for edge in &edges[..count] {
+                // SAFETY: count 個の組を列挙済み。
+                let [pair_id, target] = unsafe { edge.assume_init() };
+                let pair = &self.piece_pairs.as_flattened()[usize::from(pair_id)];
+                let entry = &targets[usize::from(target)];
+                let index = |side: usize, hm: usize| {
+                    pair.base[side] as usize + usize::from(entry.offsets[side][hm])
+                };
+                f(
+                    pair.base[0] != EXCLUDED_PIECE_PAIR,
+                    index(stm_side, stm_hm),
+                    index(nstm_side, nstm_hm),
+                );
+            }
+            return;
+        }
         for edge in &edges[..count] {
             // SAFETY: the first `count` entries were written above.
-            let [code, target] = unsafe { edge.assume_init() };
+            let [pair_id, target] = unsafe { edge.assume_init() };
             let entry = &targets[target as usize];
             let to = entry.to.index();
-            let pair = &self.piece_pairs[code as usize][code_at(to)];
+            let pair = &self.piece_pairs.as_flattened()[usize::from(pair_id)];
             let offset = if DEFENDED && attacks[board.board[to].color as usize] & (1u128 << to) != 0
             {
                 self.threat_dims
@@ -1865,6 +1903,34 @@ mod tests {
     }
 
     #[test]
+    fn ray_mask_recovers_each_defender_square() {
+        let lists = &*ATTACK_LISTS;
+        for (code, ranges) in lists.ranges.iter().enumerate() {
+            if !is_slider(code) {
+                continue;
+            }
+            for (from, span) in ranges.iter().enumerate() {
+                let start = usize::from(span.start);
+                for ray in &lists.rays[start..start + usize::from(span.destinations[0])] {
+                    assert_eq!(
+                        ray.origin ^ from as u8,
+                        if ray.reversed { REVERSED_SQUARE } else { 0 }
+                    );
+                    let mut hits = ray.squares();
+                    assert_ne!(hits, 0);
+                    let mut index = usize::from(ray.first_target);
+                    while hits != 0 {
+                        let sq = hits.trailing_zeros() as u8 ^ (ray.origin ^ from as u8);
+                        assert_eq!(lists.targets[index].to.0, sq);
+                        hits &= hits - 1;
+                        index += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn attack_masks_match_raw_edges_for_all_profiles() {
         let lists = &*ATTACK_LISTS;
         for profile in ThreatProfile::ALL {
@@ -1897,8 +1963,7 @@ mod tests {
                             let rays = lists.rays[range].iter();
                             rays.flat_map(|ray| {
                                 let first = ray.first_target as usize;
-                                &lists.targets[first
-                                    ..first + (ray.masks[0] | ray.masks[1]).count_ones() as usize]
+                                &lists.targets[first..first + ray.squares().count_ones() as usize]
                             })
                             .collect()
                         } else {
